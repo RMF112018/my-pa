@@ -99,6 +99,8 @@ __all__ = [
     "identifiers_in",
     "input_marker",
     "model_due",
+    "parties_in",
+    "roles_in",
     "schedule",
     "signal_passages",
     "status_of",
@@ -1076,6 +1078,25 @@ def identifiers_in(passages: Sequence[Passage]) -> tuple[ClassifiedValue, ...]:
     order, each a captured quote with its passage ref; nothing else runs.
     """
     return tuple(_identifier_values(passages))
+
+
+def roles_in(passages: Sequence[Passage]) -> tuple[ClassifiedValue, ...]:
+    """The role rules alone over `passages` (WP-PDI-24 reads a document a window at a time).
+
+    Exactly the values `classify` finds for its role rules over the same passages.
+    """
+    return tuple(_role_values(passages))
+
+
+def parties_in(
+    passages: Sequence[Passage], parties: Sequence[KnownParty]
+) -> tuple[ClassifiedValue, ...]:
+    """The known-party rule alone over `passages` (WP-PDI-24's windowed read).
+
+    The values `classify` finds for its party rule, each with the same entity id
+    and evidence; with no head given, the confidence is the body rule's.
+    """
+    return tuple(_party_values(passages, (), parties))
 
 
 def _role_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:

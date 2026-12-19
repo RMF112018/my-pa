@@ -15,12 +15,14 @@ plane composes the same `ProjectDocumentRelationPass` (`apps/worker.py`) only
 while `MY_PA_PDI_RELATIONS_ENABLED` is on (default off).
 
 * `status` prints, per registered project (or the one named), its relation
-  readiness and the stored last pass (outcome, times, rules version, sizes).
-  Ids and counts only.
-* `run-once --dry-run` derives within the budgets and prints the counts; it
-  writes nothing and needs no lock.
+  readiness, the stored last pass (outcome, times, rules version, sizes) and
+  its sweep's progress (`sweep`: `complete` or `resuming`; the versions and
+  native records current and still to read). Ids and counts only.
+* `run-once --dry-run` derives the sweep's next window (paced like a pass) and
+  prints the counts; it writes nothing and needs no lock.
 * `run-once` is one pass now under the step's lock (`lock_held` while the
-  cycle step holds it); an unchanged project is skipped.
+  cycle step holds it); a project whose last sweep is complete and unchanged
+  is skipped, and an unfinished sweep resumes (WP-PDI-24).
 * `rebuild --project-id` re-derives one project even when its inputs are
   unchanged (never deletes: stale and rejected rows stay as history).
 
@@ -70,7 +72,8 @@ PDI_RELATIONS_LOCK_KEY: Final = advisory_lock_key(b"my-pa-pdi-relations")
 
 
 def relation_settings(settings: Settings) -> RelationSettings:
-    """The step's switch and budgets from the `MY_PA_PDI_RELATIONS_*` settings."""
+    """The step's switch, pacing and read windows from the `MY_PA_PDI_RELATIONS_*`
+    settings."""
     return RelationSettings(
         enabled=settings.pdi_relations_enabled,
         seconds=settings.pdi_relations_seconds,

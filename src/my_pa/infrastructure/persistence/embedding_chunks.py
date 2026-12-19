@@ -1003,11 +1003,12 @@ class SqlChunkRepository:
         kind: SemanticSourceKind,
         project_id: str,
         *,
-        limit: int,
+        limit: int | None,
         source_ids: Sequence[str] | None = None,
         max_chars: int | None = None,
     ) -> list[SourceDocument]:
-        """WP-PDI-5: up to `limit` current sources of `kind` whose own Project is `project_id`.
+        """WP-PDI-5: up to `limit` (`None`: every one) current sources of `kind` whose own
+        Project is `project_id`.
 
         The reader's own Project column decides (a message's is its one strongest
         deterministic WP-MPL link), in source id order; a source of another
@@ -1025,12 +1026,14 @@ class SqlChunkRepository:
             else column
             for column in inner.c
         ]
-        rows = self._connection.execute(
+        statement = (
             select(*columns)
             .where(inner.c.project_id == project_id, *narrowed)
             .order_by(inner.c.source_id)
-            .limit(limit)
-        ).all()
+        )
+        if limit is not None:
+            statement = statement.limit(limit)
+        rows = self._connection.execute(statement).all()
         return [reader.document(row) for row in rows]
 
     def project_source_versions(
@@ -1039,18 +1042,21 @@ class SqlChunkRepository:
         kind: SemanticSourceKind,
         project_id: str,
         *,
-        limit: int,
+        limit: int | None,
     ) -> list[tuple[str, str]]:
         """WP-PDI-5: `(source id, version)` of up to `limit` sources of `kind` whose own
-        Project is `project_id`, in source id order (no text: a change probe)."""
+        Project is `project_id` (`None`: every one, WP-PDI-24), in source id order (no
+        text: a change probe)."""
         reader = _READERS[kind]
         inner = reader.statement(capture_context(principal_id)).subquery()
-        rows = self._connection.execute(
+        statement = (
             select(inner.c.source_id, inner.c.source_version)
             .where(inner.c.project_id == project_id)
             .order_by(inner.c.source_id)
-            .limit(limit)
-        ).all()
+        )
+        if limit is not None:
+            statement = statement.limit(limit)
+        rows = self._connection.execute(statement).all()
         return [(str(row.source_id), str(row.source_version)) for row in rows]
 
     # --- the index -----------------------------------------------------------------

@@ -1,0 +1,526 @@
+"""WP-PDI-24: the relation pass is complete and resumable (no cut, paced sweeps).
+
+The pass over an in-memory store whose `apply` keeps the persistence rule
+(refresh what is derived; make stale what the pass answers for but no longer
+derives, or whose endpoint is gone), so a paced sweep can be compared with the
+whole derivation. Every name, id and passage here is SYNTHETIC.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+from collections import Counter
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Final
+
+from my_pa.application.project_document_relations import (
+    ProjectDocumentRelationPass,
+    RelationSettings,
+)
+from my_pa.domain.project_documents.classification import HEAD_PASSAGES, KnownParty, Passage
+from my_pa.domain.project_documents.relations import (
+    CONTENT_SCAN_CHARS,
+    RULES_VERSION,
+    ContentScan,
+    Coverage,
+    Derivation,
+    DocumentVersion,
+    Endpoint,
+    EndpointKind,
+    InputProbe,
+    NativeSource,
+    RelationMethod,
+    RelationState,
+    RelationType,
+    derive,
+    head_of,
+    layout,
+    native_relations,
+    relation_id_for,
+)
+
+PROJECT: Final = "prj_relationpass00000000000000001"
+PRINCIPAL: Final = "prn_relationpass0001"
+TEAM: Final = "drive-team"
+NOW: Final = datetime(2026, 12, 19, 8, 0, tzinfo=UTC)
+TASK: Final = "tsk_" + "a" * 32
+
+
+def doc(item: str, path: str, *passages: str, web_url: str | None = None) -> DocumentVersion:
+    return DocumentVersion(
+        drive_id=TEAM,
+        item_id=item,
+        source_etag=f"etag-{item}",
+        library="Team",
+        name=path.rsplit("/", 1)[-1],
+        path=path,
+        web_url=web_url,
+        passages=tuple(Passage(n, f"page:{n + 1}", text) for n, text in enumerate(passages)),
+    )
+
+
+#: Past the old per-document cut (200 000 characters): only padding before it.
+FILLER: Final = "General notes without any reference. " * 600
+
+
+def corpus() -> tuple[list[DocumentVersion], list[NativeSource]]:
+    long_body = [FILLER] * (CONTENT_SCAN_CHARS // len(FILLER) + 2)
+    documents = [
+        doc("A", "Team/Drawings/E-101 Lighting Plan.pdf", "Sheet E-101 Lighting"),
+        doc("B", "Team/Drawings/E-102 Power Plan.pdf", "Sheet E-102 Power"),
+        doc(
+            "C",
+            "Team/Specs/Electrical Spec.pdf",
+            "Electrical specification",
+            "Part 1",
+            "Part 2",
+            *long_body,
+            "Coordinate with Sheet E-102 before rough-in.",
+        ),
+        doc("D", "Team/Memos/Memo.pdf", "Memo", f"Tracks {TASK}."),
+        doc("E", "Team/Drawings/E-101 Lighting Plan Rev 2.pdf", "Sheet E-101 Lighting Rev 2"),
+    ]
+    natives = [
+        NativeSource(
+            EndpointKind.TASK, TASK, "1", ("x" * 30_000) + " Update E-102 Power Plan.pdf now"
+        )
+    ]
+    return documents, natives
+
+
+def _bare(document: DocumentVersion) -> DocumentVersion:
+    return replace(document, passages=())
+
+
+@dataclass
+class _Row:
+    status: str
+    source: Endpoint
+    target: Endpoint
+    method: str
+
+
+@dataclass
+class FakeStore:
+    """The store, in memory, with the persistence module's apply and state rules."""
+
+    documents: list[DocumentVersion]
+    natives: list[NativeSource]
+    parties: list[KnownParty] = field(default_factory=list)
+    state: RelationState | None = None
+    rows: dict[str, _Row] = field(default_factory=dict)
+    members: dict[tuple[str, str, str, str], str] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+    #: Passages pulled from the stream ahead of the version being scanned.
+    pulled: list[tuple[str, str]] = field(default_factory=list)
+    coverages: list[Coverage] = field(default_factory=list)
+
+    def registered_projects(self, principal_id: str) -> list[str]:
+        return [PROJECT]
+
+    def known_relation_projects(self, principal_id: str) -> list[str]:
+        return [] if self.state is None else [PROJECT]
+
+    def probe(self, principal_id: str, project_id: str, *, window: str) -> InputProbe:
+        self.calls.append("probe")
+        digest = hashlib.sha256(window.encode())
+        ordered = sorted(self.documents, key=lambda d: d.key)
+        for document in ordered:
+            digest.update(repr((document.key, document.source_etag, document.passages)).encode())
+        natives = sorted(self.natives, key=lambda n: (n.kind.value, n.record_id))
+        for native in natives:
+            digest.update(repr((native.kind, native.record_id, native.version)).encode())
+        return InputProbe(
+            digest=digest.hexdigest(),
+            documents=tuple(_bare(d) for d in ordered),
+            content_keys=frozenset((*d.key, d.source_etag) for d in ordered if d.passages),
+            natives=tuple(n.endpoint() for n in natives),
+        )
+
+    def _full(self, key: tuple[str, str]) -> DocumentVersion:
+        return next(d for d in self.documents if d.key == key)
+
+    def head_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+        self.calls.append("head_passages")
+        for document in documents:
+            passages = self._full(document.key).passages
+            if passages:
+                yield document.key, passages[:HEAD_PASSAGES]
+
+    def document_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], Passage]]:
+        self.calls.append("document_passages")
+        for document in documents:
+            for passage in self._full(document.key).passages:
+                self.pulled.append(document.key)
+                yield document.key, passage
+
+    def activity_sources(self, principal_id: str, project_id: str) -> list[NativeSource]:
+        return [n for n in self.natives if n.kind is EndpointKind.SCHEDULE_ACTIVITY]
+
+    def native_texts(
+        self, principal_id: str, project_id: str, natives: Sequence[Endpoint]
+    ) -> list[NativeSource]:
+        self.calls.append("native_texts")
+        wanted = {(n.kind, n.record_id) for n in natives}
+        return [n for n in self.natives if (n.kind, n.record_id) in wanted]
+
+    def known_parties(self, principal_id: str, project_id: str) -> list[KnownParty]:
+        return list(self.parties)
+
+    def current_totals(self, principal_id: str, project_id: str) -> tuple[int, int]:
+        return len(self.documents), len(self.natives)
+
+    def relation_state(self, principal_id: str, project_id: str) -> RelationState | None:
+        return self.state
+
+    def apply(
+        self,
+        principal_id: str,
+        project_id: str,
+        derivation: Derivation,
+        now: datetime,
+        *,
+        coverage: Coverage,
+    ) -> Counter[str]:
+        self.coverages.append(coverage)
+        derived = {relation_id_for(project_id, r): r for r in derivation.relations}
+        for relation_id, relation in derived.items():
+            self.rows[relation_id] = _Row(
+                relation.status.value, relation.source, relation.target, relation.method.value
+            )
+        for relation_id, row in self.rows.items():
+            if relation_id in derived or row.status not in ("candidate", "verified"):
+                continue
+            if (
+                coverage.answers_for(row.source, row.method)
+                or not coverage.current(row.source)
+                or not coverage.current(row.target)
+            ):
+                row.status = "stale"
+        members = {
+            (m.family_id, m.drive_id, m.item_id, m.source_etag): m.status.value
+            for m in derivation.members
+        }
+        for key in self.members:
+            if key not in members:
+                self.members[key] = "stale"
+        self.members.update(members)
+        return Counter(
+            {
+                "relations_live": len(self.live()),
+                "memberships_live": sum(s != "stale" for s in self.members.values()),
+            }
+        )
+
+    def live(self) -> set[str]:
+        return {k for k, row in self.rows.items() if row.status in ("candidate", "verified")}
+
+    def record_pass(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        now: datetime,
+        outcome: str,
+        success: bool,
+        input_digest: str | None,
+        counts: Mapping[str, int],
+        truncated: bool,
+        duration_ms: int,
+    ) -> None:
+        before = self.state
+        if not success:
+            if before is None:
+                return
+            self.state = replace(
+                before,
+                passes=before.passes + 1,
+                failures=before.failures + 1,
+                last_pass_at=now,
+                last_outcome=outcome,
+            )
+            return
+        self.state = RelationState(
+            project_id=project_id,
+            passes=(0 if before is None else before.passes) + 1,
+            failures=0 if before is None else before.failures,
+            last_pass_at=now,
+            last_outcome=outcome,
+            last_success_at=now,
+            rules_version=RULES_VERSION,
+            input_digest=input_digest,
+            documents=counts.get("documents"),
+            native_records=counts.get("native_records"),
+            relations=counts.get("relations"),
+            memberships=counts.get("memberships"),
+            truncated=truncated,
+        )
+
+
+def _pass(
+    store: FakeStore, clock: Iterator[float] | None = None, **settings: int
+) -> ProjectDocumentRelationPass:
+    @contextmanager
+    def session() -> Iterator[FakeStore]:
+        yield store
+
+    ticks = clock if clock is not None else itertools.repeat(0.0)
+    return ProjectDocumentRelationPass(
+        session=session,  # type: ignore[arg-type]
+        settings=RelationSettings(enabled=True, **settings),  # type: ignore[arg-type]
+        clock=lambda: NOW,
+        monotonic=lambda: next(ticks),
+    )
+
+
+def _whole() -> set[str]:
+    documents, natives = corpus()
+    return {relation_id_for(PROJECT, r) for r in derive(PROJECT, documents, natives).relations}
+
+
+# --- the regression: a partial pass never satisfies the unchanged probe ----------------
+
+
+def test_a_partial_pass_then_the_same_digest_resumes_never_unchanged() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store, max_documents=2)
+    first = service.run(PRINCIPAL)
+    assert first.outcomes == {PROJECT: "resuming"}
+    assert store.state is not None and store.state.truncated
+    assert store.state.documents == 2
+    digest = store.state.input_digest
+    second = service.run(PRINCIPAL)
+    assert second.outcomes == {PROJECT: "resuming"}  # not "unchanged"
+    assert second.project_counts[PROJECT]["documents_scanned"] == 2
+    assert second.project_counts[PROJECT]["sweep_resumed"] == 1
+    assert store.state.input_digest == digest  # the sweep's own digest
+    third = service.run(PRINCIPAL)
+    assert third.outcomes == {PROJECT: "derived"}
+    assert not store.state.truncated
+    assert store.state.documents == 5 and store.state.native_records == 1
+    assert store.live() == _whole()
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "unchanged"}
+
+
+def test_the_stuck_production_state_resumes_instead_of_unchanged() -> None:
+    """The verified production shape: `unchanged`, `truncated`, the same digest."""
+    store = FakeStore(*corpus())
+    service = _pass(store)
+    probe = store.probe(PRINCIPAL, PROJECT, window=service.settings.window_key())
+    store.state = RelationState(
+        project_id=PROJECT,
+        passes=40,
+        failures=0,
+        last_pass_at=NOW,
+        last_outcome="unchanged",
+        last_success_at=NOW,
+        rules_version=RULES_VERSION,
+        input_digest=probe.digest,
+        documents=5,
+        native_records=1,
+        relations=3,
+        memberships=2,
+        truncated=True,
+    )
+    report = service.run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "derived"}
+    counts = report.project_counts[PROJECT]
+    assert counts["documents_scanned"] == 5 and counts["native_records_scanned"] == 1
+    assert counts["sweep_restarted"] == 1
+    assert store.live() == _whole()
+
+
+def test_a_failed_pass_keeps_the_cursor() -> None:
+    store = FakeStore(*corpus())
+    _pass(store, max_documents=2).run(PRINCIPAL)
+    assert store.state is not None
+    store.record_pass(
+        PRINCIPAL,
+        PROJECT,
+        now=NOW,
+        outcome="failed",
+        success=False,
+        input_digest=None,
+        counts={},
+        truncated=False,
+        duration_ms=1,
+    )
+    report = _pass(store, max_documents=2).run(PRINCIPAL)
+    assert report.project_counts[PROJECT]["documents_scanned"] == 2
+    assert store.state.documents == 4
+
+
+def test_inputs_changing_mid_sweep_finish_the_sweep_then_start_another() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store, max_documents=3)
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "resuming"}
+    store.documents.append(doc("F", "Team/Memos/Later.pdf", "Later memo"))
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "derived"}
+    assert store.state is not None and store.state.documents == 6
+    # The sweep is recorded under its starting digest, so the change is swept again.
+    again = service.run(PRINCIPAL)
+    assert again.outcomes == {PROJECT: "resuming"}
+    assert again.project_counts[PROJECT]["documents_scanned"] == 3
+
+
+# --- no cut: a long version or record settles whole -----------------------------------
+
+
+def test_a_document_past_the_old_per_document_cut_settles() -> None:
+    documents, natives = corpus()
+    result = derive(PROJECT, documents, natives)
+    found = {
+        (r.source.item_id, r.target.item_id, r.method)
+        for r in result.relations
+        if r.relation_type is RelationType.REFERENCES_DOCUMENT and r.source.item_id == "C"
+    }
+    assert ("C", "B", RelationMethod.IDENTIFIER_REFERENCE) in found
+    assert sum(len(p.text) for p in documents[2].passages) > 200_000
+
+
+def test_a_long_document_settles_across_paced_passes_with_a_small_window() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store, max_total_chars=1, max_chars_per_document=1000)
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(6)]
+    assert outcomes == ["resuming"] * 5 + ["derived"]  # one unit per pass, none cut
+    small = {
+        relation_id_for(PROJECT, r) for r in derive(PROJECT, *corpus(), scan_chars=1000).relations
+    }
+    assert store.live() == small
+    assert any(
+        r.source.item_id == "C" and r.target.item_id == "B" and r.status == "candidate"
+        for r in store.rows.values()
+    )
+
+
+def test_a_native_record_past_the_old_cut_links_from_its_whole_text() -> None:
+    documents, natives = corpus()
+    found = derive(PROJECT, documents, natives)
+    assert any(r.source.record_id == TASK and r.target.item_id == "B" for r in found.relations)
+
+
+def test_a_native_identifier_past_the_first_window_is_read() -> None:
+    documents, _ = corpus()
+    context = layout(PROJECT, documents, {d.key: head_of(d, d.passages) for d in documents}).context
+    native = NativeSource(EndpointKind.TASK, TASK, "1", ("line\n" * 10_000) + "See Sheet E-102")
+    relations, _ = native_relations(native, context, scan_chars=1000)
+    (found,) = relations
+    assert found.target.item_id == "B"
+    assert found.evidence[0]["start"] == native.text.index("Sheet E-102")
+
+
+# --- bounded memory and time ------------------------------------------------------------
+
+
+def test_a_content_scan_holds_one_window_never_the_document() -> None:
+    documents, _ = corpus()
+    context = layout(PROJECT, documents, {d.key: head_of(d, d.passages) for d in documents}).context
+    long = documents[2]
+    scan = ContentScan(long, context, scan_chars=50_000)
+    largest = max(len(p.text) for p in long.passages)
+    peak = 0
+    for passage in long.passages:
+        scan.feed(passage)
+        peak = max(peak, scan.held_chars)
+    assert peak < 50_000 + largest
+    assert scan.chars == sum(len(p.text) for p in long.passages) > 4 * 50_000
+
+
+def test_the_pass_reads_one_passage_ahead_at_most() -> None:
+    store = FakeStore(*corpus())
+    seen: list[int] = []
+    original = ContentScan.feed
+
+    def feed(scan: ContentScan, passage: Passage) -> None:
+        seen.append(len(store.pulled))
+        original(scan, passage)
+
+    ContentScan.feed = feed  # type: ignore[method-assign]
+    try:
+        _pass(store).run(PRINCIPAL)
+    finally:
+        ContentScan.feed = original  # type: ignore[method-assign]
+    assert seen == list(range(1, len(seen) + 1))
+
+
+def test_every_pacing_stops_a_window_after_at_least_one_unit() -> None:
+    for settings in (
+        {"max_documents": 1},
+        {"max_total_chars": 1},
+        {"max_native_per_kind": 1, "max_documents": 10},
+    ):
+        store = FakeStore(*corpus())
+        report = _pass(store, **settings).run(PRINCIPAL)
+        assert report.project_counts[PROJECT]["documents_scanned"] >= 1, settings
+    store = FakeStore(*corpus())
+    clock = itertools.chain([0.0, 0.0, 0.0], itertools.repeat(1000.0))
+    report = _pass(store, clock=clock, max_seconds=10).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "resuming"}
+    assert report.project_counts[PROJECT]["documents_scanned"] >= 1
+
+
+def test_progress_is_counted_and_visible_in_status() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store, max_documents=2)
+    counts = service.run(PRINCIPAL).project_counts[PROJECT]
+    assert counts["documents_settled"] == 2
+    assert counts["documents_remaining"] == 3
+    assert counts["native_records_remaining"] == 1
+    assert counts["passes_remaining"] == 2
+    (status,) = service.status(PRINCIPAL)
+    assert status["sweep"] == "resuming"
+    assert status["documents_remaining"] == 3
+    assert status["native_records_remaining"] == 1
+
+
+def test_rows_outside_the_window_keep_their_state() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store)
+    service.run(PRINCIPAL)
+    before = store.live()
+    assert store.state is not None
+    store.state = replace(
+        store.state, truncated=True, last_outcome="resuming", documents=4, native_records=0
+    )
+    service.run(PRINCIPAL)
+    assert store.live() == before
+    (coverage,) = store.coverages[-1:]
+    assert coverage.scanned_documents == frozenset({(TEAM, "E")})
+
+
+def test_a_stream_out_of_the_probe_order_fails_closed_never_skips() -> None:
+    class Shuffled(FakeStore):
+        def document_passages(
+            self,
+            principal_id: str,
+            project_id: str,
+            documents: Sequence[DocumentVersion],
+            *,
+            content_keys: frozenset[tuple[str, str, str]],
+        ) -> Generator[tuple[tuple[str, str], Passage]]:
+            for document in reversed(documents):
+                for passage in self._full(document.key).passages:
+                    yield document.key, passage
+
+    store = Shuffled(*corpus())
+    report = _pass(store).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "failed"}
+    assert store.rows == {}

@@ -1460,18 +1460,25 @@ class Settings(StrictModel):
     pdi_relations_enabled: bool = False
     #: `MY_PA_PDI_RELATIONS_SECONDS`: how often the step runs (and at once on start).
     pdi_relations_seconds: int = Field(default=3600, ge=300, le=86_400)
-    #: `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS`: the most current versions read per project.
+    #: WP-PDI-24: the four pacing settings below shape how many passes one
+    #: project's sweep takes, never what it derives (the rest resumes next pass).
+    #: `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS`: the most versions one pass reads whole per
+    #: project (pacing).
     pdi_relations_max_documents: int = Field(default=20_000, ge=1, le=500_000)
-    #: `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT`: captured characters read per version.
+    #: `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT`: the rules' read window, in captured
+    #: characters: a longer version is read in more windows, never cut.
     pdi_relations_max_chars_per_document: int = Field(default=200_000, ge=1000, le=5_000_000)
-    #: `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS`: captured characters read per project.
+    #: `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS`: the characters one pass reads per project
+    #: (pacing; at least one whole version or record).
     pdi_relations_max_total_chars: int = Field(default=50_000_000, ge=100_000, le=1_000_000_000)
-    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND`: native records read per kind per project.
+    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND`: the most native records of one kind one
+    #: pass reads whole per project (pacing).
     pdi_relations_max_native_per_kind: int = Field(default=5000, ge=1, le=200_000)
-    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS`: characters read per native record (title and
-    #: body, capped in SQL).
+    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS`: the identifier rules' read window over one
+    #: native record's text (read whole; a longer record is more windows, never cut).
     pdi_relations_max_native_chars: int = Field(default=20_000, ge=200, le=1_000_000)
-    #: `MY_PA_PDI_RELATIONS_MAX_SECONDS`: one pass's wall-clock budget (checked per project).
+    #: `MY_PA_PDI_RELATIONS_MAX_SECONDS`: one pass's wall-clock budget, from its start:
+    #: checked before each project and between the versions and records of a window.
     pdi_relations_max_seconds: int = Field(default=300, ge=10, le=3600)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people

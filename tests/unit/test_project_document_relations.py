@@ -24,7 +24,7 @@ from my_pa.domain.project_documents.classification import KnownParty, Passage
 from my_pa.domain.project_documents.relations import (
     DERIVED_TYPES,
     VERIFIABLE_METHODS,
-    Completeness,
+    Coverage,
     Derivation,
     DocumentVersion,
     Endpoint,
@@ -448,22 +448,32 @@ def test_a_commitment_id_in_content_links_to_this_projects_commitment() -> None:
     assert (commitment, "E", RelationStatus.CANDIDATE) in linked
 
 
-def test_a_pass_settles_only_what_it_read_in_full() -> None:
-    complete = Completeness(
-        read_documents=frozenset({(TEAM, "A"), (TEAM, "B")}),
-        cut_documents=frozenset({(TEAM, "B")}),
-        cut_native_kinds=frozenset({EndpointKind.TASK}),
+def test_a_pass_answers_for_its_layout_and_its_window_only() -> None:
+    """WP-PDI-24: a row is moved or made stale only when the pass derived its source
+    in full (the layout always; content only inside the window) or an endpoint of
+    it is gone; nothing is ever read in part."""
+    task = "tsk_" + "1" * 32
+    coverage = Coverage(
+        documents=frozenset({(TEAM, "A"), (TEAM, "B")}),
+        natives=frozenset({(EndpointKind.TASK, task)}),
+        scanned_documents=frozenset({(TEAM, "A")}),
     )
-    assert complete.settles(Endpoint(EndpointKind.DOCUMENT, TEAM, "A", "e"))
-    assert not complete.settles(Endpoint(EndpointKind.DOCUMENT, TEAM, "B", "e"))
-    assert complete.settles(Endpoint(EndpointKind.DOCUMENT, TEAM, "Z", "e"))  # gone
-    partial = replace(complete, documents_complete=False)
-    assert not partial.settles(Endpoint(EndpointKind.DOCUMENT, TEAM, "Z", "e"))
-    assert partial.settles(Endpoint(EndpointKind.DOCUMENT, TEAM, "A", "e"))
-    assert not complete.settles(Endpoint(EndpointKind.TASK, record_id="tsk_" + "1" * 32))
-    assert complete.settles(Endpoint(EndpointKind.CONSTRAINT, record_id=CONSTRAINT))
-    assert complete.settles(Endpoint(EndpointKind.ROLE, record_id="scope_of_work"))
-    assert complete.settles_member(TEAM, "A") and not complete.settles_member(TEAM, "B")
+    a = Endpoint(EndpointKind.DOCUMENT, TEAM, "A", "e")
+    b = Endpoint(EndpointKind.DOCUMENT, TEAM, "B", "e")
+    assert coverage.answers_for(a, RelationMethod.IDENTIFIER_REFERENCE)
+    assert not coverage.answers_for(b, RelationMethod.IDENTIFIER_REFERENCE)
+    assert coverage.answers_for(b, RelationMethod.SHARED_IDENTIFIER)  # the layout
+    assert coverage.answers_for(b, "revision_label_order")
+    native = Endpoint(EndpointKind.TASK, record_id=task)
+    assert not coverage.answers_for(native, RelationMethod.EXACT_FILE_NAME)
+    assert replace(coverage, scanned_natives=frozenset({(EndpointKind.TASK, task)})).answers_for(
+        native, RelationMethod.EXACT_FILE_NAME
+    )
+    assert coverage.current(a) and coverage.current(native)
+    assert not coverage.current(Endpoint(EndpointKind.DOCUMENT, TEAM, "Z", "e"))  # gone
+    assert not coverage.current(Endpoint(EndpointKind.CONSTRAINT, record_id=CONSTRAINT))
+    assert coverage.current(Endpoint(EndpointKind.ROLE, record_id="scope_of_work"))
+    assert not coverage.answers_for(Endpoint(EndpointKind.ENTITY, record_id="ent_x"), "x")
 
 
 def test_meeting_notes_need_the_notes_read() -> None:

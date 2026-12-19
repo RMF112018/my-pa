@@ -319,13 +319,15 @@ def test_without_an_ocr_engine_a_scanned_page_is_a_retried_gap_never_faked(
     assert [u.locator for u in result.units] == ["page 1"]
 
 
-def test_an_encrypted_pdf_is_unsupported(extract: Extract) -> None:
+def test_an_encrypted_pdf_without_a_password_waits(extract: Extract) -> None:
+    """WP-PDI-22: never final; it waits for the owner's password (`password_required`)."""
     result = extract("a.pdf", pdf_bytes(["Secret synthetic text here"], encrypt="pw"))
-    assert (result.status, result.reason) == (JobStatus.UNSUPPORTED, "encrypted")
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "password_required")
     assert result.units == ()
 
 
-def test_a_pdf_with_only_an_owner_password_is_unsupported(extract: Extract) -> None:
+def test_a_pdf_with_only_an_owner_password_is_read(extract: Extract) -> None:
+    """WP-PDI-22: readable with the empty user password, so read; marked decrypted."""
     from reportlab.lib.pdfencrypt import StandardEncryption
     from reportlab.pdfgen import canvas
 
@@ -337,7 +339,10 @@ def test_a_pdf_with_only_an_owner_password_is_unsupported(extract: Extract) -> N
     pdf.showPage()
     pdf.save()
     result = extract("a.pdf", buffer.getvalue())
-    assert (result.status, result.reason) == (JobStatus.UNSUPPORTED, "encrypted")
+    assert result.status is JobStatus.STAGED
+    assert [(u.locator, u.text, u.method) for u in result.units] == [
+        ("page 1", "Readable but restricted synthetic text", "pdf_text_layer_decrypted")
+    ]
 
 
 def test_a_malformed_or_mislabelled_pdf_fails(extract: Extract) -> None:
@@ -423,10 +428,11 @@ def test_too_many_entries_is_refused(extract: Extract) -> None:
     assert (result.status, result.reason) == (JobStatus.DEFERRED, "archive_limits_exceeded")
 
 
-def test_an_encrypted_or_legacy_office_container_is_unsupported(extract: Extract) -> None:
+def test_an_unreadable_office_container_is_malformed(extract: Extract) -> None:
+    """WP-PDI-22: an OLE header with no compound file behind it is no encryption."""
     ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
     result = extract("a.xlsx", ole)
-    assert (result.status, result.reason) == (JobStatus.UNSUPPORTED, "encrypted")
+    assert (result.status, result.reason) == (JobStatus.FAILED, "malformed")
 
 
 def test_a_malformed_package_fails(extract: Extract) -> None:

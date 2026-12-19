@@ -1,9 +1,8 @@
 """PDF text-layer extraction and page OCR with pdfium (WP-PDI-10, PLAT-21).
 
 `extract_pdf` opens one captured PDF with `pypdfium2` (never rendering forms,
-never running JavaScript: pdfium is not given a form environment), refuses an
-encrypted document (`unsupported`, `encrypted`: no password is tried or
-bypassed), reads each page's text layer with a `page N` locator, and sends each
+never running JavaScript: pdfium is not given a form environment), reads each
+page's text layer with a `page N` locator, and sends each
 page with fewer than `min_page_text_chars` visible characters to OCR: the page
 is rendered grayscale at `ocr_dpi`, scaled down to stay within
 `max_ocr_pixels`, written as a PGM to private scratch and recognised by the OCR
@@ -34,6 +33,15 @@ strips along the long axis: one column, or one row, of up to `MAX_TILES`; an
 extreme aspect ratio can need more) is planned again at a reduced scale, down
 to `MIN_LEGIBLE_DPI` (`page_plan_reduced_scale`); a page no plan fits even then
 is held (`held_plan`, a visible gap), never settled.
+
+WP-PDI-22. An encrypted PDF is opened as pdfium opens it: with the empty user
+password first (a PDF restricted only by an owner password is readable as is),
+then with each of the owner's candidate passwords; pdfium decrypts in memory,
+so no plain copy is written. Every unit of a document that was encrypted
+carries `..._decrypted` as its method (`decrypted_method`). With no candidate
+that opens it the document is `deferred` (`password_required`), never final; a
+security handler pdfium does not implement is `unsupported`
+(`unsupported_encryption`). No password is logged or kept beyond the open.
 """
 
 from __future__ import annotations
@@ -41,7 +49,8 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -55,7 +64,9 @@ from my_pa.domain.project_documents.extraction import (
     OCR_REGION_FAILED,
     PAGE_RENDER_FAILED,
     PAGES_PENDING,
+    PASSWORD_REQUIRED,
     PENDING,
+    UNSUPPORTED_ENCRYPTION,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -65,6 +76,7 @@ from my_pa.domain.project_documents.extraction import (
     PassAllowance,
     Tile,
     UnitCollector,
+    decrypted_method,
     ocr_cost,
     ocr_plan,
     page_ranges,
@@ -98,7 +110,8 @@ __all__ = [
 ENGINE_VERSION: Final = (
     f"pypdfium2 {pdfium.version.PYPDFIUM_INFO}; pdfium {pdfium.version.PDFIUM_INFO}"
 )
-_ENCRYPTED: Final = frozenset({pdfium_c.FPDF_ERR_PASSWORD, pdfium_c.FPDF_ERR_SECURITY})
+#: The owner's candidate passwords, read only when a PDF needs one (WP-PDI-22).
+Passwords = Callable[[], Sequence[str]]
 _PRIMER: Final = b"%PDF-"
 _METHOD: Final = EXTRACTORS["pdf"].method
 #: Tesseract's least credible resolution (`kMinCredibleResolution`, 70 dpi): a page
@@ -267,42 +280,77 @@ def extract_pdf(
     window: tuple[int, int] | None = None,
     hard_deadline: float | None = None,
     progress: PageProgress | None = None,
+    passwords: Passwords | None = None,
 ) -> ExtractionResult:
     """One captured PDF (module docstring); `deadline` is the pass's, in `time.monotonic`.
 
     `window` (1-based, inclusive) extracts only those pages, resumably;
     `hard_deadline` is the last moment any recognition may start (the child's
-    wall clock less one OCR timeout), checked before every tile.
+    wall clock less one OCR timeout), checked before every tile. `passwords`
+    (WP-PDI-22) are the owner's candidates, read only if the PDF needs one.
     """
     if not has_pdf_magic(path):
         return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
-    _prime_last_error()
+    document = _open(path, passwords)
+    if isinstance(document, ExtractionResult):
+        return document
     try:
-        document = pdfium.PdfDocument(str(path))
-    except pdfium.PdfiumError as error:
-        if getattr(error, "err_code", None) in _ENCRYPTED:
-            return ExtractionResult(JobStatus.UNSUPPORTED, "encrypted")
-        return ExtractionResult(JobStatus.FAILED, "malformed")
-    try:
-        if int(pdfium_c.FPDF_GetSecurityHandlerRevision(document.raw)) != -1:
-            return ExtractionResult(JobStatus.UNSUPPORTED, "encrypted")
-        if window is not None:
-            return _extract_window(
-                document,
-                window,
-                limits,
-                allowance,
-                ocr,
-                scratch,
-                deadline,
-                hard_deadline,
-                progress,
-            )
-        return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
+        decrypted = int(pdfium_c.FPDF_GetSecurityHandlerRevision(document.raw)) != -1
+        result = _extract(
+            document, limits, allowance, ocr, scratch, deadline, window, hard_deadline, progress
+        )
+        if decrypted:
+            units = tuple(replace(u, method=decrypted_method(u.method)) for u in result.units)
+            result = replace(result, units=units)
+        return result
     finally:
         # In a child, closed only after its result is written (`heartbeat.release`):
         # an abort in `FPDF_CloseDocument` must not strike the last page read.
         heartbeat.release(document.close)
+
+
+def _open(path: Path, passwords: Passwords | None) -> Any | ExtractionResult:  # noqa: ANN401
+    """The opened document (WP-PDI-22: through a password when it needs one), or why not.
+
+    pdfium tries the empty user password itself. A wrong password is only the
+    next candidate's turn: nothing of it is logged or kept.
+    """
+    _prime_last_error()
+    try:
+        return pdfium.PdfDocument(str(path))
+    except pdfium.PdfiumError as error:
+        code = getattr(error, "err_code", None)
+    if code == pdfium_c.FPDF_ERR_SECURITY:
+        return ExtractionResult(JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION)
+    if code != pdfium_c.FPDF_ERR_PASSWORD:
+        return ExtractionResult(JobStatus.FAILED, "malformed")
+    for candidate in passwords() if passwords is not None else ():
+        heartbeat.beat()  # a key derivation per candidate (`encrypted`)
+        _prime_last_error()
+        try:
+            return pdfium.PdfDocument(str(path), password=candidate)
+        except pdfium.PdfiumError as error:
+            if getattr(error, "err_code", None) != pdfium_c.FPDF_ERR_PASSWORD:
+                return ExtractionResult(JobStatus.FAILED, "malformed")
+    return ExtractionResult(JobStatus.DEFERRED, PASSWORD_REQUIRED)
+
+
+def _extract(
+    document: Any,  # noqa: ANN401 - a pdfium document
+    limits: ExtractionLimits,
+    allowance: PassAllowance,
+    ocr: OcrEngine,
+    scratch: ProtectedScratch,
+    deadline: float | None,
+    window: tuple[int, int] | None,
+    hard_deadline: float | None,
+    progress: PageProgress | None,
+) -> ExtractionResult:
+    if window is not None:
+        return _extract_window(
+            document, window, limits, allowance, ocr, scratch, deadline, hard_deadline, progress
+        )
+    return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
 
 
 def _visible(text: str) -> int:

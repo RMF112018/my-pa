@@ -87,9 +87,10 @@ CLASSIFICATION_WAITING: Final = frozenset({"eligible", "queued", "classifying"})
 #: A job status that failed for good.
 FAILED: Final = "failed"
 #: Extraction deferral reasons that no retry fixes: an operator installs the OCR
-#: engine or raises the byte limit (`application.project_document_extraction`).
+#: engine or raises the byte limit (`application.project_document_extraction`), or
+#: (WP-PDI-22) the owner supplies the password of an encrypted document.
 EXTRACTION_BLOCKING_REASONS: Final = frozenset(
-    {"ocr_engine_unavailable", "exceeds_file_byte_limit"}
+    {"ocr_engine_unavailable", "exceeds_file_byte_limit", "password_required"}
 )
 #: Model stage states still waiting for work, and those that gave up.
 MODEL_WAITING: Final = frozenset({"pending", "retry"})

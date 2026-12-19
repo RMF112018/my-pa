@@ -575,9 +575,13 @@ the position is counted.
 A split passage carries `#n` (`page 3 #2`). Unsupported, never read:
 legacy `.doc/.xls/.ppt` (`legacy_binary_format`), macro formats
 (`macro_enabled_format`), `.xlsb`, drawings (`drawing_format`: dwg, dxf, rvt,
-…), archives, `.msg`, anything else (`unknown_format`). Read and refused:
-`encrypted` (PDF security handler, OLE-wrapped OOXML, encrypted zip members),
-`archive_limits_exceeded` (entries, declared or actual inflated bytes, part
+…), archives, `.msg`, anything else (`unknown_format`). Encrypted (WP-PDI-22):
+decrypted with the owner's passwords (`MY_PA_PDI_EXTRACTION_PASSWORD_FILE`) and
+read normally, every unit's method suffixed `_decrypted`; with no password that
+opens it, `deferred` `password_required` (never final); an encryption no
+password opens here (`unsupported_encryption`: an unimplemented PDF security
+handler, Office "extensible" encryption, AES zip members) is final. Read and
+refused: `archive_limits_exceeded` (entries, declared or actual inflated bytes, part
 size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 `malformed`.
 
@@ -614,6 +618,7 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
+| `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22 (empty or blank: unset): the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
 
 **Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page
 windows (`CHECKPOINT_PAGES`), each in its own child and saved to
@@ -995,6 +1000,54 @@ is settled, and only for the page or region it affects.
     is held again (`image_over_budget_elevated_held`), never settled.
   - **Downgrade** of `7e3c5a91d2f4` refuses (`restrict_violation`) while any
     unit checkpoint exists. It never discards read progress.
+- WP-PDI-22 (encrypted documents; revision `36fbb2ff93b7`): an encrypted file
+  is never final unless no password could ever open it here.
+  - **Passwords.** `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` (table above). Only the
+    file's path goes to the extraction child, which reads and checks the file
+    itself; no password is logged, put in an exception, a result, a job row
+    or a metric; the library's own DEBUG logging (which prints the password
+    and key for "standard" encryption) is silenced in every process that
+    decrypts. OOXML is decrypted in memory (`msoffcrypto-tool`, ECMA-376
+    agile/standard): peak memory is about 4.2 times the file's size
+    (measured: 448 MiB for a 100 MiB agile `.docx`), so size the child's
+    memory limit for the largest encrypted package expected. PDFs are opened
+    through pdfium with the password (pdfium tries the empty user password
+    first, so an owner-password-only PDF needs none). No decrypted copy is
+    written to disk. Each candidate beats the child's heartbeat (key
+    derivation is slow by design); an agile `spinCount` over 10,000,000 (the
+    format's own bound) is `unsupported_encryption`. A password the verifier
+    accepts but that does not decrypt the package is `malformed`, never a
+    wait. A ZipCrypto candidate is proved on the smallest non-empty encrypted
+    member; members under different passwords are each read with their own
+    (every candidate is tried on a member the proved one does not open, so
+    adding the other password to the file reads the rest). Only a member no
+    candidate opens leaves the file waiting. Units are marked `_decrypted`
+    only when a password was actually used (empty encrypted members need none).
+  - **Waiting.** A file no candidate opens is `deferred` `password_required`:
+    no retry time, never a counted failure, its kept scratch copy released.
+    Each pass reads the password set's fingerprint (a digest of the file's
+    device, inode, size and times, never of its content) and records it on
+    the job (`password_set`); the job is due again only when it differs, so
+    editing, replacing or `chmod`ing the file retries every waiting job once
+    (`waiting_for_password` counts the rest). The health read lists them under
+    `blocked_by_reason`.
+  - **Provenance.** Units read through a password carry `<method>_decrypted`
+    (`pdf_text_layer_decrypted`, `ooxml_spreadsheet_cached_values_decrypted`,
+    ...): never which password.
+  - **Migration.** The revision adds `password_set` (nullable, CHECK 16 hex
+    digits) and reopens every `unsupported` `encrypted` job as `eligible`,
+    read once at the next pass. An OLE file under an OOXML name that is not
+    encrypted OOXML is now `unsupported` `legacy_binary_format`.
+  - **Deploy race.** A pass of the old image between the migration and the
+    container's recreation settles such jobs `unsupported` `encrypted` again.
+    The new code keeps treating that legacy pair as due (`LEGACY_ENCRYPTED`;
+    the SQL `claim` takes it, back to `eligible` if released), so no manual
+    step is needed: every such job is read at the new code's first pass.
+  - **Mount a directory, not the file.** A single-file bind mount keeps the
+    old inode when an editor replaces the file; mount the 0700 directory
+    holding it (read-only) and point the setting at the file inside.
+  - **Downgrade** returns resting `password_required` jobs to `unsupported`
+    `encrypted` and drops the column; passages and checkpoints are kept.
 - Watch after a deploy: `ocr_child_extraction_timeout`,
   `ocr_child_resource_limit`, `ocr_interrupted`, `ocr_region_held`,
   `work_stalled`, `page_render_failed_strike`, `page_render_failed_settled`,

@@ -20,8 +20,9 @@ caught even when it is semantically equal), the accessors read it, and
 `spell()` and `ordinal()` agree with the spellings the corpus already uses.
 `test_generated_repository_state_is_rendered` (phase P5) holds
 `docs/generated/repository-state.md` to a fresh render of the snapshot; the
-snapshot's measured `census` is compared with collection in
-`test_claimed_test_counts_match_collection.py`, which already takes one.
+snapshot's measured `census` is held as a floor under collection in
+`test_claimed_test_counts_match_collection.py`, which already takes one
+(`test_the_census_is_a_floor` checks the floor rule itself).
 
 Unmarked: FAST. Reads `migrations/`, `src/`, `tests/pins.json`, the v1 digest
 file and `docs/generated/repository-state.md`; writes nothing.
@@ -227,6 +228,38 @@ def test_generated_repository_state_is_rendered(committed: dict[str, Any]) -> No
         "docs/generated/repository-state.md is not the render of tests/pins.json; it is "
         "generated, do not edit: run `PYTHONPATH=src .venv/bin/python -m tests.pins regen`"
     )
+
+
+def test_the_census_is_a_floor(committed: dict[str, Any]) -> None:
+    """`census_shortfall` fails a figure measured below its floor and nothing else.
+
+    The census guard (`test_the_census_matches_a_fresh_measurement`) needs a
+    three-minute collection; the rule it applies is checked here, cheaply.
+    """
+    floors = {figure: committed["census"][figure] for figure in pins.MEASURED}
+    assert pins.census_shortfall(floors, floors) == []
+    grown = {figure: value + 7 for figure, value in floors.items()}
+    assert pins.census_shortfall(floors, grown) == []
+    for figure in pins.MEASURED:
+        lost = {**floors, figure: floors[figure] - 1}
+        (reported,) = pins.census_shortfall(floors, lost)
+        assert reported.startswith(f"{figure}: "), reported
+        assert pins.census_shortfall(floors, lost, figures=(figure,)) == [reported]
+        others = tuple(name for name in pins.MEASURED if name != figure)
+        assert pins.census_shortfall(floors, lost, figures=others) == []
+
+
+def test_the_census_slack_limit_names_exactly_the_figures_past_it(
+    committed: dict[str, Any],
+) -> None:
+    floors = {figure: committed["census"][figure] for figure in pins.MEASURED}
+    assert sorted(pins.CENSUS_SLACK_LIMITS) == sorted(pins.MEASURED)
+    at_limit = {figure: floors[figure] + pins.CENSUS_SLACK_LIMITS[figure] for figure in floors}
+    assert pins.census_excess_slack(floors, at_limit) == []
+    for figure in pins.MEASURED:
+        past = {**at_limit, figure: at_limit[figure] + 1}
+        (reported,) = pins.census_excess_slack(floors, past)
+        assert reported.startswith(f"{figure}: "), reported
 
 
 def test_the_census_records_every_measured_figure(committed: dict[str, Any]) -> None:

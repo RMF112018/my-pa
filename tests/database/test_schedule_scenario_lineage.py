@@ -109,7 +109,7 @@ from tests.database.test_schedule_scenario_capabilities import (
     _publish,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 CLI: Final = OperatorSurface.CLI
 REMOTE: Final = "synthetic-s63-lineage-client"

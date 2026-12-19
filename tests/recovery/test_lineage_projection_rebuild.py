@@ -51,7 +51,11 @@ from tests.database.lineage_s3_harness import (
 )
 from tests.database.lineage_s3_read_harness import S3ReadRuntime, horizon
 
-pytestmark = [pytest.mark.database, pytest.mark.recovery]
+pytestmark = [
+    pytest.mark.database,
+    pytest.mark.recovery,
+    pytest.mark.usefixtures("frozen_lineage_deadline"),
+]
 
 #: The four fact tables that carry a commit mark, and the correction ledger.
 _FACT_TABLES = (

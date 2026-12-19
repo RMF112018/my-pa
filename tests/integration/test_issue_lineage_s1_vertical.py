@@ -31,7 +31,7 @@ from tests.database.lineage_record_harness import (
     revise_notes,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 
 @pytest.fixture

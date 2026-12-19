@@ -80,7 +80,7 @@ from tests.database.lineage_s3_harness import corroborates
 from tests.database.lineage_s3_read_harness import READS, Grants, grant
 from tests.database.lineage_s31_harness import GATEWAY, S31Runtime
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 _ROOT: Final = Path(__file__).resolve().parents[2]
 _WEB: Final = _ROOT / "web" / "src"

@@ -85,7 +85,7 @@ from tests.database.test_lineage_integrity_guards import (
     _write_link,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 CHECK: Final = "23514"
 FOREIGN_KEY: Final = "23503"

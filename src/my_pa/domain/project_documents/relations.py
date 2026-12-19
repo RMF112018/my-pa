@@ -465,15 +465,18 @@ class Coverage:
     scanned_natives: frozenset[tuple[EndpointKind, str]] = frozenset()
     held: frozenset[tuple[str, str]] = frozenset()
 
+    def touches_held(self, source: Endpoint, target: Endpoint) -> bool:
+        """Whether either end is a version this pass held (its row keeps its state:
+        neither refreshed nor made stale)."""
+        return any(
+            end.kind is EndpointKind.DOCUMENT
+            and (end.drive_id or "", end.item_id or "") in self.held
+            for end in (source, target)
+        )
+
     def answers_for_row(self, source: Endpoint, target: Endpoint, method: str) -> bool:
         """`answers_for`, unless either end is a version this pass held."""
-        for end in (source, target):
-            if (
-                end.kind is EndpointKind.DOCUMENT
-                and (end.drive_id or "", end.item_id or "") in self.held
-            ):
-                return False
-        return self.answers_for(source, method)
+        return not self.touches_held(source, target) and self.answers_for(source, method)
 
     def holds(self, drive_id: str, item_id: str) -> bool:
         """Whether the pass held this version (its memberships keep their state)."""

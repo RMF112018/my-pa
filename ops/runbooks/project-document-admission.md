@@ -1867,9 +1867,11 @@ version (no endless re-sweep), and `status` keeps counting it
 A store or stream error while content is read fails the whole pass (`failed`,
 cursor kept). It counts toward a unit only when it was raised while that unit's
 text was read; a probe or write failure never does. The stored outcome code
-carries the count and an opaque 16-hex tag of the unit (`failed_u<n>_<tag>`,
-plus `_s<tag>` the unit a sweep last skipped, `_r<k>` units unreadable this
-sweep and `_e<m>` heads the last pass could not read; at most 60 characters).
+carries the count and an opaque 10-hex tag of the unit (`failed_u<n>_<tag>`,
+plus `_s<tag>` the unit a sweep last skipped, `_h<tag>` the version whose head
+a sweep last held, `_r<k>` units unreadable this sweep and `_e<m>` heads the
+last pass could not read; at most 60 characters). The skip and the held head
+are remembered separately, so one never makes the other re-sweep forever.
 While a tagged unit lies ahead, passes read one unit per stream, so a failure a
 whole fetch batch suffered is traced to the unit that causes it (a batch-only
 failure never blames a unit: read alone, every unit passes). After 3 failures
@@ -1886,17 +1888,23 @@ unit's id, resolved from the tag) while a unit holds the sweep. The ids are in
 pass reports and logs, not stored: the state row has no column for them.
 
 Heads are read in their own transactions. Should the store fail on them, the
-pass reads each half again in its own transaction down to the single version
-it fails on. That version is *held*: its head is left out of that pass (named,
-counted in `_e<m>`), every stored row and membership with it at either end
-keeps its state (the pass does not answer for it), its content is still read,
-and the sweep is recorded dirty so the next sweep reads its head again; lost
-again by that sweep (the same version), the gap is final until the inputs
-change, like a skipped unit. If both halves of a split fail whole, or the pass
-runs out of time while halving, the fault is store-wide: the pass fails
-(`failed`, no unit counted, nothing staled, cursor kept). So is a layout
-failure that no single version explains, or a store failure outside any unit
-(the probe, the activity or party reads, the write): every pass fails until the
+pass reads each half again in its own transaction down to the single versions
+it fails on, wherever they are (two bad versions side by side are both found).
+Each is *held*: its head is left out of that pass (named, counted in `_e<m>`),
+every stored row and membership with it at either end keeps its state (neither
+refreshed nor made stale: the layout ran without that head), its content is
+still read, and the sweep is recorded dirty so the next sweep reads its head
+again; lost again by that sweep (the same version: the lowest tag of those
+held), the gap is final until the inputs change, like a skipped unit. A sweep
+that fits in one pass therefore goes final after two consecutive passes that
+hold the same head. More held heads than bad rows explain (over 8, or 3 or
+more that are over half the project's versions), or a pass out of time while
+halving, is a store-wide fault: the pass fails (`failed`, no unit counted,
+nothing staled, cursor kept) after a bounded number of reads. A project of one
+or two versions cannot tell a bad row from a store fault: its failing heads are
+held. A layout failure that no single version explains, or a store failure
+outside any unit (the probe, the activity or party reads, the write), is
+store-wide too: every pass fails until the
 store is mended; `pdi_relations.run` and `status` (`last_outcome`, `failures`)
 show it, and it needs an operator.
 

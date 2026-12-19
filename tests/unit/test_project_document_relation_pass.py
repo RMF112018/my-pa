@@ -206,6 +206,8 @@ class FakeStore:
         self.coverages.append(coverage)
         derived = {relation_id_for(project_id, r): r for r in derivation.relations}
         for relation_id, relation in derived.items():
+            if relation_id in self.rows and coverage.touches_held(relation.source, relation.target):
+                continue  # a held version's rows keep their state
             self.rows[relation_id] = _Row(
                 relation.status.value, relation.source, relation.target, relation.method.value
             )
@@ -225,7 +227,13 @@ class FakeStore:
         for key in self.members:
             if key not in members and not coverage.holds(key[1], key[2]):
                 self.members[key] = "stale"
-        self.members.update(members)
+        self.members.update(
+            {
+                key: status
+                for key, status in members.items()
+                if key not in self.members or not coverage.holds(key[1], key[2])
+            }
+        )
         return Counter(
             {
                 "relations_live": len(self.live()),
@@ -979,7 +987,7 @@ def test_a_head_lost_on_a_final_pass_is_read_again_and_keeps_its_rows() -> None:
     }
     code = StoredOutcome.parse(store.state and store.state.last_outcome)
     assert code.heads_unreadable == 0
-    assert code.skipped is None  # read again: a later loss is retried once more
+    assert code.held is None  # read again: a later loss is retried once more
 
 
 def test_a_head_lost_by_two_sweeps_is_a_final_gap() -> None:
@@ -1020,8 +1028,8 @@ def test_a_store_wide_head_failure_fails_the_pass_and_keeps_everything() -> None
     assert report.outcomes == {PROJECT: "failed"}
     assert _statuses(store) == before
     assert store.state is not None and store.state.documents == cursor
-    # Halving stops at the first split whose halves both fail: about log2(n) reads.
-    assert store.head_reads <= 2 + len(documents).bit_length()
+    # Halving stops once more heads fail than bad rows explain: bounded reads.
+    assert store.head_reads <= 2 * (application.MAX_HELD_HEADS + 1) + len(documents).bit_length()
 
 
 def test_halving_heads_stops_when_the_pass_is_out_of_time() -> None:
@@ -1051,3 +1059,93 @@ def test_the_fake_store_keeps_a_held_versions_memberships() -> None:
         k: v for k, v in before.items() if k[2] == "A"
     }
     assert all(v == "stale" for k, v in store.members.items() if k[2] != "A")
+
+
+# --- review round 5 (bad heads that become siblings, separate memories) ---------------------
+
+
+class BadHeads(FakeStore):
+    """Any head read that includes one of `bad` fails (a bad row, every time)."""
+
+    bad: frozenset[str] = frozenset()
+
+    def head_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+        if any(d.item_id in self.bad for d in documents):
+            raise RuntimeError("bad row")
+        yield from super().head_passages(
+            principal_id, project_id, documents, content_keys=content_keys
+        )
+
+
+def _bad_heads(*items: str, documents: list[DocumentVersion] | None = None) -> BadHeads:
+    corpus_documents, natives = corpus()
+    store = BadHeads(documents if documents is not None else corpus_documents, natives)
+    store.bad = frozenset(items)
+    return store
+
+
+def test_two_bad_heads_that_are_siblings_are_held_not_a_store_fault() -> None:
+    """Review round 5 (1): adjacent bad versions are held; the project settles."""
+    store = _bad_heads("A", "B")
+    service = _pass(store)
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(4)]
+    assert outcomes == ["derived", "derived", "unchanged", "unchanged"]
+    (report,) = [service.run(PRINCIPAL, force=True)]
+    assert set(report.unreadable[PROJECT]) == {f"{TEAM}/A", f"{TEAM}/B"}
+
+
+def test_two_bad_heads_apart_are_held() -> None:
+    store = _bad_heads("A", "E")
+    report = _pass(store).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "derived"}
+    assert set(report.unreadable[PROJECT]) == {f"{TEAM}/A", f"{TEAM}/E"}
+
+
+def test_most_heads_failing_is_a_store_fault() -> None:
+    store = _bad_heads("A", "B", "C", "D", "E")
+    before = _statuses(store)
+    assert _pass(store).run(PRINCIPAL).outcomes == {PROJECT: "failed"}
+    assert _statuses(store) == before
+
+
+def test_a_one_version_project_holds_its_failing_head() -> None:
+    """Decided: with one (or two) versions a bad row and a store fault look alike;
+    the head is held (rows keep their state, retried by the next sweep)."""
+    documents, _ = corpus()
+    store = _bad_heads("A", documents=documents[:1])
+    report = _pass(store).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "derived"}
+    assert report.unreadable == {PROJECT: (f"{TEAM}/A",)}
+
+
+def test_a_skipped_unit_and_a_held_head_both_settle() -> None:
+    """Review round 5 (2): separate memories, so neither re-sweeps forever."""
+
+    class Both(Failing):
+        def head_passages(
+            self,
+            principal_id: str,
+            project_id: str,
+            documents: Sequence[DocumentVersion],
+            *,
+            content_keys: frozenset[tuple[str, str, str]],
+        ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+            if any(d.item_id == "A" for d in documents):
+                raise RuntimeError("bad head row")
+            yield from super().head_passages(
+                principal_id, project_id, documents, content_keys=content_keys
+            )
+
+    store = Both(*corpus())
+    service = _pass(store)
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(40)]
+    assert outcomes[-3:] == ["unchanged"] * 3, outcomes
+    code = StoredOutcome.parse(store.state and store.state.last_outcome)
+    assert code.skipped is not None and code.held is not None

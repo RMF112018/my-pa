@@ -241,12 +241,13 @@ class _UnitReadError(Exception):
 
 def unit_hash(unit: str) -> str:
     """The opaque tag a stored outcome names a unit by (its id never leaves the pass)."""
-    return hashlib.sha256(f"pdi-relations-unit\x1e{unit}".encode()).hexdigest()[:16]
+    return hashlib.sha256(f"pdi-relations-unit\x1e{unit}".encode()).hexdigest()[:10]
 
 
 _OUTCOME: Final = re.compile(
-    r"^(?P<base>[a-z]+)(?:_u(?P<n>[0-9]{1,2})_(?P<unit>[0-9a-f]{16}))?"
-    r"(?:_s(?P<s>[0-9a-f]{16}))?(?:_r(?P<r>[0-9]{1,4}))?(?:_e(?P<e>[0-9]{1,4}))?$"
+    r"^(?P<base>[a-z]+)(?:_u(?P<n>[0-9]{1,2})_(?P<unit>[0-9a-f]{10}))?"
+    r"(?:_s(?P<s>[0-9a-f]{10}))?(?:_h(?P<h>[0-9a-f]{10}))?"
+    r"(?:_r(?P<r>[0-9]{1,4}))?(?:_e(?P<e>[0-9]{1,4}))?$"
 )
 
 
@@ -254,12 +255,13 @@ _OUTCOME: Final = re.compile(
 class StoredOutcome:
     """The stored outcome code, a closed code that also carries a sweep's failure facts.
 
-    `base[_u<n>_<unit tag>][_s<unit tag>][_r<k>][_e<m>]`: `n` failures in a row
+    `base[_u<n>_<tag>][_s<tag>][_h<tag>][_r<k>][_e<m>]`: `n` failures in a row
     while the tagged unit was read (cleared once it is read or skipped), the unit
-    a sweep last skipped after failures (cleared once it is read: skipped again by
-    the next sweep, the gap is final), `k` units this sweep found unreadable or
-    skipped, `m` versions whose head the last pass could not read. At most 60
-    characters, within the state's closed-code check.
+    a sweep last skipped after failures and the version whose head a sweep last
+    held (each cleared once read; skipped or held again by the next sweep, the
+    gap is final), `k` units this sweep found unreadable or skipped, `m`
+    versions whose head the last pass could not read. Tags are 10 hex
+    characters; at most 60 characters in all, within the state's code check.
     """
 
     base: str
@@ -268,6 +270,7 @@ class StoredOutcome:
     unreadable: int = 0
     heads_unreadable: int = 0
     skipped: str | None = None
+    held: str | None = None
 
     @classmethod
     def parse(cls, outcome: str | None) -> StoredOutcome:
@@ -281,6 +284,7 @@ class StoredOutcome:
             int(found["r"] or 0),
             int(found["e"] or 0),
             found["s"],
+            found["h"],
         )
 
     def code(self) -> str:
@@ -289,6 +293,8 @@ class StoredOutcome:
             text += f"_u{min(self.unit_failures, 99)}_{self.unit}"
         if self.skipped is not None:
             text += f"_s{self.skipped}"
+        if self.held is not None:
+            text += f"_h{self.held}"
         if self.unreadable:
             text += f"_r{min(self.unreadable, 9999)}"
         if self.heads_unreadable:
@@ -579,9 +585,10 @@ class ProjectDocumentRelationPass:
             heads_unreadable,
             held,
             deadline,
+            len(probe.documents),
         )
-        held_tags = [unit_hash(_head_unit(d)) for d in held]
-        if held and held_tags[0] != prior.skipped:
+        held_tag = min((unit_hash(_head_unit(d)) for d in held), default=None)
+        if held_tag is not None and held_tag != prior.held:
             # A head lost to a store fault is read again by the next sweep; lost
             # again there (the same version), the gap is final until inputs change.
             sweep = _dirty(sweep)
@@ -643,12 +650,16 @@ class ProjectDocumentRelationPass:
                 window,
                 heads_unreadable=len(heads_unreadable),
             )
-            if held:
-                code = replace(code, skipped=held_tags[0])
-            elif code.skipped is not None and code.skipped in {
-                unit_hash(_head_unit(by_key)) for by_key in probe.documents if by_key.key in heads
+            if held_tag is not None:
+                code = replace(code, held=held_tag)
+            elif prior.held is not None and prior.held in {
+                unit_hash(_head_unit(document))
+                for document in probe.documents
+                if document.key in heads
             }:
-                code = replace(code, skipped=None)
+                code = replace(code, held=None)
+            else:
+                code = replace(code, held=prior.held)
             if dry_run:
                 return outcome, found
             now = self._clock()
@@ -691,15 +702,20 @@ class ProjectDocumentRelationPass:
         unreadable: list[str],
         held: list[DocumentVersion],
         deadline: float,
+        total: int,
     ) -> int:
         """Read `documents`' heads in one transaction; should the store fail, read
-        each half in its own, down to the single version it fails on (`held`: its
-        head is left out of this pass and its rows keep their state). A rule error
-        in one head is named in `unreadable`. Returns how many versions were held.
+        each half in its own, down to the single versions it fails on (`held`:
+        their heads are left out of this pass and their rows keep their state). A
+        rule error in one head is named in `unreadable`. Returns how many versions
+        were held.
 
-        A failure no single version explains (both halves of a split fail whole),
-        or a pass out of time while halving, fails the pass (untagged): a
-        store-wide fault never turns into a pass without heads.
+        The fault is store-wide, and fails the pass (untagged), once more versions
+        are held than `_store_wide` allows of the project's `total` (checked as
+        each is held, so a store-wide fault costs a bounded number of reads), or
+        when the pass runs out of time while halving: never a pass without heads.
+        A project of one or two versions cannot tell the two apart; its failing
+        heads are held (their rows keep their state, and the next sweep retries).
         """
         if not documents:
             return 0
@@ -726,18 +742,16 @@ class ProjectDocumentRelationPass:
                 raise
             if len(documents) == 1:
                 held.append(documents[0])
+                if _store_wide(len(held), total):
+                    raise RuntimeError("heads_unreadable") from None
                 return 1
             middle = len(documents) // 2
-            first, second = documents[:middle], documents[middle:]
-            lost = self._heads(
-                principal_id, project_id, probe, first, heads, unreadable, held, deadline
+            return sum(
+                self._heads(
+                    principal_id, project_id, probe, half, heads, unreadable, held, deadline, total
+                )
+                for half in (documents[:middle], documents[middle:])
             )
-            more = self._heads(
-                principal_id, project_id, probe, second, heads, unreadable, held, deadline
-            )
-            if lost == len(first) and more == len(second):
-                raise RuntimeError("heads_unreadable") from None
-            return lost + more
         heads.update(found)
         unreadable.extend(broken)
         return 0
@@ -985,6 +999,16 @@ def _resume(state: RelationState | None, probe: InputProbe, *, force: bool) -> _
     if start.resuming and at == cursor:
         return replace(start, skip=prior.unit_failures > MAX_UNIT_FAILURES)
     return replace(start, stop_at=at)
+
+
+#: At most this many versions' heads are held in one pass, whatever the size.
+MAX_HELD_HEADS: Final = 8
+
+
+def _store_wide(held: int, total: int) -> bool:
+    """Whether `held` failing heads of `total` are a store-wide fault, not bad rows:
+    more than `MAX_HELD_HEADS`, or three or more that are over half the project."""
+    return held > MAX_HELD_HEADS or (held >= 3 and 2 * held > total)
 
 
 def _head_unit(document: DocumentVersion) -> str:

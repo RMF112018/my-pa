@@ -955,8 +955,11 @@ def test_unit_failures_are_recorded_and_shown(scene: Scene) -> None:
         document = probe.documents[state.documents or 0]
         unit = f"{document.drive_id}/{document.item_id}"
         tag = unit_hash(unit)
-        longest = StoredOutcome("unchanged", 99, tag, 9999, 9999, tag).code()
-        assert len(longest) <= 64 and StoredOutcome.parse(longest).skipped == tag
+        longest = StoredOutcome("unchanged", 99, tag, 9999, 9999, tag, tag).code()
+        assert len(longest) == 60, longest
+        assert StoredOutcome.parse(longest) == StoredOutcome(
+            "unchanged", 99, tag, 9999, 9999, tag, tag
+        )
         code = longest  # recorded by a failed pass: the CHECK sees the longest code
         store.record_pass(
             PRINCIPAL,
@@ -1020,3 +1023,43 @@ def test_a_held_version_keeps_its_rows_and_memberships(scene: Scene) -> None:
         }
     assert after == touching
     assert kept == members
+
+
+def test_a_held_versions_rows_are_not_refreshed(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-PDI-24 (review round 5): the layout ran without the held version's head,
+    so a re-derived row with it at either end keeps its stored state (a verified
+    row is not refreshed back to candidate)."""
+    _ready(scene)
+    _pass(scene.engine).run(PRINCIPAL)
+    r, m = project_document_relations, project_document_family_members
+    with scene.engine.connect() as connection:
+        drive, item = connection.execute(
+            select(m.c.drive_id, m.c.item_id).where(m.c.status == "candidate")
+        ).first() or ("", "")
+    assert item
+    touching = (r.c.source_item_id == item) | (r.c.target_item_id == item)
+    with scene.engine.begin() as connection:
+        connection.execute(update(r).where(touching).values(status="verified"))
+        connection.execute(update(m).where(m.c.item_id == item).values(status="verified"))
+    original = SqlProjectDocumentRelations.head_passages
+
+    def head_passages(self: SqlProjectDocumentRelations, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        documents = args[2] if len(args) > 2 else kwargs["documents"]
+        if any(d.item_id == item for d in documents):
+            raise RuntimeError("synthetic head row fault")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlProjectDocumentRelations, "head_passages", head_passages)
+    report = _pass(scene.engine).run(PRINCIPAL, force=True)
+    assert report.outcomes == {scene.project_id: "derived"}
+    assert f"{drive}/{item}" in report.unreadable[scene.project_id]
+    with scene.engine.connect() as connection:
+        statuses = {
+            row.relation_id: row.status for row in connection.execute(select(r).where(touching))
+        }
+    assert statuses and set(statuses.values()) == {"verified"}
+    with scene.engine.connect() as connection:
+        members = {row.status for row in connection.execute(select(m).where(m.c.item_id == item))}
+    assert members == {"verified"}

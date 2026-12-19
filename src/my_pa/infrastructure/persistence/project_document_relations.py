@@ -710,8 +710,13 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         counts: Counter[str] = Counter()
         context = capture_context(principal_id)
         derived: dict[str, dict[str, object]] = {}
+        # Rows with a held version at either end keep their stored state: neither
+        # refreshed nor made stale (the layout ran without that version's head).
+        kept: set[str] = set()
         for relation in derivation.relations:
             relation_id = relation_id_for(project_id, relation)
+            if coverage.touches_held(relation.source, relation.target):
+                kept.add(relation_id)
             derived[relation_id] = {
                 "project_id": project_id,
                 "relation_id": relation_id,
@@ -755,7 +760,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         counts["relations_inserted"] = len(new)
         for relation_id, values in derived.items():
             before = stored.get(relation_id)
-            if before is None:
+            if before is None or relation_id in kept:
                 continue
             changes = {
                 name: values[name]
@@ -877,7 +882,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         counts["memberships_inserted"] = len(new)
         for found, values in derived.items():
             before = stored.get(found)
-            if before is None:
+            if before is None or coverage.holds(found[1], found[2]):
                 continue
             changes = {
                 name: values[name]

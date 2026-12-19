@@ -74,6 +74,23 @@ def test_a_pass_logs_one_counts_only_line(capsys: pytest.CaptureFixture[str]) ->
     }
 
 
+def test_an_unreadable_unit_is_named_by_its_opaque_id(capsys: pytest.CaptureFixture[str]) -> None:
+    """WP-PDI-24: a unit the rules could not read is named, never silent."""
+    report = PassReport(
+        outcome="done",
+        projects=1,
+        counts={"units_unreadable": 1},
+        outcomes={PROJECT: "derived"},
+        dry_run=False,
+        unreadable={PROJECT: ("drive-x/item-y",)},
+    )
+    step = worker.pdi_relations_step(_Pass(report), PRINCIPAL, 3600)  # type: ignore[arg-type]
+    assert step.run_once() is True
+    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+    assert line["unreadable"] == {PROJECT: ["drive-x/item-y"]}
+    assert line["counts"] == {"units_unreadable": 1}
+
+
 def test_a_failing_pass_is_one_closed_line(capsys: pytest.CaptureFixture[str]) -> None:
     step = worker.pdi_relations_step(
         _Pass(RuntimeError("Team/Bids/a private name.pdf")),  # type: ignore[arg-type]

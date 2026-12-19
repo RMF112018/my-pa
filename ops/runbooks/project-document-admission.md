@@ -1816,8 +1816,9 @@ ever chosen; file modification is never an issue date.
 
 `stale`: a live row whose endpoint version, captured content, digest evidence,
 native record version or known party no longer holds now (computed on every
-read), or that a pass no longer derives although it read every endpoint of the
-row in full (`no_longer_derived`, `rules_changed`). A pass also refreshes a
+read), or that a pass no longer derives although it answers for it (the
+layout's rows on every pass, a content row when the pass read its source whole;
+`no_longer_derived`, `rules_changed`), or whose endpoint is no longer current. A pass also refreshes a
 re-derived row's evidence, confidence, basis, revision, content basis, family
 and rules version, and makes a re-derived `stale` row live again.
 
@@ -1854,31 +1855,150 @@ Evidence shows passage ordinal, locator and span, never quoted text.
 |---|---|---|
 | `MY_PA_PDI_RELATIONS_ENABLED` | `false` | the cycles step; the two reads need no switch and answer `relations_not_built` until a pass ran |
 | `MY_PA_PDI_RELATIONS_SECONDS` | 3600 | step interval |
-| `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS` | 20000 | current versions read per project |
-| `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT` | 200000 | captured characters per version |
-| `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS` | 50000000 | captured characters per project |
-| `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND` | 5000 | native records per kind per project (first in each reader's deterministic order) |
-| `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS` | 20000 | characters read per native record (title and body, cut in SQL) |
-| `MY_PA_PDI_RELATIONS_MAX_SECONDS` | 300 | pass wall clock, checked before each project |
+| `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS` | 20000 | pacing: versions one pass reads whole per project |
+| `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT` | 200000 | the rules' read window (captured characters): a longer version is read in more windows, never cut |
+| `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS` | 50000000 | pacing: characters one pass reads per project (at least one whole version or record) |
+| `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND` | 5000 | pacing: native records of one kind one pass reads whole per project |
+| `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS` | 20000 | the identifier rules' read window over a native record (the record is read whole) |
+| `MY_PA_PDI_RELATIONS_MAX_SECONDS` | 300 | pacing: pass wall clock from its start, checked before each project and between the versions and records of a window |
 
-Each pass first runs a cheap change probe: the selected current versions and
-their metadata, eTags and digests, the guarded current content object versions
-(no passage row is read), each native kind's record ids and versions, and the
-known parties, digested with the rules version and the budgets. An unchanged
-probe records `unchanged` and reads no text. Otherwise passages are read in key
-order with the budgets pushed into SQL (a window of cumulative length per
-version and in total, the text cut with `left()`), streamed in batches with an
-early stop once the total budget is spent; native text is cut to
-`MAX_NATIVE_CHARS` in SQL. The budgets bound what the pass reads and derives;
-the stored rows and the live-row load grow with the corpus.
+**Complete, resumable sweeps (WP-PDI-24).** Nothing is cut: the owner policy
+is that budgets, time and memory pace the work and never drop it. Before
+WP-PDI-24 the character and record budgets cut text, a row touching a cut
+version or native kind was never settled, and a truncated pass recorded its
+digest as a success, so every later pass with the same probe answered
+`unchanged` and never read or settled anything again (production, TBRR:
+`unchanged` + `truncated`, 9,353 of 17,857 relations and 3,475 of 8,184
+memberships unsettled, 6,144 of 12,571 versions cut).
 
-A cut input makes the project `partial` and is disclosed per component in the
-pass counts (`documents_cut`, `documents_content_cut`, `native_cut_<kind>`).
-Completeness is per component: a stored row is moved or made stale only when
-every endpoint was read in full (a document version read with uncut passages,
-or an item known to be gone; a native kind read without a cut; roles and
-parties always). A document whose passages a budget cut keeps its stored
-statuses; a cut native kind does not stop document rows from being settled.
+Each pass first runs a cheap change probe: every current version and its
+metadata, eTag and digest, the guarded current content object versions (no
+passage row is read), every native record id and version, and the known
+parties, digested with the rules version and the two read windows (not the
+pacing settings). A project whose last sweep is complete (`truncated` false)
+and whose probe is unchanged records `unchanged` and reads no text. Otherwise:
+
+1. **Layout, every pass, whole.** Every version's head passages (the first 3,
+   streamed one version at a time), names, paths and digests, and the schedule
+   activities' codes, give every membership and every family, revision,
+   duplicate and response relation. Memberships therefore settle on every pass.
+2. **Window, resumable.** From the stored cursor the pass reads whole versions
+   in key order, then whole native records in kind and id order, and derives
+   their content relations (identifier references, explicit URLs and record
+   ids, activity codes, known parties, roles; every native-sourced relation). A
+   version is read as a stream of passages through a rules window of
+   `MAX_CHARS_PER_DOCUMENT` characters (whole passages; one window held at a
+   time), a native record whole. The window stops, between units only, once the
+   pass's wall clock (`MAX_SECONDS` from the pass's start), characters
+   (`MAX_TOTAL_CHARS`), versions (`MAX_DOCUMENTS`) or records of one kind
+   (`MAX_NATIVE_PER_KIND`) is spent, and always after at least one unit.
+3. **Apply.** Derived rows are inserted or refreshed; a live row the pass
+   answers for (the layout's, or sourced at a unit of the window) that is no
+   longer derived, or whose endpoint is no longer current, becomes `stale`.
+   Rows sourced outside the window keep their state until their window.
+4. **Record.** The sweep's end records `derived` (`truncated` false); otherwise
+   `resuming` with `truncated` true, the cursor in `documents` and
+   `native_records` (versions and records settled) and the sweep's starting
+   digest. A same-digest pass after a partial one resumes; it never answers
+   `unchanged`. A sweep is never restarted by an input change: its cursor is
+   clamped to the current inputs, and a pass that sees a probe other than the
+   sweep's records the sweep as *dirty* (a digest no probe can equal), so once
+   it ends the next pass starts a new sweep. That also reads any version a
+   deletion moved past the cursor, even if the inputs later return to the
+   sweep's starting state. `rebuild`, a rules change, or a state written before
+   WP-PDI-24 (`unchanged`/`partial` with `truncated`) start a new sweep from the
+   first version.
+
+**Failures.** A version or record whose own data the rules cannot read (any
+error while its text is scanned, its head is read, or it is laid out) is named
+unreadable (`units_unreadable`, and its id in the pass report's `unreadable` and
+the `pdi_relations.run` line) and the pass goes on; its stored rows keep their
+state. Such a rule error is deterministic, so it stays unreadable for this rules
+version (no endless re-sweep), and `status` keeps counting it
+(`units_unreadable` for the last sweep).
+
+A store or stream error while content is read fails the whole pass (`failed`,
+cursor kept). It counts toward a unit only when it was raised while that unit's
+text was read; a probe or write failure never does. The stored outcome code
+carries the count and an opaque 10-hex tag of the unit (`failed_u<n>_<tag>`,
+plus `_s<tag>` the unit a sweep last skipped, `_h<tag>` one tag for the set of
+versions whose heads a sweep last held, `_r<k>` units unreadable this sweep and `_e<m>` heads the
+last pass could not read; at most 60 characters). The skip and the held head
+are remembered separately, so one never makes the other re-sweep forever.
+While a tagged unit lies ahead, passes read one unit per stream, so a failure a
+whole fetch batch suffered is traced to the unit that causes it (a batch-only
+failure never blames a unit: read alone, every unit passes). After 3 failures
+in a row at one unit the next pass stops just before it, so the sweep resumes
+exactly there; a resumed pass with that very unit (matched by its tag, never by
+position) at its cursor reads it alone, and if that fails too the following
+pass skips it. A sweep that skips a unit is recorded *dirty*, so the next sweep
+reads that unit again; skipped again by that sweep (the same tag), the gap is
+final: the sweep records the inputs' own digest, later passes answer
+`unchanged`, and the unit stays named (pass report and log ids) and counted
+(`status` `units_unreadable`). Any input or rules change starts a sweep that
+tries it once more. `status` shows `unit_failures` and `stuck_at` (the failing
+unit's id, resolved from the tag) while a unit holds the sweep. The ids are in
+pass reports and logs, not stored: the state row has no column for them.
+
+Heads are read in their own transactions. Should the store fail on them, the
+pass reads each half again in its own transaction down to the single versions
+it fails on, wherever they are (two bad versions side by side are both found).
+Each is *held*: its head is left out of that pass (named, counted in `_e<m>`),
+every stored row and membership with it at either end keeps its state (neither
+refreshed nor made stale: the layout ran without that head), its content is
+still read, and the sweep is recorded dirty so the next sweep reads its head
+again; lost again by that sweep (the same set of versions: the tag covers the
+whole held set, so a version newly held gets its own retry sweep), the gap is
+final until the inputs change, like a skipped unit. A sweep
+that fits in one pass therefore goes final after two consecutive passes that
+hold the same head. More held heads than bad rows explain (over 8, or 3 or
+more that are over half the project's versions), or a pass out of time while
+halving, is a store-wide fault: the pass fails (no unit counted, nothing
+staled, cursor kept) after a bounded number of reads. It shows as its own
+cause: the code is `failed_..._e<n>` (`n` heads held when the pass gave up),
+`status` says `heads_store_wide: true`, and the pass report and
+`pdi_relations.run` line count `heads_store_wide` and `heads_held` and name the
+first 8 held versions by id. A project of one
+or two versions cannot tell a bad row from a store fault: its failing heads are
+held. A layout failure that no single version explains, or a store failure
+outside any unit (the probe, the activity or party reads, the write), is
+store-wide too: every pass fails until the
+store is mended; `pdi_relations.run` and `status` (`last_outcome`, `failures`)
+show it, and it needs an operator.
+
+Progress is visible: each pass counts `documents_scanned`,
+`native_records_scanned`, `documents_settled`, `documents_remaining`,
+`native_records_remaining`, `chars_read`, `passes_remaining` (the remaining
+units over this pass's units), `sweep_resumed` and `sweep_restarted`, plus
+`relations_live` and `memberships_live`; `status` shows `sweep` (`complete` or
+`resuming`), and the versions and native records current and still to read. A
+project stuck in `resuming` with an unmoving `documents_remaining` is a failure
+to investigate (`failures` counts it).
+
+Memory: one rules window of passages (at most `MAX_CHARS_PER_DOCUMENT` plus one
+passage of at most 20,000 characters) and one fetch of 100 passage rows, one
+batch of 50 native records (each whole), plus every version's metadata and head
+facts (identifiers only, no text) and the relations of one window. Time: the
+layout (every head) on every pass, then the window up to `MAX_SECONDS`; one
+version or record is never split, so a single very large one can overrun the
+budget by its own read time.
+
+Bounds that remain, by rule rather than budget: a family of more than 20
+members keeps its memberships without pairwise rows (`family_pairs_skipped`,
+counted once per family); an equal-digest group pairs its first 20
+(`duplicate_group_cut`, once per group); one reference resolves to at most 10
+targets (`reference_targets_cut`, once per cut reference). They bound quadratic
+fan-out, not reading. The relation rules read every identifier (the WP-PDI-11
+classification keeps its own 50-per-document cap; the relation scan does not).
+
+**The reads' readiness block** (`project_documents.related`, `.family`,
+`.coverage`; additive keys): `readiness` stays `ready` while a sweep resumes
+(stored rows keep serving under the read-time guard), and `sweep` says
+`complete` or `resuming`, with `documents_settled`, `native_records_settled`,
+`documents_total` and `native_records_total` (the totals are counted only
+while a sweep resumes). While resuming, the existing `documents` is the
+versions settled so far, `truncated` is true and `generation` is the sweep's
+digest (dirty when the inputs changed during it).
 
 Measured (synthetic, throwaway Postgres, after `ANALYZE`): 10,002 current
 versions, 600 with captured content (3 passages each): first pass 3.3 s
@@ -1902,8 +2022,9 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations run-once --e
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations rebuild --project-id PRJ --expected-database NAME
 ```
 
-`run-once` skips a project whose inputs digest is unchanged (`unchanged`);
-`rebuild` re-derives it anyway. Both take the step lock (`lock_held`). Output
+`run-once` skips a project whose last sweep is complete and whose inputs digest
+is unchanged (`unchanged`) and resumes an unfinished sweep; `rebuild` starts a
+new sweep anyway. Both take the step lock (`lock_held`). Output
 is ids and counts only; failures print one closed code.
 
 ### Enable and rollback

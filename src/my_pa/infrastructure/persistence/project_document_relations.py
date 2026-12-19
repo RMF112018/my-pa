@@ -10,10 +10,13 @@ transaction's connection:
   that exact eTag (WP-PDI-9) or else its admitted CONTENT object's source
   digest; its admitted captured passages through the store's guarded current
   passage select (`guarded_current_passages`, WP-PDI-2/4: valid object, exact
-  current eTag, CONTENT enabled, no withholding, native binding still verified);
-  the project's known parties (the WP-PDI-11 rule); and the project's native
-  records through the shared vector index's source registry
-  (`SqlChunkRepository.project_sources`: each reader's own Project column).
+  current eTag, CONTENT enabled, no withholding, native binding still verified),
+  streamed (`head_passages`: each version's head only; `document_passages`:
+  every passage, whole, a fetch at a time); the project's known parties (the
+  WP-PDI-11 rule); and the project's native records through the shared vector
+  index's source registry (`SqlChunkRepository.project_sources`: each reader's
+  own Project column), read whole by id (`native_texts`). WP-PDI-24: nothing is
+  cut; every current version and record is probed and read.
 * **Writes**: only the three `project_document_relation*` /
   `project_document_family_members` tables. No native record table, no PDI
   catalog table and no entity table is written here (a guard test walks this
@@ -34,8 +37,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Final
@@ -46,11 +48,11 @@ from sqlalchemy.engine import Connection, Row, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from my_pa.contracts.ports import ProjectDocumentRelationRepository
-from my_pa.domain.project_documents.classification import KnownParty, Passage
+from my_pa.domain.project_documents.classification import HEAD_PASSAGES, KnownParty, Passage
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.relations import (
     RULES_VERSION,
-    Completeness,
+    Coverage,
     CurrentDocument,
     Derivation,
     DocumentVersion,
@@ -115,6 +117,11 @@ NATIVE_SOURCE_KINDS: Final[Mapping[EndpointKind, SemanticSourceKind]] = {
 #: A native record is linked only by an issued, citable id (never a composite key).
 _RECORD_ID: Final = re.compile(r"\A[a-z]{2,8}_[0-9a-f]{24,64}\Z")
 _BATCH: Final = 500
+#: Passage rows fetched at once while a version is read (each at most 20 000
+#: characters, so a fetch holds a few million characters at most).
+_PASSAGE_FETCH: Final = 100
+#: A schedule activity's first characters: enough to decide its code exactly.
+_ACTIVITY_CHARS: Final = 64
 _LIVE: Final = (RelationStatus.CANDIDATE.value, RelationStatus.VERIFIED.value)
 _RANK: Final = case(
     (relations_.c.status == RelationStatus.VERIFIED.value, 0),
@@ -234,6 +241,8 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
 
     def __init__(self, connection: Connection) -> None:
         super().__init__(connection)
+        #: One window's commitments, read once per transaction (`native_texts`).
+        self._window_commitments: dict[tuple[str, str], list[Commitment]] = {}
 
     # --- derivation inputs ----------------------------------------------------------
 
@@ -269,30 +278,21 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
             current.c.index_publication_id,
         ).where(*self._current_guard(principal_id, project_id))
 
-    def probe(
-        self,
-        principal_id: str,
-        project_id: str,
-        *,
-        max_documents: int,
-        max_native_per_kind: int,
-        budget: str,
-    ) -> InputProbe:
+    def probe(self, principal_id: str, project_id: str, *, window: str) -> InputProbe:
         """The cheap change probe: ids, versions and metadata only, never text.
 
-        Reads the selected current versions (at most `max_documents`, in key
-        order) with their metadata and digests, the current content object
-        versions, each native kind's record ids and versions (at most
-        `max_native_per_kind`, in the reader's deterministic order) and the
-        known parties, and digests them with `budget` and the rules version.
+        Reads every current version (in key order) with its metadata and digest,
+        the current content object versions, every native kind's record ids and
+        versions (in kind, then id order) and the known parties, and digests them
+        with `window` (the rules' read windows) and the rules version. Nothing is
+        left out: the pacing settings shape how many passes a sweep takes, never
+        what it derives, so they are not part of the digest (WP-PDI-24).
         """
         rows = self._connection.execute(
-            self._current_select(principal_id, project_id)
-            .order_by(current.c.drive_id, current.c.item_id)
-            .limit(max_documents + 1)
+            self._current_select(principal_id, project_id).order_by(
+                current.c.drive_id, current.c.item_id
+            )
         ).all()
-        documents_cut = len(rows) > max_documents
-        rows = rows[:max_documents]
         selected = {(row.drive_id, row.item_id) for row in rows}
         verified = {
             (row.drive_id, row.item_id, row.source_etag): row.sha256
@@ -327,7 +327,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
                     row.version_key,
                     row.source_sha256,
                 )
-        digest = hashlib.sha256(f"{RULES_VERSION}\x1e{budget}".encode())
+        digest = hashlib.sha256(f"{RULES_VERSION}\x1ewhole\x1e{window}".encode())
 
         def part(*values: object) -> None:
             for value in values:
@@ -366,16 +366,10 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
                 document.digest_basis,
                 version_key,
             )
-        counts: dict[EndpointKind, int] = {}
-        cut: set[EndpointKind] = set()
-        for kind, versions in self._native_versions_all(
-            principal_id, project_id, limit=max_native_per_kind + 1
-        ).items():
-            if len(versions) > max_native_per_kind:
-                cut.add(kind)
-                versions = versions[:max_native_per_kind]
-            counts[kind] = len(versions)
+        natives: list[Endpoint] = []
+        for kind, versions in self._native_versions_all(principal_id, project_id).items():
             for record_id, version in versions:
+                natives.append(Endpoint(kind=kind, version=version, record_id=record_id))
                 part("n", kind.value, record_id, version)
         for party in sorted(
             self.known_parties(principal_id, project_id), key=lambda p: (p.entity_id, p.name)
@@ -384,182 +378,214 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         return InputProbe(
             digest=digest.hexdigest(),
             documents=tuple(documents),
-            documents_cut=documents_cut,
             content_keys=frozenset(content),
-            native_counts=counts,
-            cut_native_kinds=frozenset(cut),
+            natives=tuple(natives),
         )
 
     def _native_versions_all(
-        self, principal_id: str, project_id: str, *, limit: int
+        self, principal_id: str, project_id: str
     ) -> dict[EndpointKind, list[tuple[str, str]]]:
-        """Per native kind: up to `limit` `(record id, version)` of this project, in order."""
+        """Per native kind: every `(record id, version)` of this project, in id order."""
         chunks = SqlChunkRepository(self._connection)
         found: dict[EndpointKind, list[tuple[str, str]]] = {}
         for kind, source_kind in NATIVE_SOURCE_KINDS.items():
             found[kind] = [
                 (record_id, version)
                 for record_id, version in chunks.project_source_versions(
-                    principal_id, source_kind, project_id, limit=limit
+                    principal_id, source_kind, project_id, limit=None
                 )
                 if _RECORD_ID.fullmatch(record_id) is not None
             ]
         found[EndpointKind.COMMITMENT] = [
             (commitment.commitment_id, str(commitment.version))
-            for commitment in self._commitments(principal_id, project_id, limit=limit)
+            for commitment in self._commitments(principal_id, project_id)
         ]
         return found
 
-    def _commitments(self, principal_id: str, project_id: str, *, limit: int) -> list[Commitment]:
-        return list(
-            SqlCommitmentManagementRepository(self._connection).list_commitments(
-                principal_id, project_ids=[project_id], limit=limit
+    def _commitments(self, principal_id: str, project_id: str) -> list[Commitment]:
+        """Every commitment of the project, in id order (paged, never cut)."""
+        repository = SqlCommitmentManagementRepository(self._connection)
+        found: list[Commitment] = []
+        after: str | None = None
+        while True:
+            page = repository.list_commitments(
+                principal_id, project_ids=[project_id], after=after, limit=_BATCH
             )
-        )
+            found.extend(page)
+            if len(page) < _BATCH:
+                break
+            after = page[-1].commitment_id
+        return sorted(found, key=lambda commitment: commitment.commitment_id)
 
-    def passages(
+    def current_totals(self, principal_id: str, project_id: str) -> tuple[int, int]:
+        """How many current versions and native records in scope the project has now."""
+        inner = self._current_select(principal_id, project_id).subquery()
+        documents = self._connection.execute(select(func.count()).select_from(inner)).scalar_one()
+        natives = sum(
+            len(found) for found in self._native_versions_all(principal_id, project_id).values()
+        )
+        return int(documents), natives
+
+    def _passage_rows(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        content_keys: frozenset[tuple[str, str, str]],
+        *,
+        head_only: bool,
+    ) -> Generator[Row[Any]]:
+        wanted = [d for d in documents if (d.drive_id, d.item_id, d.source_etag) in content_keys]
+        for batch in _batches(wanted):
+            etags = {d.key: d.source_etag for d in batch}
+            inner = guarded_current_passages(principal_id, project_id).subquery()
+            document = (inner.c.drive_id, inner.c.item_id)
+            ranked = (
+                select(
+                    inner.c.drive_id,
+                    inner.c.item_id,
+                    inner.c.source_etag,
+                    inner.c.ordinal,
+                    inner.c.locator,
+                    inner.c.text,
+                    func.row_number()
+                    .over(partition_by=document, order_by=inner.c.ordinal)
+                    .label("rank"),
+                )
+                .where(tuple_(*document).in_(list(etags)))
+                .subquery()
+            )
+            statement = (
+                select(
+                    ranked.c.drive_id,
+                    ranked.c.item_id,
+                    ranked.c.source_etag,
+                    ranked.c.ordinal,
+                    ranked.c.locator,
+                    ranked.c.text,
+                )
+                .where(*((ranked.c.rank <= HEAD_PASSAGES,) if head_only else ()))
+                .order_by(ranked.c.drive_id, ranked.c.item_id, ranked.c.ordinal)
+                .execution_options(yield_per=_PASSAGE_FETCH)
+            )
+            for row in self._connection.execute(statement):
+                if etags.get((row.drive_id, row.item_id)) == row.source_etag:
+                    yield row
+
+    def head_passages(
         self,
         principal_id: str,
         project_id: str,
         documents: Sequence[DocumentVersion],
         *,
         content_keys: frozenset[tuple[str, str, str]],
-        max_chars_per_document: int,
-        max_total_chars: int,
-    ) -> list[DocumentVersion]:
-        """`documents` with their captured passages, within the budgets.
+    ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+        """Each version's first `HEAD_PASSAGES` captured passages (by ordinal), one
+        version at a time (WP-PDI-24: the layout reads only heads)."""
+        key: tuple[str, str] | None = None
+        found: list[Passage] = []
+        for row in self._passage_rows(
+            principal_id, project_id, documents, content_keys, head_only=True
+        ):
+            row_key = (row.drive_id, row.item_id)
+            if row_key != key:
+                if key is not None:
+                    yield key, tuple(found)
+                key, found = row_key, []
+            found.append(Passage(row.ordinal, row.locator, row.text))
+        if key is not None:
+            yield key, tuple(found)
 
-        The budgets are applied in SQL (a window over each version's and the
-        whole read's cumulative passage size, in UTF-8 bytes, which never
-        undercounts characters) and again exactly, in characters, while the
-        rows stream; the read stops once the total budget is spent. A version
-        whose passages were cut is marked `content_truncated`.
-        """
-        wanted = [d for d in documents if (d.drive_id, d.item_id, d.source_etag) in content_keys]
-        texts: dict[tuple[str, str], list[Passage]] = {}
-        received: Counter[tuple[str, str]] = Counter()
-        expected: dict[tuple[str, str], int] = {}
-        trimmed: set[tuple[str, str]] = set()
-        total = 0
-        spent = False
-        for batch in _batches(wanted):
-            if spent:
-                break
-            keys = [(d.drive_id, d.item_id) for d in batch]
-            inner = guarded_current_passages(principal_id, project_id).subquery()
-            size = func.octet_length(inner.c.text)
-            document = (inner.c.drive_id, inner.c.item_id)
-            windowed = (
-                select(
-                    inner.c.drive_id,
-                    inner.c.item_id,
-                    inner.c.ordinal,
-                    inner.c.locator,
-                    inner.c.text,
-                    (
-                        func.sum(size).over(partition_by=document, order_by=inner.c.ordinal) - size
-                    ).label("before"),
-                    (
-                        func.sum(size).over(
-                            order_by=(inner.c.drive_id, inner.c.item_id, inner.c.ordinal)
-                        )
-                        - size
-                    ).label("total_before"),
-                    func.count().over(partition_by=document).label("rows"),
-                )
-                .where(tuple_(*document).in_(keys))
-                .subquery()
-            )
-            statement = (
-                select(
-                    windowed.c.drive_id,
-                    windowed.c.item_id,
-                    windowed.c.ordinal,
-                    windowed.c.locator,
-                    func.left(windowed.c.text, max_chars_per_document).label("text"),
-                    windowed.c.rows,
-                )
-                .where(
-                    windowed.c.before < max_chars_per_document,
-                    windowed.c.total_before < max_total_chars - total,
-                )
-                .order_by(windowed.c.drive_id, windowed.c.item_id, windowed.c.ordinal)
-                .execution_options(yield_per=_BATCH)
-            )
-            for row in self._connection.execute(statement):
-                key = (row.drive_id, row.item_id)
-                expected[key] = int(row.rows)
-                used = sum(len(p.text) for p in texts.get(key, ()))
-                left = min(max_chars_per_document - used, max_total_chars - total)
-                if left <= 0:
-                    trimmed.add(key)
-                    if total >= max_total_chars:
-                        spent = True
-                        break
-                    continue
-                text = row.text[:left]
-                if len(text) < len(row.text):
-                    trimmed.add(key)
-                received[key] += 1
-                total += len(text)
-                texts.setdefault(key, []).append(Passage(row.ordinal, row.locator, text))
-        found: list[DocumentVersion] = []
-        for document_version in documents:
-            key = document_version.key
-            has_content = (*key, document_version.source_etag) in content_keys
-            cut = has_content and (
-                key in trimmed or key not in expected or received[key] < expected[key]
-            )
+    def document_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], Passage]]:
+        """Every captured passage of `documents`' current versions, whole, in key then
+        ordinal order (the probe's order), streamed: at most one fetch of rows is held
+        at a time, and nothing is cut (WP-PDI-24). Close the iterator to stop early."""
+        for row in self._passage_rows(
+            principal_id, project_id, documents, content_keys, head_only=False
+        ):
+            yield (row.drive_id, row.item_id), Passage(row.ordinal, row.locator, row.text)
+
+    def activity_sources(self, principal_id: str, project_id: str) -> list[NativeSource]:
+        """Every schedule activity of the project with the first `_ACTIVITY_CHARS` of its
+        title and body: exactly what decides its code (`relations.activity_code`)."""
+        found: list[NativeSource] = []
+        for document in SqlChunkRepository(self._connection).project_sources(
+            principal_id,
+            SemanticSourceKind.SCHEDULE_ACTIVITY,
+            project_id,
+            limit=None,
+            max_chars=_ACTIVITY_CHARS,
+        ):
+            if _RECORD_ID.fullmatch(document.source_id) is None:
+                continue
+            text = "\n".join(part for part in (document.title, document.body) if part)
             found.append(
-                replace(
-                    document_version,
-                    passages=tuple(texts.get(key, ())),
-                    content_truncated=cut,
+                NativeSource(
+                    kind=EndpointKind.SCHEDULE_ACTIVITY,
+                    record_id=document.source_id,
+                    version=document.source_version,
+                    text=text[:_ACTIVITY_CHARS],
                 )
             )
         return found
 
-    def native_sources(
-        self, principal_id: str, project_id: str, *, per_kind: int, max_chars: int
-    ) -> tuple[list[NativeSource], frozenset[EndpointKind]]:
-        """The project's native records with an issued id, per kind, text capped at
-        `max_chars`; the kinds a `per_kind` cut (deterministic reader order)."""
+    def native_texts(
+        self, principal_id: str, project_id: str, natives: Sequence[Endpoint]
+    ) -> list[NativeSource]:
+        """The whole text (title and body, never cut) of each named native record still
+        in the project, in the order named; a record gone since the probe is absent."""
+        wanted: dict[EndpointKind, list[str]] = {}
+        for native in natives:
+            wanted.setdefault(native.kind, []).append(native.record_id or "")
+        found: dict[tuple[EndpointKind, str], NativeSource] = {}
         chunks = SqlChunkRepository(self._connection)
-        found: list[NativeSource] = []
-        cut: set[EndpointKind] = set()
-        for kind, source_kind in NATIVE_SOURCE_KINDS.items():
-            documents = chunks.project_sources(
-                principal_id, source_kind, project_id, limit=per_kind + 1, max_chars=max_chars
-            )
-            if len(documents) > per_kind:
-                cut.add(kind)
-                documents = documents[:per_kind]
-            for document in documents:
-                if _RECORD_ID.fullmatch(document.source_id) is None:
-                    continue
-                text = "\n".join(part for part in (document.title, document.body) if part)
-                found.append(
-                    NativeSource(
+        for kind, record_ids in wanted.items():
+            if kind is EndpointKind.COMMITMENT:
+                named = set(record_ids)
+                scope = (principal_id, project_id)
+                if scope not in self._window_commitments:
+                    self._window_commitments[scope] = self._commitments(principal_id, project_id)
+                for commitment in self._window_commitments[scope]:
+                    if commitment.commitment_id in named:
+                        found[(kind, commitment.commitment_id)] = NativeSource(
+                            kind=kind,
+                            record_id=commitment.commitment_id,
+                            version=str(commitment.version),
+                            text=commitment.summary,
+                        )
+                continue
+            source_kind = NATIVE_SOURCE_KINDS.get(kind)
+            if source_kind is None:
+                continue
+            for batch in _batches(record_ids):
+                for document in chunks.project_sources(
+                    principal_id,
+                    source_kind,
+                    project_id,
+                    limit=len(batch),
+                    source_ids=batch,
+                ):
+                    if _RECORD_ID.fullmatch(document.source_id) is None:
+                        continue
+                    text = "\n".join(part for part in (document.title, document.body) if part)
+                    found[(kind, document.source_id)] = NativeSource(
                         kind=kind,
                         record_id=document.source_id,
                         version=document.source_version,
-                        text=text[:max_chars],
+                        text=text,
                     )
-                )
-        commitments_found = self._commitments(principal_id, project_id, limit=per_kind + 1)
-        if len(commitments_found) > per_kind:
-            cut.add(EndpointKind.COMMITMENT)
-            commitments_found = commitments_found[:per_kind]
-        found.extend(
-            NativeSource(
-                kind=EndpointKind.COMMITMENT,
-                record_id=commitment.commitment_id,
-                version=str(commitment.version),
-                text=commitment.summary[:max_chars],
-            )
-            for commitment in commitments_found
-        )
-        return found, frozenset(cut)
+        return [
+            found[(native.kind, native.record_id or "")]
+            for native in natives
+            if (native.kind, native.record_id or "") in found
+        ]
 
     def known_parties(self, principal_id: str, project_id: str) -> list[KnownParty]:
         """The project's known parties (WP-PDI-11's rule, read as it reads them)."""
@@ -670,26 +696,27 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         derivation: Derivation,
         now: datetime,
         *,
-        completeness: Completeness,
+        coverage: Coverage,
     ) -> Counter[str]:
-        """Insert new rows, refresh changed ones and make live rows no longer derived
-        `stale`. Never deletes.
+        """Insert new rows, refresh changed ones and make stale the live rows this pass
+        answers for but no longer derives, or whose endpoint is no longer current
+        (`Coverage`). Never deletes.
 
-        Only *settled* rows (`Completeness.settles`: every document endpoint read
-        with uncut passages, every native endpoint of an uncut kind) are refreshed
-        or made stale; a row touching anything a budget cut keeps its stored state.
-        Only live rows are loaded whole; a derived row that is not live is looked
-        up by id.
+        Every derived row was derived from whole inputs, so it is always refreshed;
+        a stored row whose source the pass did not read (outside its window) keeps
+        its state. Only live rows are loaded whole; a derived row that is not live
+        is looked up by id. The live totals after the writes are counted.
         """
         counts: Counter[str] = Counter()
         context = capture_context(principal_id)
         derived: dict[str, dict[str, object]] = {}
-        settled: dict[str, bool] = {}
+        # Rows with a held version at either end keep their stored state: neither
+        # refreshed nor made stale (the layout ran without that version's head).
+        kept: set[str] = set()
         for relation in derivation.relations:
             relation_id = relation_id_for(project_id, relation)
-            settled[relation_id] = completeness.settles(relation.source) and completeness.settles(
-                relation.target
-            )
+            if coverage.touches_held(relation.source, relation.target):
+                kept.add(relation_id)
             derived[relation_id] = {
                 "project_id": project_id,
                 "relation_id": relation_id,
@@ -733,10 +760,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         counts["relations_inserted"] = len(new)
         for relation_id, values in derived.items():
             before = stored.get(relation_id)
-            if before is None:
-                continue
-            if not settled[relation_id]:
-                counts["relations_unsettled"] += 1
+            if before is None or relation_id in kept:
                 continue
             changes = {
                 name: values[name]
@@ -755,14 +779,18 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
                 .values(**changes)
             )
             counts["relations_refreshed"] += 1
-        gone = [
-            relation_id
-            for relation_id, row in stored.items()
-            if relation_id not in derived
-            and row.status in _LIVE
-            and completeness.settles(_endpoint(row._mapping, "source"))
-            and completeness.settles(_endpoint(row._mapping, "target"))
-        ]
+        gone: list[str] = []
+        for relation_id, row in stored.items():
+            if relation_id in derived or row.status not in _LIVE:
+                continue
+            source = _endpoint(row._mapping, "source")
+            target = _endpoint(row._mapping, "target")
+            if (
+                coverage.answers_for_row(source, target, row.method)
+                or not coverage.current(source)
+                or not coverage.current(target)
+            ):
+                gone.append(relation_id)
         for stale_ids in _batches(gone):
             result = self._connection.execute(
                 update(r)
@@ -780,8 +808,19 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
                 )
             )
             counts["relations_made_stale"] += result.rowcount
-        counts.update(self._apply_members(principal_id, project_id, derivation, now, completeness))
+        counts.update(self._apply_members(principal_id, project_id, derivation, now, coverage))
+        counts["relations_live"] = self._live(r, principal_id, project_id)
+        counts["memberships_live"] = self._live(members_, principal_id, project_id)
         return counts
+
+    def _live(self, table: Any, principal_id: str, project_id: str) -> int:  # noqa: ANN401
+        return int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(table)
+                .where(self._mine(table, principal_id, project_id), table.c.status.in_(_LIVE))
+            ).scalar_one()
+        )
 
     def _apply_members(
         self,
@@ -789,8 +828,10 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         project_id: str,
         derivation: Derivation,
         now: datetime,
-        completeness: Completeness,
+        coverage: Coverage,
     ) -> Counter[str]:
+        """Every pass derives every membership (the layout): a full diff, except for
+        versions the pass held (their memberships keep their state)."""
         counts: Counter[str] = Counter()
         context = capture_context(principal_id)
         m = members_
@@ -841,10 +882,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         counts["memberships_inserted"] = len(new)
         for found, values in derived.items():
             before = stored.get(found)
-            if before is None:
-                continue
-            if not completeness.settles_member(found[1], found[2]):
-                counts["memberships_unsettled"] += 1
+            if before is None or coverage.holds(found[1], found[2]):
                 continue
             changes = {
                 name: values[name]
@@ -867,7 +905,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
             for found, row in stored.items()
             if found not in derived
             and row.status in _LIVE
-            and completeness.settles_member(found[1], found[2])
+            and not coverage.holds(row.drive_id, row.item_id)
         ]
         for stale_keys in _batches(gone):
             result = self._connection.execute(

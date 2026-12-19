@@ -60,6 +60,17 @@ whose evidence is complete; every other method (shared or referenced
 identifiers, name stems, revision label order, exact file names, known party
 names, activity codes, roles, responses, and any model hint) is `candidate`.
 
+**Layout and content** (WP-PDI-24: nothing is cut). The derivation is two
+parts with separate inputs. The *layout* (`layout`: every membership and every
+family, revision, duplicate and response relation) reads each version's name,
+path, digest and head passages only (`head_of`), so a pass derives it whole for
+every version. The *content* relations (`CONTENT_METHODS`, sourced at a
+version, and every relation sourced at a native record) read the whole text of
+one version (`ContentScan`, fed a window of passages at a time) or one record
+(`native_relations`) against the layout's context, so a pass can read any
+subset of versions and records whole and resume with the rest (`Coverage` says
+which stored rows the pass answers for). `derive` is both parts in memory.
+
 **Cross-domain** (PLAT-11). Document to native record: an explicit record id
 in a captured passage (the WP-CITE `BARE_ID` shape), resolved only among this
 project's records (anything else is counted `out_of_scope_reference` and
@@ -76,7 +87,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -89,19 +100,17 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.project_documents.classification import (
     HEAD_PASSAGES,
     ClassifiedValue,
-    ContentBasis,
-    DocumentInput,
-    Field,
     KnownParty,
-    Method,
     Passage,
-    classify,
     identifiers_in,
+    parties_in,
+    roles_in,
 )
 from my_pa.domain.project_documents.reads import safe_web_url
 
 __all__ = [
     "AUTHORITY",
+    "CONTENT_METHODS",
     "CONTENT_SCAN_CHARS",
     "DERIVED_TYPES",
     "FAMILY_KINDS",
@@ -109,29 +118,39 @@ __all__ = [
     "MAX_OWN_IDENTIFIERS",
     "MAX_TARGETS_PER_REFERENCE",
     "NATIVE_ID_KINDS",
+    "NATIVE_SCAN_CHARS",
     "RULES_VERSION",
     "STATUS_RANK",
     "VERIFIABLE_METHODS",
-    "Completeness",
+    "ContentScan",
+    "Coverage",
     "CurrentDocument",
     "Derivation",
+    "DocumentHead",
     "DocumentVersion",
     "Endpoint",
     "EndpointKind",
     "InputProbe",
+    "Layout",
     "Membership",
     "MembershipBasis",
     "NativeSource",
     "Relation",
+    "RelationContext",
     "RelationMethod",
     "RelationState",
     "RelationStatus",
     "RelationType",
     "StoredMember",
     "StoredRelation",
+    "activity_code",
+    "assemble",
     "derive",
     "family_id_for",
+    "head_of",
+    "layout",
     "name_identifiers",
+    "native_relations",
     "normalize_identifier",
     "relation_id_for",
     "relation_readiness",
@@ -160,8 +179,11 @@ MAX_FAMILY_PAIR_MEMBERS: Final = 20
 MAX_TARGETS_PER_REFERENCE: Final = 10
 #: Equal-digest groups larger than this pair only their first members (counted).
 MAX_DUPLICATE_GROUP: Final = 20
-#: The most passage characters the WP-PDI-11 rules read per document version.
+#: The window of passage characters the WP-PDI-11 rules read at once: a longer
+#: version is read in successive windows (WP-PDI-24), never cut.
 CONTENT_SCAN_CHARS: Final = 200_000
+#: The window of a native record's characters the identifier rules read at once.
+NATIVE_SCAN_CHARS: Final = 20_000
 #: The shortest exact file name a native record may name a document by.
 MIN_FILE_NAME_CHARS: Final = 8
 #: The shortest activity code matched in content (letters and digits both).
@@ -234,6 +256,21 @@ VERIFIABLE_METHODS: Final = frozenset(
         RelationMethod.EXPLICIT_WEB_URL,
         RelationMethod.EXPLICIT_DOCUMENT_CITATION,
         RelationMethod.EXPLICIT_RECORD_ID,
+    }
+)
+
+
+#: The document-sourced methods a version's *content scan* derives (WP-PDI-24):
+#: every other document-sourced method is the project's *layout* (names, paths,
+#: digests and head passages), derived in full on every pass.
+CONTENT_METHODS: Final = frozenset(
+    {
+        RelationMethod.EXPLICIT_WEB_URL,
+        RelationMethod.EXPLICIT_RECORD_ID,
+        RelationMethod.ACTIVITY_CODE,
+        RelationMethod.IDENTIFIER_REFERENCE,
+        RelationMethod.KNOWN_PARTY_NAME,
+        RelationMethod.CONTENT_ROLE_RULE,
     }
 )
 
@@ -315,9 +352,6 @@ class DocumentVersion:
     digest_basis: str | None = None
     #: The admitted captured passages of this exact version (CONTENT current).
     passages: tuple[Passage, ...] = field(default=(), repr=False)
-    #: Whether a character budget cut this version's passages: its stored
-    #: statuses are then neither moved nor made stale by the pass.
-    content_truncated: bool = False
 
     @property
     def key(self) -> tuple[str, str]:
@@ -409,53 +443,83 @@ class Membership:
 
 
 @dataclass(frozen=True, slots=True)
-class Completeness:
-    """What one pass read in full, per component (MINOR 2 of review cycle 2).
+class Coverage:
+    """What one pass derived in full, so which stored live rows it answers for (WP-PDI-24).
 
-    A stored row may be moved or made stale only when every endpoint of it is
-    *settled*: a document item that was read with uncut passages, or that is
-    known to be gone (not read although no `max_documents` cut happened); a
-    native record of a kind read without a cut; a role or a known party (always
-    read in full).
+    Every pass derives the *layout* in full: every membership and every
+    document-sourced relation outside `CONTENT_METHODS`, from every current
+    version's name, path, digest and head passages. Its *window* derives the
+    content relations of the documents (`scanned_documents`) and the native
+    records (`scanned_natives`) it read whole. A stored live row is refreshed
+    when derived again and made stale when it is not although the pass answers
+    for it (`answers_for`: its source is in the layout or in the window), or when
+    an endpoint of it is no longer current (`current`). Any other row keeps its
+    stored state until the window that reads its source; nothing is read in part.
+    A version whose head the pass could not read for a store fault (`held`) was
+    not laid out in full: no row with it at either end is answered for.
     """
 
-    read_documents: frozenset[tuple[str, str]] = frozenset()
-    cut_documents: frozenset[tuple[str, str]] = frozenset()
-    cut_native_kinds: frozenset[EndpointKind] = frozenset()
-    #: Whether every current version was selected (no `max_documents` cut): an
-    #: item not read is then known to be gone, which settles it too.
-    documents_complete: bool = True
+    documents: frozenset[tuple[str, str]] = frozenset()
+    natives: frozenset[tuple[EndpointKind, str]] = frozenset()
+    scanned_documents: frozenset[tuple[str, str]] = frozenset()
+    scanned_natives: frozenset[tuple[EndpointKind, str]] = frozenset()
+    held: frozenset[tuple[str, str]] = frozenset()
 
-    def settles_member(self, drive_id: str, item_id: str) -> bool:
-        key = (drive_id, item_id)
-        if key in self.cut_documents:
-            return False
-        return key in self.read_documents or self.documents_complete
+    def touches_held(self, source: Endpoint, target: Endpoint) -> bool:
+        """Whether either end is a version this pass held (its row keeps its state:
+        neither refreshed nor made stale)."""
+        return any(
+            end.kind is EndpointKind.DOCUMENT
+            and (end.drive_id or "", end.item_id or "") in self.held
+            for end in (source, target)
+        )
 
-    def settles(self, endpoint: Endpoint) -> bool:
+    def answers_for_row(self, source: Endpoint, target: Endpoint, method: str) -> bool:
+        """`answers_for`, unless either end is a version this pass held."""
+        return not self.touches_held(source, target) and self.answers_for(source, method)
+
+    def holds(self, drive_id: str, item_id: str) -> bool:
+        """Whether the pass held this version (its memberships keep their state)."""
+        return (drive_id, item_id) in self.held
+
+    def current(self, endpoint: Endpoint) -> bool:
+        """Whether the endpoint's item or record is still a current input."""
         if endpoint.kind is EndpointKind.DOCUMENT:
-            return self.settles_member(endpoint.drive_id or "", endpoint.item_id or "")
+            return (endpoint.drive_id or "", endpoint.item_id or "") in self.documents
         if endpoint.kind in (EndpointKind.ROLE, EndpointKind.ENTITY):
             return True
-        return endpoint.kind not in self.cut_native_kinds
+        return (endpoint.kind, endpoint.record_id or "") in self.natives
+
+    def answers_for(self, source: Endpoint, method: str) -> bool:
+        """Whether this pass derived every row of `source` by `method` in full."""
+        if source.kind is EndpointKind.DOCUMENT:
+            if method in CONTENT_METHODS:
+                return (source.drive_id or "", source.item_id or "") in self.scanned_documents
+            return True
+        if source.kind in (EndpointKind.ROLE, EndpointKind.ENTITY):
+            return False
+        return (source.kind, source.record_id or "") in self.scanned_natives
 
 
 @dataclass(frozen=True, slots=True)
 class InputProbe:
     """The cheap change probe of one project's derivation inputs (no text read).
 
-    `digest` covers the selected current versions and their metadata, digests,
-    current content object versions, native record ids and versions, known
-    parties, the budgets and the rules version: an unchanged digest means an
-    unchanged derivation, so no text is read.
+    `digest` covers every current version and its metadata, digest and current
+    content object version, every native record id and version, the known
+    parties, the rules' windows and the rules version: an unchanged digest means
+    an unchanged derivation, so no text is read. `documents` are in key order and
+    `natives` in kind then id order: the order a sweep's window advances in.
     """
 
     digest: str
     documents: tuple[DocumentVersion, ...]
-    documents_cut: bool
     content_keys: frozenset[tuple[str, str, str]]
-    native_counts: Mapping[EndpointKind, int]
-    cut_native_kinds: frozenset[EndpointKind]
+    natives: tuple[Endpoint, ...] = ()
+
+    @property
+    def native_counts(self) -> Mapping[EndpointKind, int]:
+        return Counter(native.kind for native in self.natives)
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,26 +666,35 @@ def _revision_order(labels: Iterable[str]) -> list[str] | None:
     return None
 
 
-# --- per-document profile ------------------------------------------------------------
+# --- per-document head ---------------------------------------------------------------
 
 
-@dataclass(slots=True)
-class _Profile:
+@dataclass(frozen=True, slots=True)
+class DocumentHead:
+    """What one version's name, path and head passages say about its identity.
+
+    The layout's whole per-document input (WP-PDI-24): the family-kind
+    identifiers the head (the first `HEAD_PASSAGES` passages) states as the
+    version's own, by kind; an own list too long to be an identity (`listed`,
+    read as references instead); the family-kind identifiers its file name
+    states; its revision label and its basis; its name stem, folder and
+    extension; and whether its name marks a response. Small and independent of
+    the body, so a pass holds every version's head at once while it reads the
+    bodies a window at a time.
+    """
+
     document: DocumentVersion
-    #: kind -> {normalized value: first evidence}
-    own: dict[str, dict[str, Mapping[str, object]]]
-    references: dict[str, dict[str, Mapping[str, object]]]
-    names: dict[str, set[str]]
+    own: Mapping[str, Mapping[str, Mapping[str, object]]]
+    listed: Mapping[str, Mapping[str, Mapping[str, object]]]
+    names: Mapping[str, frozenset[str]]
     revision: str | None
     revision_basis: str | None
     revision_evidence: Mapping[str, object] | None
-    roles: dict[str, tuple[Mapping[str, object], ...]]
-    parties: dict[str, tuple[Mapping[str, object], ...]]
     stem: str
     folder: str
     extension: str
     response: bool
-    counts: Counter[str]
+    counts: Mapping[str, int]
 
 
 def _passage_ref(value: ClassifiedValue) -> Mapping[str, object] | None:
@@ -637,45 +710,32 @@ def _passage_ref(value: ClassifiedValue) -> Mapping[str, object] | None:
     return None
 
 
-def _profile(document: DocumentVersion, parties: Sequence[KnownParty], scan_chars: int) -> _Profile:
+def head_of(document: DocumentVersion, passages: Iterable[Passage]) -> DocumentHead:
+    """The version's head: its first `HEAD_PASSAGES` passages by ordinal, and its name.
+
+    Only the head names a version's own identity (a value deeper in the body is a
+    reference), so the head is all the layout reads of a version's text.
+    """
     counts: Counter[str] = Counter()
-    passages = tuple(sorted(document.passages, key=lambda p: p.ordinal))
-    values = classify(
-        DocumentInput(
-            basis=ContentBasis.CONTENT if passages else ContentBasis.NO_CONTENT,
-            path=document.path,
-            passages=passages,
-            parties=tuple(parties),
-        ),
-        max_scan_chars=scan_chars,
-    )
-    head = {passage.ordinal for passage in passages[:HEAD_PASSAGES]}
+    head = tuple(sorted(passages, key=lambda p: p.ordinal)[:HEAD_PASSAGES])
     own: dict[str, dict[str, Mapping[str, object]]] = defaultdict(dict)
-    references: dict[str, dict[str, Mapping[str, object]]] = defaultdict(dict)
     revisions: dict[str, Mapping[str, object]] = {}
-    roles: dict[str, list[Mapping[str, object]]] = defaultdict(list)
-    found_parties: dict[str, list[Mapping[str, object]]] = defaultdict(list)
-    for value in values:
+    for value in identifiers_in(head, limit=None):
         ref = _passage_ref(value)
-        if ref is None or value.method is Method.LOCAL_MODEL:
+        kind = value.qualifier
+        if ref is None or kind is None:
             continue
-        if value.field is Field.IDENTIFIER and value.qualifier is not None:
-            kind = value.qualifier
-            normalized = normalize_identifier(kind, value.value)
-            in_head = ref["passage"] in head
-            if kind == "revision" and in_head:
-                revisions.setdefault(normalized, ref)
-            elif kind in FAMILY_KINDS:
-                (own if in_head else references)[kind].setdefault(normalized, ref)
-        elif value.field is Field.ROLE:
-            roles[value.value].append(ref)
-        elif value.field is Field.VENDOR and value.qualifier is not None:
-            found_parties[value.qualifier].append(ref)
+        normalized = normalize_identifier(kind, value.value)
+        if kind == "revision":
+            revisions.setdefault(normalized, ref)
+        elif kind in FAMILY_KINDS:
+            own[kind].setdefault(normalized, ref)
+    listed: dict[str, Mapping[str, Mapping[str, object]]] = {}
     for kind in list(own):
         if len(own[kind]) > MAX_OWN_IDENTIFIERS:
             # A sheet index or a list: references, never an identity.
             counts["identifier_list"] += 1
-            references[kind].update(own.pop(kind))
+            listed[kind] = own.pop(kind)
     names = name_identifiers(document.name)
     for kind in list(names):
         if len(names[kind]) > MAX_OWN_IDENTIFIERS:
@@ -695,21 +755,19 @@ def _profile(document: DocumentVersion, parties: Sequence[KnownParty], scan_char
         counts["revision_conflict"] += 1
     stem, extension = _split_name(document.name)
     tokens = set(_NON_WORD.split(stem.lower()))
-    return _Profile(
+    return DocumentHead(
         document=document,
         own={kind: dict(found) for kind, found in own.items() if found},
-        references={kind: dict(found) for kind, found in references.items() if found},
-        names=names,
+        listed=listed,
+        names={kind: frozenset(values) for kind, values in names.items()},
         revision=revision,
         revision_basis=basis,
         revision_evidence=evidence,
-        roles={role: tuple(refs) for role, refs in roles.items()},
-        parties={entity: tuple(refs[:3]) for entity, refs in found_parties.items()},
         stem=stem_of(document.name),
         folder=_folder(document.path),
         extension=extension,
         response=bool(tokens & {"response", "responses", "answered", "answer"}),
-        counts=counts,
+        counts=dict(counts),
     )
 
 
@@ -768,14 +826,14 @@ def _ordered(first: DocumentVersion, second: DocumentVersion) -> tuple[Endpoint,
 
 
 def _families(
-    project_id: str, profiles: Sequence[_Profile]
+    project_id: str, profiles: Sequence[DocumentHead]
 ) -> tuple[list[Membership], Counter[str]]:
     counts: Counter[str] = Counter()
     members: list[Membership] = []
     placed: set[tuple[str, str]] = set()
 
     def member(
-        profile: _Profile,
+        profile: DocumentHead,
         kind: str,
         value: str,
         *,
@@ -813,7 +871,7 @@ def _families(
             if kind == "rfi_number" and profile.response:
                 continue  # a response answers the RFI's family; `response_to` links it
             own = profile.own.get(kind, {})
-            names = profile.names.get(kind, set())
+            names = profile.names.get(kind, frozenset())
             if own:
                 conflict = len(own) > 1
                 for value, ref in sorted(own.items()):
@@ -861,7 +919,7 @@ def _families(
                         evidence=[{"side": "document", "segment": "name"}],
                     )
     # Name stem and folder, only for versions no identifier places.
-    by_stem: dict[tuple[str, str], list[_Profile]] = defaultdict(list)
+    by_stem: dict[tuple[str, str], list[DocumentHead]] = defaultdict(list)
     for profile in profiles:
         if profile.document.key in placed or len(profile.stem) < 4:
             continue
@@ -884,7 +942,9 @@ def _families(
 
 
 def _family_relations(
-    collect: _Collector, members: Sequence[Membership], by_key: Mapping[tuple[str, str], _Profile]
+    collect: _Collector,
+    members: Sequence[Membership],
+    by_key: Mapping[tuple[str, str], DocumentHead],
 ) -> None:
     families: dict[str, list[Membership]] = defaultdict(list)
     for found in members:
@@ -939,7 +999,7 @@ def _family_relations(
         order = _revision_order(p.revision for p in labelled if p.revision is not None)
         if order is None or len(order) < 2:
             continue
-        by_label: dict[str, list[_Profile]] = defaultdict(list)
+        by_label: dict[str, list[DocumentHead]] = defaultdict(list)
         for profile in labelled:
             if profile.revision is not None:
                 by_label[profile.revision].append(profile)
@@ -1027,18 +1087,97 @@ def _record_span(start: int, end: int) -> Mapping[str, object]:
     return {"side": "record", "start": start, "end": end}
 
 
-def _references(
-    collect: _Collector,
-    profiles: Sequence[_Profile],
-    members: Sequence[Membership],
-    natives: Sequence[NativeSource],
-) -> None:
-    by_url: dict[str, DocumentVersion] = {}
-    by_key: dict[tuple[str, str], DocumentVersion] = {}
-    names: dict[str, list[DocumentVersion]] = defaultdict(list)
+# --- the layout ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RelationContext:
+    """The project-wide facts a content scan resolves against (built by `layout`).
+
+    Ids, names, URLs and family keys only: no passage text and no native record
+    text, so it stays small however much text the project holds.
+    """
+
+    project_id: str
+    by_key: Mapping[tuple[str, str], DocumentVersion]
+    by_url: Mapping[str, DocumentVersion]
+    names: Mapping[str, tuple[DocumentVersion, ...]]
+    by_suffix: Mapping[str, tuple[str, ...]]
+    heads: Mapping[tuple[str, str], DocumentHead]
+    family_owners: Mapping[tuple[str, str], tuple[DocumentVersion, ...]]
+    natives: Mapping[tuple[EndpointKind, str], Endpoint]
+    activities: Mapping[str, Endpoint]
+    parties: tuple[KnownParty, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Layout:
+    """The layout of one project (WP-PDI-24): every membership and every relation
+    its names, paths, digests and head passages derive, and the context its
+    content scans resolve against."""
+
+    context: RelationContext
+    relations: tuple[Relation, ...]
+    members: tuple[Membership, ...]
+    counts: Mapping[str, int]
+
+
+def activity_code(native: NativeSource) -> str | None:
+    """A schedule activity's code: its text's first token, letters and digits both.
+
+    Only a code of at most 20 characters can ever match a content token, so a
+    record's first 64 characters decide its code exactly.
+    """
+    code = native.text.split(" ", 1)[0] if native.text else ""
+    if (
+        len(code) >= MIN_ACTIVITY_CODE_CHARS
+        and any(c.isdigit() for c in code)
+        and any(c.isalpha() for c in code)
+    ):
+        return code.upper()
+    return None
+
+
+def _owners(
+    context: RelationContext, kind: str, value: str, exclude: tuple[str, str]
+) -> tuple[list[DocumentVersion], bool]:
+    found = [d for d in context.family_owners.get((kind, value), ()) if d.key != exclude]
+    cut = len(found) > MAX_TARGETS_PER_REFERENCE
+    return sorted(found, key=lambda d: d.key)[:MAX_TARGETS_PER_REFERENCE], cut
+
+
+def layout(
+    project_id: str,
+    documents: Sequence[DocumentVersion],
+    heads: Mapping[tuple[str, str], DocumentHead],
+    *,
+    natives: Iterable[Endpoint] = (),
+    activities: Iterable[NativeSource] = (),
+    parties: Sequence[KnownParty] = (),
+) -> Layout:
+    """Every membership, family, revision, duplicate and response relation of the
+    project's current versions, from their names, paths, digests and heads only.
+
+    A version without a head in `heads` (no captured content) has its name's.
+    `natives` are every native record of the project in scope (ids and versions)
+    and `activities` the schedule activities whose codes content may state.
+    """
+    ordered = sorted(documents, key=lambda d: (d.drive_id, d.item_id))
+    profiles: list[DocumentHead] = []
+    for document in ordered:
+        head = heads.get(document.key)
+        profiles.append(head_of(document, ()) if head is None else head)
+    collect = _Collector(project_id)
     for profile in profiles:
-        document = profile.document
-        by_key[document.key] = document
+        collect.counts.update(profile.counts)
+    members, family_counts = _families(project_id, profiles)
+    collect.counts.update(family_counts)
+    by_head = {profile.document.key: profile for profile in profiles}
+    _family_relations(collect, members, by_head)
+    _duplicates(collect, ordered)
+    by_url: dict[str, DocumentVersion] = {}
+    names: dict[str, list[DocumentVersion]] = defaultdict(list)
+    for document in ordered:
         url = safe_web_url(document.web_url)
         if url is not None:
             by_url[url] = document
@@ -1046,81 +1185,209 @@ def _references(
     by_suffix: dict[str, list[str]] = defaultdict(list)
     for name in names:
         by_suffix[_NAME_BREAK.split(name)[-1]].append(name)
-    family_owners: dict[tuple[str, str], list[DocumentVersion]] = defaultdict(list)
+    by_key = {document.key: document for document in ordered}
+    owners: dict[tuple[str, str], list[DocumentVersion]] = defaultdict(list)
     for found in members:
         if found.status is not RelationStatus.REJECTED and found.key_kind in FAMILY_KINDS:
-            family_owners[(found.key_kind, found.key_value)].append(
+            owners[(found.key_kind, found.key_value)].append(
                 by_key[(found.drive_id, found.item_id)]
             )
-    natives_by_id = {(native.kind, native.record_id): native for native in natives}
-    activities: dict[str, NativeSource] = {}
-    for native in natives:
-        if native.kind is EndpointKind.SCHEDULE_ACTIVITY:
-            code = native.text.split(" ", 1)[0] if native.text else ""
-            if (
-                len(code) >= MIN_ACTIVITY_CODE_CHARS
-                and any(c.isdigit() for c in code)
-                and any(c.isalpha() for c in code)
-            ):
-                activities[code.upper()] = native
-
-    def owners(kind: str, value: str, exclude: tuple[str, str]) -> list[DocumentVersion]:
-        found = [d for d in family_owners.get((kind, value), ()) if d.key != exclude]
-        if len(found) > MAX_TARGETS_PER_REFERENCE:
-            collect.counts["reference_targets_cut"] += 1
-        return sorted(found, key=lambda d: d.key)[:MAX_TARGETS_PER_REFERENCE]
-
-    # Document -> document and document -> native record.
+    codes: dict[str, Endpoint] = {}
+    for activity in sorted(activities, key=lambda n: n.record_id):
+        code = activity_code(activity)
+        if code is not None:
+            codes[code] = activity.endpoint()
+    context = RelationContext(
+        project_id=project_id,
+        by_key=MappingProxyType(by_key),
+        by_url=MappingProxyType(by_url),
+        names=MappingProxyType({name: tuple(found) for name, found in names.items()}),
+        by_suffix=MappingProxyType({suffix: tuple(found) for suffix, found in by_suffix.items()}),
+        heads=MappingProxyType(by_head),
+        family_owners=MappingProxyType({key: tuple(found) for key, found in owners.items()}),
+        natives=MappingProxyType({(n.kind, n.record_id or ""): n for n in natives}),
+        activities=MappingProxyType(codes),
+        parties=tuple(parties),
+    )
+    # A response answers its RFI's family (names and head only: part of the layout).
     for profile in profiles:
+        if not profile.response:
+            continue
         document = profile.document
-        source = document.endpoint()
-        for passage in document.passages:
-            for url, start, end in _first_url(passage.text):
-                target = by_url.get(url)
-                if target is not None and target.key != document.key:
-                    collect.add(
-                        RelationType.REFERENCES_DOCUMENT,
-                        source,
-                        target.endpoint(),
-                        RelationMethod.EXPLICIT_WEB_URL,
-                        reason="web_url_in_content",
-                        confidence=1.0,
-                        evidence=(_passage_span(passage, start, end),),
-                    )
-            for match in BARE_ID.finditer(passage.text):
-                record_id = match.group(0)
-                id_kind = _ID_PREFIX_KINDS.get(record_id.split("_", 1)[0])
-                if id_kind is None:
-                    continue
-                cited = natives_by_id.get((id_kind, record_id))
-                if cited is None:
-                    collect.counts["out_of_scope_reference"] += 1
-                    continue
+        answered = set(profile.names.get("rfi_number", frozenset()))
+        answered |= set(profile.own.get("rfi_number", {}))
+        for value in sorted(answered):
+            targets, cut = _owners(context, "rfi_number", value, document.key)
+            if cut:
+                collect.counts["reference_targets_cut"] += 1
+            for target in targets:
+                collect.add(
+                    RelationType.RESPONSE_TO,
+                    document.endpoint(),
+                    target.endpoint(),
+                    RelationMethod.RESPONSE_NAME,
+                    reason="response_names_rfi",
+                    confidence=0.5,
+                    evidence=({"side": "document", "segment": "name"},),
+                )
+    return Layout(
+        context=context,
+        relations=tuple(collect.relations.values()),
+        members=tuple(members),
+        counts=MappingProxyType(dict(collect.counts)),
+    )
+
+
+# --- the content scan ------------------------------------------------------------------
+
+
+class ContentScan:
+    """One document version's content relations, read a window at a time (WP-PDI-24).
+
+    Fed the version's passages in ordinal order, it scans each passage at once
+    for explicit links (a safe web URL of a project document, a record id of a
+    record of this project, a schedule activity code) and runs the identifier,
+    role and party rules over successive windows of whole passages of at least
+    `scan_chars` characters, so it holds one window, never the whole document.
+    `finish` resolves the body's identifiers against the layout's families.
+    Nothing is cut: a longer document is only more windows.
+    """
+
+    def __init__(
+        self,
+        document: DocumentVersion,
+        context: RelationContext,
+        *,
+        scan_chars: int = CONTENT_SCAN_CHARS,
+    ) -> None:
+        self._document = document
+        self._source = document.endpoint()
+        self._context = context
+        self._scan_chars = max(1, scan_chars)
+        self._collect = _Collector(context.project_id)
+        head = context.heads.get(document.key)
+        self._own: Mapping[str, Mapping[str, Mapping[str, object]]] = (
+            {} if head is None else head.own
+        )
+        self._references: dict[str, dict[str, Mapping[str, object]]] = defaultdict(dict)
+        if head is not None:
+            for kind, values in head.listed.items():
+                self._references[kind].update(values)
+        self._roles: dict[str, tuple[Mapping[str, object], ...]] = {}
+        self._parties: dict[str, tuple[Mapping[str, object], ...]] = {}
+        self._head: set[int] = set()
+        self._fed = 0
+        self._window: list[Passage] = []
+        self._window_chars = 0
+        #: Characters fed so far (the pass's pacing reads this).
+        self.chars = 0
+
+    @property
+    def held_chars(self) -> int:
+        """Passage characters held now: the open window only."""
+        return self._window_chars
+
+    def feed(self, passage: Passage) -> None:
+        """Read one passage (in ordinal order)."""
+        if self._fed < HEAD_PASSAGES:
+            self._head.add(passage.ordinal)
+        self._fed += 1
+        self.chars += len(passage.text)
+        self._explicit(passage)
+        self._window.append(passage)
+        self._window_chars += len(passage.text)
+        if self._window_chars >= self._scan_chars:
+            self._flush()
+
+    def _explicit(self, passage: Passage) -> None:
+        context, collect, source = self._context, self._collect, self._source
+        for url, start, end in _first_url(passage.text):
+            target = context.by_url.get(url)
+            if target is not None and target.key != self._document.key:
                 collect.add(
                     RelationType.REFERENCES_DOCUMENT,
                     source,
-                    cited.endpoint(),
-                    RelationMethod.EXPLICIT_RECORD_ID,
-                    reason="record_id_in_content",
+                    target.endpoint(),
+                    RelationMethod.EXPLICIT_WEB_URL,
+                    reason="web_url_in_content",
                     confidence=1.0,
-                    evidence=(_passage_span(passage, *match.span()),),
+                    evidence=(_passage_span(passage, start, end),),
                 )
-            if activities:
-                for match in _TOKEN.finditer(passage.text):
-                    activity = activities.get(match.group(1).upper())
-                    if activity is not None:
-                        collect.add(
-                            RelationType.RELATED_SCOPE,
-                            source,
-                            activity.endpoint(),
-                            RelationMethod.ACTIVITY_CODE,
-                            reason="activity_code_in_content",
-                            confidence=0.4,
-                            evidence=(_passage_span(passage, *match.span(1)),),
-                        )
-        for kind, values in sorted(profile.references.items()):
+        for match in BARE_ID.finditer(passage.text):
+            record_id = match.group(0)
+            id_kind = _ID_PREFIX_KINDS.get(record_id.split("_", 1)[0])
+            if id_kind is None:
+                continue
+            cited = context.natives.get((id_kind, record_id))
+            if cited is None:
+                collect.counts["out_of_scope_reference"] += 1
+                continue
+            collect.add(
+                RelationType.REFERENCES_DOCUMENT,
+                source,
+                cited,
+                RelationMethod.EXPLICIT_RECORD_ID,
+                reason="record_id_in_content",
+                confidence=1.0,
+                evidence=(_passage_span(passage, *match.span()),),
+            )
+        if context.activities:
+            for match in _TOKEN.finditer(passage.text):
+                activity = context.activities.get(match.group(1).upper())
+                if activity is not None:
+                    collect.add(
+                        RelationType.RELATED_SCOPE,
+                        source,
+                        activity,
+                        RelationMethod.ACTIVITY_CODE,
+                        reason="activity_code_in_content",
+                        confidence=0.4,
+                        evidence=(_passage_span(passage, *match.span(1)),),
+                    )
+
+    def _flush(self) -> None:
+        window = tuple(self._window)
+        self._window = []
+        self._window_chars = 0
+        if not window:
+            return
+        body = tuple(passage for passage in window if passage.ordinal not in self._head)
+        for value in identifiers_in(body, limit=None):
+            ref = _passage_ref(value)
+            kind = value.qualifier
+            if ref is None or kind is None or kind not in FAMILY_KINDS:
+                continue
+            normalized = normalize_identifier(kind, value.value)
+            if normalized in self._own.get(kind, {}):
+                continue
+            self._references[kind].setdefault(normalized, ref)
+        roles: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+        for value in roles_in(window):
+            ref = _passage_ref(value)
+            if ref is not None:
+                roles[value.value].append(ref)
+        for role, refs in roles.items():
+            self._roles.setdefault(role, tuple(refs))
+        parties: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+        for value in sorted(
+            parties_in(window, self._context.parties), key=lambda v: (v.qualifier or "", v.value)
+        ):
+            ref = _passage_ref(value)
+            if ref is not None and value.qualifier is not None:
+                parties[value.qualifier].append(ref)
+        for entity_id, refs in parties.items():
+            self._parties.setdefault(entity_id, tuple(refs[:3]))
+
+    def finish(self) -> tuple[tuple[Relation, ...], Counter[str]]:
+        """The version's content relations and counts (after its last passage)."""
+        self._flush()
+        collect, source = self._collect, self._source
+        for kind, values in sorted(self._references.items()):
             for value, ref in sorted(values.items()):
-                for target in owners(kind, value, document.key):
+                targets, cut = _owners(self._context, kind, value, self._document.key)
+                if cut:
+                    collect.counts["reference_targets_cut"] += 1
+                for target in targets:
                     if collect.linked(RelationType.REFERENCES_DOCUMENT, source, target.endpoint()):
                         continue
                     collect.add(
@@ -1132,21 +1399,7 @@ def _references(
                         confidence=0.5,
                         evidence=(ref, {"identifier_kind": kind}),
                     )
-        if profile.response:
-            answered = set(profile.names.get("rfi_number", set()))
-            answered |= set(profile.own.get("rfi_number", {}))
-            for value in sorted(answered):
-                for target in owners("rfi_number", value, document.key):
-                    collect.add(
-                        RelationType.RESPONSE_TO,
-                        source,
-                        target.endpoint(),
-                        RelationMethod.RESPONSE_NAME,
-                        reason="response_names_rfi",
-                        confidence=0.5,
-                        evidence=({"side": "document", "segment": "name"},),
-                    )
-        for entity_id, refs in sorted(profile.parties.items()):
+        for entity_id, refs in sorted(self._parties.items()):
             collect.add(
                 RelationType.RELATED_SCOPE,
                 source,
@@ -1156,8 +1409,8 @@ def _references(
                 confidence=0.5,
                 evidence=refs,
             )
-        if len(profile.roles) >= 2:
-            for role, refs in sorted(profile.roles.items()):
+        if len(self._roles) >= 2:
+            for role, refs in sorted(self._roles.items()):
                 collect.add(
                     RelationType.PACKAGE_CONTAINS_ROLE,
                     source,
@@ -1167,60 +1420,90 @@ def _references(
                     confidence=0.5,
                     evidence=refs[:3],
                 )
-    # Native record -> document.
-    for native in natives:
-        source = native.endpoint()
-        text = native.text
-        for url, start, end in _first_url(text):
-            target = by_url.get(url)
-            if target is not None:
-                collect.add(
-                    RelationType.REFERENCES_DOCUMENT,
-                    source,
-                    target.endpoint(),
-                    RelationMethod.EXPLICIT_WEB_URL,
-                    reason="web_url_in_record",
-                    confidence=1.0,
-                    evidence=(_record_span(start, end),),
-                )
-        for match in _DOCUMENT_CITATION.finditer(text):
-            target = by_key.get((match.group(1), match.group(2)))
-            if target is not None:
-                collect.add(
-                    RelationType.REFERENCES_DOCUMENT,
-                    source,
-                    target.endpoint(),
-                    RelationMethod.EXPLICIT_DOCUMENT_CITATION,
-                    reason="document_citation_in_record",
-                    confidence=1.0,
-                    evidence=(_record_span(*match.span()),),
-                )
-        lowered = text.lower()
-        for match in _FILE_TOKEN.finditer(text):
-            token = match.group(1).lower()
-            for name in by_suffix.get(token, ()):
-                named = names[name]
-                if len(named) != 1 or len(name) < MIN_FILE_NAME_CHARS or name not in lowered:
-                    continue
-                start = lowered.find(name)
-                if collect.linked(RelationType.REFERENCES_DOCUMENT, source, named[0].endpoint()):
-                    continue
-                collect.add(
-                    RelationType.REFERENCES_DOCUMENT,
-                    source,
-                    named[0].endpoint(),
-                    RelationMethod.EXACT_FILE_NAME,
-                    reason="unique_file_name_in_record",
-                    confidence=0.6,
-                    evidence=(_record_span(start, start + len(name)),),
-                )
-        for stated in identifiers_in((Passage(0, "record", text),)):
+        return tuple(collect.relations.values()), collect.counts
+
+
+def _text_windows(text: str, size: int) -> Iterator[tuple[int, str]]:
+    """`text` in successive windows of at least `size` characters, cut at line ends."""
+    start = 0
+    while start < len(text):
+        end = start + max(1, size)
+        if end < len(text):
+            newline = text.find("\n", end)
+            end = len(text) if newline < 0 else newline + 1
+        else:
+            end = len(text)
+        yield start, text[start:end]
+        start = end
+
+
+def native_relations(
+    native: NativeSource, context: RelationContext, *, scan_chars: int = NATIVE_SCAN_CHARS
+) -> tuple[tuple[Relation, ...], Counter[str]]:
+    """One native record's links to the project's documents, from its whole text.
+
+    Its explicit links (a safe web URL, a PDI document citation, a unique exact
+    file name) are found anywhere in the text; the identifier rules run over
+    successive windows of at least `scan_chars` characters, so a longer record is
+    only more windows, never cut.
+    """
+    collect = _Collector(context.project_id)
+    source = native.endpoint()
+    text = native.text
+    for url, start, end in _first_url(text):
+        target = context.by_url.get(url)
+        if target is not None:
+            collect.add(
+                RelationType.REFERENCES_DOCUMENT,
+                source,
+                target.endpoint(),
+                RelationMethod.EXPLICIT_WEB_URL,
+                reason="web_url_in_record",
+                confidence=1.0,
+                evidence=(_record_span(start, end),),
+            )
+    for match in _DOCUMENT_CITATION.finditer(text):
+        target = context.by_key.get((match.group(1), match.group(2)))
+        if target is not None:
+            collect.add(
+                RelationType.REFERENCES_DOCUMENT,
+                source,
+                target.endpoint(),
+                RelationMethod.EXPLICIT_DOCUMENT_CITATION,
+                reason="document_citation_in_record",
+                confidence=1.0,
+                evidence=(_record_span(*match.span()),),
+            )
+    lowered = text.lower()
+    for match in _FILE_TOKEN.finditer(text):
+        token = match.group(1).lower()
+        for name in context.by_suffix.get(token, ()):
+            named = context.names[name]
+            if len(named) != 1 or len(name) < MIN_FILE_NAME_CHARS or name not in lowered:
+                continue
+            start = lowered.find(name)
+            if collect.linked(RelationType.REFERENCES_DOCUMENT, source, named[0].endpoint()):
+                continue
+            collect.add(
+                RelationType.REFERENCES_DOCUMENT,
+                source,
+                named[0].endpoint(),
+                RelationMethod.EXACT_FILE_NAME,
+                reason="unique_file_name_in_record",
+                confidence=0.6,
+                evidence=(_record_span(start, start + len(name)),),
+            )
+    for offset, window in _text_windows(text, scan_chars):
+        for stated in identifiers_in((Passage(0, "record", window),), limit=None):
             stated_kind = stated.qualifier
             if stated_kind is None or stated_kind not in FAMILY_KINDS:
                 continue
             normalized = normalize_identifier(stated_kind, stated.value)
             span = stated.evidence[0]
-            for target in owners(stated_kind, normalized, ("", "")):
+            targets, cut = _owners(context, stated_kind, normalized, ("", ""))
+            if cut:
+                collect.counts["reference_targets_cut"] += 1
+            for target in targets:
                 if collect.linked(RelationType.REFERENCES_DOCUMENT, source, target.endpoint()):
                     continue
                 collect.add(
@@ -1231,10 +1514,39 @@ def _references(
                     reason=stated_kind,
                     confidence=0.4,
                     evidence=(
-                        _record_span(span.start or 0, span.end or 0),
+                        _record_span(offset + (span.start or 0), offset + (span.end or 0)),
                         {"identifier_kind": stated_kind},
                     ),
                 )
+    return tuple(collect.relations.values()), collect.counts
+
+
+# --- the whole derivation ------------------------------------------------------------
+
+
+def assemble(
+    project_id: str,
+    relations: Iterable[Relation],
+    members: Iterable[Membership],
+    counts: Mapping[str, int],
+    *,
+    documents: int,
+    native_records: int,
+) -> Derivation:
+    """One `Derivation` of the layout and any content relations, in a stable order."""
+    ordered = tuple(sorted(relations, key=lambda r: relation_id_for(project_id, r)))
+    found = tuple(sorted(members, key=lambda m: (m.family_id, m.drive_id, m.item_id)))
+    total: Counter[str] = Counter(counts)
+    total["documents"] = documents
+    total["native_records"] = native_records
+    total["relations"] = len(ordered)
+    total["memberships"] = len(found)
+    total["families"] = len({m.family_id for m in found})
+    return Derivation(
+        relations=ordered,
+        members=found,
+        counts=MappingProxyType(dict(sorted(total.items()))),
+    )
 
 
 def derive(
@@ -1244,35 +1556,47 @@ def derive(
     parties: Sequence[KnownParty] = (),
     *,
     scan_chars: int = CONTENT_SCAN_CHARS,
+    native_scan_chars: int = NATIVE_SCAN_CHARS,
 ) -> Derivation:
     """Every family membership and relation of one project's current versions.
 
-    Deterministic: the same input gives the same output in the same order.
+    The whole derivation in memory: the layout, then every version's content scan
+    and every native record's links. A pass reads the same parts streamed
+    (`application.project_document_relations`). Deterministic: the same input
+    gives the same output in the same order.
     """
     ordered = sorted(documents, key=lambda d: (d.drive_id, d.item_id))
-    profiles = [_profile(document, parties, scan_chars) for document in ordered]
-    collect = _Collector(project_id)
-    for profile in profiles:
-        collect.counts.update(profile.counts)
-    members, family_counts = _families(project_id, profiles)
-    collect.counts.update(family_counts)
-    by_key = {profile.document.key: profile for profile in profiles}
-    _family_relations(collect, members, by_key)
-    _duplicates(collect, ordered)
-    natives_sorted = sorted(natives, key=lambda n: (n.kind.value, n.record_id))
-    _references(collect, profiles, members, natives_sorted)
-    relations = tuple(
-        sorted(collect.relations.values(), key=lambda r: relation_id_for(project_id, r))
+    sources = sorted(natives, key=lambda n: (n.kind.value, n.record_id))
+    found = layout(
+        project_id,
+        ordered,
+        {document.key: head_of(document, document.passages) for document in ordered},
+        natives=[native.endpoint() for native in sources],
+        activities=[n for n in sources if n.kind is EndpointKind.SCHEDULE_ACTIVITY],
+        parties=parties,
     )
-    collect.counts["documents"] = len(ordered)
-    collect.counts["native_records"] = len(natives_sorted)
-    collect.counts["relations"] = len(relations)
-    collect.counts["memberships"] = len(members)
-    collect.counts["families"] = len({m.family_id for m in members})
-    return Derivation(
-        relations=relations,
-        members=tuple(sorted(members, key=lambda m: (m.family_id, m.drive_id, m.item_id))),
-        counts=MappingProxyType(dict(sorted(collect.counts.items()))),
+    relations = list(found.relations)
+    counts: Counter[str] = Counter(found.counts)
+    for document in ordered:
+        scan = ContentScan(document, found.context, scan_chars=scan_chars)
+        for passage in sorted(document.passages, key=lambda p: p.ordinal):
+            scan.feed(passage)
+        scanned, scan_counts = scan.finish()
+        relations.extend(scanned)
+        counts.update(scan_counts)
+    for native in sources:
+        linked, native_counts = native_relations(
+            native, found.context, scan_chars=native_scan_chars
+        )
+        relations.extend(linked)
+        counts.update(native_counts)
+    return assemble(
+        project_id,
+        relations,
+        found.members,
+        counts,
+        documents=len(ordered),
+        native_records=len(sources),
     )
 
 

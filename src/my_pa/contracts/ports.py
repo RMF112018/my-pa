@@ -6869,6 +6869,11 @@ class ProjectDocumentRelationRepository(ABC):
     ) -> ProjectDocumentRelationState | None:
         """The project's derivation state, `None` before any pass."""
 
+    def current_totals(self, principal_id: str, project_id: str) -> tuple[int, int] | None:
+        """How many current versions and native records in scope the project has
+        (WP-PDI-24: a sweep's totals); `None` when the repository cannot count."""
+        return None
+
     @abstractmethod
     def relation_page(
         self,

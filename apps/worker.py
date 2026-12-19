@@ -275,10 +275,12 @@ accept.
     (`MY_PA_PDI_RELATIONS_ENABLED`, WP-PDI-5; no local model): every
     `MY_PA_PDI_RELATIONS_SECONDS` (default 3600, and at once on start), under its
     own lock (`PDI_RELATIONS_LOCK_KEY`, the one `project_document_relations
-    run-once` takes), one pass bounded by documents, characters, native records
+    run-once` takes), one pass paced by documents, characters, native records
     and wall clock that derives each registered project's families and typed
-    relations (`application.project_document_relations`; an unchanged project is
-    skipped), with one counts-only `pdi_relations.run` line. It writes only the
+    relations (`application.project_document_relations`; a complete, unchanged
+    project is skipped and an unfinished sweep resumes where it stopped, so
+    nothing is ever cut, WP-PDI-24), with one counts-only `pdi_relations.run`
+    line. It writes only the
     relation tables and never fails the plane.
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default

@@ -34,11 +34,15 @@ from my_pa.application.project_document_relation_reads import NativeAccess
 from my_pa.application.project_document_relations import (
     ProjectDocumentRelationPass,
     RelationSettings,
+    StoredOutcome,
+    unit_hash,
 )
 from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.project_documents.classification import Passage
 from my_pa.domain.project_documents.reads import EvidenceKind
 from my_pa.domain.project_documents.relations import (
-    Completeness,
+    CONTENT_METHODS,
+    Coverage,
     Derivation,
     EndpointKind,
     derive,
@@ -585,13 +589,17 @@ def test_an_unchanged_project_reads_no_text(scene: Scene) -> None:
     calls: list[str] = []
 
     class Spy(SqlProjectDocumentRelations):
-        def passages(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-            calls.append("passages")
-            return super().passages(*args, **kwargs)
+        def head_passages(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            calls.append("head_passages")
+            return super().head_passages(*args, **kwargs)
 
-        def native_sources(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-            calls.append("native_sources")
-            return super().native_sources(*args, **kwargs)
+        def document_passages(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            calls.append("document_passages")
+            return super().document_passages(*args, **kwargs)
+
+        def native_texts(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            calls.append("native_texts")
+            return super().native_texts(*args, **kwargs)
 
     @contextmanager
     def session() -> Iterator[SqlProjectDocumentRelations]:
@@ -605,7 +613,7 @@ def test_an_unchanged_project_reads_no_text(scene: Scene) -> None:
     assert calls == []
     _task(scene.engine, scene.project_id, "A new task naming nothing")
     assert spied.run(PRINCIPAL).outcomes == {scene.project_id: "derived"}
-    assert calls == ["passages", "native_sources"]
+    assert calls == ["head_passages", "document_passages", "native_texts"]
 
 
 def _stored(scene: Scene, item: str) -> dict[str, tuple[str, str]]:
@@ -621,42 +629,153 @@ def _stored(scene: Scene, item: str) -> dict[str, tuple[str, str]]:
         }
 
 
-def test_a_truncated_document_keeps_its_stored_statuses(scene: Scene) -> None:
-    """MINOR 1: a budget that cuts D-1's passages loses its body reference, but the
-    stored row is neither moved nor made stale."""
+def _live(scene: Scene) -> dict[str, tuple[str, str]]:
+    with scene.engine.connect() as connection:
+        return {
+            r.relation_id: (r.status, r.status_reason)
+            for r in connection.execute(
+                select(project_document_relations).where(
+                    project_document_relations.c.status.in_(("candidate", "verified"))
+                )
+            )
+        }
+
+
+def test_a_document_past_a_small_window_settles_whole(scene: Scene) -> None:
+    """WP-PDI-24 (was MINOR 1's cut): a window smaller than D-1 no longer cuts it; its
+    body reference on page 4 is still derived and the sweep is complete."""
+    _ready(scene)
+    report = _pass(scene.engine, max_chars_per_document=30).run(PRINCIPAL)
+    assert report.outcomes == {scene.project_id: "derived"}
+    assert "documents_content_cut" not in report.counts
+    d1 = {status for status, _ in _stored(scene, "D-1").values()}
+    assert "candidate" in d1
+    assert ("references_document", "D-1", "candidate") in _others(_related(scene, TEAM, "P-1"))
+
+
+def test_a_paced_sweep_resumes_and_settles_what_one_pass_would(scene: Scene) -> None:
+    """WP-PDI-24: one version per pass; the same-digest pass after a partial one
+    resumes (never `unchanged`) until the sweep is complete."""
+    _ready(scene)
+    _task(scene.engine, scene.project_id, "Update Panel Schedule E-101.pdf feeds")
+    whole = _pass(scene.engine)
+    whole.run(PRINCIPAL)
+    expected = _live(scene)
+    paced = _pass(scene.engine, max_documents=1, max_native_per_kind=1)
+    outcomes = [paced.run(PRINCIPAL, force=True).outcomes[scene.project_id]]
+    block = _call(scene, "coverage", CoverageRequest.build(project_id=scene.project_id))[
+        "relations"
+    ]
+    assert block["readiness"] == "ready" and block["sweep"] == "resuming"
+    assert block["documents_settled"] == 1
+    assert block["documents_total"] > 1 and block["native_records_total"] >= 1
+    while outcomes[-1] == "resuming" and len(outcomes) < 30:
+        outcomes.append(paced.run(PRINCIPAL).outcomes[scene.project_id])
+    assert outcomes[0] == "resuming" and outcomes[-1] == "derived"
+    assert "unchanged" not in outcomes
+    assert len(outcomes) >= 3
+    assert _live(scene) == expected
+    assert paced.run(PRINCIPAL).outcomes == {scene.project_id: "unchanged"}
+    (status,) = paced.status(PRINCIPAL)
+    assert status["sweep"] == "complete" and status["documents_remaining"] == 0
+
+
+def test_a_truncated_unchanged_state_is_resumed_not_skipped(scene: Scene) -> None:
+    """The production shape: `unchanged` + `truncated` at the probe's digest."""
+    _ready(scene)
+    service = _pass(scene.engine)
+    service.run(PRINCIPAL)
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        probe = store.probe(PRINCIPAL, scene.project_id, window=service.settings.window_key())
+        store.record_pass(
+            PRINCIPAL,
+            scene.project_id,
+            now=NOW,
+            outcome="unchanged",
+            success=True,
+            input_digest=probe.digest,
+            counts={"documents": len(probe.documents), "native_records": 0},
+            truncated=True,
+            duration_ms=1,
+        )
+    report = service.run(PRINCIPAL)
+    assert report.outcomes == {scene.project_id: "derived"}
+    counts = report.project_counts[scene.project_id]
+    assert counts["documents_scanned"] == counts["documents"]
+    assert counts["sweep_restarted"] == 1
+    (status,) = service.status(PRINCIPAL)
+    assert status["truncated"] is False and status["last_outcome"] == "derived"
+
+
+def test_rows_outside_the_window_keep_their_state(scene: Scene) -> None:
+    """A pass answers only for its layout and its window: a version not read keeps
+    its content rows, live, until the window that reads it."""
     _ready(scene)
     _pass(scene.engine).run(PRINCIPAL)
     before = _stored(scene, "D-1")
     assert any(status == "candidate" for status, _ in before.values())
-    cut = _pass(scene.engine, max_chars_per_document=30).run(PRINCIPAL, force=True)
-    assert cut.outcomes == {scene.project_id: "partial"}
-    assert cut.counts["documents_content_cut"] >= 1
-    assert _stored(scene, "D-1") == before
-
-
-def test_a_cut_native_kind_does_not_stop_document_stale_marking(scene: Scene) -> None:
-    """MINOR 2: completeness is per component."""
-    _ready(scene)
-    mine = _task(scene.engine, scene.project_id, "Update Panel Schedule E-101.pdf feeds")
-    _task(scene.engine, scene.project_id, "Another task")
-    _pass(scene.engine).run(PRINCIPAL)
-    task_rows = {k: v for k, v in _stored(scene, "P-1").items() if v[0] == "candidate"}
-    team = tuple(
-        Item(i.item_id, i.path, "etag-d1b", kind=i.kind) if i.item_id == "D-1" else i
-        for i in TEAM_ITEMS
-    )
-    newer = scene.project.index(two_libraries(team, SHARED_ITEMS), observed="2026-12-05T00:00:00Z")
-    scene.project.point(INDEX, newer)
-    scene.settle()
-    report = _pass(scene.engine, max_native_per_kind=1).run(PRINCIPAL)
-    assert report.counts["native_cut_task"] == 1
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        probe = store.probe(PRINCIPAL, scene.project_id, window="t")
+        coverage = Coverage(
+            documents=frozenset(d.key for d in probe.documents),
+            natives=frozenset((n.kind, n.record_id or "") for n in probe.natives),
+        )
+        empty = Derivation(relations=(), members=(), counts={})
+        store.apply(PRINCIPAL, scene.project_id, empty, NOW, coverage=coverage)
     with scene.engine.connect() as connection:
-        rows = list(connection.execute(select(project_document_relations)))
-    d1_old = [r for r in rows if r.source_item_id == "D-1" and r.source_version == "etag-d1"]
-    assert d1_old and all(r.status == "stale" for r in d1_old)
-    task = [r for r in rows if mine in (r.source_record_id, r.target_record_id)]
-    assert task and all(r.status == "candidate" for r in task)
-    assert task_rows
+        rows = {
+            r.relation_id: (r.method, r.status)
+            for r in connection.execute(
+                select(project_document_relations).where(
+                    project_document_relations.c.source_item_id == "D-1"
+                )
+            )
+        }
+    content = {k: status for k, (method, status) in rows.items() if method in CONTENT_METHODS}
+    assert content
+    assert all(status == before[k][0] == "candidate" for k, status in content.items())
+
+
+def test_heads_and_whole_passages_stream_in_the_probe_order(scene: Scene) -> None:
+    _ready(scene)
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        probe = store.probe(PRINCIPAL, scene.project_id, window="t")
+        heads = dict(
+            store.head_passages(
+                PRINCIPAL, scene.project_id, probe.documents, content_keys=probe.content_keys
+            )
+        )
+        rows = list(
+            store.document_passages(
+                PRINCIPAL, scene.project_id, probe.documents, content_keys=probe.content_keys
+            )
+        )
+    d1 = (TEAM, "D-1")
+    assert [p.ordinal for p in heads[d1]] == sorted(p.ordinal for p in heads[d1])
+    assert len(heads[d1]) == 3
+    whole = [p for key, p in rows if key == d1]
+    assert len(whole) == 4 and whole[-1].text == "Refer to Sheet E-101 for the panel feeds."
+    order = [d.key for d in probe.documents]
+    seen = [key for key, _ in rows]
+    assert seen == sorted(seen, key=order.index)
+
+
+def test_a_native_record_is_read_whole(scene: Scene) -> None:
+    """WP-PDI-24: a task's name of a file past the old per-record cut still links."""
+    _ready(scene)
+    padding = "Coordination note. " * 40
+    mine = _task(scene.engine, scene.project_id, f"{padding}Update Panel Schedule E-101.pdf feeds")
+    _pass(scene.engine, max_native_chars=200).run(PRINCIPAL)
+    with scene.engine.connect() as connection:
+        found = connection.execute(
+            select(func.count())
+            .select_from(project_document_relations)
+            .where(project_document_relations.c.source_record_id == mine)
+        ).scalar_one()
+    assert found == 1
 
 
 def test_apply_refreshes_changed_rows_and_revives_a_rederived_one(scene: Scene) -> None:
@@ -666,19 +785,18 @@ def test_apply_refreshes_changed_rows_and_revives_a_rederived_one(scene: Scene) 
     _pass(scene.engine).run(PRINCIPAL)
     with scene.engine.begin() as connection:
         store = SqlProjectDocumentRelations(connection)
-        probe = store.probe(
-            PRINCIPAL, scene.project_id, max_documents=100, max_native_per_kind=10, budget="t"
-        )
-        documents = store.passages(
-            PRINCIPAL,
-            scene.project_id,
-            probe.documents,
-            content_keys=probe.content_keys,
-            max_chars_per_document=10_000,
-            max_total_chars=100_000,
-        )
+        probe = store.probe(PRINCIPAL, scene.project_id, window="t")
+        texts: dict[tuple[str, str], list[Passage]] = {}
+        for key, passage in store.document_passages(
+            PRINCIPAL, scene.project_id, probe.documents, content_keys=probe.content_keys
+        ):
+            texts.setdefault(key, []).append(passage)
+    documents = [replace(d, passages=tuple(texts.get(d.key, ()))) for d in probe.documents]
     derivation = derive(scene.project_id, documents)
-    complete = Completeness(read_documents=frozenset(d.key for d in documents))
+    complete = Coverage(
+        documents=frozenset(d.key for d in documents),
+        scanned_documents=frozenset(d.key for d in documents),
+    )
     changed = Derivation(
         relations=tuple(
             replace(r, confidence=0.11, evidence=({"segment": "name"},))
@@ -689,7 +807,7 @@ def test_apply_refreshes_changed_rows_and_revives_a_rederived_one(scene: Scene) 
     )
     with scene.engine.begin() as connection:
         counts = SqlProjectDocumentRelations(connection).apply(
-            PRINCIPAL, scene.project_id, changed, NOW, completeness=complete
+            PRINCIPAL, scene.project_id, changed, NOW, coverage=complete
         )
     assert counts["relations_refreshed"] == len(derivation.relations)
     with scene.engine.connect() as connection:
@@ -699,12 +817,12 @@ def test_apply_refreshes_changed_rows_and_revives_a_rederived_one(scene: Scene) 
     empty = Derivation(relations=(), members=(), counts={})
     with scene.engine.begin() as connection:
         SqlProjectDocumentRelations(connection).apply(
-            PRINCIPAL, scene.project_id, empty, NOW, completeness=complete
+            PRINCIPAL, scene.project_id, empty, NOW, coverage=complete
         )
     assert set(_stored(scene, "P-1").values()) <= {("stale", "no_longer_derived")}
     with scene.engine.begin() as connection:
         SqlProjectDocumentRelations(connection).apply(
-            PRINCIPAL, scene.project_id, derivation, NOW, completeness=complete
+            PRINCIPAL, scene.project_id, derivation, NOW, coverage=complete
         )
     assert all(status != "stale" for status, _ in _stored(scene, "P-1").values())
 
@@ -821,3 +939,127 @@ def test_family_and_related_cursors_are_bound_to_their_project(
             _related(scene, TEAM, "P-1", native=native, limit=1, cursor=cut)
     # The genuine continuation still works in its own project.
     assert _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=family)["members"]
+
+
+def test_unit_failures_are_recorded_and_shown(scene: Scene) -> None:
+    """WP-PDI-24: the longest outcome code passes the state's check; status names
+    the failing unit by the tag the code carries."""
+    _ready(scene)
+    service = _pass(scene.engine, max_documents=1)
+    service.run(PRINCIPAL)
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        state = store.relation_state(PRINCIPAL, scene.project_id)
+        assert state is not None and state.truncated
+        probe = store.probe(PRINCIPAL, scene.project_id, window=service.settings.window_key())
+        document = probe.documents[state.documents or 0]
+        unit = f"{document.drive_id}/{document.item_id}"
+        tag = unit_hash(unit)
+        longest = StoredOutcome("unchanged", 99, tag, 9999, 9999, tag, tag).code()
+        assert len(longest) == 60, longest
+        assert StoredOutcome.parse(longest) == StoredOutcome(
+            "unchanged", 99, tag, 9999, 9999, tag, tag
+        )
+        code = longest  # recorded by a failed pass: the CHECK sees the longest code
+        store.record_pass(
+            PRINCIPAL,
+            scene.project_id,
+            now=NOW,
+            outcome=code,
+            success=False,
+            input_digest=None,
+            counts={},
+            truncated=False,
+            duration_ms=1,
+        )
+    (status,) = service.status(PRINCIPAL)
+    assert status["last_outcome"] == code and status["unit_failures"] == 99
+    assert status["stuck_at"] == unit and status["truncated"] is True
+    assert status["units_unreadable"] == 9999 + 9999
+
+
+def test_a_held_version_keeps_its_rows_and_memberships(scene: Scene) -> None:
+    """WP-PDI-24 (review round 4): a version whose head a pass could not read for a
+    store fault is not answered for: every row and membership with it keeps state."""
+    _ready(scene)
+    _pass(scene.engine).run(PRINCIPAL)
+    r, m = project_document_relations, project_document_family_members
+    with scene.engine.connect() as connection:
+        drive, item = connection.execute(
+            select(m.c.drive_id, m.c.item_id).where(m.c.status.in_(("candidate", "verified")))
+        ).first() or ("", "")
+        assert item, "the scene lays out at least one family"
+        touching = {
+            row.relation_id: row.status
+            for row in connection.execute(
+                select(r).where((r.c.source_item_id == item) | (r.c.target_item_id == item))
+            )
+        }
+        members = {
+            row.family_id: row.status
+            for row in connection.execute(select(m).where(m.c.item_id == item))
+        }
+    assert touching and members
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        probe = store.probe(PRINCIPAL, scene.project_id, window="t")
+        keys = frozenset(d.key for d in probe.documents)
+        coverage = Coverage(
+            documents=keys,
+            natives=frozenset((n.kind, n.record_id or "") for n in probe.natives),
+            scanned_documents=keys,
+            held=frozenset({(drive, item)}),
+        )
+        empty = Derivation(relations=(), members=(), counts={})
+        store.apply(PRINCIPAL, scene.project_id, empty, NOW, coverage=coverage)
+    with scene.engine.connect() as connection:
+        after = {
+            row.relation_id: row.status
+            for row in connection.execute(select(r).where(r.c.relation_id.in_(list(touching))))
+        }
+        kept = {
+            row.family_id: row.status
+            for row in connection.execute(select(m).where(m.c.item_id == item))
+        }
+    assert after == touching
+    assert kept == members
+
+
+def test_a_held_versions_rows_are_not_refreshed(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-PDI-24 (review round 5): the layout ran without the held version's head,
+    so a re-derived row with it at either end keeps its stored state (a verified
+    row is not refreshed back to candidate)."""
+    _ready(scene)
+    _pass(scene.engine).run(PRINCIPAL)
+    r, m = project_document_relations, project_document_family_members
+    with scene.engine.connect() as connection:
+        drive, item = connection.execute(
+            select(m.c.drive_id, m.c.item_id).where(m.c.status == "candidate")
+        ).first() or ("", "")
+    assert item
+    touching = (r.c.source_item_id == item) | (r.c.target_item_id == item)
+    with scene.engine.begin() as connection:
+        connection.execute(update(r).where(touching).values(status="verified"))
+        connection.execute(update(m).where(m.c.item_id == item).values(status="verified"))
+    original = SqlProjectDocumentRelations.head_passages
+
+    def head_passages(self: SqlProjectDocumentRelations, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        documents = args[2] if len(args) > 2 else kwargs["documents"]
+        if any(d.item_id == item for d in documents):
+            raise RuntimeError("synthetic head row fault")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlProjectDocumentRelations, "head_passages", head_passages)
+    report = _pass(scene.engine).run(PRINCIPAL, force=True)
+    assert report.outcomes == {scene.project_id: "derived"}
+    assert f"{drive}/{item}" in report.unreadable[scene.project_id]
+    with scene.engine.connect() as connection:
+        statuses = {
+            row.relation_id: row.status for row in connection.execute(select(r).where(touching))
+        }
+    assert statuses and set(statuses.values()) == {"verified"}
+    with scene.engine.connect() as connection:
+        members = {row.status for row in connection.execute(select(m).where(m.c.item_id == item))}
+    assert members == {"verified"}

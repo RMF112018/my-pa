@@ -303,8 +303,14 @@ def test_bounds_maximal_synthetic_is_at_or_near_every_production_cap() -> None:
 #: as production applies it: the address-space cap, the in-child deadline at
 #: wall - 1 s, `RLIMIT_CPU` at ceil(wall) + 1 s and the parent kill at wall + 2 s.
 PRODUCTION_WALL: Final = process._MAX_WALL_SECONDS
-#: The child's CPU budget: half the production in-child deadline, the same 2x
-#: headroom R7-F01 requires of `VmPeak` under the address-space cap.
+#: The child's CPU budget: a regression bound of about 3x the measured CPU of
+#: the bounds-maximal parse (12.0 s unloaded, 12.1 s and 12.3 s under load, on
+#: the implementation host; the serial CI shards spend 18-31 s of *wall* on it,
+#: an upper bound on their CPU). It is not the production ceiling: production's
+#: wall is min(150 s, remaining - 60 s) with a 15 s floor
+#: (`jobs/schedule.py`), and that ceiling is guarded here by the 150 s wall plus
+#: the required `ParsedResult`. `child CPU seconds` is printed so CI logs carry
+#: the measured margin; tighten or loosen this from those figures.
 #:
 #: **Why CPU and not the wall** (WP-CIREL). These rows used `WALL` (60 s), so the
 #: child's own deadline fell at 59 s of *wall* time. In the advisory xdist lane
@@ -317,7 +323,7 @@ PRODUCTION_WALL: Final = process._MAX_WALL_SECONDS
 #: `FAILED` at a 30 s wall under 90 busy processes: the wall measured the
 #: runner's load, not the parser. CPU time does not move with load (12.1 s and
 #: 12.3 s under 56 and 90 busy processes), so it is the budget asserted.
-CHILD_CPU_BUDGET_SECONDS: Final = (PRODUCTION_WALL - 1.0) / 2
+CHILD_CPU_BUDGET_SECONDS: Final = 36.0
 
 
 def _children_cpu_seconds() -> float:
@@ -330,8 +336,8 @@ def _children_cpu_seconds() -> float:
 @pytest.mark.parametrize("name", MEMORY_CASES)
 def test_largest_golden_parses_under_production_limits(name: str) -> None:
     """Positive control: the 1 GiB cap breaks neither the largest golden nor the
-    bounds-maximal synthetic (contract 3.4.8, FR7-F01), at the production wall,
-    within half the production deadline in child CPU time."""
+    bounds-maximal synthetic (contract 3.4.8, FR7-F01), at the production wall
+    ceiling, within the child CPU regression bound."""
     build, expected = MEMORY_CASES[name]
     case = build()
     before = _children_cpu_seconds()
@@ -343,7 +349,7 @@ def test_largest_golden_parses_under_production_limits(name: str) -> None:
     child_cpu = _children_cpu_seconds() - before
     print(f"child CPU seconds [{name}]: {child_cpu:.1f}")  # the measured margin, for the CI log
     assert isinstance(outcome, ParsedResult), outcome
-    assert child_cpu <= CHILD_CPU_BUDGET_SECONDS, (child_cpu, CHILD_CPU_BUDGET_SECONDS)
+    assert 0 < child_cpu <= CHILD_CPU_BUDGET_SECONDS, (child_cpu, CHILD_CPU_BUDGET_SECONDS)
     assert outcome.result.outcome is expected
     assert outcome.result == parse_full_schedule(
         case.pdf, expected_data_date=case.expected_data_date
@@ -399,14 +405,17 @@ c._limit_files()
 from my_pa.infrastructure.schedule import parse_full_schedule
 limits = c.PRODUCTION_CHILD_LIMITS
 # Every production step except RLIMIT_AS/RLIMIT_DATA, so the peak is not censored.
-c._limit_process(limits, 60.0)
+c._limit_process(limits, __WALL__)
 sys.addaudithook(c._refuse)
 data = sys.stdin.buffer.read(c.MAX_CHILD_INPUT_BYTES + 1)
-frame = c._frame(parse_full_schedule(data, deadline=started + 59.0))
+result = parse_full_schedule(data, deadline=started + __WALL__ - 1.0)
+frame = c._frame(result)
 with open("/proc/self/status", encoding="ascii") as status:
     peak = next(line for line in status if line.startswith("VmPeak:"))
-sys.stdout.write(str(int(peak.split()[1]) * 1024) + " " + str(len(frame)))
-"""
+sys.stdout.write(
+    str(int(peak.split()[1]) * 1024) + " " + str(len(frame)) + " " + result.outcome.value
+)
+""".replace("__WALL__", repr(PRODUCTION_WALL))
 
 
 @LINUX_ONLY
@@ -414,11 +423,16 @@ sys.stdout.write(str(int(peak.split()[1]) * 1024) + " " + str(len(frame)))
 def test_child_address_space_has_headroom(name: str) -> None:
     """R7 F01 ruling: 2 x the uncapped `VmPeak` must fit the provisional 1 GiB cap,
     for the largest golden and the bounds-maximal synthetic (FR7-F01)."""
-    case = MEMORY_CASES[name][0]()
-    exchange = _exchange(_probe(_HEADROOM_PROBE), data=case.pdf, wall=WALL)
+    build, expected = MEMORY_CASES[name]
+    case = build()
+    exchange = _exchange(_probe(_HEADROOM_PROBE), data=case.pdf, wall=PRODUCTION_WALL)
     assert exchange.returncode == 0, exchange
-    peak, frame_bytes = (int(value) for value in exchange.output.split())
-    print(f"child VmPeak bytes [{name}]: {peak} (frame {frame_bytes} bytes)")
+    peak_text, frame_text, outcome = exchange.output.split()
+    peak, frame_bytes = int(peak_text), int(frame_text)
+    print(f"child VmPeak bytes [{name}]: {peak} (frame {frame_bytes} bytes, {outcome})")
+    # The peak of a *completed* parse: a run the deadline cut short (`failed`)
+    # peaks lower and would pass the cap vacuously (WP-CIREL).
+    assert outcome == expected.value, outcome
     assert 2 * peak <= PRODUCTION_CHILD_LIMITS.address_space
 
 

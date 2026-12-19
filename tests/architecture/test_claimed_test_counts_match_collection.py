@@ -21,6 +21,7 @@ collected count that a reader takes "19 tests" to mean.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -271,14 +272,58 @@ def test_the_census_matches_a_fresh_measurement(figure: str) -> None:
     """
     committed = pins.load()["census"]
     measured = pins.measure(_census())
+    slack = measured[figure] - committed[figure]
+    print(f"census {figure}: floor {committed[figure]}, measured {measured[figure]}, slack {slack}")
     shortfall = pins.census_shortfall(committed, measured, figures=(figure,))
     assert not shortfall, (
         f"tests/pins.json census {figure!r} floor is {committed[figure]}; a fresh "
-        f"measurement finds only {measured[figure]}. If this pull request removes or "
-        "re-tiers tests on purpose, lower the floor with `PYTHONPATH=src .venv/bin/python "
-        "-m tests.pins regen --measure --fast-skipped N` and say why in the pull request; "
-        "otherwise a test was lost."
+        f"measurement finds only {measured[figure]} (slack {slack}). Only if this pull "
+        "request removes or re-tiers tests on purpose, lower the floor with "
+        "`PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure --fast-skipped N` "
+        "and say why in the pull request; otherwise a test was lost."
     )
+    if _is_ci_push_to_main():
+        excess = pins.census_excess_slack(committed, measured, figures=(figure,))
+        assert not excess, (
+            f"{excess}: the census floors on main have fallen too far behind the tree, so "
+            "a lost test could hide in the slack. The integrator raises them on main with "
+            "`PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure --fast-skipped N` "
+            "(N from the FAST run's skip count)."
+        )
+
+
+def _is_ci_push_to_main() -> bool:
+    """A CI run of a push to `main`: the only place the slack limit is enforced."""
+    return (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and os.environ.get("GITHUB_REF") == "refs/heads/main"
+    )
+
+
+@pytest.mark.parametrize(
+    ("actions", "event", "ref", "enforced"),
+    [
+        ("true", "push", "refs/heads/main", True),
+        ("true", "pull_request", "refs/pull/1/merge", False),
+        ("true", "push", "refs/heads/feature", False),
+        (None, "push", "refs/heads/main", False),
+    ],
+)
+def test_the_slack_limit_is_enforced_only_on_a_ci_push_to_main(
+    monkeypatch: pytest.MonkeyPatch,
+    actions: str | None,
+    event: str,
+    ref: str,
+    enforced: bool,
+) -> None:
+    if actions is None:
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_ACTIONS", actions)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("GITHUB_REF", ref)
+    assert _is_ci_push_to_main() is enforced
 
 
 def _current_figures(text: str) -> list[tuple[str, str, int]]:

@@ -249,6 +249,19 @@ def test_the_census_is_a_floor(committed: dict[str, Any]) -> None:
         assert pins.census_shortfall(floors, lost, figures=others) == []
 
 
+def test_the_census_slack_limit_names_exactly_the_figures_past_it(
+    committed: dict[str, Any],
+) -> None:
+    floors = {figure: committed["census"][figure] for figure in pins.MEASURED}
+    assert sorted(pins.CENSUS_SLACK_LIMITS) == sorted(pins.MEASURED)
+    at_limit = {figure: floors[figure] + pins.CENSUS_SLACK_LIMITS[figure] for figure in floors}
+    assert pins.census_excess_slack(floors, at_limit) == []
+    for figure in pins.MEASURED:
+        past = {**at_limit, figure: at_limit[figure] + 1}
+        (reported,) = pins.census_excess_slack(floors, past)
+        assert reported.startswith(f"{figure}: "), reported
+
+
 def test_the_census_records_every_measured_figure(committed: dict[str, Any]) -> None:
     census = committed["census"]
     assert sorted(census) == sorted((*pins.MEASURED, "fast_skipped"))

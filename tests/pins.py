@@ -54,8 +54,10 @@ CI run. A pull request that only adds tests now leaves the census alone. One
 that deliberately removes tests or moves them between tiers lowers the floor
 with `regen --measure`, and that diff is the reviewed acknowledgement. The
 integrator raises the floors to the measured figures with `regen --measure`
-when it is convenient (a release or integration pull request), which keeps the
-slack a later loss could hide in small; `check --measure` prints the slack.
+on `main`. The slack a later loss could hide in is bounded: CI on a push to
+`main` fails once a figure exceeds its floor by more than `CENSUS_SLACK_LIMITS`
+(pull requests are never failed for slack). Every census test prints its slack,
+and `check --measure` prints all of it.
 
 Not collected (no `test_` prefix), following `tests/ci_shard.py`.
 
@@ -670,6 +672,38 @@ def census_shortfall(
     ]
 
 
+#: The most a figure may exceed its floor on `main` (a push to `main` in CI
+#: only; pull requests are unaffected). It bounds the slack a later loss could
+#: hide in: past it, the integrator raises the floors on `main` with
+#: `regen --measure --fast-skipped N`.
+CENSUS_SLACK_LIMITS: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "architecture": 100,
+        "database": 100,
+        "evaluation": 20,
+        "fast_collected": 500,
+        "mypy_files": 10,
+        "src_modules": 10,
+        "test_modules": 10,
+    }
+)
+
+
+def census_excess_slack(
+    committed: Mapping[str, int],
+    measured: Mapping[str, int],
+    *,
+    figures: tuple[str, ...] = MEASURED,
+) -> list[str]:
+    """Every figure measured more than `CENSUS_SLACK_LIMITS` above its floor."""
+    return [
+        f"{figure}: floor {committed[figure]}, measured {measured[figure]}, slack "
+        f"{measured[figure] - committed[figure]} > {CENSUS_SLACK_LIMITS[figure]}"
+        for figure in figures
+        if measured[figure] - committed[figure] > CENSUS_SLACK_LIMITS[figure]
+    ]
+
+
 # --- The generated current-state page (O1-a) ---------------------------------------------
 
 
@@ -690,7 +724,7 @@ def render_state(snapshot: Mapping[str, Any], digests: Mapping[str, Any]) -> str
         name: f"{_figure(census[name])} passed, 0 skipped" for name in ("architecture", "database")
     }
     rows = (
-        ("Tier or corpus", "Selection", "Collected (floor)", "A green execution passes at least"),
+        ("Tier or corpus", "Selection", "Collected (floor)", "Last measured execution"),
         ("---", "---", "---", "---"),
         (
             "FAST",
@@ -782,7 +816,9 @@ plans link here instead of restating them.
 Measured by `regen --measure` from one `pytest --collect-only` over `tests`.
 Each figure is a **floor**: the tree collects at least this many, and CI fails
 when it collects fewer. A pull request that only adds tests leaves these alone;
-they are raised to the measured figures by the integrator's `regen --measure`.
+the integrator raises them on `main` with `regen --measure`, and CI on a push to
+`main` fails once a figure runs more than a set slack above its floor.
+"Last measured execution" is what the last `regen --measure` recorded.
 The FAST skip count is not measurable at collection and is carried
 (`regen --measure --fast-skipped N`).
 
@@ -898,7 +934,10 @@ def main(argv: list[str] | None = None) -> int:
         measured = measure(census_rows())
         shortfall = census_shortfall(floors, measured)
         if shortfall:
-            stale.append(f"census below its floor {shortfall}")
+            stale.append(
+                f"census below its floor {shortfall} (only if the loss is intentional: "
+                "`regen --measure --fast-skipped N`, and say why in the pull request)"
+            )
         slack = {figure: measured[figure] - floors[figure] for figure in MEASURED}
         print(f"census slack above the committed floors: {slack}")
     if stale:

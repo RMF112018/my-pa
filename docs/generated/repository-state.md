@@ -55,11 +55,13 @@ plans link here instead of restating them.
 Measured by `regen --measure` from one `pytest --collect-only` over `tests`.
 Each figure is a **floor**: the tree collects at least this many, and CI fails
 when it collects fewer. A pull request that only adds tests leaves these alone;
-they are raised to the measured figures by the integrator's `regen --measure`.
+the integrator raises them on `main` with `regen --measure`, and CI on a push to
+`main` fails once a figure runs more than a set slack above its floor.
+"Last measured execution" is what the last `regen --measure` recorded.
 The FAST skip count is not measurable at collection and is carried
 (`regen --measure --fast-skipped N`).
 
-| Tier or corpus | Selection | Collected (floor) | A green execution passes at least |
+| Tier or corpus | Selection | Collected (floor) | Last measured execution |
 | --- | --- | --- | --- |
 | FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 72,659 | 72,517 passed, 142 skipped |
 | Architecture | `pytest tests/architecture` | 13,404 | 13,404 passed, 0 skipped |

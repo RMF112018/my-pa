@@ -17,9 +17,12 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final
 
+from my_pa.application import project_document_relations as application
 from my_pa.application.project_document_relations import (
+    PassReport,
     ProjectDocumentRelationPass,
     RelationSettings,
+    StoredOutcome,
 )
 from my_pa.domain.project_documents.classification import HEAD_PASSAGES, KnownParty, Passage
 from my_pa.domain.project_documents.relations import (
@@ -618,23 +621,37 @@ def test_a_unit_the_rules_cannot_read_is_named_and_moved_past() -> None:
     assert not any(r.source.item_id == "C" for r in store.rows.values())
 
 
-def test_a_unit_that_always_fails_the_pass_is_isolated_then_skipped() -> None:
-    class Failing(FakeStore):
-        def document_passages(
-            self,
-            principal_id: str,
-            project_id: str,
-            documents: Sequence[DocumentVersion],
-            *,
-            content_keys: frozenset[tuple[str, str, str]],
-        ) -> Generator[tuple[tuple[str, str], Passage]]:
-            for key, passage in super().document_passages(
-                principal_id, project_id, documents, content_keys=content_keys
-            ):
-                if key == (TEAM, "C"):
-                    raise RuntimeError("synthetic store failure")
-                yield key, passage
+class Failing(FakeStore):
+    """A store whose stream fails while version C's text is read, until mended."""
 
+    broken = True
+
+    def document_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], Passage]]:
+        for key, passage in super().document_passages(
+            principal_id, project_id, documents, content_keys=content_keys
+        ):
+            if self.broken and key == (TEAM, "C"):
+                raise RuntimeError("synthetic store failure")
+            yield key, passage
+
+
+def _until_derived(service: ProjectDocumentRelationPass, passes: int = 40) -> list[PassReport]:
+    reports = []
+    for _ in range(passes):
+        reports.append(service.run(PRINCIPAL))
+        if reports[-1].outcomes[PROJECT] == "derived":
+            break
+    return reports
+
+
+def test_a_unit_that_always_fails_the_pass_is_isolated_then_skipped() -> None:
     store = Failing(*corpus())
     service = _pass(store)
     reports = []
@@ -651,3 +668,122 @@ def test_a_unit_that_always_fails_the_pass_is_isolated_then_skipped() -> None:
     assert f"{TEAM}/C" in stuck
     assert any((TEAM, "E") in c.scanned_documents for c in store.coverages)
     assert not any((TEAM, "C") in c.scanned_documents for c in store.coverages)
+    # A neighbour blamed by the stream's lookahead is read alone, cleared, never skipped.
+    assert [r.outcomes[PROJECT] for r in reports].count("failed") >= 4
+
+
+def test_a_skipped_unit_is_read_again_by_the_next_sweep() -> None:
+    """Review probe 2: a skip after failures leaves the sweep dirty, never final."""
+    store = Failing(*corpus())
+    service = _pass(store)
+    assert _until_derived(service)[-1].outcomes == {PROJECT: "derived"}
+    store.broken = False  # the cause is gone
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(3)]
+    assert outcomes[0] != "unchanged", outcomes
+    assert any((TEAM, "C") in c.scanned_documents for c in store.coverages), outcomes
+    assert outcomes[-1] == "unchanged"
+
+
+def test_transient_failures_outside_a_unit_never_skip_one() -> None:
+    """Review probe 1: probe failures mid-sweep do not count toward any unit."""
+
+    class Blip(FakeStore):
+        down = False
+
+        def probe(self, principal_id: str, project_id: str, *, window: str) -> InputProbe:
+            if self.down:
+                raise RuntimeError("db blip")
+            return super().probe(principal_id, project_id, window=window)
+
+    store = Blip(*corpus())
+    service = _pass(store, max_documents=2)
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "resuming"}
+    store.down = True
+    for _ in range(5):
+        assert service.run(PRINCIPAL).outcomes == {PROJECT: "failed"}
+    store.down = False
+    report = service.run(PRINCIPAL)
+    assert not report.unreadable, report.unreadable
+    assert report.outcomes == {PROJECT: "resuming"}
+    (status,) = service.status(PRINCIPAL)
+    assert status["unit_failures"] == 0 and status["stuck_at"] is None
+
+
+def test_a_version_whose_head_breaks_is_named_and_the_sweep_goes_on() -> None:
+    """Review probe 3: one version's head error neither fails nor stalls the pass."""
+    original = application.head_of
+
+    def head_of(document: DocumentVersion, passages: Sequence[Passage]) -> object:
+        if document.item_id == "C":
+            raise ValueError("synthetic head failure")
+        return original(document, passages)
+
+    application.head_of = head_of  # type: ignore[assignment]
+    try:
+        store = FakeStore(*corpus())
+        report = _pass(store).run(PRINCIPAL)
+    finally:
+        application.head_of = original
+    assert report.outcomes == {PROJECT: "derived"}
+    assert report.unreadable == {PROJECT: (f"{TEAM}/C",)}
+    assert report.project_counts[PROJECT]["units_unreadable"] == 1
+    (status,) = _pass(store).status(PRINCIPAL)
+    assert status["units_unreadable"] == 1
+
+
+def test_a_version_that_breaks_the_layout_is_left_out_and_named() -> None:
+    original = application.layout
+
+    def layout(
+        project_id: str, documents: Sequence[DocumentVersion], *a: object, **k: object
+    ) -> object:
+        if any(document.item_id == "D" for document in documents):
+            raise ValueError("synthetic layout failure")
+        return original(project_id, documents, *a, **k)  # type: ignore[arg-type]
+
+    application.layout = layout  # type: ignore[assignment]
+    try:
+        store = FakeStore(*corpus())
+        report = _pass(store).run(PRINCIPAL)
+    finally:
+        application.layout = original
+    assert report.outcomes == {PROJECT: "derived"}
+    assert report.unreadable == {PROJECT: (f"{TEAM}/D",)}
+
+
+def test_a_failing_unit_is_skipped_by_its_id_never_by_its_position() -> None:
+    store = Failing(*corpus())
+    service = _pass(store)
+    for _ in range(10):
+        service.run(PRINCIPAL)
+        if StoredOutcome.parse(store.state and store.state.last_outcome).unit_failures > 3:
+            break
+    else:
+        raise AssertionError("the careful read never failed")
+    # The next pass would skip C; it is gone, so the unit at the cursor is another.
+    store.documents = [d for d in store.documents if d.item_id != "C"]
+    report = service.run(PRINCIPAL)
+    assert not report.unreadable, report.unreadable
+    assert report.outcomes == {PROJECT: "derived"}
+    assert any((TEAM, "D") in c.scanned_documents for c in store.coverages)
+
+
+def test_rule_errors_stay_counted_for_the_sweep() -> None:
+    store = FakeStore(*corpus())
+    original = ContentScan.finish
+
+    def finish(scan: ContentScan) -> object:
+        if scan._document.item_id == "C":
+            raise ValueError("synthetic rule failure")
+        return original(scan)
+
+    ContentScan.finish = finish  # type: ignore[method-assign,assignment]
+    try:
+        service = _pass(store)
+        outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(2)]
+    finally:
+        ContentScan.finish = original  # type: ignore[method-assign]
+    # Deterministic under these rules: not re-swept, but visible.
+    assert outcomes == ["derived", "unchanged"]
+    (status,) = service.status(PRINCIPAL)
+    assert status["units_unreadable"] == 1

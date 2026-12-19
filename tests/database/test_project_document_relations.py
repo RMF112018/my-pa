@@ -34,6 +34,8 @@ from my_pa.application.project_document_relation_reads import NativeAccess
 from my_pa.application.project_document_relations import (
     ProjectDocumentRelationPass,
     RelationSettings,
+    StoredOutcome,
+    unit_hash,
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.project_documents.classification import Passage
@@ -940,28 +942,32 @@ def test_family_and_related_cursors_are_bound_to_their_project(
 
 
 def test_failures_in_a_row_are_recorded_and_shown(scene: Scene) -> None:
-    """WP-PDI-24: `failed_xN` passes the state's outcome check; status names the count."""
+    """WP-PDI-24: the longest outcome code passes the state's check; status names
+    the failing unit by the tag the code carries."""
     _ready(scene)
     service = _pass(scene.engine, max_documents=1)
     service.run(PRINCIPAL)
-    for _ in range(2):
-        with scene.engine.begin() as connection:
-            store = SqlProjectDocumentRelations(connection)
-            state = store.relation_state(PRINCIPAL, scene.project_id)
-            assert state is not None
-            count = 1 if state.last_outcome == "resuming" else 2
-            store.record_pass(
-                PRINCIPAL,
-                scene.project_id,
-                now=NOW,
-                outcome="failed" if count == 1 else "failed_x2",
-                success=False,
-                input_digest=None,
-                counts={},
-                truncated=False,
-                duration_ms=1,
-            )
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        state = store.relation_state(PRINCIPAL, scene.project_id)
+        assert state is not None and state.truncated
+        probe = store.probe(PRINCIPAL, scene.project_id, window=service.settings.window_key())
+        document = probe.documents[state.documents or 0]
+        unit = f"{document.drive_id}/{document.item_id}"
+        code = StoredOutcome("failed", 99, unit_hash(unit), 9999, 9999).code()
+        assert len(code) <= 64
+        store.record_pass(
+            PRINCIPAL,
+            scene.project_id,
+            now=NOW,
+            outcome=code,
+            success=False,
+            input_digest=None,
+            counts={},
+            truncated=False,
+            duration_ms=1,
+        )
     (status,) = service.status(PRINCIPAL)
-    assert status["last_outcome"] == "failed_x2" and status["failures_in_a_row"] == 2
-    assert status["stuck_at"] is not None and status["truncated"] is True
-    assert service.run(PRINCIPAL).outcomes == {scene.project_id: "resuming"}
+    assert status["last_outcome"] == code and status["unit_failures"] == 99
+    assert status["stuck_at"] == unit and status["truncated"] is True
+    assert status["units_unreadable"] == 9999 + 9999

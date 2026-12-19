@@ -49,11 +49,12 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Protocol
 
@@ -68,6 +69,7 @@ from my_pa.domain.project_documents.relations import (
     Endpoint,
     EndpointKind,
     InputProbe,
+    Layout,
     NativeSource,
     Relation,
     RelationContext,
@@ -76,6 +78,7 @@ from my_pa.domain.project_documents.relations import (
     head_of,
     layout,
     native_relations,
+    relation_id_for,
     relation_readiness,
 )
 
@@ -85,6 +88,8 @@ __all__ = [
     "RelationPassLockedError",
     "RelationSettings",
     "RelationStore",
+    "StoredOutcome",
+    "unit_hash",
 ]
 
 #: Closed per-project outcomes.
@@ -93,8 +98,8 @@ RESUMING: Final = "resuming"
 UNCHANGED: Final = "unchanged"
 FAILED: Final = "failed"
 BUDGET: Final = "budget"
-#: Whole-pass failures in a row after which the next pass reads only the unit at
-#: the cursor; one more failure there and that unit is skipped as unreadable.
+#: Failures in a row raised while one unit's text was read, after which a pass
+#: reads that unit alone at the cursor; one more failure there and it is skipped.
 MAX_UNIT_FAILURES: Final = 3
 #: Native records read at once while a window is scanned.
 _NATIVE_FETCH: Final = 50
@@ -224,6 +229,64 @@ class _Window:
     unreadable: list[str] = field(default_factory=list)
 
 
+class _UnitReadError(Exception):
+    """A store or stream error raised while one unit's own text was being read."""
+
+    def __init__(self, unit: str) -> None:
+        super().__init__("unit_read_failed")
+        self.unit = unit
+
+
+def unit_hash(unit: str) -> str:
+    """The opaque tag a stored outcome names a unit by (its id never leaves the pass)."""
+    return hashlib.sha256(f"pdi-relations-unit\x1e{unit}".encode()).hexdigest()[:32]
+
+
+_OUTCOME: Final = re.compile(
+    r"^(?P<base>[a-z]+)(?:_u(?P<n>[0-9]{1,2})_(?P<unit>[0-9a-f]{32}))?"
+    r"(?:_r(?P<r>[0-9]{1,4}))?(?:_e(?P<e>[0-9]{1,4}))?$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredOutcome:
+    """The stored outcome code, a closed code that also carries a sweep's failure facts.
+
+    `base[_u<n>_<unit tag>][_r<k>][_e<m>]`: `n` failures in a row while the tagged
+    unit was read (cleared once it is read or skipped), `k` units this sweep found
+    unreadable or skipped, `m` versions whose head the last pass could not read.
+    """
+
+    base: str
+    unit_failures: int = 0
+    unit: str | None = None
+    unreadable: int = 0
+    heads_unreadable: int = 0
+
+    @classmethod
+    def parse(cls, outcome: str | None) -> StoredOutcome:
+        found = _OUTCOME.match(outcome or "")
+        if found is None:
+            return cls(outcome or "")
+        return cls(
+            found["base"],
+            int(found["n"] or 0),
+            found["unit"],
+            int(found["r"] or 0),
+            int(found["e"] or 0),
+        )
+
+    def code(self) -> str:
+        text = self.base
+        if self.unit is not None and self.unit_failures:
+            text += f"_u{min(self.unit_failures, 99)}_{self.unit}"
+        if self.unreadable:
+            text += f"_r{min(self.unreadable, 9999)}"
+        if self.heads_unreadable:
+            text += f"_e{min(self.heads_unreadable, 9999)}"
+        return text
+
+
 @dataclass(frozen=True, slots=True)
 class _Start:
     """Where a pass's window starts and how it reads."""
@@ -231,28 +294,32 @@ class _Start:
     documents: int
     natives: int
     sweep: str
-    #: Read only the unit at the cursor (after `MAX_UNIT_FAILURES` failures).
+    #: Whether this pass resumes the stored sweep (not a new one).
+    resuming: bool = False
+    #: Units the sweep found unreadable or skipped before this pass.
+    unreadable: int = 0
+    #: Read only the unit at the cursor: the tagged unit failed `MAX_UNIT_FAILURES`
+    #: times in a row and is at the cursor of the resumed sweep.
     careful: bool = False
-    #: Skip the unit at the cursor as unreadable (its careful pass failed too).
+    #: Skip the unit at the cursor as unreadable (its careful read failed too).
     skip: bool = False
+    #: Stop the window before this unit position (documents, then natives): the
+    #: tagged unit lies ahead, so the next pass resumes exactly at it.
+    stop_at: int | None = None
 
 
-def failures_in_a_row(outcome: str | None) -> int:
-    """Whole-pass failures in a row the stored outcome records (`failed`, `failed_xN`)."""
-    if outcome == FAILED:
-        return 1
-    if outcome is not None and outcome.startswith(FAILED + "_x"):
-        suffix = outcome[len(FAILED) + 2 :]
-        return int(suffix) if suffix.isdigit() else 1
-    return 0
-
-
-def _failed_code(count: int) -> str:
-    return FAILED if count <= 1 else f"{FAILED}_x{min(count, 99)}"
+def _failed(before: StoredOutcome, unit: str | None) -> StoredOutcome:
+    """The failed pass's code: only an error raised while one unit was read counts
+    toward that unit; any other failure keeps the count as it was."""
+    if unit is None:
+        return StoredOutcome(FAILED, before.unit_failures, before.unit, before.unreadable)
+    tag = unit_hash(unit)
+    count = before.unit_failures + 1 if before.unit == tag else 1
+    return StoredOutcome(FAILED, count, tag, before.unreadable)
 
 
 def _resumable(outcome: str | None) -> bool:
-    return outcome == RESUMING or failures_in_a_row(outcome) > 0
+    return StoredOutcome.parse(outcome).base in (RESUMING, FAILED)
 
 
 def _settled(state: RelationState | None) -> bool:
@@ -326,18 +393,22 @@ class ProjectDocumentRelationPass:
     def _stuck(
         self, store: RelationStore, principal_id: str, project_id: str, state: RelationState | None
     ) -> dict[str, object]:
-        """Failures in a row and, while a sweep is stuck on them, the unit at its cursor."""
-        in_a_row = 0 if state is None else failures_in_a_row(state.last_outcome)
-        found: dict[str, object] = {"failures_in_a_row": in_a_row, "stuck_at": None}
-        if state is None or in_a_row == 0 or not state.truncated:
+        """The sweep's failure facts from the stored outcome: failures in a row at one
+        unit (and that unit, while it holds the sweep), and units found unreadable."""
+        code = StoredOutcome.parse(None if state is None else state.last_outcome)
+        found: dict[str, object] = {
+            "unit_failures": code.unit_failures,
+            "stuck_at": None,
+            "units_unreadable": code.unreadable + code.heads_unreadable,
+        }
+        if code.unit is None or not code.unit_failures:
             return found
+        # Only while a unit is failing: the tag names it, the probe gives its id.
         probe = store.probe(principal_id, project_id, window=self._settings.window_key())
-        cursor = state.documents or 0
-        if cursor < len(probe.documents):
-            document = probe.documents[cursor]
-            found["stuck_at"] = f"{document.drive_id}/{document.item_id}"
-        elif (state.native_records or 0) < len(probe.natives):
-            found["stuck_at"] = probe.natives[state.native_records or 0].record_id
+        for unit in _unit_ids(probe):
+            if unit_hash(unit) == code.unit:
+                found["stuck_at"] = unit
+                break
         return found
 
     def run_exclusive(
@@ -385,20 +456,21 @@ class ProjectDocumentRelationPass:
                     started=project_started,
                     deadline=started + settings.max_seconds,
                 )
-            except Exception:
+            except Exception as error:
                 outcome, found = FAILED, Counter({"failed": 1})
                 if not dry_run:
                     with self._session() as store:
                         before = store.relation_state(principal_id, project)
-                        in_a_row = failures_in_a_row(
-                            None if before is None else before.last_outcome
+                        code = _failed(
+                            StoredOutcome.parse(None if before is None else before.last_outcome),
+                            error.unit if isinstance(error, _UnitReadError) else None,
                         )
-                        found["failures_in_a_row"] = in_a_row + 1
+                        found["unit_failures"] = code.unit_failures
                         store.record_pass(
                             principal_id,
                             project,
                             now=self._clock(),
-                            outcome=_failed_code(in_a_row + 1),
+                            outcome=code.code(),
                             success=False,
                             input_digest=None,
                             counts={},
@@ -458,7 +530,13 @@ class ProjectDocumentRelationPass:
                         principal_id,
                         project_id,
                         now=self._clock(),
-                        outcome=UNCHANGED,
+                        outcome=StoredOutcome(
+                            UNCHANGED,
+                            unreadable=StoredOutcome.parse(state.last_outcome).unreadable,
+                            heads_unreadable=StoredOutcome.parse(
+                                state.last_outcome
+                            ).heads_unreadable,
+                        ).code(),
                         success=True,
                         input_digest=probe.digest,
                         counts={
@@ -473,7 +551,12 @@ class ProjectDocumentRelationPass:
                 return UNCHANGED, found
             start = _resume(state, probe, force=force)
             first_document, first_native, sweep = start.documents, start.natives, start.sweep
+            if start.skip:
+                # A unit skipped after failures is retried by the next sweep: never
+                # final while it may have been a fault outside its content.
+                sweep = _dirty(sweep)
             heads: dict[tuple[str, str], DocumentHead] = {}
+            heads_unreadable: list[str] = []
             by_key = {document.key: document for document in probe.documents}
             with closing(
                 store.head_passages(
@@ -485,14 +568,18 @@ class ProjectDocumentRelationPass:
             ) as head_stream:
                 for key, passages in head_stream:
                     if key in by_key:
-                        heads[key] = head_of(by_key[key], passages)
-            found_layout = layout(
+                        try:
+                            heads[key] = head_of(by_key[key], passages)
+                        except Exception:
+                            heads_unreadable.append(f"{key[0]}/{key[1]}")
+            found_layout = _isolated_layout(
                 project_id,
                 probe.documents,
                 heads,
                 natives=probe.natives,
                 activities=store.activity_sources(principal_id, project_id),
                 parties=store.known_parties(principal_id, project_id),
+                unreadable=heads_unreadable,
             )
             window = self._window(
                 store,
@@ -503,8 +590,11 @@ class ProjectDocumentRelationPass:
                 start=start,
                 deadline=deadline,
             )
-            if window.unreadable:
-                self._unreadable[project_id] = tuple(window.unreadable)
+            if window.unreadable or heads_unreadable:
+                self._unreadable[project_id] = tuple(
+                    dict.fromkeys([*heads_unreadable, *window.unreadable])
+                )
+            window.counts["units_unreadable"] += len(heads_unreadable)
             derivation = assemble(
                 project_id,
                 [*found_layout.relations, *window.relations],
@@ -530,6 +620,14 @@ class ProjectDocumentRelationPass:
                 )
             )
             outcome = DERIVED if complete else RESUMING
+            code = _success(
+                outcome,
+                StoredOutcome.parse(None if state is None else state.last_outcome),
+                start,
+                probe,
+                window,
+                heads_unreadable=len(heads_unreadable),
+            )
             if dry_run:
                 return outcome, found
             now = self._clock()
@@ -547,7 +645,7 @@ class ProjectDocumentRelationPass:
                 principal_id,
                 project_id,
                 now=now,
-                outcome=outcome,
+                outcome=code.code(),
                 success=True,
                 input_digest=sweep,
                 counts={
@@ -588,11 +686,12 @@ class ProjectDocumentRelationPass:
         deadline: float,
     ) -> _Window:
         """Scan whole versions, then whole native records, from the cursor until the
-        pass's pacing is spent.
+        pass's pacing is spent (or the window reaches `start.stop_at`).
 
         A unit the rules cannot read (any error while its own text is scanned) is
         named unreadable, counted and moved past; its stored rows keep their state.
-        A store or stream error fails the whole pass (`failed`, cursor kept).
+        A store or stream error while a unit's text is read fails the pass tagged
+        with that unit (`_UnitReadError`); any other error fails it untagged.
         """
         settings = self._settings
         window = _Window(next_document=start.documents, next_native=start.natives)
@@ -600,22 +699,26 @@ class ProjectDocumentRelationPass:
         documents = probe.documents
         natives = probe.natives
         if start.skip and window.next_document < len(documents):
-            # Its careful pass failed too: named unreadable, never read again this sweep.
+            # Its careful read failed too: named unreadable, moved past this sweep.
             skipped = documents[window.next_document]
             window.unreadable.append(f"{skipped.drive_id}/{skipped.item_id}")
             window.next_document += 1
             window.units += 1
             window.counts["units_unreadable"] += 1
+            window.counts["units_skipped"] += 1
         elif start.skip and window.next_native < len(natives):
             window.unreadable.append(natives[window.next_native].record_id or "")
             window.next_native += 1
             window.units += 1
             window.counts["units_unreadable"] += 1
+            window.counts["units_skipped"] += 1
         scanned_documents = 0
         stopped = False
         if window.next_document < len(documents):
             # A careful pass streams only the unit at the cursor, so a failure is its own.
-            remaining = documents[window.next_document :][: 1 if careful else None]
+            # An approach streams nothing at or past the unit it stops before.
+            end = start.stop_at if start.stop_at is not None else len(documents)
+            remaining = documents[window.next_document : end][: 1 if careful else None]
             position = {document.key: index for index, document in enumerate(remaining)}
             with closing(
                 store.document_passages(
@@ -624,34 +727,39 @@ class ProjectDocumentRelationPass:
             ) as stream:
                 pending = _Peek(stream)
                 for document in remaining:
-                    if self._spent(
+                    if window.next_document == start.stop_at or self._spent(
                         window, deadline, documents=scanned_documents, natives=0, careful=careful
                     ):
                         stopped = True
                         break
+                    unit = f"{document.drive_id}/{document.item_id}"
                     scan = ContentScan(
                         document, context, scan_chars=settings.max_chars_per_document
                     )
                     broken = False
-                    while (head := pending.peek()) is not None and head[0] == document.key:
-                        if not broken:
-                            try:
-                                scan.feed(head[1])
-                            except Exception:
-                                broken = True
-                        pending.next()
-                    if (head := pending.peek()) is not None and (
-                        position.get(head[0], -1) <= scanned_documents
-                    ):
+                    try:
+                        while (head := pending.peek()) is not None and head[0] == document.key:
+                            if not broken:
+                                try:
+                                    scan.feed(head[1])
+                                except Exception:
+                                    broken = True
+                            pending.next()
+                        head = pending.peek()
+                    except Exception as error:
+                        raise _UnitReadError(unit) from error
+                    if head is not None and position.get(head[0], -1) <= scanned_documents:
                         # The stream left the probe's order: fail closed, never skip text.
                         raise RuntimeError("passage_order")
                     if not broken:
                         try:
                             relations, counts = scan.finish()
+                            for relation in relations:
+                                relation_id_for(project_id, relation)
                         except Exception:
                             broken = True
                     if broken:
-                        window.unreadable.append(f"{document.drive_id}/{document.item_id}")
+                        window.unreadable.append(unit)
                         window.counts["units_unreadable"] += 1
                     else:
                         window.relations.extend(relations)
@@ -661,18 +769,31 @@ class ProjectDocumentRelationPass:
                     window.units += 1
                     scanned_documents += 1
                     window.next_document += 1
-        if stopped or window.next_document < len(documents) or (careful and window.units):
+        if (
+            stopped
+            or window.next_document < len(documents)
+            or (careful and window.units)
+            or start.stop_at == len(documents) + window.next_native
+        ):
             return window
         index = window.next_native
         per_kind: Counter[EndpointKind] = Counter()
         while index < len(natives):
-            batch = list(natives[index : index + (1 if careful else _NATIVE_FETCH)])
-            texts = {
-                (n.kind, n.record_id): n
-                for n in store.native_texts(principal_id, project_id, batch)
-            }
+            limit = index + (1 if careful else _NATIVE_FETCH)
+            if start.stop_at is not None:
+                limit = min(limit, start.stop_at - len(documents))
+            batch = list(natives[index:limit])
+            if not batch:
+                return window
+            try:
+                texts = {
+                    (n.kind, n.record_id): n
+                    for n in store.native_texts(principal_id, project_id, batch)
+                }
+            except Exception as error:
+                raise _UnitReadError(batch[0].record_id or "") from error
             for native in batch:
-                if self._spent(
+                if len(documents) + window.next_native == start.stop_at or self._spent(
                     window,
                     deadline,
                     documents=0,
@@ -683,11 +804,13 @@ class ProjectDocumentRelationPass:
                 key = (native.kind, native.record_id or "")
                 source = texts.get(key)
                 broken = False
-                if source is not None and not broken:
+                if source is not None:
                     try:
                         relations, counts = native_relations(
                             source, context, scan_chars=settings.max_native_chars
                         )
+                        for relation in relations:
+                            relation_id_for(project_id, relation)
                     except Exception:
                         broken = True
                     else:
@@ -736,16 +859,18 @@ def _resume(state: RelationState | None, probe: InputProbe, *, force: bool) -> _
     An unfinished sweep under the current rules resumes at its cursor (its
     versions and native records settled, clamped to the current inputs) and is
     never restarted by an input change: a pass that sees a probe other than the
-    sweep's records the sweep as *dirty* (a digest no probe equals), so the next
-    pass after it ends starts a new sweep, and a unit a deletion moved past the
-    cursor is read then. After `MAX_UNIT_FAILURES` whole-pass failures in a row
-    the pass reads only the unit at the cursor; one more and that unit is skipped
-    as unreadable. A rules change, `force` or a state from before WP-PDI-24 start
-    a new sweep.
+    sweep's records the sweep as *dirty* (a digest no probe equals), so once it
+    ends the next pass starts a new sweep, and a unit a deletion moved past the
+    cursor is read then. A rules change, `force` or a state from before
+    WP-PDI-24 start a new sweep.
+
+    A unit whose reads failed `MAX_UNIT_FAILURES` times in a row (the stored
+    outcome tags it, `_UnitReadError`) is approached: the window stops just before
+    it, so the next pass resumes exactly there; a resumed pass with that very unit
+    at its cursor reads it alone, and if that fails too the following pass skips
+    it (by its tag, never by position alone).
     """
-    failures = 0 if state is None else failures_in_a_row(state.last_outcome)
-    careful = failures >= MAX_UNIT_FAILURES
-    skip = failures > MAX_UNIT_FAILURES
+    prior = StoredOutcome.parse(None if state is None else state.last_outcome)
     if (
         force
         or state is None
@@ -754,13 +879,110 @@ def _resume(state: RelationState | None, probe: InputProbe, *, force: bool) -> _
         or not _resumable(state.last_outcome)
         or state.input_digest is None
     ):
-        return _Start(0, 0, probe.digest, careful=careful and not force, skip=skip and not force)
-    documents = min(state.documents or 0, len(probe.documents))
-    natives = min(state.native_records or 0, len(probe.natives))
-    sweep = state.input_digest
-    if sweep != probe.digest:
-        sweep = _dirty(sweep)
-    return _Start(documents, natives, sweep, careful=careful, skip=skip)
+        start = _Start(0, 0, probe.digest)
+    else:
+        sweep = state.input_digest
+        if sweep != probe.digest:
+            sweep = _dirty(sweep)
+        start = _Start(
+            min(state.documents or 0, len(probe.documents)),
+            min(state.native_records or 0, len(probe.natives)),
+            sweep,
+            resuming=True,
+            unreadable=prior.unreadable,
+        )
+    if force or prior.unit is None or prior.unit_failures < MAX_UNIT_FAILURES:
+        return start
+    cursor = _position(probe, start.documents, start.natives)
+    at = _find(probe, prior.unit, cursor)
+    if at is None:
+        return start
+    if start.resuming and at == cursor:
+        careful = prior.unit_failures == MAX_UNIT_FAILURES
+        return replace(start, careful=careful, skip=not careful)
+    return replace(start, stop_at=at)
+
+
+def _position(probe: InputProbe, documents: int, natives: int) -> int:
+    """A cursor as one unit position: versions first, then native records."""
+    return documents if documents < len(probe.documents) else len(probe.documents) + natives
+
+
+def _unit_ids(probe: InputProbe) -> list[str]:
+    return [f"{d.drive_id}/{d.item_id}" for d in probe.documents] + [
+        n.record_id or "" for n in probe.natives
+    ]
+
+
+def _find(probe: InputProbe, tag: str, cursor: int) -> int | None:
+    """The position at or after `cursor` of the unit `tag` names, if it is there."""
+    for index, unit in enumerate(_unit_ids(probe)[cursor:], start=cursor):
+        if unit_hash(unit) == tag:
+            return index
+    return None
+
+
+def _success(
+    outcome: str,
+    prior: StoredOutcome,
+    start: _Start,
+    probe: InputProbe,
+    window: _Window,
+    *,
+    heads_unreadable: int,
+) -> StoredOutcome:
+    """A successful pass's code: the sweep's unreadable units so far, the heads it
+    could not read, and the failing unit's count while that unit is still ahead."""
+    end = _position(probe, window.next_document, window.next_native)
+    keep = prior.unit is not None and (_find(probe, prior.unit, end) is not None)
+    return StoredOutcome(
+        outcome,
+        prior.unit_failures if keep else 0,
+        prior.unit if keep else None,
+        start.unreadable + len(window.unreadable),
+        heads_unreadable,
+    )
+
+
+def _isolated_layout(
+    project_id: str,
+    documents: Sequence[DocumentVersion],
+    heads: Mapping[tuple[str, str], DocumentHead],
+    *,
+    natives: Sequence[Endpoint],
+    activities: Sequence[NativeSource],
+    parties: Sequence[KnownParty],
+    unreadable: list[str],
+) -> Layout:
+    """`layout`, with any version whose own data breaks it left out and named.
+
+    Should the whole layout fail, each version is laid out alone; those that fail
+    alone are named unreadable and the layout runs again without them. A failure
+    that no single version explains fails the pass (untagged).
+    """
+    try:
+        return layout(
+            project_id, documents, heads, natives=natives, activities=activities, parties=parties
+        )
+    except Exception:
+        broken: set[tuple[str, str]] = set()
+        for document in documents:
+            alone = {document.key: heads[document.key]} if document.key in heads else {}
+            try:
+                layout(project_id, [document], alone, natives=(), activities=(), parties=())
+            except Exception:
+                broken.add(document.key)
+                unreadable.append(f"{document.drive_id}/{document.item_id}")
+        if not broken:
+            raise
+        return layout(
+            project_id,
+            [d for d in documents if d.key not in broken],
+            {k: v for k, v in heads.items() if k not in broken},
+            natives=natives,
+            activities=activities,
+            parties=parties,
+        )
 
 
 def _window_counts(

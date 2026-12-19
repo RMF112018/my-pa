@@ -1856,17 +1856,27 @@ and whose probe is unchanged records `unchanged` and reads no text. Otherwise:
    WP-PDI-24 (`unchanged`/`partial` with `truncated`) start a new sweep from the
    first version.
 
-**Failures.** A version or record whose own text the rules cannot read (any
-error while it is scanned) is named unreadable (`units_unreadable`, and its id
-in the pass report's `unreadable` and the `pdi_relations.run` line), and the
-window moves past it; its stored rows keep their state. A store or stream error
-fails the whole pass: it is recorded `failed`, then `failed_x2`, `failed_x3`, ...
-(failures in a row) and the cursor is kept. After 3 in a row the next pass
-reads only the unit at the cursor (streamed alone, so its failure is its own);
-if that fails too, the following pass skips that unit as unreadable and goes
-on. `status` shows `failures_in_a_row` and `stuck_at` (the unit at the cursor)
-while a sweep is held by failures. The unreadable ids are in the pass reports
-and logs, not stored: the state row has no column for them.
+**Failures.** A version or record whose own data the rules cannot read (any
+error while its text is scanned, its head is read, or it is laid out) is named
+unreadable (`units_unreadable`, and its id in the pass report's `unreadable` and
+the `pdi_relations.run` line) and the pass goes on; its stored rows keep their
+state. Such a rule error is deterministic, so it stays unreadable for this rules
+version (no endless re-sweep), and `status` keeps counting it
+(`units_unreadable` for the last sweep).
+
+A store or stream error fails the whole pass (`failed`, cursor kept). It counts
+toward a unit only when it was raised while that unit's own text was read; a
+probe, head-stage or write failure never does. The stored outcome code carries
+the count and an opaque tag of the unit (`failed_u<n>_<tag>`, plus `_r<k>` units
+unreadable this sweep and `_e<m>` heads the last pass could not read). After 3
+in a row at one unit the next pass stops just before it, so the sweep resumes
+exactly there; a resumed pass with that very unit (matched by its tag, never by
+position) at its cursor reads it alone, and if that fails too the following
+pass skips it. A sweep that skipped a unit is recorded *dirty*, so the next
+sweep reads that unit again: a skip after failures is never final. `status`
+shows `unit_failures` and `stuck_at` (the failing unit's id, resolved from the
+tag) while a unit holds the sweep. The ids are in pass reports and logs, not
+stored: the state row has no column for them.
 
 Progress is visible: each pass counts `documents_scanned`,
 `native_records_scanned`, `documents_settled`, `documents_remaining`,

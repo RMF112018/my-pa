@@ -427,7 +427,8 @@ def test_child_address_space_has_headroom(name: str) -> None:
     case = build()
     exchange = _exchange(_probe(_HEADROOM_PROBE), data=case.pdf, wall=PRODUCTION_WALL)
     assert exchange.returncode == 0, exchange
-    peak_text, frame_text, outcome = exchange.output.split()
+    peak_text, frame_text, outcome_bytes = exchange.output.split()
+    outcome = outcome_bytes.decode("ascii")
     peak, frame_bytes = int(peak_text), int(frame_text)
     print(f"child VmPeak bytes [{name}]: {peak} (frame {frame_bytes} bytes, {outcome})")
     # The peak of a *completed* parse: a run the deadline cut short (`failed`)

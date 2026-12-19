@@ -273,6 +273,9 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
     # WP-PDI-20c: Pillow decodes the image pages the PDF wrapper refuses for their
     # layout (alpha, Group 3, tiles, 16-bit, CMYK), in this one module.
     "PIL": "infrastructure/document_extraction/image_pillow.py",
+    # WP-PDI-22: msoffcrypto decrypts password-protected OOXML packages, in this
+    # one module; the OOXML reader consumes the plain bytes.
+    "msoffcrypto": "infrastructure/document_extraction/encrypted.py",
     "webauthn": "infrastructure/security",
 }
 
@@ -372,6 +375,7 @@ def test_the_derivation_prohibits_nothing_the_package_legitimately_uses() -> Non
         "PIL",
         "jwt",
         "mcp",
+        "msoffcrypto",
         "psycopg",
         "pydantic",
         "pypdfium2",
@@ -450,6 +454,7 @@ def test_declared_runtime_dependencies_are_the_agreed_set() -> None:
         "pypdfium2",
         "reportlab",
         "pillow",
+        "msoffcrypto-tool",
         "webauthn",
     }
 

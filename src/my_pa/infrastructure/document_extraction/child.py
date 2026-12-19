@@ -186,6 +186,7 @@ def _extract(request: dict[str, object]) -> int:
     )
     from my_pa.infrastructure.document_extraction import heartbeat
     from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+    from my_pa.infrastructure.document_extraction.passwords import PasswordFile
     from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 
     limits_fields = request["limits"]
@@ -214,10 +215,14 @@ def _extract(request: dict[str, object]) -> int:
         window = (int(pages[0]), int(pages[1]))
     stored = request.get("progress")
     progress = None if stored is None else PageProgress.from_json(stored)
+    # WP-PDI-22: the password file's path only; the child reads (and checks) it
+    # itself, so no password ever crosses the request pipe.
+    password_file = request.get("password_file")
     native = NativeExtractors(
         ocr=ocr,
         scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False),
         elevated_render_bytes=int(str(request.get("elevated_render_bytes", 0))),
+        passwords=PasswordFile(Path(password_file)) if isinstance(password_file, str) else None,
     )
     try:
         result = native.extract(

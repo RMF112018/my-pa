@@ -10,11 +10,14 @@ first is a counted failure (`COUNTED_FAILURES`): retried with backoff, then
 WP-PDI-20d). `BudgetWaitError` passes through: the document waits for a later
 pass. In production this runs inside the per-document child process
 (`isolated.IsolatedExtractors`).
+
+WP-PDI-22: `passwords` (the owner's `passwords.PasswordFile`) is read only when
+a PDF or OOXML package turns out to be encrypted.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from my_pa.domain.project_documents.extraction import (
@@ -27,6 +30,7 @@ from my_pa.domain.project_documents.extraction import (
     PassAllowance,
 )
 from my_pa.infrastructure.document_extraction import images, ooxml, pdf, textfiles
+from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     ScratchUnavailableError,
@@ -40,12 +44,22 @@ class NativeExtractors:
     """PDF, OOXML, text, e-mail and image extraction over one OCR engine and scratch."""
 
     def __init__(
-        self, *, ocr: OcrEngine, scratch: ProtectedScratch, elevated_render_bytes: int = 0
+        self,
+        *,
+        ocr: OcrEngine,
+        scratch: ProtectedScratch,
+        elevated_render_bytes: int = 0,
+        passwords: PasswordFile | None = None,
     ) -> None:
         self._ocr = ocr
         self._scratch = scratch
         #: An elevated extraction's image decode budget (`0`: none; corrective 5).
         self._elevated_render = elevated_render_bytes
+        self._passwords = passwords
+
+    def _candidates(self) -> Sequence[str]:
+        """The owner's candidate passwords (WP-PDI-22), read now; `()` without a file."""
+        return () if self._passwords is None else self._passwords.candidates()
 
     @property
     def ocr_available(self) -> bool:
@@ -100,13 +114,14 @@ class NativeExtractors:
                     window,
                     hard_deadline,
                     progress,
+                    self._candidates,
                 )
             if extractor_id == "docx":
-                return ooxml.extract_docx(path, limits, window)
+                return ooxml.extract_docx(path, limits, window, self._candidates)
             if extractor_id == "xlsx":
-                return ooxml.extract_xlsx(path, limits, window)
+                return ooxml.extract_xlsx(path, limits, window, self._candidates)
             if extractor_id == "pptx":
-                return ooxml.extract_pptx(path, limits, window)
+                return ooxml.extract_pptx(path, limits, window, self._candidates)
             if extractor_id == "text":
                 return textfiles.extract_text(path, limits, window)
             if extractor_id == "eml":

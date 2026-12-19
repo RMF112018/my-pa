@@ -58,6 +58,7 @@ from my_pa.infrastructure.document_extraction.isolated import (
     ChildLimits,
     IsolatedExtractors,
 )
+from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
@@ -129,6 +130,12 @@ def _scratch(settings: Settings) -> ProtectedScratch:
     return ProtectedScratch(Path(directory) if directory else None)
 
 
+def _password_file(settings: Settings) -> Path | None:
+    """WP-PDI-22: the owner's password file, when configured."""
+    configured = settings.pdi_extraction_password_file
+    return Path(configured) if configured else None
+
+
 def native_extractors(settings: Settings, scratch: ProtectedScratch) -> IsolatedExtractors:
     """The native extractors, each document in its own bounded child process."""
     timeout = float(settings.pdi_extraction_ocr_timeout_seconds)
@@ -138,6 +145,7 @@ def native_extractors(settings: Settings, scratch: ProtectedScratch) -> Isolated
         ocr_timeout_seconds=timeout,
         scratch=scratch,
         child=child_limits(settings),
+        password_file=_password_file(settings),
     )
 
 
@@ -165,6 +173,7 @@ def project_document_extraction(
 ) -> ProjectDocumentExtraction:
     """The extraction service over the configured workspaces, bounded by settings."""
     scratch = _scratch(settings)
+    password_file = _password_file(settings)
     return ProjectDocumentExtraction(
         stores=ingest_workspace_stores(settings, engine, eager=eager),
         sessions=extraction_sessions(engine),
@@ -173,6 +182,7 @@ def project_document_extraction(
         settings=extraction_settings(settings),
         clock=clock,
         lock=lambda: single_flight(engine, key=PDI_EXTRACTION_LOCK_KEY),
+        password_set=None if password_file is None else PasswordFile(password_file).fingerprint,
     )
 
 

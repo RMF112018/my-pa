@@ -35,7 +35,7 @@ __all__ = ["MAX_FILE_BYTES", "PasswordFile"]
 _LOGGER: Final = logging.getLogger("my_pa.pdi.extraction")
 #: The largest password file read: a list of passwords, not a document.
 MAX_FILE_BYTES: Final = 64 * 1024
-_OPEN: Final = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_OPEN: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 #: The refusals already logged in this process, by `(path, code)`: each once.
 _WARNED: set[tuple[str, str]] = set()
 

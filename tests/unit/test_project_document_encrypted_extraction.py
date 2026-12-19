@@ -630,6 +630,52 @@ def test_an_old_code_refusal_waits_for_a_password_when_none_opens_it(library: Li
 # --- review corrective: the library's own logging -------------------------------------------
 
 
+def test_a_later_logging_reconfiguration_cannot_unsilence_the_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A logging configuration applied after import (as `dictConfig` does to
+    existing loggers: enabled, propagating, level reset) must not let the
+    library's DEBUG records through; the silence is reapplied on every call."""
+    caplog.set_level(logging.DEBUG)
+    names = [n for n in logging.Logger.manager.loggerDict if n.startswith("msoffcrypto")]
+    saved = {
+        n: (lg.level, lg.propagate, lg.disabled)
+        for n in names
+        if isinstance(lg := logging.getLogger(n), logging.Logger)
+    }
+    standard = logging.getLogger("msoffcrypto.method.ecma376_standard")
+    original = OOXMLFile.load_key
+
+    def standard_derivation(self: Any, password: str | None = None, **kwargs: Any) -> None:  # noqa: ANN401
+        key = ECMA376Standard.makekey_from_password(
+            password, 0x660E, 0x8004, 0x18, 128, 16, b"\x01" * 16
+        )
+        ECMA376Standard.verifykey(key, b"\x00" * 16, b"\x00" * 32)
+        original(self, password=password, **kwargs)
+
+    try:
+        for name in [*names, "msoffcrypto.method.ecma376_standard"]:
+            reset = logging.getLogger(name)
+            reset.setLevel(logging.NOTSET)
+            reset.propagate = True
+            reset.disabled = False
+        standard.setLevel(logging.DEBUG)
+        monkeypatch.setattr(OOXMLFile, "load_key", standard_derivation)
+        plain = _plain_documents()["Estimate.xlsx"]
+        passwords = PasswordFile(write_passwords(tmp_path / "pw", [*WRONG, RIGHT]))
+        read = _extract(tmp_path, "a.xlsx", office_encrypted(plain, RIGHT), passwords)
+    finally:
+        for name, (level, propagate, disabled) in saved.items():
+            restored = logging.getLogger(name)
+            restored.setLevel(level)
+            restored.propagate = propagate
+            restored.disabled = disabled
+    assert read.status is JobStatus.STAGED
+    assert not [r for r in caplog.records if r.name.startswith("msoffcrypto")]
+    for secret in ALL_FAKE:
+        assert secret not in caplog.text
+
+
 def test_the_library_never_logs_a_password_or_a_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

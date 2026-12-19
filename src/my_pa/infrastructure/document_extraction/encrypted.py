@@ -131,6 +131,11 @@ _UNUSABLE_RECORDS: Final = (
 
 def decrypt_ooxml(path: Path, passwords: Iterable[str]) -> bytes | Refusal:
     """The plain package's bytes, or why there are none (module docstring)."""
+    # Again on every call, not only at import: a later logging configuration
+    # (`logging.config.dictConfig` re-enables and re-propagates existing loggers)
+    # must not let the library's DEBUG records, which carry the password and the
+    # derived key, reach a handler.
+    _silence_library()
     with path.open("rb") as handle:
         try:
             office = OOXMLFile(handle)

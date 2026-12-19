@@ -38,18 +38,36 @@ pure function of `tests/pins.json` and the digest file, so
 `test_generated_repository_state_is_rendered` compares it with a fresh render.
 Its tier and corpus figures (the `census` section) are measurable only by a full
 `pytest --collect-only` (about three minutes), so plain `regen` keeps them as
-committed and only `regen --measure` re-measures them. The tests never write:
-`test_claimed_test_counts_match_collection.py` compares the committed census
-with the collection it already takes, so a test added without `--measure`
-turns `test_the_census_matches_a_fresh_measurement[<figure>]` red.
+committed and only `regen --measure` re-measures them.
+
+**The census is a floor, not an equality** (WP-CIREL, 2026-12-19). Each figure
+is the least the tree may measure: `test_the_census_matches_a_fresh_measurement`
+fails when a fresh collection finds *fewer* tests, modules or `mypy` files than
+committed (a lost test, a marker that moved tests out of a tier, a module that
+stopped collecting), and passes when it finds more. As an equality the census
+was whole-repository totals that every pull request adding a test had to
+rewrite: the first CI run went red until `regen --measure` was run by hand (9
+of 12 census failures, 2026-12-05 to 12-18, had not touched the census at all),
+and the rewritten lines conflicted with every other open pull request that had
+done the same, so each merge to `main` forced a sync, a re-measure and another
+CI run. A pull request that only adds tests now leaves the census alone. One
+that deliberately removes tests or moves them between tiers lowers the floor
+with `regen --measure`, and that diff is the reviewed acknowledgement. The
+integrator raises the floors to the measured figures with `regen --measure`
+on `main`. The slack a later loss could hide in is bounded: CI on a push to
+`main` fails once a figure exceeds its floor by more than `CENSUS_SLACK_LIMITS`
+(pull requests are never failed for slack). Every census test prints its slack,
+and `check --measure` prints all of it.
 
 Not collected (no `test_` prefix), following `tests/ci_shard.py`.
 
 Usage, from the repository root::
 
     PYTHONPATH=src .venv/bin/python -m tests.pins regen   # rewrite tests/pins.json
-    PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure   # and the census
     PYTHONPATH=src .venv/bin/python -m tests.pins check   # exit 1 if it is stale
+    PYTHONPATH=src .venv/bin/python -m tests.pins check --measure   # and the census floors
+    # Only to lower a floor on purpose, or (integrator) to raise the floors:
+    PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure --fast-skipped N
     PYTHONPATH=src .venv/bin/python -m tests.pins regen --accept-new
     PYTHONPATH=src .venv/bin/python -m tests.pins regen \
         --accept-v1-change reports.read --reason "ADR-0NN: why the v1 shape moves"
@@ -86,7 +104,8 @@ SECTIONS: Final = ("alembic", "vocabulary", "chatllm")
 #: second red for one change.
 DERIVED_SECTIONS: Final = (*SECTIONS, "counts")
 #: Every section of the snapshot. `census` is measured, not derived: only
-#: `regen --measure` writes it (see `measure`).
+#: `regen --measure` writes it (see `measure`), and it is a floor
+#: (`census_shortfall`).
 SNAPSHOT_SECTIONS: Final = (*DERIVED_SECTIONS, "census")
 
 
@@ -635,6 +654,56 @@ def measure(rows: list[tuple[str, frozenset[str]]]) -> dict[str, int]:
     }
 
 
+def census_shortfall(
+    committed: Mapping[str, int],
+    measured: Mapping[str, int],
+    *,
+    figures: tuple[str, ...] = MEASURED,
+) -> list[str]:
+    """Every `MEASURED` figure a fresh measurement finds below its committed floor.
+
+    The census is a floor (see the module docstring): more is current, fewer is
+    a loss that only `regen --measure`, reviewed, may record.
+    """
+    return [
+        f"{figure}: floor {committed[figure]}, measured {measured[figure]}"
+        for figure in figures
+        if measured[figure] < committed[figure]
+    ]
+
+
+#: The most a figure may exceed its floor on `main` (a push to `main` in CI
+#: only; pull requests are unaffected). It bounds the slack a later loss could
+#: hide in: past it, the integrator raises the floors on `main` with
+#: `regen --measure --fast-skipped N`.
+CENSUS_SLACK_LIMITS: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "architecture": 100,
+        "database": 100,
+        "evaluation": 20,
+        "fast_collected": 500,
+        "mypy_files": 10,
+        "src_modules": 10,
+        "test_modules": 10,
+    }
+)
+
+
+def census_excess_slack(
+    committed: Mapping[str, int],
+    measured: Mapping[str, int],
+    *,
+    figures: tuple[str, ...] = MEASURED,
+) -> list[str]:
+    """Every figure measured more than `CENSUS_SLACK_LIMITS` above its floor."""
+    return [
+        f"{figure}: floor {committed[figure]}, measured {measured[figure]}, slack "
+        f"{measured[figure] - committed[figure]} > {CENSUS_SLACK_LIMITS[figure]}"
+        for figure in figures
+        if measured[figure] - committed[figure] > CENSUS_SLACK_LIMITS[figure]
+    ]
+
+
 # --- The generated current-state page (O1-a) ---------------------------------------------
 
 
@@ -655,7 +724,7 @@ def render_state(snapshot: Mapping[str, Any], digests: Mapping[str, Any]) -> str
         name: f"{_figure(census[name])} passed, 0 skipped" for name in ("architecture", "database")
     }
     rows = (
-        ("Tier or corpus", "Selection", "Collected", "A green execution requires"),
+        ("Tier or corpus", "Selection", "Collected (floor)", "Last measured execution"),
         ("---", "---", "---", "---"),
         (
             "FAST",
@@ -711,8 +780,9 @@ plans link here instead of restating them.
 - `tests/architecture/test_pins_are_current.py::test_pins_are_current` binds the
   schema, vocabulary and ChatLLM figures to the source they are derived from.
 - `test_the_census_matches_a_fresh_measurement`, in
-  `tests/architecture/test_claimed_test_counts_match_collection.py`, binds each
-  tier and corpus figure to a fresh `pytest --collect-only` and `find`.
+  `tests/architecture/test_claimed_test_counts_match_collection.py`, holds each
+  tier and corpus figure as a floor under a fresh `pytest --collect-only` and
+  `find`: a measurement below it fails.
 
 ## Schema
 
@@ -744,8 +814,13 @@ plans link here instead of restating them.
 ## Test tiers and corpora
 
 Measured by `regen --measure` from one `pytest --collect-only` over `tests`.
-A tier's figure is what its selection collects; the FAST skip count is not
-measurable at collection and is carried (`regen --measure --fast-skipped N`).
+Each figure is a **floor**: the tree collects at least this many, and CI fails
+when it collects fewer. A pull request that only adds tests leaves these alone;
+the integrator raises them on `main` with `regen --measure`, and CI on a push to
+`main` fails once a figure runs more than a set slack above its floor.
+"Last measured execution" is what the last `regen --measure` recorded.
+The FAST skip count is not measurable at collection and is carried
+(`regen --measure --fast-skipped N`).
 
 {tiers}
 """
@@ -790,10 +865,16 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="with --measure: the FAST tier's skip count, read from a FAST run",
     )
-    commands.add_parser(
+    check = commands.add_parser(
         "check",
         help="exit 1 if tests/pins.json, the digest file or the generated page is stale "
-        "(the census is not re-measured)",
+        "(the census is re-measured only with --measure)",
+    )
+    check.add_argument(
+        "--measure",
+        action="store_true",
+        help="also measure the census and fail if a figure is below its floor "
+        "(one full --collect-only, about three minutes)",
     )
     arguments = parser.parse_args(argv)
     derived = derive()
@@ -848,6 +929,17 @@ def main(argv: list[str] | None = None) -> int:
         load(), digests
     ):
         stale.append(str(STATE_PATH.relative_to(ROOT)))
+    if arguments.measure:
+        floors = load()["census"]
+        measured = measure(census_rows())
+        shortfall = census_shortfall(floors, measured)
+        if shortfall:
+            stale.append(
+                f"census below its floor {shortfall} (only if the loss is intentional: "
+                "`regen --measure --fast-skipped N`, and say why in the pull request)"
+            )
+        slack = {figure: measured[figure] - floors[figure] for figure in MEASURED}
+        print(f"census slack above the committed floors: {slack}")
     if stale:
         print(f"pins are stale in {stale}; run `python -m tests.pins regen`")
         return 1

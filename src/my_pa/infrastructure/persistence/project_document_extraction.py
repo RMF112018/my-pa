@@ -46,6 +46,7 @@ from my_pa.domain.project_documents.extraction import (
     COVERAGE_UNAVAILABLE,
     HELD_MEMORY,
     LEASE_SUSPECTED,
+    LEGACY_ENCRYPTED,
     LEGACY_GAP_PATTERN,
     LEGACY_RESUMABLE,
     MAX_FAILURES,
@@ -279,11 +280,19 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         WP-PDI-20e corrective 1: a job `failed` on `archive_limits_exceeded` (before
         an archive bound only deferred) is claimable too, reopened as `deferred`
         (`claimed_from`), so a released claim leaves it waiting, never failed.
+        WP-PDI-22: a job `unsupported` on the legacy `encrypted` reason is
+        claimable too, reopened as `eligible`, so a released claim leaves it due.
         """
         claimed: set[JobKey] = set()
-        reopened = and_(
-            jobs.c.status == JobStatus.FAILED.value,
-            jobs.c.reason == ARCHIVE_LIMITS_EXCEEDED,
+        reopened = or_(
+            and_(
+                jobs.c.status == JobStatus.FAILED.value,
+                jobs.c.reason == ARCHIVE_LIMITS_EXCEEDED,
+            ),
+            and_(
+                jobs.c.status == JobStatus.UNSUPPORTED.value,
+                jobs.c.reason == LEGACY_ENCRYPTED,
+            ),
         )
         for key in keys:
             row = self._connection.execute(
@@ -293,6 +302,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     status=JobStatus.QUEUED.value,
                     claimed_from=case(
                         (jobs.c.status == JobStatus.FAILED.value, JobStatus.DEFERRED.value),
+                        (jobs.c.status == JobStatus.UNSUPPORTED.value, JobStatus.ELIGIBLE.value),
                         else_=jobs.c.status,
                     ),
                     lease_until=lease_until,

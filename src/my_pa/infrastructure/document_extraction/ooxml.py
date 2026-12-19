@@ -24,6 +24,9 @@ method (`decrypted_method`). With no candidate that opens it the document is
 here (an "extensible" Office encryption, an AES zip member) is `unsupported`
 (`unsupported_encryption`); an OLE file that is not encrypted OOXML is a legacy
 binary file under an OOXML name (`unsupported`, `legacy_binary_format`).
+A ZipCrypto candidate is proved on the smallest encrypted member that holds
+bytes (an empty one's CRC proves nothing); a member that then refuses the
+password (another password, or none) leaves the document `password_required`.
 
 Markup compatibility: of each `mc:AlternateContent`, only the first branch
 (`mc:Choice`) is read and every other branch (`mc:Fallback`, further
@@ -232,6 +235,8 @@ class _Package:
         info = self._infos.get(name)
         if info is None:
             raise _RefusedError("malformed")
+        if info.flag_bits & _ENCRYPTED_MEMBER and info.file_size == 0:
+            return  # nothing to decrypt: an empty member needs no password
         try:
             with self._zip.open(info, pwd=self._password) as member:
                 stream: IO[bytes] = member
@@ -240,24 +245,36 @@ class _Package:
                     if self.read_bytes > self._limits.max_archive_bytes:
                         raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
                     yield chunk
-        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error):
+        except RuntimeError:
+            if info.flag_bits & _ENCRYPTED_MEMBER:
+                # "Bad password for file ..." / "... password required": a member
+                # under a password no candidate proved -- it waits, never final.
+                raise _RefusedError(PASSWORD_REQUIRED, JobStatus.DEFERRED) from None
+            raise _RefusedError("malformed") from None
+        except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
             raise _RefusedError("malformed") from None
 
 
 def _member_password(
     archive: zipfile.ZipFile, locked: list[zipfile.ZipInfo], passwords: Passwords
-) -> bytes:
+) -> bytes | None:
     """The candidate that opens the encrypted (ZipCrypto) members (WP-PDI-22).
 
-    A candidate is accepted only when the smallest encrypted member reads whole
-    with it, its CRC checked (the scheme's own one-byte check passes a wrong
-    password 1 time in 256). AES members cannot be read by the standard library:
-    `unsupported_encryption`.
+    A candidate is accepted only when the smallest encrypted member holding
+    bytes reads whole with it, its CRC checked (the scheme's own one-byte check
+    passes a wrong password 1 time in 256, and an empty member's CRC proves
+    nothing). With only empty encrypted members there is nothing to decrypt and
+    no password is needed (`None`). AES members cannot be read by the standard
+    library: `unsupported_encryption`.
     """
     if any(info.compress_type == _AES_COMPRESSION for info in locked):
         raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED)
-    probe = min(locked, key=lambda info: info.file_size)
+    holding = [info for info in locked if info.file_size > 0]
+    if not holding:
+        return None
+    probe = min(holding, key=lambda info: info.file_size)
     for candidate in passwords():
+        heartbeat.beat()
         password = candidate.encode("utf-8")
         try:
             with archive.open(probe, pwd=password) as member:

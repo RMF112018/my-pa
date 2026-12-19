@@ -1379,8 +1379,10 @@ class Settings(StrictModel):
     #: passwords (UTF-8, one per line; blank and `#` lines skipped), default unset.
     #: Used only when it is a regular file owned by the process user with no
     #: group or other access (`0600`/`0400`); read afresh at each use, never
-    #: logged. Unset or unusable, encrypted documents wait (`password_required`).
-    pdi_extraction_password_file: str | None = Field(default=None, min_length=1, max_length=4096)
+    #: logged. Unset, empty or unusable, encrypted documents wait (`password_required`).
+    pdi_extraction_password_file: str | None = Field(
+        default=None, min_length=1, max_length=4096, repr=False
+    )
     #: WP-PDI-11: the native classification step, env `MY_PA_PDI_CLASSIFICATION_ENABLED`.
     #: Default off. On, the `cycles` plane classifies WP-PDI-10's staged documents
     #: (path and lexical rules, needing no model) into native version-bound records
@@ -2008,6 +2010,16 @@ class Settings(StrictModel):
         }
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
+
+    @field_validator("pdi_extraction_password_file", mode="before")
+    @classmethod
+    def _blank_password_file_is_unset(cls, value: object) -> object:
+        """WP-PDI-22: `MY_PA_PDI_EXTRACTION_PASSWORD_FILE=` (empty or blank) is unset,
+        as an empty scratch directory is: an overlay line left empty never stops
+        the settings from loading."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("local_model_url", mode="before")
     @classmethod

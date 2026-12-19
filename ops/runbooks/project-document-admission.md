@@ -618,7 +618,7 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
-| `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22: the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
+| `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22 (empty or blank: unset): the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
 
 **Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page
 windows (`CHECKPOINT_PAGES`), each in its own child and saved to
@@ -1005,11 +1005,20 @@ is settled, and only for the page or region it affects.
   - **Passwords.** `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` (table above). Only the
     file's path goes to the extraction child, which reads and checks the file
     itself; no password is logged, put in an exception, a result, a job row
-    or a metric. OOXML is decrypted in memory (`msoffcrypto-tool`, ECMA-376
-    agile/standard; about twice the file's size, inside the child's memory
-    limit); PDFs are opened through pdfium with the password (pdfium tries
-    the empty user password first, so an owner-password-only PDF needs none).
-    No decrypted copy is written to disk.
+    or a metric; the library's own DEBUG logging (which prints the password
+    and key for "standard" encryption) is silenced in every process that
+    decrypts. OOXML is decrypted in memory (`msoffcrypto-tool`, ECMA-376
+    agile/standard): peak memory is about 4.2 times the file's size
+    (measured: 448 MiB for a 100 MiB agile `.docx`), so size the child's
+    memory limit for the largest encrypted package expected. PDFs are opened
+    through pdfium with the password (pdfium tries the empty user password
+    first, so an owner-password-only PDF needs none). No decrypted copy is
+    written to disk. Each candidate beats the child's heartbeat (key
+    derivation is slow by design); an agile `spinCount` over 10,000,000 (the
+    format's own bound) is `unsupported_encryption`. A password the verifier
+    accepts but that does not decrypt the package is `malformed`, never a
+    wait. A ZipCrypto candidate is proved on the smallest non-empty encrypted
+    member; a member under another password leaves the file waiting.
   - **Waiting.** A file no candidate opens is `deferred` `password_required`:
     no retry time, never a counted failure, its kept scratch copy released.
     Each pass reads the password set's fingerprint (a digest of the file's
@@ -1025,6 +1034,11 @@ is settled, and only for the page or region it affects.
     digits) and reopens every `unsupported` `encrypted` job as `eligible`,
     read once at the next pass. An OLE file under an OOXML name that is not
     encrypted OOXML is now `unsupported` `legacy_binary_format`.
+  - **Deploy race.** A pass of the old image between the migration and the
+    container's recreation settles such jobs `unsupported` `encrypted` again.
+    The new code keeps treating that legacy pair as due (`LEGACY_ENCRYPTED`;
+    the SQL `claim` takes it, back to `eligible` if released), so no manual
+    step is needed: every such job is read at the new code's first pass.
   - **Mount a directory, not the file.** A single-file bind mount keeps the
     old inode when an editor replaces the file; mount the 0700 directory
     holding it (read-only) and point the setting at the file inside.

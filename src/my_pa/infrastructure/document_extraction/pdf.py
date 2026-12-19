@@ -325,6 +325,7 @@ def _open(path: Path, passwords: Passwords | None) -> Any | ExtractionResult:  #
     if code != pdfium_c.FPDF_ERR_PASSWORD:
         return ExtractionResult(JobStatus.FAILED, "malformed")
     for candidate in passwords() if passwords is not None else ():
+        heartbeat.beat()  # a key derivation per candidate (`encrypted`)
         _prime_last_error()
         try:
             return pdfium.PdfDocument(str(path), password=candidate)

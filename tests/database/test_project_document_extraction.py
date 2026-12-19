@@ -34,6 +34,7 @@ from my_pa.bootstrap.project_document_extraction import (
 from my_pa.domain.project_documents import extraction as domain
 from my_pa.domain.project_documents.extraction import ExtractionLimits, Extractor
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.jobs.cycle_scheduler import single_flight
@@ -109,6 +110,8 @@ class XWorld:
     settings: ExtractionSettings = field(default_factory=ExtractionSettings)
     #: Wraps the native extractors (a test's failing or slow extractor), if set.
     wrap: Any = None
+    #: WP-PDI-22: the owner's password file, if configured.
+    password_file: Path | None = None
 
     @property
     def engine(self) -> Engine:
@@ -124,10 +127,19 @@ class XWorld:
             settings=settings,
             clock=self.world.clock,
             lock=lambda: single_flight(self.engine, key=PDI_EXTRACTION_LOCK_KEY),
+            password_set=None if self.password_file is None else self._passwords().fingerprint,
         )
 
+    def _passwords(self) -> PasswordFile:
+        assert self.password_file is not None
+        return PasswordFile(self.password_file)
+
     def _extractors(self) -> Any:  # noqa: ANN401
-        native = NativeExtractors(ocr=self.ocr, scratch=ProtectedScratch(self.scratch))
+        native = NativeExtractors(
+            ocr=self.ocr,
+            scratch=ProtectedScratch(self.scratch),
+            passwords=None if self.password_file is None else self._passwords(),
+        )
         return native if self.wrap is None else self.wrap(native)
 
     def run(self, **overrides: Any) -> dict[str, int]:  # noqa: ANN401
@@ -454,6 +466,54 @@ def test_a_disabled_root_is_not_extracted(xworld: XWorld) -> None:
     xworld.run()
     extracted = {key for key, (status, _r, _n) in xworld.jobs().items() if status == "staged"}
     assert extracted == {(_sha(SHARED_PDF), "pdf")}
+
+
+def test_the_tried_password_set_is_stored_and_the_job_waits_on_it(
+    xworld: XWorld, tmp_path: Path
+) -> None:
+    """WP-PDI-22, through the SQL store: the fingerprint of the set a waiting job
+    tried is kept, so the next pass leaves it alone until the file changes."""
+    from tests.unit.test_project_document_encrypted_extraction import write_passwords
+
+    xworld.password_file = write_passwords(tmp_path / "pw", ["synthetic-wrong"])
+    xworld.run()
+
+    def locked() -> Any:  # noqa: ANN401
+        with xworld.engine.connect() as connection:
+            return connection.execute(
+                select(project_document_extraction_jobs).where(
+                    project_document_extraction_jobs.c.extractor_id == "pdf",
+                    project_document_extraction_jobs.c.sha256.startswith(_sha(LOCKED)),
+                )
+            ).one()
+
+    row = locked()
+    assert (row.status, row.reason, row.failures) == ("deferred", "password_required", 0)
+    assert row.password_set == PasswordFile(xworld.password_file).fingerprint()
+    attempts = row.attempts
+    xworld.run()
+    assert locked().attempts == attempts  # not due: the set it tried is unchanged
+    write_passwords(tmp_path / "pw", ["synthetic-wrong", "pw"])  # the fixture's fake password
+    xworld.run()
+    row = locked()
+    assert (row.status, row.reason, row.attempts) == ("staged", None, attempts + 1)
+    assert {method for _l, method, _t in xworld.passages("pdf")} >= {"pdf_text_layer_decrypted"}
+
+
+def test_an_old_code_refusal_after_the_migration_is_claimed_again(xworld: XWorld) -> None:
+    """WP-PDI-22 deploy race: an old container settles the locked PDF
+    `unsupported`/`encrypted` after the migration reopened it; the SQL store
+    still claims it, so the new code reads it (here: it waits for a password)."""
+    xworld.run()
+    jobs = project_document_extraction_jobs
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.sha256.startswith(_sha(LOCKED)), jobs.c.extractor_id == "pdf")
+            .values(status="unsupported", reason="encrypted", next_attempt_at=None)
+        )
+    xworld.run()
+    assert xworld.jobs()[(_sha(LOCKED), "pdf")] == ("deferred", "password_required", 0)
 
 
 def test_status_counts_files_by_job_status_per_library(xworld: XWorld) -> None:

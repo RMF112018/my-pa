@@ -87,16 +87,20 @@ DEFAULTS: Final = ExtractionLimits()
 # --- synthetic documents ------------------------------------------------------------------
 
 
-def scanned_pdf(widths: Sequence[float], height: float = 400.0) -> bytes:
+def scanned_pdf(
+    widths: Sequence[float], height: float = 400.0, *, encrypt: str | None = None
+) -> bytes:
     """One page per width, no text layer (a drawn box): every page goes to OCR.
 
     Each page has its own width, so its rendered raster tells the fake engine
-    which page it is.
+    which page it is. `encrypt`: a (fake) user password (WP-PDI-22).
     """
+    from reportlab.lib.pdfencrypt import StandardEncryption
     from reportlab.pdfgen import canvas
 
     buffer = io.BytesIO()
-    pdf = canvas.Canvas(buffer, invariant=1)
+    encryption = StandardEncryption(encrypt, canPrint=1) if encrypt else None
+    pdf = canvas.Canvas(buffer, invariant=1, encrypt=encryption)
     for width in widths:
         pdf.setPageSize((width, height))
         pdf.rect(10, 10, 20, 20, fill=1)
@@ -565,6 +569,10 @@ class MemoryStore:
             elif (row["status"], row["reason"]) == ("failed", "archive_limits_exceeded"):
                 # As the SQL store (corrective 1): reopened as `deferred`.
                 row.update(claimed_from="deferred", status="queued", lease_until=lease_until)
+                claimed.add(key)
+            elif (row["status"], row["reason"]) == ("unsupported", "encrypted"):
+                # As the SQL store (WP-PDI-22): the legacy reason reopened as `eligible`.
+                row.update(claimed_from="eligible", status="queued", lease_until=lease_until)
                 claimed.add(key)
         return claimed
 

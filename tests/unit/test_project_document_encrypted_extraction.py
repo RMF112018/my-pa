@@ -18,20 +18,29 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import os
 import struct
+import subprocess
+import sys
 import zipfile
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Final
 
+import olefile  # type: ignore[import-untyped]
 import pytest
 from msoffcrypto import exceptions as office_errors  # type: ignore[import-untyped]
+from msoffcrypto.format import ooxml as library_ooxml  # type: ignore[import-untyped]
 from msoffcrypto.format.ooxml import OOXMLFile  # type: ignore[import-untyped]
+from msoffcrypto.method.ecma376_standard import (  # type: ignore[import-untyped]
+    ECMA376Standard,
+)
 
+import my_pa
 from my_pa.application.project_document_extraction import (
     ExtractionSettings,
     ProjectDocumentExtraction,
@@ -39,7 +48,9 @@ from my_pa.application.project_document_extraction import (
 from my_pa.bootstrap.project_document_extraction import native_extractors
 from my_pa.bootstrap.settings import Settings
 from my_pa.domain.project_documents.extraction import (
+    LEGACY_ENCRYPTED,
     PASSWORD_REQUIRED,
+    UNSUPPORTED_ENCRYPTION,
     Candidate,
     ExtractionResult,
     JobKey,
@@ -53,6 +64,8 @@ from my_pa.domain.project_documents.extraction import (
     select_extractor,
 )
 from my_pa.domain.project_documents.health import EXTRACTION_BLOCKING_REASONS
+from my_pa.infrastructure.document_extraction import encrypted as encrypted_module
+from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
 from my_pa.infrastructure.document_extraction.passwords import PasswordFile
@@ -71,9 +84,13 @@ from tests.unit.test_project_document_resumable_extraction import (
     NOW,
     PRINCIPAL,
     PROJECT,
+    THREE_PAGES,
+    WIDTHS,
     MemoryStore,
     Passes,
+    _unbounded,
     _version,
+    scanned_pdf,
 )
 
 #: Fake passwords. The right one, wrong ones, and one with spaces at both ends.
@@ -140,15 +157,27 @@ class _ZipCrypto:
         return bytes(out)
 
 
-def zipcrypto_package(plain: bytes, password: str) -> bytes:
-    """`plain`'s members re-stored, each encrypted with ZipCrypto under `password`."""
+def zipcrypto_package(
+    plain: bytes,
+    password: str,
+    *,
+    extra: Sequence[tuple[str, bytes]] = (),
+    passwords: Mapping[str, str] | None = None,
+) -> bytes:
+    """`plain`'s members (and `extra`) re-stored, each encrypted with ZipCrypto
+    under `password`, or the member's own in `passwords`."""
     with zipfile.ZipFile(io.BytesIO(plain)) as source:
         members = [(info.filename, source.read(info)) for info in source.infolist()]
+    members.extend(extra)
     local, central = bytearray(), bytearray()
     for name, data in members:
         crc = zlib.crc32(data)
-        header = bytes(range(11)) + bytes([crc >> 24])  # the check byte: the CRC's high byte
-        body = _ZipCrypto(password.encode()).encrypt(header + data)
+        # Eleven bytes of its own per member (random in a real archive: with one
+        # shared prefix, a password passing one member's check passes them all),
+        # then the check byte, the CRC's high byte.
+        header = hashlib.sha256(name.encode()).digest()[:11] + bytes([crc >> 24])
+        secret = (passwords or {}).get(name, password)
+        body = _ZipCrypto(secret.encode()).encrypt(header + data)
         encoded = name.encode()
         fields = (20, 0x1, 0, 0, 0x21, crc, len(body), len(data), len(encoded), 0)
         central += struct.pack("<4s2H", b"PK\x01\x02", 20, 20)
@@ -563,3 +592,346 @@ def test_an_insecure_password_file_is_a_waiting_job_and_one_warning(
     library.password_file.chmod(0o600)
     library.run()
     assert library.row["status"] == "staged"
+
+
+# --- review corrective (WP-PDI-22): the deploy race ---------------------------------------
+
+
+def test_a_legacy_encrypted_refusal_is_always_due() -> None:
+    def picked(status: JobStatus, reason: str) -> bool:
+        return due(status, None, reason, now=NOW, ocr_available=True)
+
+    assert picked(JobStatus.UNSUPPORTED, LEGACY_ENCRYPTED) is True
+    assert picked(JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION) is False
+    assert picked(JobStatus.UNSUPPORTED, "legacy_binary_format") is False
+
+
+def test_an_old_code_pass_racing_the_deploy_is_undone(library: Library) -> None:
+    """Migrated, then settled `unsupported`/`encrypted` again by an old container:
+    the new code still reads it -- with the right password, staged."""
+    library.run(configured=False)
+    library.row.update(status="unsupported", reason=LEGACY_ENCRYPTED, password_set=None)
+    write_passwords(library.password_file.parent, [*WRONG, RIGHT])
+    library.run()
+    row = library.row
+    assert (row["status"], row["reason"], row["failures"]) == ("staged", None, 0)
+
+
+def test_an_old_code_refusal_waits_for_a_password_when_none_opens_it(library: Library) -> None:
+    library.run(configured=False)
+    library.row.update(status="unsupported", reason=LEGACY_ENCRYPTED, password_set=None)
+    library.run(configured=False)
+    assert (library.row["status"], library.row["reason"]) == ("deferred", PASSWORD_REQUIRED)
+
+
+# --- review corrective: the library's own logging -------------------------------------------
+
+
+def test_the_library_never_logs_a_password_or_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """msoffcrypto logs the password and the derived key at DEBUG for "standard"
+    encryption; with the root at DEBUG and the library's module given DEBUG
+    itself, nothing of it reaches a handler."""
+    caplog.set_level(logging.DEBUG)
+    standard = logging.getLogger("msoffcrypto.method.ecma376_standard")
+    previous = standard.level
+    standard.setLevel(logging.DEBUG)
+    original = OOXMLFile.load_key
+
+    def standard_derivation(self: Any, password: str | None = None, **kwargs: Any) -> None:  # noqa: ANN401
+        # The real "standard" derivation and verification, as for a standard file.
+        key = ECMA376Standard.makekey_from_password(
+            password, 0x660E, 0x8004, 0x18, 128, 16, b"\x01" * 16
+        )
+        ECMA376Standard.verifykey(key, b"\x00" * 16, b"\x00" * 32)
+        original(self, password=password, **kwargs)
+
+    try:
+        monkeypatch.setattr(OOXMLFile, "load_key", standard_derivation)
+        plain = _plain_documents()["Estimate.xlsx"]
+        passwords = PasswordFile(write_passwords(tmp_path / "pw", [*WRONG, RIGHT]))
+        read = _extract(tmp_path, "a.xlsx", office_encrypted(plain, RIGHT), passwords)
+    finally:
+        standard.setLevel(previous)
+    assert read.status is JobStatus.STAGED
+    assert not [r for r in caplog.records if r.name.startswith("msoffcrypto")]
+    for secret in ALL_FAKE:
+        assert secret not in caplog.text
+
+
+def test_a_fresh_child_process_is_silent_too() -> None:
+    """The child imports the extractors (and so `encrypted`) before any decryption."""
+    script = (
+        "import logging, sys\n"
+        "logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)\n"
+        # What the child imports to extract (`child._run`), before any decryption.
+        "import my_pa.infrastructure.document_extraction.extractors\n"
+        "from msoffcrypto.method.ecma376_standard import ECMA376Standard as S\n"
+        f"S.makekey_from_password({RIGHT!r}, 0x660E, 0x8004, 0x18, 128, 16, bytes(16))\n"
+        "print('derived', file=sys.stderr)\n"
+    )
+    environment = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(Path(my_pa.__file__).parents[1]), *sys.path]),
+    }
+    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+        check=True,
+    )
+    assert "derived" in done.stderr
+    assert RIGHT not in done.stderr
+    assert "msoffcrypto" not in done.stderr
+
+
+# --- review corrective: a verified key that does not decrypt -------------------------------
+
+
+def test_a_verified_password_that_does_not_decrypt_is_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tried: list[str] = []
+    original = OOXMLFile.load_key
+
+    def counting(self: Any, password: str | None = None, **kwargs: Any) -> None:  # noqa: ANN401
+        tried.append(str(password))
+        original(self, password=password, **kwargs)
+
+    def broken(_self: Any, _out: Any, **_kwargs: Any) -> None:  # noqa: ANN401
+        raise office_errors.InvalidKeyError("The file could not be decrypted")
+
+    monkeypatch.setattr(OOXMLFile, "load_key", counting)
+    monkeypatch.setattr(OOXMLFile, "decrypt", broken)
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [RIGHT, *WRONG]))
+    data = office_encrypted(_plain_documents()["Scope.docx"], RIGHT)
+    result = _extract(tmp_path, "a.docx", data, passwords)
+    assert (result.status, result.reason) == (JobStatus.FAILED, "malformed")
+    assert tried == [RIGHT]  # the verified password ends the search
+
+
+# --- review corrective: ZipCrypto members ---------------------------------------------------
+
+
+def _passes_check(package: bytes, member: str, candidate: str) -> bool:
+    """Whether `candidate` passes the one-byte check of `member` (zipfile's own)."""
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        try:
+            archive.open(member, pwd=candidate.encode()).close()
+        except RuntimeError:
+            return False
+    return True
+
+
+def test_an_empty_encrypted_member_never_proves_a_password(tmp_path: Path) -> None:
+    plain = _plain_documents()["Scope.docx"]
+    expected = _extract(tmp_path, "plain.docx", plain, None)
+    package = zipcrypto_package(plain, RIGHT, extra=[("docProps/empty.xml", b"")])
+    # A wrong candidate the empty member's check passes (1 in 256), found here.
+    fooled = next(
+        candidate
+        for candidate in (f"Synthetic-Wrong-{n}" for n in range(20_000))
+        if _passes_check(package, "docProps/empty.xml", candidate)
+        and not _passes_check(package, "word/document.xml", candidate)
+    )
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [fooled, RIGHT]))
+    result = _extract(tmp_path, "a.docx", package, passwords)
+    assert result.status is JobStatus.STAGED
+    assert [u.text for u in result.units] == [u.text for u in expected.units]
+
+
+def test_a_member_under_another_password_waits_rather_than_fails(tmp_path: Path) -> None:
+    plain = _plain_documents()["Scope.docx"]
+    other = next(
+        candidate
+        for candidate in (f"Synthetic-Other-{n}" for n in range(20_000))
+        if not _passes_check(
+            zipcrypto_package(plain, RIGHT, passwords={"word/document.xml": candidate}),
+            "word/document.xml",
+            RIGHT,
+        )
+    )
+    package = zipcrypto_package(plain, RIGHT, passwords={"word/document.xml": other})
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [RIGHT]))
+    result = _extract(tmp_path, "a.docx", package, passwords)
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, PASSWORD_REQUIRED)
+
+
+# --- review corrective: slow key derivation ------------------------------------------------
+
+
+class _Beats:
+    def __init__(self) -> None:
+        self.count = 0
+
+    def beat(self) -> None:
+        self.count += 1
+
+
+@pytest.fixture
+def beats(monkeypatch: pytest.MonkeyPatch) -> _Beats:
+    recorder = _Beats()
+    monkeypatch.setattr(heartbeat, "beat", recorder.beat)
+    return recorder
+
+
+def test_every_office_candidate_beats_the_heartbeat(tmp_path: Path, beats: _Beats) -> None:
+    path = tmp_path / "a.xlsx"
+    path.write_bytes(office_encrypted(_plain_documents()["Estimate.xlsx"], RIGHT))
+    plain = encrypted_module.decrypt_ooxml(path, [*WRONG, RIGHT])
+    assert isinstance(plain, bytes)
+    assert beats.count == 3
+
+
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+def test_every_pdf_and_zip_candidate_beats_the_heartbeat(
+    tmp_path: Path, beats: _Beats, kind: str
+) -> None:
+    """Two wrong candidates ahead of the right one: exactly two more beats."""
+    if kind == "pdf":
+        locked = pdf_bytes(["Synthetic secret page one"], encrypt=RIGHT)
+    else:
+        locked = zipcrypto_package(_plain_documents()["Scope.docx"], RIGHT)
+    counted = []
+    for name, lines in (("one", [RIGHT]), ("three", [*WRONG, RIGHT])):
+        beats.count = 0
+        passwords = PasswordFile(write_passwords(tmp_path / name, lines))
+        result = _extract(tmp_path, f"{name}.{kind}", locked, passwords)
+        assert result.status is JobStatus.STAGED
+        counted.append(beats.count)
+    assert counted[1] - counted[0] == len(WRONG)
+
+
+def _with_spin_count(data: bytes, spin: int, tmp_path: Path) -> bytes:
+    """The agile file with its `spinCount` rewritten in place (same stream size)."""
+    path = tmp_path / "spin.bin"
+    path.write_bytes(data)
+    with olefile.OleFileIO(str(path), write_mode=True) as ole:
+        info = ole.openstream("EncryptionInfo").read()
+        old = b'spinCount="100000"'
+        new = f'spinCount="{spin}"'.encode()
+        declaration = b' standalone="yes"?>'
+        padding = len(old) + len(declaration) - len(new) - len(b"?>")
+        assert padding >= 0 and old in info and declaration in info
+        changed = info.replace(old, new).replace(declaration, b" " * padding + b"?>")
+        assert len(changed) == len(info)
+        ole.write_stream("EncryptionInfo", changed)
+    return path.read_bytes()
+
+
+def test_an_implausible_spin_count_is_unsupported_encryption(tmp_path: Path) -> None:
+    data = office_encrypted(_plain_documents()["Estimate.xlsx"], RIGHT)
+    spun = _with_spin_count(data, 20_000_000, tmp_path)
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [RIGHT]))
+    result = _extract(tmp_path, "a.xlsx", spun, passwords)
+    assert (result.status, result.reason) == (JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION)
+
+
+def test_the_spin_bound_holds_whatever_the_library_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A library version that parsed past the bound would still not be asked to spin."""
+    real = library_ooxml._parseinfo
+
+    def unchecked(stream: Any) -> Any:  # noqa: ANN401
+        kind, info = real(stream)
+        return kind, {**info, "spinValue": encrypted_module.MAX_SPIN_COUNT + 1}
+
+    def never(*_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401
+        raise AssertionError("a key was derived past the spin bound")
+
+    monkeypatch.setattr(library_ooxml, "_parseinfo", unchecked)
+    monkeypatch.setattr(OOXMLFile, "load_key", never)
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [RIGHT]))
+    data = office_encrypted(_plain_documents()["Estimate.xlsx"], RIGHT)
+    result = _extract(tmp_path, "a.xlsx", data, passwords)
+    assert (result.status, result.reason) == (JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION)
+
+
+# --- review corrective: settings ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_password_file_setting_is_unset(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = "postgresql+psycopg://user@db.invalid/my_pa"
+    assert Settings(database_url=database, pdi_extraction_password_file=value) == Settings(
+        database_url=database
+    )
+    monkeypatch.setenv("MY_PA_PDI_EXTRACTION_PASSWORD_FILE", value)
+    assert Settings(database_url=database).pdi_extraction_password_file is None
+
+
+# --- review corrective: an encrypted PDF across windows and children ------------------------
+
+
+def test_an_encrypted_scan_is_read_across_resumable_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    passes = Passes(tmp_path, monkeypatch, store=PasswordStore())
+    key = passes.add("A/locked-scan.pdf", scanned_pdf(WIDTHS, encrypt=RIGHT))
+    password_file = write_passwords(tmp_path / "pw", [*WRONG, RIGHT])
+
+    def run() -> None:
+        @contextmanager
+        def session() -> Iterator[MemoryStore]:
+            yield passes.store
+
+        scratch = ProtectedScratch(tmp_path / "s")
+        passwords = PasswordFile(password_file)
+        ProjectDocumentExtraction(
+            stores=lambda _workspace: passes.workspace,  # type: ignore[arg-type,return-value]
+            sessions=session,
+            extractors=NativeExtractors(ocr=passes.ocr, scratch=scratch, passwords=passwords),
+            scratch=scratch,
+            settings=ExtractionSettings(**THREE_PAGES),  # type: ignore[arg-type]
+            clock=lambda: passes.now,
+            password_set=passwords.fingerprint,
+        ).run(PRINCIPAL)
+
+    states = []
+    for _ in range(6):
+        run()
+        row = passes.store.rows[key]
+        states.append((row["status"], row["reason"]))
+        if row["status"] == "staged":
+            break
+    assert states == [
+        ("partial", "pages_pending"),
+        ("partial", "pages_pending"),
+        ("staged", None),
+    ]
+    assert passes.store.rows[key]["passages"] == _unbounded(tmp_path, scanned_pdf(WIDTHS))
+
+
+def test_an_encrypted_pdf_is_read_window_by_window_in_children(tmp_path: Path) -> None:
+    pages: list[str | None] = [f"Synthetic locked page {n}" for n in range(1, 5)]
+    scratch = ProtectedScratch(tmp_path / "s")
+    scratch.prepare()
+
+    def isolated(password_file: Path | None) -> IsolatedExtractors:
+        return IsolatedExtractors(
+            ocr=TesseractOcr("definitely-not-a-real-ocr-binary", timeout_seconds=5.0),
+            tesseract="definitely-not-a-real-ocr-binary",
+            ocr_timeout_seconds=5.0,
+            scratch=scratch,
+            child=ChildLimits(seconds=60.0),
+            password_file=password_file,
+        )
+
+    capture = tmp_path / "s" / "capture-a.pdf"
+    capture.write_bytes(pdf_bytes(pages, encrypt=RIGHT))
+    unread = isolated(None).extract(capture, "pdf", LIMITS, PassAllowance(10, 10), window=(1, 2))
+    assert (unread.status, unread.reason) == (JobStatus.DEFERRED, PASSWORD_REQUIRED)
+    reader = isolated(write_passwords(tmp_path / "pw", [*WRONG, RIGHT]))
+    read: list[str] = []
+    for window in ((1, 2), (3, 4)):
+        result = reader.extract(capture, "pdf", LIMITS, PassAllowance(10, 10), window=window)
+        assert result.status is not JobStatus.DEFERRED, result
+        assert {u.method for u in result.units} == {"pdf_text_layer_decrypted"}
+        read.extend(u.text for u in result.units)
+    assert read == pages

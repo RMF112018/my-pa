@@ -278,10 +278,15 @@ classifiers = [
 #                     passes them); ceiling at the next major after the
 #                     measured 6.1.2. Security surface: it parses admitted encrypted
 #                     packages in the extraction child only, under its memory
-#                     and CPU limits, and holds the owner's passwords in memory
-#                     for one attempt; it logs no key material, opens no socket
-#                     and writes no file. Removal path: encrypted packages
-#                     wait `deferred` (`password_required`) again.
+#                     and CPU limits (peak about 4.2x the file's size: 448 MiB
+#                     measured for a 100 MiB agile `.docx`), and holds the
+#                     owner's passwords in memory for one attempt; it opens no
+#                     socket and writes no file. It DOES log the password and
+#                     the derived key at DEBUG ("standard" encryption), so
+#                     `encrypted.py` silences its `msoffcrypto` logger tree at
+#                     import (tested in-process and in a fresh process).
+#                     Removal path: encrypted packages wait `deferred`
+#                     (`password_required`) again.
 dependencies = [
   "pydantic>=2.12,<3",
   "PyJWT[crypto]>=2.10.1,<3",

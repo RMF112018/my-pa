@@ -72,6 +72,7 @@ __all__ = [
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
     "LEASE_SUSPECTED",
+    "LEGACY_ENCRYPTED",
     "LEGACY_GAP_CODES",
     "LEGACY_GAP_PATTERN",
     "LEGACY_RESUMABLE",
@@ -261,6 +262,12 @@ PASSWORD_REQUIRED: Final = "password_required"  # noqa: S105 - a reason code, no
 #: pdfium does not implement, an Office "extensible" encryption, an AES zip
 #: member): `unsupported`, final -- the only encrypted content that is.
 UNSUPPORTED_ENCRYPTION: Final = "unsupported_encryption"
+#: WP-PDI-22: the reason an encrypted file was settled `unsupported` under before
+#: passwords were read. Migration 36fbb2ff93b7 reopens such jobs once, but a pass
+#: of the old code between that migration and the new container settles them so
+#: again; `due` therefore keeps reopening them (and the store's `claim` takes
+#: them, back to `eligible` if released) -- no code writes it any more.
+LEGACY_ENCRYPTED: Final = "encrypted"
 #: WP-PDI-22: appended to the method of every unit read from a decrypted file
 #: (`decrypted_method`): non-secret provenance, never which password opened it.
 DECRYPTED_SUFFIX: Final = "_decrypted"
@@ -2079,8 +2086,10 @@ def due(
     so is one a cap cut (`LIMIT_CUT_CODES`), by its reason, a `pages N:
     page_limit` gap or the staging's own `document_limit: ...` gap.
     Corrective 1: a job `failed` on `archive_limits_exceeded` is reopened.
-    WP-PDI-22: a `password_required` job waits on the owner's password set, not
-    on time: due exactly when a usable set (`password_set`, its fingerprint now)
+    WP-PDI-22: so is one `unsupported` on the legacy `encrypted` reason
+    (`LEGACY_ENCRYPTED`), whatever settled it there after the migration. A
+    `password_required` job waits on the owner's password set, not on time:
+    due exactly when a usable set (`password_set`, its fingerprint now)
     differs from the one its last attempt tried (`tried_password_set`).
     """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
@@ -2091,6 +2100,10 @@ def due(
         # Corrective 1: settled `failed` before an archive bound only deferred;
         # reopened (once: it is never `failed` for it again), so it is retried
         # elevated and, if still past the bounds, held visibly as `deferred`.
+        return True
+    if status is JobStatus.UNSUPPORTED and reason == LEGACY_ENCRYPTED:
+        # WP-PDI-22: settled before passwords were read (or by an old-code pass
+        # racing the deploy); read now, so it stages or waits for a password.
         return True
     if status is JobStatus.PARTIAL and (
         reason in LEGACY_RESUMABLE

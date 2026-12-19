@@ -73,7 +73,7 @@ class RecordFamily(StrEnum):
 
 
 class FamilyView(StrEnum):
-    """One view per registered header signature (17)."""
+    """One view per registered header signature (19)."""
 
     OAC = "oac"
     WITH_DATE_CLOSED = "with_date_closed"
@@ -94,6 +94,10 @@ class FamilyView(StrEnum):
     CHANGE_EVENT_LINES = "change_event_lines"
     #: WP4P-2 ruling P2-1: `reconciliation` plus the three exported `> ID` columns.
     RECONCILIATION_WITH_IDS = "reconciliation_with_ids"
+    #: Flat Procore RFI tool export (the published register), beside the grouped PULSE views.
+    RFI_REGISTER = "rfi_register"
+    #: Flat Procore Observations tool export (the published register).
+    OBSERVATION_REGISTER = "observation_register"
 
 
 #: Each view belongs to exactly one family.
@@ -116,6 +120,8 @@ FAMILY_OF_VIEW: Final = MappingProxyType(
         FamilyView.WEATHER: RecordFamily.DAILY_LOG,
         FamilyView.CHANGE_EVENT_LINES: RecordFamily.CHANGE_EVENTS,
         FamilyView.RECONCILIATION_WITH_IDS: RecordFamily.CHANGE_ORDER_RECONCILIATION,
+        FamilyView.RFI_REGISTER: RecordFamily.RFIS,
+        FamilyView.OBSERVATION_REGISTER: RecordFamily.OBSERVATIONS,
     }
 )
 

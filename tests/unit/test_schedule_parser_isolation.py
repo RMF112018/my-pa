@@ -298,17 +298,52 @@ def test_bounds_maximal_synthetic_is_at_or_near_every_production_cap() -> None:
     assert 0.95 * limits.max_text_chars <= characters <= limits.max_text_chars, characters
 
 
+#: The positive controls run at the production wall ceiling (the handler's
+#: 150 s, `SCHEDULE_PARSE_MAX_WALL_SECONDS`), so every production limit applies
+#: as production applies it: the address-space cap, the in-child deadline at
+#: wall - 1 s, `RLIMIT_CPU` at ceil(wall) + 1 s and the parent kill at wall + 2 s.
+PRODUCTION_WALL: Final = process._MAX_WALL_SECONDS
+#: The child's CPU budget: half the production in-child deadline, the same 2x
+#: headroom R7-F01 requires of `VmPeak` under the address-space cap.
+#:
+#: **Why CPU and not the wall** (WP-CIREL). These rows used `WALL` (60 s), so the
+#: child's own deadline fell at 59 s of *wall* time. In the advisory xdist lane
+#: (`-n auto` on a 4-vCPU runner) the child shares its CPU with four workers and
+#: their children, and the bounds-maximal row failed 26 of the last 50 failed PR
+#: runs (2026-12-05 to 12-18): 23 times `FAILED` at 59.3-59.9 s (the in-child
+#: deadline) and 3 times `processing_budget_exceeded` at 62.1 s (the parent kill).
+#: The same parse took 18-31 s of wall in the serial shards (the headroom row's
+#: duration), and locally 12.0 s CPU / 17.3 s wall unloaded but 4.5 s CPU and
+#: `FAILED` at a 30 s wall under 90 busy processes: the wall measured the
+#: runner's load, not the parser. CPU time does not move with load (12.1 s and
+#: 12.3 s under 56 and 90 busy processes), so it is the budget asserted.
+CHILD_CPU_BUDGET_SECONDS: Final = (PRODUCTION_WALL - 1.0) / 2
+
+
+def _children_cpu_seconds() -> float:
+    """User + system CPU of every reaped child of this process so far."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
 @LINUX_ONLY
 @pytest.mark.parametrize("name", MEMORY_CASES)
 def test_largest_golden_parses_under_production_limits(name: str) -> None:
     """Positive control: the 1 GiB cap breaks neither the largest golden nor the
-    bounds-maximal synthetic (contract 3.4.8, FR7-F01)."""
+    bounds-maximal synthetic (contract 3.4.8, FR7-F01), at the production wall,
+    within half the production deadline in child CPU time."""
     build, expected = MEMORY_CASES[name]
     case = build()
+    before = _children_cpu_seconds()
     outcome = run_isolated_parse(
-        case.pdf, expected_data_date=case.expected_data_date, wall_seconds=WALL
+        case.pdf, expected_data_date=case.expected_data_date, wall_seconds=PRODUCTION_WALL
     )
+    # The one child `run_isolated_parse` started and reaped: tests run one at a
+    # time per process, xdist workers included.
+    child_cpu = _children_cpu_seconds() - before
+    print(f"child CPU seconds [{name}]: {child_cpu:.1f}")  # the measured margin, for the CI log
     assert isinstance(outcome, ParsedResult), outcome
+    assert child_cpu <= CHILD_CPU_BUDGET_SECONDS, (child_cpu, CHILD_CPU_BUDGET_SECONDS)
     assert outcome.result.outcome is expected
     assert outcome.result == parse_full_schedule(
         case.pdf, expected_data_date=case.expected_data_date

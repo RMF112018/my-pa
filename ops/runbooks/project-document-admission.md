@@ -989,8 +989,8 @@ is settled, and only for the page or region it affects.
     document past 1,000,000 passages cannot be published: that needs a
     multi-part object, which is not built.
   - **Other bounds:** the TIFF page count has no cap. A page recognised below
-    full resolution carries the method `ocr_tesseract@NNdpi` (PDF) or
-    `ocr_tesseract@NNpct` (image; `page_ocr_reduced_dpi`,
+    full resolution carries the method `ocr_tesseract_at_NNdpi` (PDF) or
+    `ocr_tesseract_at_NNpct` (image; `page_ocr_reduced_dpi`,
     `page_ocr_reduced_scale`). An image over an elevated render cap above 0
     is held again (`image_over_budget_elevated_held`), never settled.
   - **Downgrade** of `7e3c5a91d2f4` refuses (`restrict_violation`) while any

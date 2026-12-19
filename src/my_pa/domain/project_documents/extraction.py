@@ -307,14 +307,14 @@ OCR_METHOD: Final = "ocr_tesseract"
 def reduced_ocr_method(*, dpi: int | None = None, percent: int | None = None) -> str:
     """The method of a page recognised below its full resolution (WP-PDI-20e).
 
-    `ocr_tesseract@NNdpi` for a PDF page rendered under `ocr_dpi` (one too
+    `ocr_tesseract_at_NNdpi` for a PDF page rendered under `ocr_dpi` (one too
     large for `max_page_pixels`, or a reduced-scale plan, `pdf.page_plan`);
-    `ocr_tesseract@NNpct` for an image scaled down to fit. Recorded per page,
+    `ocr_tesseract_at_NNpct` for an image scaled down to fit. Recorded per page,
     on its unit and staged passages, so the lower fidelity is visible.
     """
     if dpi is not None:
-        return f"{OCR_METHOD}@{dpi}dpi"
-    return f"{OCR_METHOD}@{percent}pct"
+        return f"{OCR_METHOD}_at_{dpi}dpi"
+    return f"{OCR_METHOD}_at_{percent}pct"
 
 
 _BY_SUFFIX: Final[Mapping[str, str]] = {

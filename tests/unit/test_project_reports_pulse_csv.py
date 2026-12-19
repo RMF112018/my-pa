@@ -1,4 +1,4 @@
-"""Project reports: the strict CSV reader, the signature registry and the 17 adapters (WP3P-S2).
+"""Project reports: the strict CSV reader, the signature registry and the 19 adapters (WP3P-S2).
 
 Synthetic fixtures only (`tests/fixtures/project_reports/csv`). Every fixture
 reconstructs byte-exact from its Layer A plan; every rejection code has a
@@ -57,7 +57,8 @@ SIGNATURES: Final = FIXTURES / "signatures"
 PROJECT: Final = "SYN-0001"
 
 #: The 15 full signatures of the schema catalog (docs/evidence/pulse, sections 3-10), plus
-#: the 2 WP4P-2 headers (`briefs/WP4P-2-headers.md`, the Manager's verbatim header rows).
+#: the 2 WP4P-2 headers (`briefs/WP4P-2-headers.md`, the Manager's verbatim header rows),
+#: plus the flat RFI and observation register headers.
 EVIDENCE_SIGNATURES: Final = {
     "bc395d0f219ab8e2dded2c9b2ba23a984221e16e28016944d20c77a18160664d": FamilyView.OAC,
     "4ddbf6c5cfbd42a41651a25b0cb377c76f4113e57367f62200012b310006a5af": (
@@ -85,6 +86,10 @@ EVIDENCE_SIGNATURES: Final = {
     ),
     "d4f3d184daa927279c1200da8a74849727398bf49bd4836f23dce6a92ef09a97": (
         FamilyView.RECONCILIATION_WITH_IDS
+    ),
+    "092db012121eb3ed8df697bd04bd2e02717e3cdf13098a14c16088c421cf371b": FamilyView.RFI_REGISTER,
+    "ad4f68a2e4c8790ec214ded60bd460b32e23eecc4ad8537f0e55e8f7a61c6063": (
+        FamilyView.OBSERVATION_REGISTER
     ),
 }
 
@@ -182,6 +187,29 @@ CATALOGUE: Final = {
         ("weather.wind_speed_average", N), ("weather.dew_point", N),
         ("weather.precipitation_since_midnight", N),
     ),
+    FamilyView.RFI_REGISTER: (
+        ("rfi.assignees", T), ("rfi.ball_in_court", T), ("rfi.date_closed", D),
+        ("rfi.cost_impact", T), ("rfi.cost_impact_amount", T), ("rfi.created_by", T),
+        ("rfi.date_created", D), ("rfi.current_revision", T), ("rfi.date_initiated", D),
+        ("rfi.due_date_variance_days", N), ("rfi.response_dates", T), ("rfi.status", T),
+        ("rfi.schedule_impact_amount", T), ("rfi.schedule_impact", T), ("rfi.tool_id", ID),
+        ("rfi.stage", T), ("rfi.priority", T), ("rfi.manager", T), ("rfi.number", ID),
+        ("rfi.reference", T), ("rfi.responses", T), ("rfi.prefix", T), ("rfi.overdue", T),
+        ("rfi.official_responses", T), ("rfi.official_responders", T), ("rfi.location", T),
+        ("rfi.linked_change_events", T), ("rfi.drawing_number", ID), ("rfi.due_date", D),
+    ),
+    FamilyView.OBSERVATION_REGISTER: (
+        ("observation.number", ID), ("observation.assignee_vendor", T),
+        ("observation.assignees", T), ("observation.category", T), ("observation.comments", T),
+        ("observation.created_by", T), ("observation.title", T), ("observation.trade", T),
+        ("observation.type", T), ("observation.due_date", D), ("observation.status", T),
+        ("observation.priority", T), ("observation.overdue", T), ("observation.origin_tool", T),
+        ("observation.origin_title", T), ("observation.tool_id", ID), ("observation.location", T),
+        ("observation.hazard", T), ("observation.description", T),
+        ("observation.date_of_response", D), ("observation.date_notified", D),
+        ("observation.date_created", D), ("observation.date_closed", D),
+        ("observation.contributing_condition", T), ("observation.contributing_behavior", T),
+    ),
 }  # fmt: skip
 #: Non-additive numeric columns (schema catalog section 11; weather averages).
 NON_ADDITIVE: Final = {
@@ -211,9 +239,9 @@ def _fixture(view: FamilyView) -> Path:
 # --- registry --------------------------------------------------------------
 
 
-def test_the_registry_is_exactly_the_17_evidence_signatures() -> None:
+def test_the_registry_is_exactly_the_19_evidence_signatures() -> None:
     assert {s: a.view for s, a in REGISTRY.items()} == EVIDENCE_SIGNATURES
-    assert len({a.view for a in REGISTRY.values()}) == len(FamilyView) == 17
+    assert len({a.view for a in REGISTRY.values()}) == len(FamilyView) == 19
     for signature, adapter in REGISTRY.items():
         assert header_signature(adapter.header) == signature == adapter.signature
         assert adapter.family is FAMILY_OF_VIEW[adapter.view]
@@ -439,6 +467,66 @@ def test_every_adapter_against_its_fixture(view: FamilyView) -> None:
                 assert value.value == raw
     for check in plan.stated_totals:
         assert check.outcome is not ReconciliationOutcome.MISMATCH, check
+
+
+def test_flat_registers_type_iso_datetimes_and_their_own_status_words() -> None:
+    """Published registers use ISO datetimes and status words the grouped views do not."""
+    rfi = next(a for a in REGISTRY.values() if a.view is FamilyView.RFI_REGISTER)
+    observation = next(a for a in REGISTRY.values() if a.view is FamilyView.OBSERVATION_REGISTER)
+    rfi_row = [""] * len(rfi.header)
+    rfi_row[6] = "2026-04-01 13:05:09"
+    rfi_row[8] = "2026-04-01T00:00:00"
+    rfi_row[11] = "Closed - Revised"
+    rfi_row[18] = "GMP-19"
+    rfi_row[28] = "2026-04-08"
+    recycled = rfi_row.copy()
+    recycled[11] = "Recycled"
+    draft = rfi_row.copy()
+    draft[11] = "Draft"
+    draft[18] = "GMP-20"
+    plan = derive(prepare_export(_csv(rfi.header, (rfi_row, recycled, draft))))
+    assert plan.state is DerivationState.CLASSIFIED
+    assert [line.status_class for line in plan.lines] == [
+        StatusClass.CLOSED,
+        StatusClass.UNKNOWN,
+        StatusClass.UNKNOWN,
+    ]
+    created = plan.lines[0].values[6]
+    initiated = plan.lines[0].values[8]
+    due = plan.lines[0].values[28]
+    assert (created.value, initiated.value, due.value) == (
+        date(2026, 4, 1),
+        date(2026, 4, 1),
+        date(2026, 4, 8),
+    )
+    assert plan.lines[0].identity.state is IdentityState.IDENTIFIED
+
+    observation_row = [""] * len(observation.header)
+    observation_row[0] = "OBS-1"
+    observation_row[10] = "Initiated"
+    observation_row[21] = "2026-04-01 08:00:00"
+    ready = observation_row.copy()
+    ready[0] = "OBS-2"
+    ready[10] = "Ready For Review"
+    closed = observation_row.copy()
+    closed[0] = "OBS-3"
+    closed[10] = "Closed"
+    closed[22] = "2026-02-30 00:00:00"
+    observed = derive(prepare_export(_csv(observation.header, (observation_row, ready, closed))))
+    assert [line.status_class for line in observed.lines] == [
+        StatusClass.OPEN,
+        StatusClass.PENDING,
+        StatusClass.CLOSED,
+    ]
+    assert observed.lines[0].values[21].value == date(2026, 4, 1)
+    assert observed.lines[2].values[22].reason is RowReason.TYPE_ERROR
+    assert observed.lines[2].state is ObservationState.DEGRADED
+
+
+def _csv(header: tuple[str, ...], rows: tuple[list[str], ...]) -> bytes:
+    lines = [",".join(header)]
+    lines.extend(",".join(row) for row in rows)
+    return ("\n".join(lines) + "\n").encode()
 
 
 def test_completeness_classes_from_the_fixtures() -> None:

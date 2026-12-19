@@ -30,7 +30,7 @@ pytestmark = pytest.mark.database
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 SCHEMA: Final = "knowledge"
-PARENT: Final = "7e3c5a91d2f4"
+PARENT: Final = "c3a91e7b4d20"
 TABLE: Final = f"{SCHEMA}.project_document_extraction_jobs"
 COLUMN: Final = "password_set"
 

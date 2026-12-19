@@ -1,10 +1,10 @@
 """Project Document Intelligence: encrypted documents wait for a password (WP-PDI-22).
 
 Revision ID: 36fbb2ff93b7
-Revises: 7e3c5a91d2f4
+Revises: c3a91e7b4d20
 Create Date: 2026-12-17
 
-The one revision of WP-PDI-22, on `7e3c5a91d2f4` (WP-PDI-20e). An encrypted
+The one revision of WP-PDI-22, on `c3a91e7b4d20` (project report registers). An encrypted
 document is no longer final `unsupported` (`encrypted`): the extractors decrypt
 with the owner's candidate passwords, and one none opens is `deferred`
 (`password_required`), due again only when the owner's password set changes.
@@ -12,7 +12,7 @@ In order this revision:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `7e3c5a91d2f4`;
+   `55P03` and leaves the database at `c3a91e7b4d20`;
 2. adds `knowledge.project_document_extraction_jobs.password_set`, `TEXT`,
    nullable (no default: no table rewrite), with its CHECK
    `a_pdi_extraction_job_password_set_is_a_fingerprint` (16 lower-case hex
@@ -44,7 +44,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "36fbb2ff93b7"
-down_revision: str | None = "7e3c5a91d2f4"
+down_revision: str | None = "c3a91e7b4d20"
 branch_labels: str | None = None
 depends_on: str | None = None
 

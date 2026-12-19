@@ -21,6 +21,7 @@ collected count that a reader takes "19 tests" to mean.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -182,11 +183,14 @@ def test_every_claimed_corpus_size_matches_the_corpus() -> None:
 #
 # Phase P5 (operator decision O1-a, GENERATE) moves the *current* figures into
 # `tests/pins.json`'s `census` section, rendered into
-# `docs/generated/repository-state.md`. The equality survives unchanged in
-# strength: `test_the_census_matches_a_fresh_measurement` compares each committed
-# figure with the same single collection this module always took, so a test
-# added without `regen --measure` fails here, one figure per test. The page is
-# held to the snapshot by `test_generated_repository_state_is_rendered`.
+# `docs/generated/repository-state.md`. `test_the_census_matches_a_fresh_measurement`
+# compares each committed figure with the same single collection this module
+# always took. Since WP-CIREL (2026-12-19) each figure is a floor rather than an
+# equality (see `tests/pins.py`): a measurement below it fails, one figure per
+# test, so a lost test or a tier that shrank still turns red, while a pull
+# request that only adds tests no longer has to rewrite whole-repository totals
+# that conflict with every other open pull request. The page is held to the
+# snapshot by `test_generated_repository_state_is_rendered`.
 #
 # The plan keeps its dated paragraphs as history. They are no longer current, so
 # they are no longer bound; what is bound instead is that the plan *restates no
@@ -258,19 +262,68 @@ def _census() -> list[tuple[str, frozenset[str]]]:
 
 @pytest.mark.parametrize("figure", pins.MEASURED)
 def test_the_census_matches_a_fresh_measurement(figure: str) -> None:
-    """A committed tier or corpus figure, against a fresh collection and `find`.
+    """A committed tier or corpus figure is a floor under a fresh collection and `find`.
 
-    An equality, for the reason the plan-bound version recorded: an upper bound
-    admitted the understatement that actually happened, twice, each time stale
-    by exactly the tests the same commit added.
+    Fewer than the floor is a loss: a deleted or uncollectable test, a marker that
+    moved tests out of a tier, a module that left the corpus. More is growth and
+    passes, so the figure is never a whole-repository total that every pull
+    request must rewrite (the plan-bound equality's understatement problem is
+    gone with the plan's figures: the page states floors, and says so).
     """
-    committed = pins.load()["census"][figure]
-    measured = pins.measure(_census())[figure]
-    assert committed == measured, (
-        f"tests/pins.json census {figure!r} is {committed}; a fresh measurement finds "
-        f"{measured}. Run `PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure` "
-        f"(it also rewrites {GENERATED_STATE}) rather than editing this test."
+    committed = pins.load()["census"]
+    measured = pins.measure(_census())
+    slack = measured[figure] - committed[figure]
+    print(f"census {figure}: floor {committed[figure]}, measured {measured[figure]}, slack {slack}")
+    shortfall = pins.census_shortfall(committed, measured, figures=(figure,))
+    assert not shortfall, (
+        f"tests/pins.json census {figure!r} floor is {committed[figure]}; a fresh "
+        f"measurement finds only {measured[figure]} (slack {slack}). Only if this pull "
+        "request removes or re-tiers tests on purpose, lower the floor with "
+        "`PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure --fast-skipped N` "
+        "and say why in the pull request; otherwise a test was lost."
     )
+    if _is_ci_push_to_main():
+        excess = pins.census_excess_slack(committed, measured, figures=(figure,))
+        assert not excess, (
+            f"{excess}: the census floors on main have fallen too far behind the tree, so "
+            "a lost test could hide in the slack. The integrator raises them on main with "
+            "`PYTHONPATH=src .venv/bin/python -m tests.pins regen --measure --fast-skipped N` "
+            "(N from the FAST run's skip count)."
+        )
+
+
+def _is_ci_push_to_main() -> bool:
+    """A CI run of a push to `main`: the only place the slack limit is enforced."""
+    return (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and os.environ.get("GITHUB_REF") == "refs/heads/main"
+    )
+
+
+@pytest.mark.parametrize(
+    ("actions", "event", "ref", "enforced"),
+    [
+        ("true", "push", "refs/heads/main", True),
+        ("true", "pull_request", "refs/pull/1/merge", False),
+        ("true", "push", "refs/heads/feature", False),
+        (None, "push", "refs/heads/main", False),
+    ],
+)
+def test_the_slack_limit_is_enforced_only_on_a_ci_push_to_main(
+    monkeypatch: pytest.MonkeyPatch,
+    actions: str | None,
+    event: str,
+    ref: str,
+    enforced: bool,
+) -> None:
+    if actions is None:
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_ACTIONS", actions)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("GITHUB_REF", ref)
+    assert _is_ci_push_to_main() is enforced
 
 
 def _current_figures(text: str) -> list[tuple[str, str, int]]:

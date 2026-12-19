@@ -941,7 +941,7 @@ def test_family_and_related_cursors_are_bound_to_their_project(
     assert _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=family)["members"]
 
 
-def test_failures_in_a_row_are_recorded_and_shown(scene: Scene) -> None:
+def test_unit_failures_are_recorded_and_shown(scene: Scene) -> None:
     """WP-PDI-24: the longest outcome code passes the state's check; status names
     the failing unit by the tag the code carries."""
     _ready(scene)
@@ -954,8 +954,10 @@ def test_failures_in_a_row_are_recorded_and_shown(scene: Scene) -> None:
         probe = store.probe(PRINCIPAL, scene.project_id, window=service.settings.window_key())
         document = probe.documents[state.documents or 0]
         unit = f"{document.drive_id}/{document.item_id}"
-        code = StoredOutcome("failed", 99, unit_hash(unit), 9999, 9999).code()
-        assert len(code) <= 64
+        tag = unit_hash(unit)
+        longest = StoredOutcome("unchanged", 99, tag, 9999, 9999, tag).code()
+        assert len(longest) <= 64 and StoredOutcome.parse(longest).skipped == tag
+        code = longest  # recorded by a failed pass: the CHECK sees the longest code
         store.record_pass(
             PRINCIPAL,
             scene.project_id,

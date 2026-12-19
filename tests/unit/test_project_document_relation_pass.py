@@ -724,6 +724,8 @@ def test_a_version_whose_head_breaks_is_named_and_the_sweep_goes_on() -> None:
         report = _pass(store).run(PRINCIPAL)
     finally:
         application.head_of = original
+    # A rule error is caught where it happens: the heads are read once, not halved.
+    assert store.calls.count("head_passages") == 1
     assert report.outcomes == {PROJECT: "derived"}
     assert report.unreadable == {PROJECT: (f"{TEAM}/C",)}
     assert report.project_counts[PROJECT]["units_unreadable"] == 1
@@ -759,7 +761,7 @@ def test_a_failing_unit_is_skipped_by_its_id_never_by_its_position() -> None:
         if StoredOutcome.parse(store.state and store.state.last_outcome).unit_failures > 3:
             break
     else:
-        raise AssertionError("the careful read never failed")
+        raise AssertionError("the single-unit read never failed")
     # The next pass would skip C; it is gone, so the unit at the cursor is another.
     store.documents = [d for d in store.documents if d.item_id != "C"]
     report = service.run(PRINCIPAL)
@@ -787,3 +789,134 @@ def test_rule_errors_stay_counted_for_the_sweep() -> None:
     assert outcomes == ["derived", "unchanged"]
     (status,) = service.status(PRINCIPAL)
     assert status["units_unreadable"] == 1
+
+
+# --- review round 3 (liveness, final gaps, heads) ------------------------------------------
+
+
+class BatchFailing(FakeStore):
+    """The store fails any read that includes version D (alone too while `alone`)."""
+
+    alone = True
+
+    def document_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], Passage]]:
+        if any(d.item_id == "D" for d in documents) and (self.alone or len(documents) > 1):
+            raise RuntimeError("the batch query fails because of D")
+        yield from super().document_passages(
+            principal_id, project_id, documents, content_keys=content_keys
+        )
+
+
+def _deep_corpus() -> tuple[list[DocumentVersion], list[NativeSource]]:
+    documents, natives = corpus()
+    extra = [doc(f"A{n:02d}", f"Team/Early/Memo {n}.pdf", f"Memo {n}") for n in range(30)]
+    return sorted([*extra, *documents], key=lambda d: (d.drive_id, d.item_id)), natives
+
+
+def test_a_batch_failure_is_traced_to_its_unit_in_bounded_passes() -> None:
+    """Review round 3 (1): blamed first on the unit being read, a batch failure is
+    traced by reading one unit per stream; the culprit is found and skipped."""
+    store = BatchFailing(*_deep_corpus())
+    reports = _until_derived(_pass(store))
+    assert reports[-1].outcomes == {PROJECT: "derived"}
+    assert len(reports) <= 8, [r.outcomes[PROJECT] for r in reports]
+    skipped = [r.unreadable[PROJECT] for r in reports if PROJECT in r.unreadable]
+    assert skipped == [(f"{TEAM}/D",)]
+    scanned = set().union(*(c.scanned_documents for c in store.coverages))
+    assert {d.key for d in store.documents} - scanned == {(TEAM, "D")}
+
+
+def test_a_failure_only_a_batch_causes_never_skips_a_unit() -> None:
+    store = BatchFailing(*_deep_corpus())
+    store.alone = False
+    reports = _until_derived(_pass(store))
+    assert [r.outcomes[PROJECT] for r in reports] == ["failed", "derived"]
+    assert not any(r.unreadable for r in reports)
+
+
+def test_a_unit_skipped_by_two_sweeps_is_a_final_counted_gap() -> None:
+    """Review round 3 (2): retried once by the next sweep, then final until the
+    inputs change (no endless re-sweeps)."""
+    store = Failing(*corpus())
+    service = _pass(store)
+    assert _until_derived(service)[-1].outcomes == {PROJECT: "derived"}  # sweep 1: dirty
+    assert _until_derived(service)[-1].outcomes == {PROJECT: "derived"}  # sweep 2: final
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(3)]
+    assert outcomes == ["unchanged"] * 3
+    (status,) = service.status(PRINCIPAL)
+    assert status["units_unreadable"] == 1
+    # An input change starts a sweep that tries C again.
+    store.documents.append(doc("Z", "Team/Later/Memo.pdf", "Later memo"))
+    retried = _until_derived(service)
+    assert retried[0].outcomes == {PROJECT: "failed"}
+    assert retried[-1].outcomes == {PROJECT: "derived"}
+    assert [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(2)] == ["unchanged"] * 2
+
+
+def test_a_head_the_store_cannot_read_is_named_and_the_pass_goes_on() -> None:
+    """Review round 3 (3): a head stream failure is traced to its version by
+    halving, in the same pass."""
+
+    class HeadFailing(FakeStore):
+        def head_passages(
+            self,
+            principal_id: str,
+            project_id: str,
+            documents: Sequence[DocumentVersion],
+            *,
+            content_keys: frozenset[tuple[str, str, str]],
+        ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+            for key, passages in super().head_passages(
+                principal_id, project_id, documents, content_keys=content_keys
+            ):
+                if key == (TEAM, "C"):
+                    raise RuntimeError("synthetic head stream failure")
+                yield key, passages
+
+    store = HeadFailing(*corpus())
+    report = _pass(store).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "derived"}
+    assert report.unreadable == {PROJECT: (f"{TEAM}/C",)}
+    assert (TEAM, "C") in store.coverages[-1].scanned_documents  # its content is read
+    (status,) = _pass(store).status(PRINCIPAL)
+    assert status["units_unreadable"] == 1
+
+
+def test_a_native_batch_failure_is_traced_to_its_record() -> None:
+    bad = _task(3).record_id
+
+    class NativeFailing(FakeStore):
+        def native_texts(
+            self, principal_id: str, project_id: str, natives: Sequence[Endpoint]
+        ) -> list[NativeSource]:
+            if any(n.record_id == bad for n in natives):
+                raise RuntimeError("the batch query fails because of task 3")
+            return super().native_texts(principal_id, project_id, natives)
+
+    documents, _ = corpus()
+    store = NativeFailing(documents, [_task(n) for n in range(1, 7)])
+    reports = _until_derived(_pass(store))
+    assert reports[-1].outcomes == {PROJECT: "derived"}
+    skipped = [r.unreadable[PROJECT] for r in reports if PROJECT in r.unreadable]
+    assert skipped == [(bad,)]
+    assert len(reports) <= 8
+
+
+def test_a_mended_unit_that_breaks_again_is_retried_before_its_gap_is_final() -> None:
+    store = Failing(*corpus())
+    service = _pass(store)
+    _until_derived(service)  # C skipped; the sweep is dirty
+    store.broken = False
+    _until_derived(service)  # C read: the skip is forgotten
+    store.broken = True
+    store.documents.append(doc("Z", "Team/Later/Memo.pdf", "Later memo"))
+    assert _until_derived(service)[-1].outcomes == {PROJECT: "derived"}
+    # Skipped once again after being read: retried by one more sweep, not final.
+    assert service.run(PRINCIPAL).outcomes[PROJECT] != "unchanged"

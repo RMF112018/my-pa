@@ -1864,19 +1864,36 @@ state. Such a rule error is deterministic, so it stays unreadable for this rules
 version (no endless re-sweep), and `status` keeps counting it
 (`units_unreadable` for the last sweep).
 
-A store or stream error fails the whole pass (`failed`, cursor kept). It counts
-toward a unit only when it was raised while that unit's own text was read; a
-probe, head-stage or write failure never does. The stored outcome code carries
-the count and an opaque tag of the unit (`failed_u<n>_<tag>`, plus `_r<k>` units
-unreadable this sweep and `_e<m>` heads the last pass could not read). After 3
+A store or stream error while content is read fails the whole pass (`failed`,
+cursor kept). It counts toward a unit only when it was raised while that unit's
+text was read; a probe or write failure never does. The stored outcome code
+carries the count and an opaque 16-hex tag of the unit (`failed_u<n>_<tag>`,
+plus `_s<tag>` the unit a sweep last skipped, `_r<k>` units unreadable this
+sweep and `_e<m>` heads the last pass could not read; at most 60 characters).
+While a tagged unit lies ahead, passes read one unit per stream, so a failure a
+whole fetch batch suffered is traced to the unit that causes it (a batch-only
+failure never blames a unit: read alone, every unit passes). After 3 failures
 in a row at one unit the next pass stops just before it, so the sweep resumes
 exactly there; a resumed pass with that very unit (matched by its tag, never by
 position) at its cursor reads it alone, and if that fails too the following
-pass skips it. A sweep that skipped a unit is recorded *dirty*, so the next
-sweep reads that unit again: a skip after failures is never final. `status`
-shows `unit_failures` and `stuck_at` (the failing unit's id, resolved from the
-tag) while a unit holds the sweep. The ids are in pass reports and logs, not
-stored: the state row has no column for them.
+pass skips it. A sweep that skips a unit is recorded *dirty*, so the next sweep
+reads that unit again; skipped again by that sweep (the same tag), the gap is
+final: the sweep records the inputs' own digest, later passes answer
+`unchanged`, and the unit stays named (pass report and log ids) and counted
+(`status` `units_unreadable`). Any input or rules change starts a sweep that
+tries it once more. `status` shows `unit_failures` and `stuck_at` (the failing
+unit's id, resolved from the tag) while a unit holds the sweep. The ids are in
+pass reports and logs, not stored: the state row has no column for them.
+
+Heads are read in their own transactions. Should the store fail on them, the
+pass reads each half again in its own transaction down to the single version
+it fails on; that version's head is left out of that pass (named, counted in
+`_e<m>`) and read again by the next pass that reads heads. Its content is still
+read. A layout failure that no single version explains, or a store failure
+outside any unit (the probe, the activity or party reads, the write), is
+store-wide: every pass fails (`failed`, no unit counted, cursor kept) until
+the store is mended; `pdi_relations.run` and `status` (`last_outcome`,
+`failures`) show it, and it needs an operator.
 
 Progress is visible: each pass counts `documents_scanned`,
 `native_records_scanned`, `documents_settled`, `documents_remaining`,

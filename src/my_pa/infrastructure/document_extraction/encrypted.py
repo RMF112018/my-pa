@@ -7,9 +7,13 @@ passwords in turn with `msoffcrypto-tool` (the one module that imports it),
 verifying each against the file's verifier before decrypting, and returns the
 plain package's bytes for the unchanged OOXML path (`ooxml._Package`).
 
-A candidate the verifier rejects is the next candidate's turn. A candidate it
-accepts is the password: if the package then does not decrypt, the file is
-`malformed` -- never `password_required`, which no password could ever end.
+A candidate the verifier rejects (`InvalidKeyError`) is the next candidate's
+turn. Any other failure to derive or verify a key comes from the file's own
+records, the same for every candidate: an algorithm, key size or hash the
+library cannot use is `unsupported_encryption`, anything else `malformed`. A
+candidate the verifier accepts is the password: if the package then does not
+decrypt, the file is `malformed`. Neither is ever `password_required`, which
+no password could end.
 
 The decrypted package never touches disk: the library itself decrypts into
 memory. Its cost is measured at about 4.2 times the file's size in peak memory
@@ -104,6 +108,27 @@ class _VerifiedButUndecryptableError(Exception):
     """A candidate the verifier accepted did not decrypt the package."""
 
 
+class _UnusableKeyRecordsError(Exception):
+    """Deriving or verifying a key failed other than on a wrong password."""
+
+    def __init__(self, refusal: Refusal) -> None:
+        super().__init__(refusal.value)
+        self.refusal = refusal
+
+
+#: What the key derivation raises for an algorithm, key size or hash named in
+#: `EncryptionInfo` that it cannot use (`cryptography`'s `ValueError`, a
+#: `KeyError` or `LookupError` from an unknown name, `NotImplementedError`, or
+#: the library's own `DecryptionError`): unsupported, never a wrong password.
+_UNUSABLE_RECORDS: Final = (
+    office_errors.DecryptionError,
+    ValueError,
+    LookupError,
+    NotImplementedError,
+    TypeError,
+)
+
+
 def decrypt_ooxml(path: Path, passwords: Iterable[str]) -> bytes | Refusal:
     """The plain package's bytes, or why there are none (module docstring)."""
     with path.open("rb") as handle:
@@ -130,6 +155,8 @@ def decrypt_ooxml(path: Path, passwords: Iterable[str]) -> bytes | Refusal:
                 plain = _try(office, password)
             except _VerifiedButUndecryptableError:
                 return Refusal.MALFORMED
+            except _UnusableKeyRecordsError as error:
+                return error.refusal
             if plain is not None:
                 return plain
     return Refusal.NO_PASSWORD
@@ -144,16 +171,22 @@ def _try(office: OOXMLFile, password: str) -> bytes | None:
     """The plain package when `password` opens it, else `None` (no detail kept).
 
     Raises `_VerifiedButUndecryptableError` when the verifier accepted
-    `password` but the package does not decrypt with it (module docstring).
+    `password` but the package does not decrypt with it, and
+    `_UnusableKeyRecordsError` when no key can be derived or verified at all
+    (module docstring).
     """
     try:
         office.load_key(password=password, verify_password=True)
     except (MemoryError, RecursionError):
         raise
-    except Exception:
-        # A wrong password (`InvalidKeyError`) or one the key derivation refuses.
-        # Nothing of the exception is kept: its text could only ever be noise here.
+    except office_errors.InvalidKeyError:
+        # A wrong password: the next candidate's turn. Nothing of the exception
+        # is kept: its text could only ever be noise here.
         return None
+    except _UNUSABLE_RECORDS:
+        raise _UnusableKeyRecordsError(Refusal.UNSUPPORTED) from None
+    except Exception:
+        raise _UnusableKeyRecordsError(Refusal.MALFORMED) from None
     kept = _Kept()
     try:
         office.decrypt(kept)

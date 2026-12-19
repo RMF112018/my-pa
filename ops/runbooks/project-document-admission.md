@@ -1018,7 +1018,11 @@ is settled, and only for the page or region it affects.
     format's own bound) is `unsupported_encryption`. A password the verifier
     accepts but that does not decrypt the package is `malformed`, never a
     wait. A ZipCrypto candidate is proved on the smallest non-empty encrypted
-    member; a member under another password leaves the file waiting.
+    member; members under different passwords are each read with their own
+    (every candidate is tried on a member the proved one does not open, so
+    adding the other password to the file reads the rest). Only a member no
+    candidate opens leaves the file waiting. Units are marked `_decrypted`
+    only when a password was actually used (empty encrypted members need none).
   - **Waiting.** A file no candidate opens is `deferred` `password_required`:
     no retry time, never a counted failure, its kept scratch copy released.
     Each pass reads the password set's fingerprint (a digest of the file's

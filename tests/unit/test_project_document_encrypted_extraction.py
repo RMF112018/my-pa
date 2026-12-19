@@ -163,9 +163,11 @@ def zipcrypto_package(
     *,
     extra: Sequence[tuple[str, bytes]] = (),
     passwords: Mapping[str, str] | None = None,
+    unencrypted: Sequence[str] = (),
 ) -> bytes:
     """`plain`'s members (and `extra`) re-stored, each encrypted with ZipCrypto
-    under `password`, or the member's own in `passwords`."""
+    under `password`, or the member's own in `passwords`; those named in
+    `unencrypted` stored plain."""
     with zipfile.ZipFile(io.BytesIO(plain)) as source:
         members = [(info.filename, source.read(info)) for info in source.infolist()]
     members.extend(extra)
@@ -177,9 +179,10 @@ def zipcrypto_package(
         # then the check byte, the CRC's high byte.
         header = hashlib.sha256(name.encode()).digest()[:11] + bytes([crc >> 24])
         secret = (passwords or {}).get(name, password)
-        body = _ZipCrypto(secret.encode()).encrypt(header + data)
+        locked = name not in unencrypted
+        body = _ZipCrypto(secret.encode()).encrypt(header + data) if locked else data
         encoded = name.encode()
-        fields = (20, 0x1, 0, 0, 0x21, crc, len(body), len(data), len(encoded), 0)
+        fields = (20, int(locked), 0, 0, 0x21, crc, len(body), len(data), len(encoded), 0)
         central += struct.pack("<4s2H", b"PK\x01\x02", 20, 20)
         central += struct.pack("<4H3I2H", *fields[1:5], *fields[5:8], len(encoded), 0)
         central += struct.pack("<3H2I", 0, 0, 0, 0, len(local)) + encoded
@@ -935,3 +938,92 @@ def test_an_encrypted_pdf_is_read_window_by_window_in_children(tmp_path: Path) -
         assert {u.method for u in result.units} == {"pdf_text_layer_decrypted"}
         read.extend(u.text for u in result.units)
     assert read == pages
+
+
+# --- fix-delta corrective: mixed member passwords, provenance, unusable key records ---------
+
+
+def _mixed(plain: bytes) -> tuple[bytes, str]:
+    """`word/document.xml` under its own password (one RIGHT's check rejects)."""
+    other = next(
+        candidate
+        for candidate in (f"Synthetic-Other-{n}" for n in range(20_000))
+        if not _passes_check(
+            zipcrypto_package(plain, RIGHT, passwords={"word/document.xml": candidate}),
+            "word/document.xml",
+            RIGHT,
+        )
+    )
+    return zipcrypto_package(plain, RIGHT, passwords={"word/document.xml": other}), other
+
+
+@pytest.mark.parametrize("right_first", [True, False])
+def test_members_under_different_passwords_are_each_read_with_their_own(
+    tmp_path: Path, right_first: bool
+) -> None:
+    plain = _plain_documents()["Scope.docx"]
+    expected = _extract(tmp_path, "plain.docx", plain, None)
+    package, other = _mixed(plain)
+    lines = [RIGHT, other] if right_first else [other, RIGHT]
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [*WRONG, *lines]))
+    result = _extract(tmp_path, "a.docx", package, passwords)
+    assert result.status is JobStatus.STAGED, result
+    assert [(u.locator, u.text) for u in result.units] == [
+        (u.locator, u.text) for u in expected.units
+    ]
+    assert {u.method for u in result.units} == {"ooxml_wordprocessing_decrypted"}
+
+
+def test_only_the_other_password_still_waits(tmp_path: Path) -> None:
+    package, other = _mixed(_plain_documents()["Scope.docx"])
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [other]))
+    result = _extract(tmp_path, "a.docx", package, passwords)
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, PASSWORD_REQUIRED)
+
+
+def test_empty_encrypted_members_alone_are_not_decryption(tmp_path: Path) -> None:
+    plain = _plain_documents()["Scope.docx"]
+    expected = _extract(tmp_path, "plain.docx", plain, None)
+    with zipfile.ZipFile(io.BytesIO(plain)) as source:
+        names = [info.filename for info in source.infolist()]
+    package = zipcrypto_package(
+        plain, RIGHT, extra=[("docProps/empty.xml", b"")], unencrypted=names
+    )
+    result = _extract(tmp_path, "a.docx", package, None)
+    assert result.status is JobStatus.STAGED, result
+    assert [(u.method, u.text) for u in result.units] == [
+        (u.method, u.text) for u in expected.units
+    ]
+    assert not any(u.method.endswith("_decrypted") for u in result.units)
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (
+            ValueError("Invalid key size (40) for AES."),
+            (JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION),
+        ),
+        (KeyError("SHA-0"), (JobStatus.UNSUPPORTED, UNSUPPORTED_ENCRYPTION)),
+        (RuntimeError("corrupt records"), (JobStatus.FAILED, "malformed")),
+    ],
+)
+def test_unusable_key_records_are_never_a_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raised: Exception,
+    expected: tuple[JobStatus, str],
+) -> None:
+    """The same failure for every candidate: decided at the first, never waited on."""
+    tried: list[str] = []
+
+    def unusable(_self: Any, password: str | None = None, **_kwargs: Any) -> None:  # noqa: ANN401
+        tried.append(str(password))
+        raise raised
+
+    monkeypatch.setattr(OOXMLFile, "load_key", unusable)
+    passwords = PasswordFile(write_passwords(tmp_path / "pw", [*WRONG, RIGHT]))
+    data = office_encrypted(_plain_documents()["Estimate.xlsx"], RIGHT)
+    result = _extract(tmp_path, "a.xlsx", data, passwords)
+    assert (result.status, result.reason) == expected
+    assert tried == [WRONG[0]]

@@ -25,8 +25,12 @@ here (an "extensible" Office encryption, an AES zip member) is `unsupported`
 (`unsupported_encryption`); an OLE file that is not encrypted OOXML is a legacy
 binary file under an OOXML name (`unsupported`, `legacy_binary_format`).
 A ZipCrypto candidate is proved on the smallest encrypted member that holds
-bytes (an empty one's CRC proves nothing); a member that then refuses the
-password (another password, or none) leaves the document `password_required`.
+bytes (an empty one's CRC proves nothing). Members may be under different
+passwords: before a member is read, its own password is proved by reading it
+whole with its CRC checked (the proved one first, then every other candidate),
+and remembered; a member no candidate opens leaves the document
+`password_required`. Encrypted members are thus decrypted twice (proof, then
+the bounded read): a cost paid only by ZipCrypto packages.
 
 Markup compatibility: of each `mc:AlternateContent`, only the first branch
 (`mc:Choice`) is read and every other branch (`mc:Fallback`, further
@@ -180,8 +184,10 @@ class _Package:
         source: Path | io.BytesIO = path
         #: Read through a password (WP-PDI-22): every unit's method says so.
         self.decrypted = False
-        #: The ZipCrypto password of encrypted members (`_member_password`).
-        self._password: bytes | None = None
+        #: The ZipCrypto candidates, the proved one first (`_member_password`),
+        #: and each encrypted member's own proved password (`_password_of`).
+        self._candidates: tuple[bytes, ...] = ()
+        self._passwords: dict[str, bytes] = {}
         if head.startswith(_OLE):
             source = _decrypted(path, passwords)
             self.decrypted = True
@@ -216,11 +222,13 @@ class _Package:
             raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
         if locked:
             try:
-                self._password = _member_password(self._zip, locked, passwords)
+                self._candidates = _member_password(self._zip, locked, passwords)
             except _RefusedError:
                 self.close()
                 raise
-            self.decrypted = True
+            # Only a password actually used marks the units `_decrypted`: empty
+            # encrypted members alone are read without one (no candidates).
+            self.decrypted = bool(self._candidates)
         #: Bytes actually read across every part and every re-read of a part.
         self.read_bytes = 0
 
@@ -237,8 +245,9 @@ class _Package:
             raise _RefusedError("malformed")
         if info.flag_bits & _ENCRYPTED_MEMBER and info.file_size == 0:
             return  # nothing to decrypt: an empty member needs no password
+        password = self._password_of(info) if info.flag_bits & _ENCRYPTED_MEMBER else None
         try:
-            with self._zip.open(info, pwd=self._password) as member:
+            with self._zip.open(info, pwd=password) as member:
                 stream: IO[bytes] = member
                 while chunk := stream.read(_CHUNK):
                     self.read_bytes += len(chunk)
@@ -254,37 +263,55 @@ class _Package:
         except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
             raise _RefusedError("malformed") from None
 
+    def _password_of(self, info: zipfile.ZipInfo) -> bytes:
+        """The candidate that reads `info` whole, CRC checked (module docstring)."""
+        known = self._passwords.get(info.filename)
+        if known is not None:
+            return known
+        for candidate in self._candidates:
+            heartbeat.beat()
+            if _opens(self._zip, info, candidate):
+                self._passwords[info.filename] = candidate
+                return candidate
+        raise _RefusedError(PASSWORD_REQUIRED, JobStatus.DEFERRED)
+
+
+def _opens(archive: zipfile.ZipFile, info: zipfile.ZipInfo, password: bytes) -> bool:
+    """Whether `password` reads the encrypted member whole, its CRC checked."""
+    try:
+        with archive.open(info, pwd=password) as member:
+            while member.read(_CHUNK):
+                pass
+    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, ValueError, OSError):
+        return False  # a wrong password; nothing of it is kept
+    except NotImplementedError:
+        raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED) from None
+    return True
+
 
 def _member_password(
     archive: zipfile.ZipFile, locked: list[zipfile.ZipInfo], passwords: Passwords
-) -> bytes | None:
-    """The candidate that opens the encrypted (ZipCrypto) members (WP-PDI-22).
+) -> tuple[bytes, ...]:
+    """The candidates, the one proved on the encrypted (ZipCrypto) members first.
 
     A candidate is accepted only when the smallest encrypted member holding
     bytes reads whole with it, its CRC checked (the scheme's own one-byte check
     passes a wrong password 1 time in 256, and an empty member's CRC proves
     nothing). With only empty encrypted members there is nothing to decrypt and
-    no password is needed (`None`). AES members cannot be read by the standard
+    no password is needed (no candidates). AES members cannot be read by the standard
     library: `unsupported_encryption`.
     """
     if any(info.compress_type == _AES_COMPRESSION for info in locked):
         raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED)
     holding = [info for info in locked if info.file_size > 0]
     if not holding:
-        return None
+        return ()
     probe = min(holding, key=lambda info: info.file_size)
-    for candidate in passwords():
+    candidates = tuple(dict.fromkeys(candidate.encode("utf-8") for candidate in passwords()))
+    for password in candidates:
         heartbeat.beat()
-        password = candidate.encode("utf-8")
-        try:
-            with archive.open(probe, pwd=password) as member:
-                while member.read(_CHUNK):
-                    pass
-        except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, ValueError, OSError):
-            continue  # a wrong password; nothing of it is kept
-        except NotImplementedError:
-            raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED) from None
-        return password
+        if _opens(archive, probe, password):
+            return (password, *(other for other in candidates if other != password))
     raise _RefusedError(PASSWORD_REQUIRED, JobStatus.DEFERRED)
 
 

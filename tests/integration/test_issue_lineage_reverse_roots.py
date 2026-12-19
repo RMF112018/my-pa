@@ -39,7 +39,7 @@ from tests.database.lineage_s3_read_harness import (
 )
 from tests.integration.test_issue_lineage_14step import _FAMILY, ROOTS, Workflow
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 #: The roots that exist and are related at stage 9 (S3 section 10).
 STAGE_9_ROOTS: Final = ("M1", "M2", "M3", "N1", "N2", "N3", "C1", "C2", "C3", "T1", "X1", "I")

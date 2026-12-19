@@ -27,7 +27,7 @@ from my_pa.application.commands import CreateMeeting, ReadMeeting, ReadRecordLin
 from tests.database.lineage_record_harness import NOTE_BODY, note_anchor
 from tests.database.lineage_s2_harness import GATEWAY, S2Runtime, all_s2_counts, assertion
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 _STARTS: Final = datetime(2026, 10, 2, 15, tzinfo=UTC)
 #: Three passages of the one note, one per Issue.

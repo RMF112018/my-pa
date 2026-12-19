@@ -84,7 +84,7 @@ from tests.database.lineage_s31_harness import (
     seed_completed_requests,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 CHATLLM: Final = "synthetic-p1-chatllm-client"
 CHATGPT: Final = "synthetic-p1-chatgpt-client"

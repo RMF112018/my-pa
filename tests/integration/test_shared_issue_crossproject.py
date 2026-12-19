@@ -30,7 +30,7 @@ from my_pa.application.commands import (
 from tests.database.lineage_record_harness import NOTE_BODY, meeting, note_anchor
 from tests.database.lineage_s2_harness import GATEWAY, S2Runtime, all_s2_counts, assertion
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 
 @pytest.fixture

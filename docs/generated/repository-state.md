@@ -14,8 +14,9 @@ plans link here instead of restating them.
 - `tests/architecture/test_pins_are_current.py::test_pins_are_current` binds the
   schema, vocabulary and ChatLLM figures to the source they are derived from.
 - `test_the_census_matches_a_fresh_measurement`, in
-  `tests/architecture/test_claimed_test_counts_match_collection.py`, binds each
-  tier and corpus figure to a fresh `pytest --collect-only` and `find`.
+  `tests/architecture/test_claimed_test_counts_match_collection.py`, holds each
+  tier and corpus figure as a floor under a fresh `pytest --collect-only` and
+  `find`: a measurement below it fails.
 
 ## Schema
 
@@ -52,10 +53,13 @@ plans link here instead of restating them.
 ## Test tiers and corpora
 
 Measured by `regen --measure` from one `pytest --collect-only` over `tests`.
-A tier's figure is what its selection collects; the FAST skip count is not
-measurable at collection and is carried (`regen --measure --fast-skipped N`).
+Each figure is a **floor**: the tree collects at least this many, and CI fails
+when it collects fewer. A pull request that only adds tests leaves these alone;
+they are raised to the measured figures by the integrator's `regen --measure`.
+The FAST skip count is not measurable at collection and is carried
+(`regen --measure --fast-skipped N`).
 
-| Tier or corpus | Selection | Collected | A green execution requires |
+| Tier or corpus | Selection | Collected (floor) | A green execution passes at least |
 | --- | --- | --- | --- |
 | FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 72,659 | 72,517 passed, 142 skipped |
 | Architecture | `pytest tests/architecture` | 13,404 | 13,404 passed, 0 skipped |

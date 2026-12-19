@@ -78,7 +78,7 @@ Columns follow SCI-R002, which keeps these states distinct. Values:
 
 | File or area | Why SCI will touch it | Owner or rule (board) |
 |---|---|---|
-| `tests/pins.json`, `tests/contract/v1_payload_digests.json`, `docs/generated/repository-state.md` | new capability, purpose and IdKind names; Alembic count | contended: take main's side, then `PYTHONPATH=src python -m tests.pins regen --measure` |
+| `tests/pins.json`, `tests/contract/v1_payload_digests.json`, `docs/generated/repository-state.md` | new capability, purpose and IdKind names; Alembic count | contended: take main's side, then `PYTHONPATH=src python -m tests.pins regen` (the census is a floor: `--measure` only to lower one on purpose) |
 | the six `tests/schema` vocabulary lists and the `tests/policy` authorization lists | SCI capabilities, purposes, IdKinds | contended (board) |
 | docs/plans count lines (`docs/plans/mcv-completion-plan.md` and the Relationship Intelligence plan) | only if SCI changes a counted set | contended; Manager standing authority for count lines |
 | `src/my_pa/infrastructure/persistence/tables.py`, `migrations/versions/` | WP03 ledger | single DAG; parent claimed on the board; claude-3f integrates |

@@ -249,6 +249,22 @@ class FakeStore:
         before = self.state
         if not success:
             if before is None:
+                # The real store inserts the row: counted, no success, no cursor.
+                self.state = RelationState(
+                    project_id=project_id,
+                    passes=1,
+                    failures=1,
+                    last_pass_at=now,
+                    last_outcome=outcome,
+                    last_success_at=None,
+                    rules_version=None,
+                    input_digest=None,
+                    documents=None,
+                    native_records=None,
+                    relations=None,
+                    memberships=None,
+                    truncated=truncated,
+                )
                 return
             self.state = replace(
                 before,
@@ -524,3 +540,114 @@ def test_a_stream_out_of_the_probe_order_fails_closed_never_skips() -> None:
     report = _pass(store).run(PRINCIPAL)
     assert report.outcomes == {PROJECT: "failed"}
     assert store.rows == {}
+    assert store.state is not None and store.state.failures == 1
+    assert store.state.last_success_at is None
+
+
+# --- review conditions (F1-F4) ------------------------------------------------------------
+
+
+def _task(n: int) -> NativeSource:
+    return NativeSource(EndpointKind.TASK, f"tsk_{n:032x}", "1", f"Task {n}")
+
+
+def test_documents_arriving_during_the_native_phase_never_restart_the_sweep() -> None:
+    documents, _ = corpus()
+    store = FakeStore(documents, [_task(n) for n in range(1, 7)])
+    service = _pass(store, max_native_per_kind=2)
+    outcomes = []
+    for n in range(12):
+        outcomes.append(service.run(PRINCIPAL).outcomes[PROJECT])
+        if outcomes[-1] == "derived":
+            break
+        store.documents.append(doc(f"Z{n:02d}", f"Team/Later/Memo {n}.pdf", "Later memo"))
+    assert outcomes[-1] == "derived", outcomes
+    assert store.state is not None and store.state.native_records == 6
+
+
+def test_more_than_fifty_identifiers_in_one_window_are_all_read() -> None:
+    sheets = " ".join(f"Sheet M-{n}" for n in range(101, 161))
+    documents, _ = corpus()
+    documents.append(
+        doc("L", "Team/Specs/Index.pdf", "Index", "Part 1", "Part 2", sheets + " and Sheet E-102")
+    )
+    native = NativeSource(EndpointKind.TASK, TASK, "1", sheets + " then Sheet E-102")
+    result = derive(PROJECT, documents, [native])
+    targets = {
+        (r.source.item_id or r.source.record_id, r.target.item_id)
+        for r in result.relations
+        if r.method is RelationMethod.IDENTIFIER_REFERENCE
+    }
+    assert ("L", "B") in targets
+    assert (TASK, "B") in targets
+
+
+def test_a_deletion_mid_sweep_never_lets_a_skipped_document_go_unread() -> None:
+    store = FakeStore(*corpus())
+    service = _pass(store, max_documents=2)
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "resuming"}  # A, B
+    removed = store.documents.pop(0)  # A: the cursor (2) now points past C
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "derived"}  # D, E, the task
+    assert not any(r.source.item_id == "C" for r in store.rows.values())
+    store.documents.insert(0, removed)  # the inputs equal the sweep's start again
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(3)]
+    assert outcomes[0] == "resuming", outcomes  # dirty: never `unchanged`
+    assert any(
+        r.source.item_id == "C" and r.target.item_id == "B" and r.status == "candidate"
+        for r in store.rows.values()
+    )
+
+
+def test_a_unit_the_rules_cannot_read_is_named_and_moved_past() -> None:
+    store = FakeStore(*corpus())
+    original = ContentScan.finish
+
+    def finish(scan: ContentScan) -> object:
+        if scan._document.item_id == "C":
+            raise ValueError("synthetic rule failure")
+        return original(scan)
+
+    ContentScan.finish = finish  # type: ignore[method-assign,assignment]
+    try:
+        report = _pass(store).run(PRINCIPAL)
+    finally:
+        ContentScan.finish = original  # type: ignore[method-assign]
+    assert report.outcomes == {PROJECT: "derived"}
+    assert report.unreadable == {PROJECT: (f"{TEAM}/C",)}
+    assert report.project_counts[PROJECT]["units_unreadable"] == 1
+    assert not any(r.source.item_id == "C" for r in store.rows.values())
+
+
+def test_a_unit_that_always_fails_the_pass_is_isolated_then_skipped() -> None:
+    class Failing(FakeStore):
+        def document_passages(
+            self,
+            principal_id: str,
+            project_id: str,
+            documents: Sequence[DocumentVersion],
+            *,
+            content_keys: frozenset[tuple[str, str, str]],
+        ) -> Generator[tuple[tuple[str, str], Passage]]:
+            for key, passage in super().document_passages(
+                principal_id, project_id, documents, content_keys=content_keys
+            ):
+                if key == (TEAM, "C"):
+                    raise RuntimeError("synthetic store failure")
+                yield key, passage
+
+    store = Failing(*corpus())
+    service = _pass(store)
+    reports = []
+    stuck: set[object] = set()
+    for _ in range(40):
+        reports.append(service.run(PRINCIPAL))
+        (status,) = service.status(PRINCIPAL)
+        stuck.add(status["stuck_at"])
+        if reports[-1].outcomes[PROJECT] == "derived":
+            break
+    assert reports[-1].outcomes == {PROJECT: "derived"}
+    skipped = [r.unreadable[PROJECT] for r in reports if PROJECT in r.unreadable]
+    assert skipped == [(f"{TEAM}/C",)]
+    assert f"{TEAM}/C" in stuck
+    assert any((TEAM, "E") in c.scanned_documents for c in store.coverages)
+    assert not any((TEAM, "C") in c.scanned_documents for c in store.coverages)

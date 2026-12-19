@@ -700,7 +700,7 @@ def head_of(document: DocumentVersion, passages: Iterable[Passage]) -> DocumentH
     head = tuple(sorted(passages, key=lambda p: p.ordinal)[:HEAD_PASSAGES])
     own: dict[str, dict[str, Mapping[str, object]]] = defaultdict(dict)
     revisions: dict[str, Mapping[str, object]] = {}
-    for value in identifiers_in(head):
+    for value in identifiers_in(head, limit=None):
         ref = _passage_ref(value)
         kind = value.qualifier
         if ref is None or kind is None:
@@ -1332,7 +1332,7 @@ class ContentScan:
         if not window:
             return
         body = tuple(passage for passage in window if passage.ordinal not in self._head)
-        for value in identifiers_in(body):
+        for value in identifiers_in(body, limit=None):
             ref = _passage_ref(value)
             kind = value.qualifier
             if ref is None or kind is None or kind not in FAMILY_KINDS:
@@ -1474,7 +1474,7 @@ def native_relations(
                 evidence=(_record_span(start, start + len(name)),),
             )
     for offset, window in _text_windows(text, scan_chars):
-        for stated in identifiers_in((Passage(0, "record", window),)):
+        for stated in identifiers_in((Passage(0, "record", window),), limit=None):
             stated_kind = stated.qualifier
             if stated_kind is None or stated_kind not in FAMILY_KINDS:
                 continue

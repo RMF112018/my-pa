@@ -111,7 +111,8 @@ def relation_pass(
 
 
 def report_document(report: PassReport) -> dict[str, object]:
-    """The counts-only document a pass prints or logs."""
+    """The ids-and-counts document a pass prints or logs (units it found
+    unreadable are named, WP-PDI-24)."""
     return {
         "outcome": report.outcome,
         "rules_version": report.rules_version,
@@ -119,6 +120,12 @@ def report_document(report: PassReport) -> dict[str, object]:
         "counts": dict(sorted(report.counts.items())),
         "project_outcomes": dict(sorted(report.outcomes.items())),
         "dry_run": report.dry_run,
+        # Present only when a unit was unreadable: opaque ids, never text.
+        **(
+            {"unreadable": {p: list(ids) for p, ids in sorted(report.unreadable.items())}}
+            if report.unreadable
+            else {}
+        ),
     }
 
 

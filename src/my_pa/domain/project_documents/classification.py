@@ -1028,12 +1028,14 @@ def _real_date(year: int, month: int, day: int) -> bool:
     return True
 
 
-def _identifier_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:
+def _identifier_values(
+    passages: Sequence[Passage], limit: int | None = MAX_IDENTIFIERS
+) -> list[ClassifiedValue]:
     values: list[ClassifiedValue] = []
     seen: set[tuple[str, str]] = set()
 
     def add(kind: str, value: str, ref: Evidence, rule_id: str) -> None:
-        if (kind, value) in seen or len(values) >= MAX_IDENTIFIERS:
+        if (kind, value) in seen or (limit is not None and len(values) >= limit):
             return
         seen.add((kind, value))
         values.append(
@@ -1071,13 +1073,17 @@ def _identifier_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:
     return values
 
 
-def identifiers_in(passages: Sequence[Passage]) -> tuple[ClassifiedValue, ...]:
+def identifiers_in(
+    passages: Sequence[Passage], *, limit: int | None = MAX_IDENTIFIERS
+) -> tuple[ClassifiedValue, ...]:
     """The identifier rules alone over `passages` (WP-PDI-5 reads native record text).
 
-    Exactly the values `classify` finds for its identifier rules, in the same
-    order, each a captured quote with its passage ref; nothing else runs.
+    With the default `limit`, exactly the values `classify` finds for its
+    identifier rules, in the same order, each a captured quote with its passage
+    ref; nothing else runs. `limit=None` keeps every distinct value (WP-PDI-24:
+    the relation rules drop none; their fan-out is bounded per reference).
     """
-    return tuple(_identifier_values(passages))
+    return tuple(_identifier_values(passages, limit))
 
 
 def roles_in(passages: Sequence[Passage]) -> tuple[ClassifiedValue, ...]:

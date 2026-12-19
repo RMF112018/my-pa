@@ -661,6 +661,12 @@ def test_a_paced_sweep_resumes_and_settles_what_one_pass_would(scene: Scene) -> 
     expected = _live(scene)
     paced = _pass(scene.engine, max_documents=1, max_native_per_kind=1)
     outcomes = [paced.run(PRINCIPAL, force=True).outcomes[scene.project_id]]
+    block = _call(scene, "coverage", CoverageRequest.build(project_id=scene.project_id))[
+        "relations"
+    ]
+    assert block["readiness"] == "ready" and block["sweep"] == "resuming"
+    assert block["documents_settled"] == 1
+    assert block["documents_total"] > 1 and block["native_records_total"] >= 1
     while outcomes[-1] == "resuming" and len(outcomes) < 30:
         outcomes.append(paced.run(PRINCIPAL).outcomes[scene.project_id])
     assert outcomes[0] == "resuming" and outcomes[-1] == "derived"
@@ -931,3 +937,31 @@ def test_family_and_related_cursors_are_bound_to_their_project(
             _related(scene, TEAM, "P-1", native=native, limit=1, cursor=cut)
     # The genuine continuation still works in its own project.
     assert _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=family)["members"]
+
+
+def test_failures_in_a_row_are_recorded_and_shown(scene: Scene) -> None:
+    """WP-PDI-24: `failed_xN` passes the state's outcome check; status names the count."""
+    _ready(scene)
+    service = _pass(scene.engine, max_documents=1)
+    service.run(PRINCIPAL)
+    for _ in range(2):
+        with scene.engine.begin() as connection:
+            store = SqlProjectDocumentRelations(connection)
+            state = store.relation_state(PRINCIPAL, scene.project_id)
+            assert state is not None
+            count = 1 if state.last_outcome == "resuming" else 2
+            store.record_pass(
+                PRINCIPAL,
+                scene.project_id,
+                now=NOW,
+                outcome="failed" if count == 1 else "failed_x2",
+                success=False,
+                input_digest=None,
+                counts={},
+                truncated=False,
+                duration_ms=1,
+            )
+    (status,) = service.status(PRINCIPAL)
+    assert status["last_outcome"] == "failed_x2" and status["failures_in_a_row"] == 2
+    assert status["stuck_at"] is not None and status["truncated"] is True
+    assert service.run(PRINCIPAL).outcomes == {scene.project_id: "resuming"}

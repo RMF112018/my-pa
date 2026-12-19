@@ -66,6 +66,7 @@ from my_pa.domain.project_documents.relations import (
     Endpoint,
     EndpointKind,
     RelationMethod,
+    RelationState,
     RelationStatus,
     RelationType,
     StoredMember,
@@ -203,8 +204,39 @@ class RelationPages:
             "memberships": None if state is None else state.memberships,
             "truncated": None if state is None else state.truncated,
             "generation": None if state is None else state.input_digest,
+            **self._sweep(state),
         }
         return readiness, block
+
+    def _sweep(self, state: RelationState | None) -> dict[str, object]:
+        """WP-PDI-24 (additive): whether the last sweep is complete, and what it settled.
+
+        `ready` serves the stored rows while a sweep resumes; `sweep` says whether
+        every current version and native record was read under these inputs
+        (`complete`) or a sweep is still `resuming` (then `documents` above counts
+        the versions it settled so far, `truncated` is true and `generation` is the
+        sweep's digest). The totals are counted only while a sweep resumes.
+        """
+        if state is None or state.last_success_at is None:
+            return {
+                "sweep": None,
+                "documents_settled": None,
+                "native_records_settled": None,
+                "documents_total": None,
+                "native_records_total": None,
+            }
+        settled = (state.documents, state.native_records)
+        totals: tuple[int, int] | tuple[int | None, int | None] = settled
+        if state.truncated:
+            counted = self._repository.current_totals(self._principal, self._project)
+            totals = (None, None) if counted is None else counted
+        return {
+            "sweep": "resuming" if state.truncated else "complete",
+            "documents_settled": settled[0],
+            "native_records_settled": settled[1],
+            "documents_total": totals[0],
+            "native_records_total": totals[1],
+        }
 
     # --- the guard's facts -----------------------------------------------------------
 

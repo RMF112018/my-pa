@@ -1847,11 +1847,26 @@ and whose probe is unchanged records `unchanged` and reads no text. Otherwise:
    `resuming` with `truncated` true, the cursor in `documents` and
    `native_records` (versions and records settled) and the sweep's starting
    digest. A same-digest pass after a partial one resumes; it never answers
-   `unchanged`. Inputs that change mid-sweep do not restart it: the finished
-   sweep is recorded under its starting digest, so the next pass starts a new
-   sweep. A failed pass keeps the cursor. `rebuild`, a rules change, or a state
-   written before WP-PDI-24 (`unchanged`/`partial` with `truncated`) start a new
-   sweep from the first version.
+   `unchanged`. A sweep is never restarted by an input change: its cursor is
+   clamped to the current inputs, and a pass that sees a probe other than the
+   sweep's records the sweep as *dirty* (a digest no probe can equal), so once
+   it ends the next pass starts a new sweep. That also reads any version a
+   deletion moved past the cursor, even if the inputs later return to the
+   sweep's starting state. `rebuild`, a rules change, or a state written before
+   WP-PDI-24 (`unchanged`/`partial` with `truncated`) start a new sweep from the
+   first version.
+
+**Failures.** A version or record whose own text the rules cannot read (any
+error while it is scanned) is named unreadable (`units_unreadable`, and its id
+in the pass report's `unreadable` and the `pdi_relations.run` line), and the
+window moves past it; its stored rows keep their state. A store or stream error
+fails the whole pass: it is recorded `failed`, then `failed_x2`, `failed_x3`, ...
+(failures in a row) and the cursor is kept. After 3 in a row the next pass
+reads only the unit at the cursor (streamed alone, so its failure is its own);
+if that fails too, the following pass skips that unit as unreadable and goes
+on. `status` shows `failures_in_a_row` and `stuck_at` (the unit at the cursor)
+while a sweep is held by failures. The unreadable ids are in the pass reports
+and logs, not stored: the state row has no column for them.
 
 Progress is visible: each pass counts `documents_scanned`,
 `native_records_scanned`, `documents_settled`, `documents_remaining`,
@@ -1871,11 +1886,21 @@ version or record is never split, so a single very large one can overrun the
 budget by its own read time.
 
 Bounds that remain, by rule rather than budget: a family of more than 20
-members keeps its memberships without pairwise rows (`family_pairs_skipped`);
-an equal-digest group pairs its first 20 (`duplicate_group_cut`); one reference
-resolves to at most 10 targets (`reference_targets_cut`); the WP-PDI-11 rules
-keep at most 50 identifiers per window. They bound quadratic fan-out, not
-reading, and are counted.
+members keeps its memberships without pairwise rows (`family_pairs_skipped`,
+counted once per family); an equal-digest group pairs its first 20
+(`duplicate_group_cut`, once per group); one reference resolves to at most 10
+targets (`reference_targets_cut`, once per cut reference). They bound quadratic
+fan-out, not reading. The relation rules read every identifier (the WP-PDI-11
+classification keeps its own 50-per-document cap; the relation scan does not).
+
+**The reads' readiness block** (`project_documents.related`, `.family`,
+`.coverage`; additive keys): `readiness` stays `ready` while a sweep resumes
+(stored rows keep serving under the read-time guard), and `sweep` says
+`complete` or `resuming`, with `documents_settled`, `native_records_settled`,
+`documents_total` and `native_records_total` (the totals are counted only
+while a sweep resumes). While resuming, the existing `documents` is the
+versions settled so far, `truncated` is true and `generation` is the sweep's
+digest (dirty when the inputs changed during it).
 
 Measured (synthetic, throwaway Postgres, after `ANALYZE`): 10,002 current
 versions, 600 with captured content (3 passages each): first pass 3.3 s

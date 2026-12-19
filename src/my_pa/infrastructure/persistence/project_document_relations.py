@@ -241,6 +241,8 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
 
     def __init__(self, connection: Connection) -> None:
         super().__init__(connection)
+        #: One window's commitments, read once per transaction (`native_texts`).
+        self._window_commitments: dict[str, list[Commitment]] = {}
 
     # --- derivation inputs ----------------------------------------------------------
 
@@ -547,7 +549,11 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         for kind, record_ids in wanted.items():
             if kind is EndpointKind.COMMITMENT:
                 named = set(record_ids)
-                for commitment in self._commitments(principal_id, project_id):
+                if project_id not in self._window_commitments:
+                    self._window_commitments[project_id] = self._commitments(
+                        principal_id, project_id
+                    )
+                for commitment in self._window_commitments[project_id]:
                     if commitment.commitment_id in named:
                         found[(kind, commitment.commitment_id)] = NativeSource(
                             kind=kind,

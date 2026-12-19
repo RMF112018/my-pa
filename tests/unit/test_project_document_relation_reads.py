@@ -368,3 +368,25 @@ def test_the_summary_counts_visible_members_only(monkeypatch: pytest.MonkeyPatch
     assert summary["key"] == {"kind": "drawing_number", "value": "E101"}
     assert summary["members_truncated"] is False
     assert [m["item_id"] for m in result["members"]] == ["A"]
+
+
+def test_readiness_says_whether_the_sweep_is_complete() -> None:
+    """WP-PDI-24 (additive keys): `ready` serves rows mid-sweep; `sweep` tells."""
+    _, block = pages(Fake()).readiness()
+    assert block["sweep"] == "complete"
+    assert block["documents_settled"] == block["documents_total"] == 1
+
+    @dataclass
+    class Resuming(Fake):
+        def relation_state(self, principal_id: str, project_id: str) -> RelationState | None:
+            return RelationState(PROJECT, 2, 0, NOW, "resuming", NOW, "pdi-relations-v1",
+                                 "a" * 64, 40, 0, 3, 1, True)  # fmt: skip
+
+        def current_totals(self, principal_id: str, project_id: str) -> tuple[int, int]:
+            return 100, 7
+
+    readiness, block = pages(Resuming()).readiness()
+    assert readiness == "ready"
+    assert block["sweep"] == "resuming"
+    assert (block["documents_settled"], block["documents_total"]) == (40, 100)
+    assert (block["native_records_settled"], block["native_records_total"]) == (0, 7)

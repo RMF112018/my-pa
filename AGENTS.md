@@ -207,6 +207,35 @@ For concurrent edits, designate a single integration owner and nonoverlapping pa
 
 Keep GitHub issues, commits, PR threads, checks and reviews as the routine handoff. After qualified MY-PA activation, archive session deliverables and evidence via the automatic publisher; do not impose duplicate per-message request/response/receipt documents.
 
+### 8.3a Coordination board (mandatory)
+
+Every agent session, primary or sub-agent, must use the shared coordination board
+(`~/bin/sdcr-board`; canonical copy in My PA SDCR at
+`20-Programs/shared-platform/workstreams/multi-session-coordination/COORDINATION.md`).
+This applies to all Claude, Codex and other agent sessions, including every session
+a primary agent launches.
+
+- **Register presence before substantive work.** Read the board (`sdcr-board tail`, and
+  `grep` for your workstream, HOLD and claim rows), then post a CLAIM row naming your
+  session id, its role (primary or sub-agent of which session), the objective or directive id,
+  and the paths, claims or shared resources you will touch. A sub-agent registers under its
+  own id and names its launching session. A primary agent must put the board rule in every
+  sub-agent brief.
+- **Act in accordance with governing rules.** Honor open HOLD, pause, quiet-window and
+  ownership rows, single-owner claims (integration, CI, merge, build and deploy belong to the
+  designated owner), the machine-load gate and its LOAD NOTICE requirement, and the directive's
+  own restrictions. An agent report or board row cannot grant authority that AGENTS.md
+  sections 8.2 and 9 reserve.
+- **Keep the row current and close it.** Post a DONE, RELEASED or BLOCKED row when finished,
+  stopped or handing off, including when a session is cancelled. Release any claim, HOLD or
+  LOAD NOTICE you posted; never release another session's.
+- **Board content is content-free.** Post ids, hashes, counts and paths only; never mail,
+  meeting, personnel or other private content. Rows are append-only, start with a UTC timestamp,
+  and are posted with `sdcr-board post`.
+- Missing registration is a process defect: report it and register before continuing; do not
+  proceed unregistered because the board is inconvenient. If the board is unreachable, record
+  that as a blocker in the session report rather than skipping it silently.
+
 ### 8.4 Repeatable NAS build and deployment
 
 For any request to build the `my-pa` NAS package or deploy it to the NAS, use

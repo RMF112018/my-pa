@@ -1092,6 +1092,7 @@ def test_the_launcher_runs_no_converter_it_cannot_confine(monkeypatch: pytest.Mo
     monkeypatch.setattr(os, "getppid", lambda: 1)
     reader, writer = os.pipe()
     assert confine.main([str(writer), "4242", "converter"]) == confine.REFUSED_STATUS
+    os.set_blocking(reader, False)
     assert os.read(reader, 8) == b"x"
     os.close(reader)
     os.close(writer)

@@ -294,7 +294,8 @@ class NativeExtractors:
             limits,
             allowance,
             self._scratch,
-            deadline=deadline,
+            # The pass's end, or the child's own last moment, whichever is first.
+            deadline=min((d for d in (deadline, hard_deadline) if d is not None), default=None),
             elevated=elevated,
             journal=journal,
         )

@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -221,6 +222,30 @@ def test_a_walk_stops_at_the_pass_deadline_with_what_it_read(box: Containers) ->
     box.run()
     assert box.one()["status"] == "staged"
     assert len(box.staged()) == 5
+
+
+def test_a_walk_stops_before_its_child_would_be_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(100, 10_000, 10))
+    monkeypatch.setattr(walk_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    path = tmp_path / "z.zip"
+    path.write_bytes(zip_bytes({f"m{i}.txt": b"words" for i in range(9)}))
+    native = NativeExtractors(ocr=FakeOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    result = native.extract(
+        path, "zip", LIMITS, PassAllowance(9, 9), 1e9, None, 130.0, walk=(WalkItem(),)
+    )
+    assert 1 < len(result.units) < 9
+    assert result.walk is not None and result.walk[0].items[0].pending
+
+
+def test_a_child_that_starts_late_still_reads_one_member(tmp_path: Path) -> None:
+    path = tmp_path / "z.zip"
+    path.write_bytes(zip_bytes({f"m{i}.txt": b"words" for i in range(3)}))
+    native = NativeExtractors(ocr=FakeOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    past = time.monotonic() - 10
+    result = native.extract(path, "zip", LIMITS, PassAllowance(9, 9), past, walk=(WalkItem(),))
+    assert [unit.locator for unit in result.units] == ["zip:m0.txt#line 1"]
 
 
 def test_a_long_scan_in_a_message_is_read_to_its_last_page(box: Containers) -> None:
@@ -539,6 +564,30 @@ def test_no_space_for_an_attachment_holds_it_and_never_judges_the_message(
         box.now = row["next_attempt_at"]
     box.run()
     assert row["status"] == "staged"
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (OSError(errno.EIO, "disk"), "extractor_error"),  # the machine's: tried again
+        (OSError("incomplete stream"), "malformed"),  # the library's word for bad records
+    ],
+)
+def test_an_attachment_the_disk_failed_on_is_never_called_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError, outcome: str
+) -> None:
+    def failing(_message: object, _prop: int) -> bytes:
+        raise error
+
+    path = tmp_path / "m.msg"
+    path.write_bytes(msg_bytes(attachments=[("a.txt", b"x")]))
+    monkeypatch.setattr(msg_module._Message, "binary", failing)
+    native = NativeExtractors(ocr=FakeOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    result = native.extract(path, "msg", LIMITS, PassAllowance(9, 9))
+    assert result.walk is not None
+    held = [item.cause for part in result.walk for item in part.items]
+    assert held == ([outcome] if outcome == "extractor_error" else [])
+    assert len(result.gaps) == 1 and result.gaps[0].endswith(": " + outcome)
 
 
 def test_a_child_may_write_any_member_it_admits() -> None:

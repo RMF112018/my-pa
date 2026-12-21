@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -41,6 +41,7 @@ from my_pa.infrastructure.document_extraction import (
     heartbeat,
     launch,
     network,
+    tools,
 )
 from my_pa.infrastructure.document_extraction import tools as tools_module
 from my_pa.infrastructure.document_extraction.convert import Conversion, ProtocolError
@@ -1020,6 +1021,35 @@ def test_every_round_kills_and_reaps_until_nothing_is_left(monkeypatch: pytest.M
         Descendants().end(0.05)
 
 
+def test_a_killed_group_is_reaped_so_the_next_job_need_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Linux: a group of zombies still answers a signal, and a subreaper is their parent.
+    zombies, signals = [9, 8], []
+
+    class Process:
+        pid = 5
+
+        def wait(self) -> int:
+            return 0
+
+    def killpg(group: int, _number: int) -> None:
+        signals.append(group)
+        if not zombies:
+            raise ProcessLookupError
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        assert (pid, options) == (-5, os.WNOHANG)  # nothing but this group
+        if not zombies:
+            raise ChildProcessError
+        return zombies.pop(), 0
+
+    monkeypatch.setattr(tools.os, "killpg", killpg)
+    monkeypatch.setattr(tools.os, "waitpid", waitpid)
+    tools._kill_group(cast("subprocess.Popen[bytes]", Process()))
+    assert signals == [5, 5]
+
+
 def test_a_service_that_cannot_adopt_does_not_start(monkeypatch: pytest.MonkeyPatch) -> None:
     import ctypes
 
@@ -1156,6 +1186,9 @@ for way, code in ways.items():
     assert not below(parents(), os.getpid()), way
     gone = [pid for pid in (home / "pids").read_text().split() if Path("/proc", pid).exists()]
     assert not gone, (way, gone)
+started = time.monotonic()
+SubprocessRunner(sweep=mine.end)([sys.executable, "-c", START + STAY], seconds=20, home=home)
+assert time.monotonic() - started < 3, "a helper in the group held the service"
 SubprocessRunner()([sys.executable, "-c", ways["own session"]], seconds=20, home=home)
 try:
     mine.end(0)

@@ -97,5 +97,10 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
         except (ProcessLookupError, PermissionError):  # macOS: only zombies are left
             break
         process.wait()
+        # A service that is a subreaper is now the parent of the others: until it has
+        # reaped them they are zombies, and the group still answers a signal.
+        with contextlib.suppress(ChildProcessError):
+            while os.waitpid(-process.pid, os.WNOHANG)[0]:
+                pass
         time.sleep(0.01)
     process.wait()

@@ -817,7 +817,7 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # lease is what `claim` returned for the Principal a worker runs as. Every
     # read goes to the repository, which composes `partition_criterion`.
     "application/file_publication.py": (
-        *((("creator", "principal_id"),) * 22),
+        *((("creator", "principal_id"),) * 21),
         *((("lease", "principal_id"),) * 12),
     ),
     "application/goodnotes.py": (

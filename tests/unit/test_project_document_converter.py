@@ -241,7 +241,9 @@ def test_a_network_that_appears_later_stops_the_next_job(tmp_path: Path) -> None
     ran = tmp_path / "ran"
     with service(_script(tmp_path, f"touch {ran}"), refusal=lambda: reasons[-1]) as running:
         reasons.append("network_interface_up")
+        started = time.monotonic()
         assert _convert(running, tmp_path) is Conversion.UNAVAILABLE
+        assert time.monotonic() - started < 5  # a refusal is no `busy`: not asked again
         assert greeting(str(running.path)) == (convert.REFUSED, {"libreoffice": "libreoffice"})
         # A client that asks all the same is not served.
         link = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -718,6 +720,20 @@ def test_a_service_that_is_not_one_leaves_the_document_waiting(
         "converter_unavailable",
         True,
     )
+
+
+def test_a_copy_over_the_clients_own_bound_is_not_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(convert, "MAX_OUTPUT_BYTES", 9)
+    target = tmp_path / "t"
+    target.touch()
+    for size, expected in ((10, Conversion.UNAVAILABLE), (9, Conversion.CONVERTED)):
+        copy = CONVERTED + convert.header(convert.OUTPUT, size) + b"x" * size
+        with Liar(ACCEPTS, copy) as lies:
+            client = SocketConverter(str(lies.path))
+            assert client.convert("doc-docx", b"d", target, seconds=5.0) is expected
+        assert target.stat().st_size == (9 if expected is Conversion.CONVERTED else 0)
 
 
 def test_a_conversion_past_the_childs_time_is_stopped_and_beaten_until_then(

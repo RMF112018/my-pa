@@ -54,16 +54,20 @@ from my_pa.infrastructure.document_extraction import (
     xer,
     xlsb,
 )
+from my_pa.infrastructure.document_extraction.convert import (
+    Converter,
+    NoConverter,
+    conversion_seconds,
+)
 from my_pa.infrastructure.document_extraction.image_pillow import gif_to_png
-from my_pa.infrastructure.document_extraction.legacy import LibreOffice, extract_legacy
-from my_pa.infrastructure.document_extraction.mpp import MpxjTool, extract_mpp
+from my_pa.infrastructure.document_extraction.legacy import extract_legacy
+from my_pa.infrastructure.document_extraction.mpp import extract_mpp
 from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     ScratchUnavailableError,
 )
 from my_pa.infrastructure.document_extraction.tesseract import OcrResourceLimitError
-from my_pa.infrastructure.document_extraction.tools import SubprocessRunner, tool_seconds
 from my_pa.infrastructure.document_extraction.walk import Journal, Walk, flat, read_container
 
 __all__ = ["NativeExtractors"]
@@ -84,13 +88,11 @@ class NativeExtractors:
         scratch: ProtectedScratch,
         elevated_render_bytes: int = 0,
         passwords: PasswordFile | None = None,
-        mpxj: MpxjTool | None = None,
-        office: LibreOffice | None = None,
+        converter: Converter | None = None,
     ) -> None:
         self._ocr = ocr
-        #: WP-PDI-25: the converters (absent: their documents wait, `converter_unavailable`).
-        self._mpxj = mpxj or MpxjTool(None, None, SubprocessRunner())
-        self._office = office or LibreOffice(None, SubprocessRunner())
+        #: WP-PDI-25: the conversion service (none: its documents wait, `converter_unavailable`).
+        self._converter = converter or NoConverter()
         self._scratch = scratch
         #: An elevated extraction's image decode budget (`0`: none; corrective 5).
         self._elevated_render = elevated_render_bytes
@@ -114,7 +116,7 @@ class NativeExtractors:
             return pdf.ENGINE_VERSION + (f"; {ocr}" if ocr else "")
         if extractor_id in IMAGE_EXTRACTORS:
             return self._ocr.version
-        return extended_engine_version(extractor_id, self._mpxj, self._office)
+        return extended_engine_version(extractor_id, self._converter)
 
     def extract(
         self,
@@ -211,15 +213,15 @@ class NativeExtractors:
             if extractor_id == "sniff":
                 return markup.extract_sniffed(path, limits, window)
             if extractor_id == "mpp":
-                seconds = tool_seconds(hard_deadline)
-                return extract_mpp(path, limits, self._mpxj, self._scratch, seconds, window)
+                seconds = conversion_seconds(hard_deadline)
+                return extract_mpp(path, limits, self._converter, self._scratch, seconds, window)
             if extractor_id in _LEGACY:
-                seconds = tool_seconds(hard_deadline)
+                seconds = conversion_seconds(hard_deadline)
                 return extract_legacy(
                     path,
                     extractor_id,
                     limits,
-                    self._office,
+                    self._converter,
                     self._scratch,
                     seconds,
                     window,
@@ -316,16 +318,16 @@ def _summed(events: Sequence[tuple[str, int]]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(total.items()))
 
 
-def extended_engine_version(extractor_id: str, mpxj: MpxjTool, office: LibreOffice) -> str | None:
+def extended_engine_version(extractor_id: str, converter: Converter) -> str | None:
     """WP-PDI-25: the library or tool versions an extended extractor's result depends on."""
     if extractor_id == "msg":
         return f"{msg.ENGINE_VERSION}; members per their own readers"
     if extractor_id == "xlsb":
         return xlsb.ENGINE_VERSION
     if extractor_id == "mpp":
-        return mpxj.version
+        return converter.versions().get("mpxj")
     if extractor_id in _LEGACY:
-        return office.version
+        return converter.versions().get("libreoffice")
     if extractor_id == "zip":
         return "zipfile (stdlib); members per their own readers"
     return None

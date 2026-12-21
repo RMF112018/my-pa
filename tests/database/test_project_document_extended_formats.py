@@ -27,7 +27,6 @@ from my_pa.application.project_document_extraction import ExtractionSettings
 from my_pa.domain.project_documents.extraction import EXTRACTORS, ExtractionLimits
 from my_pa.infrastructure.document_extraction import encrypted
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
-from my_pa.infrastructure.document_extraction.legacy import LibreOffice
 from my_pa.infrastructure.persistence.project_document_classification import (
     SqlProjectDocumentClassificationReads,
 )
@@ -53,6 +52,7 @@ from tests.database.test_project_document_mirror import TEAM as TEAM_DRIVE
 from tests.database.test_project_document_mirror import g
 from tests.database.test_project_documents import PRINCIPAL
 from tests.pdi_publication_samples import Item
+from tests.unit.pdi_converter_harness import office
 from tests.unit.pdi_extended_samples import msg_bytes, zip_bytes
 from tests.unit.test_project_document_extraction import docx, para, xlsx
 
@@ -270,7 +270,7 @@ def test_a_container_is_read_over_passes_and_its_held_member_filled_in_place(
             return super().extract(path, extractor_id, *args, **kw)
 
     x.wrap = lambda native: WithOffice(
-        ocr=native._ocr, scratch=native._scratch, office=LibreOffice("/bin/sh", converts)
+        ocr=native._ocr, scratch=native._scratch, converter=office("/bin/sh", converts)
     )
     x.world.clock.now += timedelta(days=2)
     x.run(extended_formats=True)
@@ -305,7 +305,7 @@ def test_a_member_without_its_password_reopens_the_job_on_a_new_password_set(
         ocr=native._ocr,
         scratch=native._scratch,
         passwords=native._passwords,
-        office=LibreOffice("/bin/sh", converts),
+        converter=office("/bin/sh", converts),
     )
     x.run(extended_formats=True)
     assert x.by_extractor()["zip"] == [("partial", "password_required")]

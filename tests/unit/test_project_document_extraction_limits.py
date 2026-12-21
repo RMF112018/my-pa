@@ -245,14 +245,11 @@ def test_the_child_hands_the_elevation_and_budget_to_its_extractors(
             scratch: object,
             elevated_render_bytes: int,
             passwords: object = None,
-            mpxj: object = None,
-            office: object = None,
+            converter: object = None,
         ) -> None:
             self.render = elevated_render_bytes
             assert passwords is None  # WP-PDI-22: no password file in the request
-            # WP-PDI-25: no converter paths in the request: none is available.
-            assert mpxj is not None and not mpxj.available  # type: ignore[attr-defined]
-            assert office is not None and not office.available  # type: ignore[attr-defined]
+            assert converter is None  # WP-PDI-25: no service's socket in the request
 
         def extract(self, *args: object, elevated: bool = False, **kwargs: object) -> object:
             calls.append((self.render, elevated))

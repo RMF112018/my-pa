@@ -1421,18 +1421,13 @@ class Settings(StrictModel):
     #: each changed route is a new extractor profile, so exactly those files are
     #: re-extracted. Off, routing and results are those before WP-PDI-25.
     pdi_extraction_extended_formats_enabled: bool = False
-    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_JAVA`, the pinned headless JRE's `java`
-    #: that runs MPXJ for `.mpp` (absent: those documents wait, `converter_unavailable`).
-    pdi_extraction_java: str = Field(
-        default="/opt/my-pa/tools/jre/bin/java", min_length=1, max_length=4096
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET`, the UNIX socket of the
+    #: `pdi-converter` container, which converts `.mpp` and legacy `.doc`/`.xls`/`.ppt`
+    #: without a network. Nothing answering there: those documents wait,
+    #: `converter_unavailable`. A socket's path is at most 107 bytes on Linux.
+    pdi_extraction_converter_socket: str = Field(
+        default="/run/my-pa/pdi-converter/converter.sock", min_length=1, max_length=100
     )
-    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_MPXJ_LIB`, the directory of the pinned MPXJ jars.
-    pdi_extraction_mpxj_lib: str = Field(
-        default="/opt/my-pa/tools/mpxj/lib", min_length=1, max_length=4096
-    )
-    #: WP-PDI-25 part B: `MY_PA_PDI_EXTRACTION_SOFFICE`, the headless LibreOffice
-    #: converting legacy `.doc`/`.xls`/`.ppt` (absent: they wait, `converter_unavailable`).
-    pdi_extraction_soffice: str = Field(default="soffice", min_length=1, max_length=4096)
     #: WP-PDI-11: the native classification step, env `MY_PA_PDI_CLASSIFICATION_ENABLED`.
     #: Default off. On, the `cycles` plane classifies WP-PDI-10's staged documents
     #: (path and lexical rules, needing no model) into native version-bound records

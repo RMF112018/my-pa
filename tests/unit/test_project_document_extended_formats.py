@@ -2,19 +2,17 @@
 
 Every document here is synthetic (`pdi_extended_samples`). No Java and no
 LibreOffice is installed for these tests: the `.mpp` and legacy-Office adapters
-are exercised through a fake process boundary (`ToolRunner`); one optional test
+are exercised over the conversion service's engines with a fake process boundary
+(`pdi_converter_harness`; the service itself: `test_project_document_converter`); one optional test
 runs real MPXJ when `MY_PA_TEST_MPXJ_LIB` and `MY_PA_TEST_JAVA` point at them.
 """
 
 from __future__ import annotations
 
-import errno
 import io
 import json
 import os
 import struct
-import subprocess
-import sys
 import time
 import zipfile
 from collections.abc import Sequence
@@ -42,23 +40,21 @@ from my_pa.domain.project_documents.extraction import (
     clean_text,
     select_extractor,
 )
-from my_pa.infrastructure.document_extraction import confine, image_pillow
 from my_pa.infrastructure.document_extraction import encrypted as encrypted_module
-from my_pa.infrastructure.document_extraction import tools as tools_module
+from my_pa.infrastructure.document_extraction import image_pillow
 from my_pa.infrastructure.document_extraction import xer as xer_module
+from my_pa.infrastructure.document_extraction.engines import (
+    JVM_OPTIONS,
+    PROFILE_SETTINGS,
+    Engines,
+    LibreOffice,
+    MpxjTool,
+)
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
-from my_pa.infrastructure.document_extraction.legacy import (
-    PROFILE_SETTINGS,
-    LibreOffice,
-    extract_legacy,
-)
+from my_pa.infrastructure.document_extraction.legacy import extract_legacy
 from my_pa.infrastructure.document_extraction.markup import sniff_text
-from my_pa.infrastructure.document_extraction.mpp import (
-    JVM_OPTIONS,
-    MpxjTool,
-    extract_mpp,
-)
+from my_pa.infrastructure.document_extraction.mpp import extract_mpp
 from my_pa.infrastructure.document_extraction.richtext import (
     RtfError,
     decompress_rtf,
@@ -68,6 +64,7 @@ from my_pa.infrastructure.document_extraction.richtext import (
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
+from tests.unit.pdi_converter_harness import FakeRunner, LocalConverter, mpxj, office
 from tests.unit.pdi_extended_samples import (
     compressed_rtf_lzfu,
     compressed_rtf_uncompressed,
@@ -702,21 +699,6 @@ def test_a_gif_first_frame_is_ocrd_and_a_bad_gif_is_undecodable(tmp_path: Path) 
 # --- converters: the process boundary ----------------------------------------------------
 
 
-class FakeRunner:
-    """Records each command; `act` plays the converter (writes its output) and returns."""
-
-    def __init__(self, act: Any = None, status: int | None = 0) -> None:  # noqa: ANN401
-        self.calls: list[tuple[list[str], float, Path]] = []
-        self.act = act
-        self.status = status
-
-    def __call__(self, argv: Sequence[str], *, seconds: float, home: Path) -> int | None:
-        self.calls.append((list(argv), seconds, home))
-        if self.act is not None:
-            self.act(list(argv), home)
-        return self.status
-
-
 def _mpxj_install(tmp: Path) -> tuple[str, str]:
     java = tmp / "jre" / "bin" / "java"
     java.parent.mkdir(parents=True)
@@ -743,8 +725,8 @@ def test_mpp_runs_mpxj_capped_and_reads_tasks_resources_and_links(tmp_path: Path
         Path(argv[-1]).write_bytes(mpxj_json(tasks=3))
 
     runner = FakeRunner(convert)
-    tool = MpxjTool(java, lib, runner)
-    assert tool.version == "mpxj 16.12.2; java 21.0.13.1+2"
+    tool = mpxj(java, lib, runner)
+    assert tool.versions() == {"mpxj": "mpxj 16.12.2; java 21.0.13.1+2"}
     source = tmp_path / "s.mpp"
     source.write_bytes(b"synthetic")
     result = extract_mpp(source, LIMITS, tool, _scratch(tmp_path), 30.0)
@@ -756,7 +738,8 @@ def test_mpp_runs_mpxj_capped_and_reads_tasks_resources_and_links(tmp_path: Path
     assert argv[0] == java and seconds == 30.0
     assert all(option in argv for option in JVM_OPTIONS)
     assert "-Xmx512m" in argv and "org.mpxj.sample.MpxjConvert" in argv
-    assert argv[-2] == str(source) and argv[-1].endswith(".json")
+    # Fixed names in the job's directory: nothing of the document's own name.
+    assert argv[-2].endswith("/document.mpp") and argv[-1].endswith("/out/document.json")
 
 
 @pytest.mark.parametrize(
@@ -777,7 +760,7 @@ def test_mpp_converter_failures_wait_or_fail_and_are_never_dropped(
         if output is not None:
             Path(argv[-1]).write_bytes(output)
 
-    tool = MpxjTool(java, lib, FakeRunner(convert, status))
+    tool = mpxj(java, lib, FakeRunner(convert, status))
     source = tmp_path / "s.mpp"
     source.write_bytes(b"synthetic")
     result = extract_mpp(source, LIMITS, tool, _scratch(tmp_path), 5.0)
@@ -785,7 +768,7 @@ def test_mpp_converter_failures_wait_or_fail_and_are_never_dropped(
 
 
 def test_mpp_without_the_jre_waits(tmp_path: Path) -> None:
-    tool = MpxjTool(str(tmp_path / "nojava"), str(tmp_path / "nolib"), FakeRunner())
+    tool = mpxj(str(tmp_path / "nojava"), str(tmp_path / "nolib"), FakeRunner())
     source = tmp_path / "s.mpp"
     source.write_bytes(b"x")
     result = extract_mpp(source, LIMITS, tool, _scratch(tmp_path), 5.0)
@@ -794,7 +777,7 @@ def test_mpp_without_the_jre_waits(tmp_path: Path) -> None:
         "converter_unavailable",
         True,
     )
-    assert tool.version is None
+    assert tool.versions() == {}
 
 
 def test_mpp_task_rows_resume_across_windows(tmp_path: Path) -> None:
@@ -803,7 +786,7 @@ def test_mpp_task_rows_resume_across_windows(tmp_path: Path) -> None:
     def convert(argv: list[str], _home: Path) -> None:
         Path(argv[-1]).write_bytes(mpxj_json(tasks=40))
 
-    tool = MpxjTool(java, lib, FakeRunner(convert))
+    tool = mpxj(java, lib, FakeRunner(convert))
     source = tmp_path / "s.mpp"
     source.write_bytes(b"x")
     small = ExtractionLimits(max_passages=2, max_block_units=10)
@@ -819,7 +802,7 @@ def test_mpp_task_rows_resume_across_windows(tmp_path: Path) -> None:
     reason="real MPXJ: set MY_PA_TEST_JAVA, MY_PA_TEST_MPXJ_LIB and MY_PA_TEST_MPP",
 )
 def test_real_mpxj_reads_a_synthetic_project(tmp_path: Path) -> None:
-    tool = MpxjTool(
+    tool = mpxj(
         os.environ["MY_PA_TEST_JAVA"], os.environ["MY_PA_TEST_MPXJ_LIB"], SubprocessRunner()
     )
     source = Path(os.environ["MY_PA_TEST_MPP"])
@@ -859,11 +842,11 @@ def test_legacy_office_is_converted_in_a_private_macro_free_profile_then_read(
         (outdir / f"document.{target}").write_bytes(_converted(target))
 
     runner = FakeRunner(convert)
-    office = LibreOffice(_office_install(tmp_path), runner)
+    converter = office(_office_install(tmp_path), runner)
     source = tmp_path / f"old.{kind}"
     source.write_bytes(b"synthetic legacy bytes")
     scratch = _scratch(tmp_path)
-    result = extract_legacy(source, kind, LIMITS, office, scratch, 30.0)
+    result = extract_legacy(source, kind, LIMITS, converter, scratch, 30.0)
     assert result.status is JobStatus.STAGED
     assert {unit.method for unit in result.units} == {EXTRACTORS[kind].method}
     assert "legacy" in text(result)
@@ -875,10 +858,9 @@ def test_legacy_office_is_converted_in_a_private_macro_free_profile_then_read(
         in seen["settings"]
     )
     assert '<prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value>' in seen["settings"]
-    assert seen["root"].is_relative_to(scratch.directory)
-    assert seen["home"].is_relative_to(scratch.directory)
-    # The private work directory is gone after the call.
-    assert not any(scratch.directory.glob("lo-*"))
+    assert seen["root"].is_relative_to(seen["home"])  # the job's own directory
+    # The converted copy is gone after the call.
+    assert not any(scratch.directory.glob("capture-*"))
 
 
 @pytest.mark.parametrize(
@@ -892,18 +874,18 @@ def test_legacy_office_is_converted_in_a_private_macro_free_profile_then_read(
 def test_legacy_conversion_failures_wait_and_are_never_dropped(
     tmp_path: Path, status: int | None, write: bool, expected: tuple[JobStatus, str]
 ) -> None:
-    office = LibreOffice(_office_install(tmp_path), FakeRunner(None, status))
+    converter = office(_office_install(tmp_path), FakeRunner(None, status))
     source = tmp_path / "old.doc"
     source.write_bytes(b"synthetic")
-    result = extract_legacy(source, "doc", LIMITS, office, _scratch(tmp_path), 5.0)
+    result = extract_legacy(source, "doc", LIMITS, converter, _scratch(tmp_path), 5.0)
     assert (result.status, result.reason) == expected
 
 
 def test_legacy_without_libreoffice_waits(tmp_path: Path) -> None:
-    office = LibreOffice(str(tmp_path / "missing-soffice"), FakeRunner())
+    converter = office(str(tmp_path / "missing-soffice"), FakeRunner())
     source = tmp_path / "old.xls"
     source.write_bytes(b"x")
-    result = extract_legacy(source, "xls", LIMITS, office, _scratch(tmp_path), 5.0)
+    result = extract_legacy(source, "xls", LIMITS, converter, _scratch(tmp_path), 5.0)
     assert (result.status, result.reason) == (JobStatus.DEFERRED, "converter_unavailable")
 
 
@@ -913,11 +895,11 @@ def test_an_encrypted_legacy_file_without_its_password_waits(
     from my_pa.infrastructure.document_extraction import encrypted
 
     runner = FakeRunner()
-    office = LibreOffice(_office_install(tmp_path), runner)
+    converter = office(_office_install(tmp_path), runner)
     source = tmp_path / "old.doc"
     source.write_bytes(b"x")
     monkeypatch.setattr(encrypted, "decrypt_legacy", lambda *_a: encrypted.Refusal.NO_PASSWORD)
-    result = extract_legacy(source, "doc", LIMITS, office, _scratch(tmp_path), 5.0)
+    result = extract_legacy(source, "doc", LIMITS, converter, _scratch(tmp_path), 5.0)
     assert (result.status, result.reason) == (JobStatus.DEFERRED, "password_required")
     assert not runner.calls  # never handed to the converter encrypted
 
@@ -954,167 +936,6 @@ def test_a_tool_is_killed_with_its_whole_process_group_at_its_deadline(tmp_path:
         time.sleep(0.1)
     else:
         pytest.fail("the grandchild outlived the deadline")
-
-
-def _alive(pid: int) -> bool:
-    listing = subprocess.run(  # noqa: S603 - fixed argv
-        ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
-    )
-    return bool(listing.stdout.strip()) and not listing.stdout.strip().startswith("Z")
-
-
-def test_no_converter_survives_a_hard_kill_of_its_child(tmp_path: Path) -> None:
-    pids = tmp_path / "pids"
-    # The converter starts a helper, kills the extraction child, and stays.
-    soffice = tmp_path / "soffice"
-    soffice.write_text(f"#!/bin/sh\nsleep 60 &\necho $! $$ > {pids}\nkill -9 $PPID\nsleep 60\n")
-    soffice.chmod(0o755)
-    scratch = ProtectedScratch(tmp_path / "s")
-    scratch.prepare()
-    extractors = IsolatedExtractors(
-        ocr=TesseractOcr("tesseract-absent-in-this-test"),
-        tesseract="tesseract",
-        ocr_timeout_seconds=1.0,
-        scratch=scratch,
-        child=ChildLimits(seconds=30.0),
-        soffice=str(soffice),
-    )
-    path = tmp_path / "a.doc"
-    path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1x")
-    started = time.monotonic()
-    result = extractors.extract(path, "doc", LIMITS, PassAllowance(1, 1))
-    assert time.monotonic() - started < 20
-    assert result.status is JobStatus.DEFERRED
-    found = [int(pid) for pid in pids.read_text().split()]
-    assert len(found) == 2
-    time.sleep(0.2)
-    assert not [pid for pid in found if _alive(pid)]
-
-
-def test_a_contained_converter_is_killed_whole_and_its_child_goes_on(tmp_path: Path) -> None:
-    marker = tmp_path / "helper"
-    program = (
-        "import sys; from pathlib import Path; "
-        "from my_pa.infrastructure.document_extraction.tools import SubprocessRunner; "
-        "status = SubprocessRunner(contained=True)(['/bin/sh', '-c', sys.argv[1]], "
-        "seconds=1.0, home=Path(sys.argv[2])); "
-        "sys.exit(7 if status is None else 8)"
-    )
-    started = time.monotonic()
-    done = subprocess.run(  # noqa: S603 - fixed argv
-        [sys.executable, "-c", program, f"sleep 30 & echo $! > {marker}; wait", str(tmp_path)],
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
-        start_new_session=True,
-        check=False,
-        timeout=30,
-    )
-    assert time.monotonic() - started < 10  # at its deadline, not rounds later
-    assert done.returncode == 7
-    assert not _alive(int(marker.read_text()))
-
-
-# --- no network (B7) --------------------------------------------------------------------
-
-
-def _decide(machine: str, number: int, first: int = 0, *, arch: int | None = None) -> int:
-    """The filter's verdict on one system call, by running its BPF steps."""
-    program = confine.network_filter(machine)
-    data = struct.pack("<IIQ6Q", number, arch or confine._MACHINES[machine][0], 0, first, *[0] * 5)
-    value = at = 0
-    while True:
-        code, true, false, k = program[at]
-        at += 1
-        if code == confine._RET:
-            return k
-        if code == confine._LOAD:
-            value = struct.unpack_from("<I", data, k)[0]
-        else:
-            assert code in (confine._JEQ, confine._JGE)
-            at += true if (value == k if code == confine._JEQ else value >= k) else false
-
-
-@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
-def test_the_filter_refuses_every_socket_but_a_unix_one(machine: str) -> None:
-    allow, refuse = 0x7FFF0000, 0x00050000 | errno.EACCES
-    _arch, make_socket, make_pair = confine._MACHINES[machine]
-    for number in (make_socket, make_pair):
-        assert _decide(machine, number, 1) == allow
-        # AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK, and high bits the kernel drops.
-        for family in (0, 2, 10, 16, 17, 40, (7 << 32) | 2):
-            assert _decide(machine, number, family) == refuse
-    assert [_decide(machine, number) for number in (425, 426, 427)] == [refuse] * 3
-    assert _decide(machine, 0) == _decide(machine, 59) == _decide(machine, 424) == allow
-    assert _decide(machine, 0, arch=0x40000003) == refuse  # i386: `socketcall`
-    if machine == "x86_64":
-        assert _decide(machine, 0x40000000 + make_socket, 2) == refuse  # x32
-
-
-def test_the_launcher_runs_no_converter_it_cannot_confine(monkeypatch: pytest.MonkeyPatch) -> None:
-    ran: list[list[str]] = []
-    monkeypatch.setattr(os, "execvpe", lambda _file, argv, _env: ran.append(argv))
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    def attempt() -> bytes:
-        reader, writer = os.pipe()
-        try:
-            confine.main([str(writer), str(os.getppid()), "converter", "file"])
-            os.set_blocking(reader, False)
-            try:
-                return os.read(reader, 8)
-            except BlockingIOError:
-                return b""
-        finally:
-            os.close(reader)
-            os.close(writer)
-
-    calls: list[int] = []
-    monkeypatch.setattr(confine, "_prctl", lambda option, *_rest: calls.append(option))
-    monkeypatch.setattr(confine.platform, "machine", lambda: "x86_64")
-    # The filter "installed" yet a network socket still opens: refused.
-    assert (attempt(), ran) == (b"x", [])
-    assert calls == [1, 38, 22]
-    # A machine it has no filter for: refused.
-    monkeypatch.setattr(confine, "_proved", lambda: True)
-    monkeypatch.setattr(confine.platform, "machine", lambda: "riscv64")
-    assert (attempt(), ran) == (b"x", [])
-    monkeypatch.setattr(confine.platform, "machine", lambda: "aarch64")
-
-    # The kernel takes no filter: refused.
-    def refuse(option: int, *_rest: int) -> None:
-        if option == 22:
-            raise OSError(errno.EINVAL, "prctl")
-
-    monkeypatch.setattr(confine, "_prctl", refuse)
-    assert (attempt(), ran) == (b"x", [])
-    monkeypatch.setattr(confine, "_prctl", lambda *_a: None)
-    assert (attempt(), ran) == (b"", [["converter", "file"]])
-    # Its parent already gone: refused.
-    monkeypatch.setattr(os, "getppid", lambda: 1)
-    reader, writer = os.pipe()
-    assert confine.main([str(writer), "4242", "converter"]) == confine.REFUSED_STATUS
-    os.set_blocking(reader, False)
-    assert os.read(reader, 8) == b"x"
-    os.close(reader)
-    os.close(writer)
-    assert len(ran) == 1
-
-
-def test_a_converter_that_was_refused_waits_as_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    launcher = tmp_path / "launcher.py"
-    launcher.write_text("import os, sys\nos.write(int(sys.argv[1]), b'x')\nsys.exit(97)\n")
-    monkeypatch.setattr(tools_module, "_LAUNCHER", str(launcher))
-    scratch = ProtectedScratch(tmp_path / "s")
-    scratch.prepare()
-    path = tmp_path / "a.doc"
-    path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1x")
-    office = LibreOffice(_office_install(tmp_path), SubprocessRunner())
-    legacy = extract_legacy(path, "doc", LIMITS, office, scratch, 20.0)
-    assert (legacy.status, legacy.reason) == (JobStatus.DEFERRED, "converter_unavailable")
-    java, lib = _mpxj_install(tmp_path)
-    plan = extract_mpp(path, LIMITS, MpxjTool(java, lib, SubprocessRunner()), scratch, 20.0)
-    assert (plan.status, plan.reason) == (JobStatus.DEFERRED, "converter_unavailable")
 
 
 def test_a_gif_over_the_pixel_bound_is_refused_from_its_header(
@@ -1202,8 +1023,9 @@ def test_engine_versions_name_the_tools(tmp_path: Path) -> None:
     native = NativeExtractors(
         ocr=FakeOcr(available=True),
         scratch=ProtectedScratch(tmp_path / "s"),
-        mpxj=MpxjTool(java, lib, FakeRunner()),
-        office=LibreOffice(_office_install(tmp_path), FakeRunner()),
+        converter=LocalConverter(
+            Engines(MpxjTool(java, lib), LibreOffice(_office_install(tmp_path))), FakeRunner()
+        ),
     )
     assert native.engine_version("mpp") == "mpxj 16.12.2; java 21.0.13.1+2"
     assert (native.engine_version("doc") or "").startswith("libreoffice")
@@ -1216,23 +1038,18 @@ def test_engine_versions_name_the_tools(tmp_path: Path) -> None:
 
 
 def test_the_new_readers_run_in_the_isolated_child(tmp_path: Path) -> None:
-    from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
-    from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 
     scratch = ProtectedScratch(tmp_path / "iso")
     scratch.prepare()
-    java, lib = _mpxj_install(tmp_path)
     child = IsolatedExtractors(
         ocr=TesseractOcr("tesseract-absent-in-this-test"),
         tesseract="tesseract",
         ocr_timeout_seconds=10.0,
         scratch=scratch,
         child=ChildLimits(seconds=120.0),
-        java=java,
-        mpxj_lib=lib,
-        soffice=str(tmp_path / "no-soffice"),
+        converter_socket=str(tmp_path / "absent.sock"),
     )
-    assert child.engine_version("mpp") == "mpxj 16.12.2; java 21.0.13.1+2"
+    assert child.engine_version("mpp") is None  # nothing answers: nothing is claimed
     cases = {
         "m.msg": (msg_bytes(attachments=[("a.zip", zip_bytes({"t.txt": b"deep"}))]), "msg"),
         "b.xlsb": (xlsb_bytes({"S": [["x", 1]]}), "xlsb"),

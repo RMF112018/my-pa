@@ -91,15 +91,14 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
 )
 from my_pa.infrastructure.document_extraction import heartbeat, pdf
+from my_pa.infrastructure.document_extraction.convert import Converter, NoConverter
+from my_pa.infrastructure.document_extraction.convert_client import SocketConverter
 from my_pa.infrastructure.document_extraction.extractors import extended_engine_version
-from my_pa.infrastructure.document_extraction.legacy import LibreOffice
-from my_pa.infrastructure.document_extraction.mpp import MpxjTool
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     create_private_file,
 )
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
-from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
 from my_pa.infrastructure.document_extraction.walk import STEPS_NAME, flat, read_steps, stopped
 
 __all__ = [
@@ -297,15 +296,15 @@ class IsolatedExtractors:
         child: ChildLimits,
         python: str | None = None,
         password_file: Path | None = None,
-        java: str | None = None,
-        mpxj_lib: str | None = None,
-        soffice: str | None = None,
+        converter_socket: str | None = None,
     ) -> None:
         self._ocr = ocr
-        #: WP-PDI-25: the converters the child runs (paths only; versions read here).
-        self._java, self._mpxj_lib, self._soffice = java, mpxj_lib, soffice
-        self._mpxj = MpxjTool(java, mpxj_lib, SubprocessRunner())
-        self._office = LibreOffice(soffice, SubprocessRunner())
+        #: WP-PDI-25: the conversion service's socket. The child connects to it; here it
+        #: is only asked for its engines' versions.
+        self._converter_socket = converter_socket
+        self._converter: Converter = (
+            NoConverter() if converter_socket is None else SocketConverter(converter_socket)
+        )
         #: WP-PDI-22: the child reads the owner's passwords from here itself.
         self._password_file = password_file
         self._tesseract = tesseract
@@ -335,7 +334,7 @@ class IsolatedExtractors:
             return pdf.ENGINE_VERSION + (f"; {ocr}" if ocr else "")
         if extractor_id in IMAGE_EXTRACTORS:
             return self._ocr.version
-        return extended_engine_version(extractor_id, self._mpxj, self._office)
+        return extended_engine_version(extractor_id, self._converter)
 
     def extract(
         self,
@@ -439,9 +438,7 @@ class IsolatedExtractors:
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits, extractor_id, path.stat().st_size),
             "password_file": None if self._password_file is None else str(self._password_file),
-            "java": self._java,
-            "mpxj_lib": self._mpxj_lib,
-            "soffice": self._soffice,
+            "converter_socket": self._converter_socket,
         }
         self._exit = None
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
@@ -564,7 +561,7 @@ class IsolatedExtractors:
                 return "extraction_stalled" if stopped == "stalled" else "extraction_timeout"
         finally:
             os.close(reader)
-            # However it ended: a converter in its group never outlives it (WP-PDI-25).
+            # However it ended: nothing it started (an OCR engine) outlives it (WP-PDI-25).
             _kill_group(process)
         self._exit = process.returncode
         if process.returncode != 0:

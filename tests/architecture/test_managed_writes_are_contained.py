@@ -255,9 +255,21 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "read), and appends each settled step (JSON) to the child's journal in the same "
         "private directory (0600, O_NOFOLLOW). No workspace, managed or source bytes."
     ),
-    "src/my_pa/infrastructure/document_extraction/confine.py": (
-        "WP-PDI-25 converter launcher: writes one byte to a pipe its caller opened, when "
-        "it could not confine the converter and so did not run it. No file is opened."
+    "src/my_pa/infrastructure/document_extraction/convert_client.py": (
+        "WP-PDI-25 conversion client, in the extraction child: writes the converted copy the "
+        "conversion service sends back (size-bounded) into a private work file the extraction "
+        "scratch made (0600, O_EXCL) and deletes. No workspace, managed or source bytes: the "
+        "source file is only read."
+    ),
+    "src/my_pa/infrastructure/document_extraction/convert_server.py": (
+        "WP-PDI-25 conversion service, in a container of its own with no document mount: "
+        "writes one job's document, received over its UNIX socket, into a new private "
+        "directory (0700, random name; file 0600, O_EXCL, O_NOFOLLOW) on its tmpfs work area "
+        "and removes the directory when the job ends. No workspace, managed or source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/launch.py": (
+        "WP-PDI-25 converter launcher, in the conversion service's container: writes this "
+        "process's own /proc/self/oom_score_adj. No other file is opened."
     ),
     "src/my_pa/infrastructure/document_extraction/raster.py": (
         "WP-PDI-20 page raster OCR: writes one rendered page image, or one tile of a "
@@ -271,12 +283,10 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "extraction scratch (0600, O_EXCL; opened O_NOFOLLOW). No workspace, managed or "
         "source bytes."
     ),
-    "src/my_pa/infrastructure/document_extraction/legacy.py": (
-        "WP-PDI-25 legacy Office conversion: in a new private directory (0700, random "
-        "name) under the extraction scratch, writes the job's LibreOffice profile and a "
-        "copy of the document (decrypted first when the owner's password opens it) for "
-        "LibreOffice to convert there, and removes the whole directory after the call. "
-        "No workspace, managed or source bytes: the source file is only read."
+    "src/my_pa/infrastructure/document_extraction/engines.py": (
+        "WP-PDI-25 converters, in the conversion service's container: writes the job's "
+        "LibreOffice profile into the job's private directory (0700) on the tmpfs work area, "
+        "which the service removes when the job ends. No workspace, managed or source bytes."
     ),
     "src/my_pa/infrastructure/document_extraction/tesseract.py": (
         "WP-PDI-10 OCR adapter: the engine's TSV goes to a new private file beside the "

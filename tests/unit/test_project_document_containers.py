@@ -61,9 +61,9 @@ from my_pa.infrastructure.document_extraction.isolated import (
     IsolatedExtractors,
     file_size_limit,
 )
-from my_pa.infrastructure.document_extraction.legacy import LibreOffice
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
+from tests.unit.pdi_converter_harness import KillsItsClient, Service, office, service
 from tests.unit.pdi_extended_samples import embedded, msg_bytes, zip_bytes
 from tests.unit.test_project_document_extraction import FakeOcr, docx, para, pdf_bytes
 from tests.unit.test_project_document_resumable_extraction import NOW, Passes
@@ -110,7 +110,7 @@ class Containers(Passes):
         native = Recording(
             ocr=self.ocr if self.ocr_available else FakeOcr(available=False),
             scratch=scratch,
-            office=LibreOffice(str(soffice) if self.office else None, runner),
+            converter=office(soffice if self.office else None, runner),
         )
         return ProjectDocumentExtraction(
             stores=lambda _workspace: self.workspace,  # type: ignore[arg-type,return-value]
@@ -716,7 +716,7 @@ def test_when_a_container_with_only_holds_is_due() -> None:
 # --- the real child ------------------------------------------------------------------------
 
 
-def _isolated(tmp: Path, soffice: Path | None = None, **child: Any) -> IsolatedExtractors:  # noqa: ANN401
+def _isolated(tmp: Path, socket: Path | None = None, **child: Any) -> IsolatedExtractors:  # noqa: ANN401
     scratch = ProtectedScratch(tmp / "iso")
     scratch.prepare()
     return IsolatedExtractors(
@@ -725,7 +725,7 @@ def _isolated(tmp: Path, soffice: Path | None = None, **child: Any) -> IsolatedE
         ocr_timeout_seconds=1.0,
         scratch=scratch,
         child=ChildLimits(**{"seconds": 60.0, **child}),
-        soffice=None if soffice is None else str(soffice),
+        converter_socket=None if socket is None else str(socket),
     )
 
 
@@ -749,30 +749,31 @@ def test_a_killed_child_keeps_every_settled_member_and_holds_only_the_one_it_die
 ) -> None:
     path = tmp_path / "z.zip"
     path.write_bytes(zip_bytes({"a.txt": b"one", "old.doc": OLE, "c.txt": b"three"}))
-    # The "converter" kills the extraction child itself.
-    child = _isolated(tmp_path, _tool(tmp_path, "kill -9 $PPID\nsleep 1\n"))
-    read, items, result = _walk(child, path)
-    assert read == ["zip:a.txt#line 1"]
-    # Behind another member: read first by the next child, not yet held.
-    assert [(item.at, item.cause) for item in items] == [((2, 1), "pending")]
-    assert ("child_stopped", 1) in result.ocr_events
-    read, items, _result = _walk(child, path, items)
-    assert read == []
-    assert [(item.scope, item.at, item.cause) for item in items] == [
-        ((2,), (2, 1), "resource_limit"),
-        ((), (3,), "pending"),
-    ]
-    read, items, _result = _walk(child, path, items[1:])
-    assert (read, items) == (["zip:c.txt#line 1"], [])
+    with Service(KillsItsClient(tmp_path / "pids")) as running:
+        child = _isolated(tmp_path, running.path)
+        read, items, result = _walk(child, path)
+        assert read == ["zip:a.txt#line 1"]
+        # Behind another member: read first by the next child, not yet held.
+        assert [(item.at, item.cause) for item in items] == [((2, 1), "pending")]
+        assert ("child_stopped", 1) in result.ocr_events
+        read, items, _result = _walk(child, path, items)
+        assert read == []
+        assert [(item.scope, item.at, item.cause) for item in items] == [
+            ((2,), (2, 1), "resource_limit"),
+            ((), (3,), "pending"),
+        ]
+        read, items, _result = _walk(child, path, items[1:])
+        assert (read, items) == (["zip:c.txt#line 1"], [])
 
 
 def test_a_child_past_its_time_returns_what_it_read(tmp_path: Path) -> None:
     path = tmp_path / "z.zip"
     path.write_bytes(zip_bytes({"a.txt": b"one", **{f"o{n:02}.doc": OLE for n in range(60)}}))
-    child = _isolated(tmp_path, _tool(tmp_path, "sleep 0.4\nexit 1\n"), seconds=12.0)
-    started = time.monotonic()
-    read, items, _result = _walk(child, path)
-    assert time.monotonic() - started < 13
+    with service(_tool(tmp_path, "sleep 0.4\nexit 1\n")) as running:
+        child = _isolated(tmp_path, running.path, seconds=12.0)
+        started = time.monotonic()
+        read, items, _result = _walk(child, path)
+        assert time.monotonic() - started < 13
     assert read == ["zip:a.txt#line 1"]
     pending = [item for item in items if item.pending]
     assert len(pending) == 1 and pending[0].at[0] > 2  # it goes on where it stopped

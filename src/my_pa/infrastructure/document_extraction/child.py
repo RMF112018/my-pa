@@ -190,12 +190,10 @@ def _extract(request: dict[str, object]) -> int:
         PassAllowance,
     )
     from my_pa.infrastructure.document_extraction import heartbeat
+    from my_pa.infrastructure.document_extraction.convert_client import SocketConverter
     from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
-    from my_pa.infrastructure.document_extraction.legacy import LibreOffice
-    from my_pa.infrastructure.document_extraction.mpp import MpxjTool
     from my_pa.infrastructure.document_extraction.passwords import PasswordFile
     from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
-    from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
     from my_pa.infrastructure.document_extraction.walk import STEPS_NAME, Journal
 
     limits_fields = request["limits"]
@@ -230,15 +228,14 @@ def _extract(request: dict[str, object]) -> int:
     # WP-PDI-22: the password file's path only; the child reads (and checks) it
     # itself, so no password ever crosses the request pipe.
     password_file = request.get("password_file")
-    # WP-PDI-25: the converters' paths (MPXJ on the image's JRE, LibreOffice).
-    runner = SubprocessRunner(contained=True)
+    # WP-PDI-25: the conversion service's socket. No converter ever runs in this child.
+    converter_socket = _text(request.get("converter_socket"))
     native = NativeExtractors(
         ocr=ocr,
         scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False),
         elevated_render_bytes=int(str(request.get("elevated_render_bytes", 0))),
         passwords=PasswordFile(Path(password_file)) if isinstance(password_file, str) else None,
-        mpxj=MpxjTool(_text(request.get("java")), _text(request.get("mpxj_lib")), runner),
-        office=LibreOffice(_text(request.get("soffice")), runner),
+        converter=None if converter_socket is None else SocketConverter(converter_socket),
     )
     try:
         result = native.extract(

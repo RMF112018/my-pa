@@ -619,21 +619,33 @@ the rows of a `.xer` after a line past one of the reader's bounds (gap
 (sniffed binary, `unsupported`), and for a top-level file `converter_unavailable`
 and `conversion_failed` (`deferred`, retried with backoff).
 
-Converters (MPXJ, LibreOffice) run from the extraction child through
-`document_extraction/confine.py`. They inherit its memory, CPU and file-size
-limits, are killed at its deadline, and die with it. LibreOffice gets a private
-profile per job with macros disabled (security level "very high", execution
-off), links from documents blocked and a proxy where nothing listens. **The
-network is refused by the kernel**: a seccomp filter denies the converter, and
-all it starts, every socket but a UNIX one. If the kernel does not take the
-filter the converter does not run, and every `.mpp`, `.doc`, `.xls` and `.ppt`
-waits as `converter_unavailable`: check this after the first deployment to a new
-host (below). Only the converters are filtered, not the worker. An encrypted
-legacy file is decrypted with the owner's passwords first, an `.xls` also with
-Excel's built-in default (`password_required` otherwise). Still unsupported with
-the switch on: add-ins (`.xlam .ppam`), `.7z`/`.rar`, drawings
-(`drawing_format`). The engine versions (`olefile`, `pyxlsb`, `mpxj X; java Y`,
-`libreoffice V`) are recorded per job.
+Converters (MPXJ, LibreOffice) never run in the worker. They run in a container
+of their own, `my-pa-pdi-converter`, which has **no network** (`network_mode:
+none`), no secret, no environment and no document mount. The extraction child
+sends it the bytes of one file over a UNIX socket and gets the converted copy
+back; it names an operation (`doc-docx`, `xls-xlsx`, `ppt-pptx`, `mpp-json`) and
+nothing else. The service works on one file at a time, in a private directory on
+a tmpfs that is removed after each, under its own memory limit. It kills the
+converter, and all it started, at the child's deadline or when the child goes
+away for any reason. LibreOffice gets a new profile per job with macros disabled
+(security level "very high", execution off), links from documents blocked and a
+proxy where nothing listens.
+
+The service proves its isolation itself, at start-up and before every job, from
+its own network namespace, and refuses to work otherwise: only `lo`, besides it
+only a kernel fallback tunnel device (`sit0`, `tunl0`, ...; the kernel puts one in
+every container) that is down and has no address, no address or route but
+loopback's, and no way to a documentation address. A refusal, a missing socket or
+a restart leaves every `.mpp`, `.doc`, `.xls` and `.ppt` waiting as
+`converter_unavailable`; nothing is ever converted in the worker instead. An
+encrypted legacy file is decrypted by the extraction child with the owner's
+passwords first, an `.xls` also with Excel's built-in default
+(`password_required` otherwise); the service gets the decrypted bytes, never a
+password. Its log has one line per job: the operation, the outcome, the seconds.
+Still unsupported with the switch on: add-ins (`.xlam .ppam`), `.7z`/`.rar`,
+drawings (`drawing_format`). The engine versions (`olefile`, `pyxlsb`, `mpxj X;
+java Y`, `libreoffice V`; the last two as the service reports them) are recorded
+per job.
 
 **Before the switch is turned on**, in this order:
 
@@ -641,10 +653,22 @@ the switch on: add-ins (`.xlam .ppam`), `.7z`/`.rar`, drawings
    CHECK constraints that list the known extractors, each under a table lock;
    the image and the schema must both be the new ones before the switch. With
    the switch on against the older schema every pass fails.
-2. Check the kernel takes the filter, in the worker's own container and user:
-   `python -I /opt/my-pa/src/my_pa/infrastructure/document_extraction/confine.py 1 $$ /bin/true; echo $?`
-   run from a shell must print `0`. An `x` and `97` mean the converters will not run.
-3. Turn the switch on and start the workers.
+2. Converter container. Create the socket's directory on a local volume, owned
+   by `MY_PA_REMOTE_UID`, mode `0700`; set `MY_PA_PDI_CONVERTER_SOCKET_DIR`,
+   `MY_PA_PDI_CONVERTER_CPUSET` and `MY_PA_PDI_CONVERTER_MEMORY` (`1536m`), and
+   add `ops/nas/remote/compose.pdi-converter.remote.example.yml` after the
+   cycle-scheduler overlay, with the switch still commented out. Start
+   `my-pa-pdi-converter`, then recreate `my-pa-cycle-scheduler`, which now mounts
+   the same directory read-only.
+3. Prove it has only loopback, in the live container:
+   `docker exec my-pa-remote-mcp-my-pa-pdi-converter-1 python -m my_pa.bootstrap.project_document_converter check; echo $?`
+   must print `"refusal": null` and `0`. Anything else names what it found: leave
+   the switch off. `docker inspect -f '{{.HostConfig.NetworkMode}}'` on it must
+   say `none`.
+4. Prove the worker reaches it, in the cycle-scheduler container:
+   `python -m my_pa.bootstrap.project_document_converter health; echo $?` must
+   print `"state": "ready"` and `0`.
+5. Turn the switch on and start the workers.
 
 Going back: turn the switch off. The jobs made with it on stay. The migration's
 downgrade refuses while any row of an extended extractor exists.
@@ -696,9 +720,7 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
 | `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED` | `false` | WP-PDI-25: route files to the extended readers above (new profiles: only the changed routes are extracted again) |
-| `MY_PA_PDI_EXTRACTION_JAVA` | `/opt/my-pa/tools/jre/bin/java` | WP-PDI-25: the pinned JRE that runs MPXJ for `.mpp` (absent: `converter_unavailable`) |
-| `MY_PA_PDI_EXTRACTION_MPXJ_LIB` | `/opt/my-pa/tools/mpxj/lib` | WP-PDI-25: the pinned MPXJ jars |
-| `MY_PA_PDI_EXTRACTION_SOFFICE` | `soffice` | WP-PDI-25: headless LibreOffice for legacy `.doc/.xls/.ppt` (absent: `converter_unavailable`) |
+| `MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET` | `/run/my-pa/pdi-converter/converter.sock` | WP-PDI-25: the UNIX socket of the `pdi-converter` container, which converts `.mpp` and legacy `.doc/.xls/.ppt` (nothing answers: `converter_unavailable`) |
 | `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22 (empty or blank: unset): the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
 
 **Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page

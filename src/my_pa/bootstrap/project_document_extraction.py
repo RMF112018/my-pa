@@ -147,9 +147,7 @@ def native_extractors(settings: Settings, scratch: ProtectedScratch) -> Isolated
         scratch=scratch,
         child=child_limits(settings),
         password_file=_password_file(settings),
-        java=settings.pdi_extraction_java,
-        mpxj_lib=settings.pdi_extraction_mpxj_lib,
-        soffice=settings.pdi_extraction_soffice,
+        converter_socket=settings.pdi_extraction_converter_socket,
     )
 
 

@@ -1,0 +1,563 @@
+{
+ "contract": "files.publication.*",
+ "contract_version": 1,
+ "status": "specified; no operation is registered, composed, granted or served",
+ "operations": {
+  "files.publication.begin": {
+   "effect": "write",
+   "proposed_purpose": "file_publication_authoring",
+   "additional_authority": "workspace admission; underlying authority per intent rechecked at apply",
+   "replay_scope": "principal + client + workspace + request_key",
+   "remote_key": "caller's request_key; never replaced by the server's fresh idempotency key"
+  },
+  "files.publication.stage": {
+   "effect": "write",
+   "proposed_purpose": "file_publication_authoring",
+   "additional_authority": "files.write_text for text; files.upload.begin and .finalize for tickets",
+   "replay_scope": "creator + workspace + publication + item + issuance_id",
+   "remote_key": "caller's issuance_id"
+  },
+  "files.publication.finalize": {
+   "effect": "write, destructive when any item replaces",
+   "proposed_purpose": "file_publication_authoring",
+   "additional_authority": "files.mkdir for each created parent; the item's own write",
+   "replay_scope": "publication",
+   "remote_key": "none; publication_id and digest are the identity"
+  },
+  "files.publication.status": {
+   "effect": "read",
+   "proposed_purpose": "file_publication_read",
+   "additional_authority": "current workspace read standing, rechecked per page",
+   "replay_scope": "none",
+   "remote_key": "none"
+  },
+  "files.publication.cancel": {
+   "effect": "write",
+   "proposed_purpose": "file_publication_authoring",
+   "additional_authority": "none; it can only fence owned work",
+   "replay_scope": "publication",
+   "remote_key": "none"
+  }
+ },
+ "identifiers": {
+  "publication_id": "fwpub_ + 8-64 alphanumerics; IdKind allocation deferred",
+  "parent_id": "fwpar_ + 8-64 alphanumerics; IdKind allocation deferred",
+  "install_receipt_id": "fwirc_ + 8-64 alphanumerics; IdKind allocation deferred",
+  "item_id": "caller; ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$; unique in the manifest",
+  "issuance_id": "caller; ^[A-Za-z0-9_-]{16,64}$; fresh per attempt to obtain a ticket",
+  "request_key": "caller; fpk1_<10-digit Unix seconds>_<128 random bits, lower hex>"
+ },
+ "canonicalization": {
+  "form": "RFC 8785 UTF-8 JSON, SHA-256, lower hex",
+  "members": [
+   "destination_root",
+   "entries",
+   "schema_version",
+   "workspace_id"
+  ],
+  "entry_members": [
+   "byte_length",
+   "expected_version (replace only)",
+   "intent",
+   "item_id",
+   "relative_path",
+   "sha256"
+  ],
+  "order": "entries by item_id, ASCII byte order",
+  "omitted": [
+   "request_key",
+   "issuance ids",
+   "tokens",
+   "timestamps",
+   "transport"
+  ],
+  "names": "NFC and assigned in the server's Unicode version; refused, never normalized",
+  "file_bytes": "never altered"
+ },
+ "limits": {
+  "files": {
+   "value": 256,
+   "source": "R01",
+   "rationale": "proposed starting limit"
+  },
+  "parents": {
+   "value": 256,
+   "source": "R02.6",
+   "rationale": "proposed starting limit"
+  },
+  "manifest_bytes": {
+   "value": 258048,
+   "source": "chosen here; R01 proposed 262144",
+   "rationale": "largest bound whose worst ensure_ascii request, plus 4096 bytes of framing, fits MAX_REQUEST_BYTES 762288; 262092 bytes escape to 765149"
+  },
+  "file_bytes": {
+   "value": 10737418240,
+   "source": "R01",
+   "rationale": "the workspace's own bound may be lower"
+  },
+  "total_bytes": {
+   "value": 10737418240,
+   "source": "R01",
+   "rationale": "or quota, staging, preimage budget"
+  },
+  "item_id_characters": {
+   "value": 64,
+   "source": "chosen here",
+   "rationale": "256 ids add at most 16 KiB; a safe log and row key"
+  },
+  "stage_items": {
+   "value": 32,
+   "source": "R01",
+   "rationale": "proposed starting limit"
+  },
+  "stage_text_bytes": {
+   "value": 122880,
+   "source": "R01",
+   "rationale": "all inline texts together; six-fold escaping still fits the envelope"
+  },
+  "stage_metadata_bytes": {
+   "value": 65536,
+   "source": "R01",
+   "rationale": "unreachable: 32 bounded items encode to at most 6240 bytes"
+  },
+  "generations_per_item": {
+   "value": 64,
+   "source": "chosen here",
+   "rationale": "bounds issuance rows at 16384 per publication"
+  },
+  "key_future_tolerance_seconds": {
+   "value": 300,
+   "source": "chosen here",
+   "rationale": "ordinary clock skew; far below the 24 h window"
+  },
+  "key_first_admission_seconds": {
+   "value": 86400,
+   "source": "R02.2",
+   "rationale": "exactly 24 h is admitted, one second more is not"
+  },
+  "retention_seconds": {
+   "value": 2592000,
+   "source": "R01, R02.2",
+   "rationale": "from settlement; exactly 30 days still replays"
+  },
+  "cursor_ttl_seconds": {
+   "value": 300,
+   "source": "R02.9",
+   "rationale": "from the first page; terminal pages do not expire within retention"
+  },
+  "idle_expiry_seconds": {
+   "value": 86400,
+   "source": "R01",
+   "rationale": "from the last staging progress; OPEN only"
+  },
+  "page_size": {
+   "value": 200,
+   "source": "chosen here",
+   "rationale": "the files plane's PAGE_SIZE; default and maximum"
+  },
+  "live_batches_per_client_workspace": {
+   "value": 2,
+   "source": "R01",
+   "rationale": "proposed starting limit"
+  },
+  "active_streams_per_batch": {
+   "value": 2,
+   "source": "R01",
+   "rationale": "proposed starting limit"
+  },
+  "live_batches_global": {
+   "value": 8,
+   "source": "R02.6",
+   "rationale": "proposed starting limit"
+  },
+  "outstanding_decisions_per_client": {
+   "value": 512,
+   "source": "R02.6",
+   "rationale": "proposed starting limit"
+  },
+  "outstanding_decisions_global": {
+   "value": 2048,
+   "source": "R02.6",
+   "rationale": "proposed starting limit"
+  }
+ },
+ "precedence": {
+  "begin": [
+   "envelope shape and unknown fields",
+   "schema_version",
+   "workspace_id syntax",
+   "destination_root syntax",
+   "request_key syntax",
+   "entry count",
+   "each entry in input order",
+   "duplicate item_id",
+   "duplicate path",
+   "file/directory collision",
+   "parent count",
+   "total bytes",
+   "manifest bytes",
+   "authorization and workspace admission",
+   "retained key: replay or intent_conflict",
+   "key in future",
+   "key expired",
+   "root, mount profile and strategy preflight",
+   "placement and expected versions",
+   "capacity reservation",
+   "admit"
+  ],
+  "stage_envelope": [
+   "shape",
+   "missing issuance_id",
+   "duplicate item_id",
+   "text and metadata bounds",
+   "authorization",
+   "publication visibility",
+   "manifest_sha256"
+  ],
+  "stage_item": [
+   "CANCELLED or EXPIRED with prior_stage",
+   "CANCEL_REQUESTED",
+   "SEALED",
+   "INTENT_CONFLICT for a reused issuance_id",
+   "STAGED",
+   "SUPERSEDED",
+   "TICKET_EXPIRED",
+   "ALREADY_ISSUED",
+   "GENERATION_CONFLICT",
+   "ROTATION_LIMIT",
+   "ISSUED, STAGED, DIGEST_MISMATCH or REFUSED"
+  ],
+  "settlement": [
+   "any pending decision or item: nonterminal, AWAITING_APPROVAL if a decision waits",
+   "any indeterminate or INSTALLED_VERSION_UNVERIFIED: PARTIAL",
+   "every file verified: VERIFIED",
+   "any file installed or parent created: PARTIAL",
+   "publication cancelled or expired: CANCELLED or EXPIRED",
+   "otherwise: FAILED"
+  ]
+ },
+ "transitions": {
+  "OPEN": [
+   "SEALED",
+   "CANCELLED",
+   "EXPIRED"
+  ],
+  "SEALED": [
+   "APPLYING",
+   "AWAITING_APPROVAL",
+   "CANCELLED"
+  ],
+  "APPLYING": [
+   "AWAITING_APPROVAL",
+   "VERIFIED",
+   "PARTIAL",
+   "FAILED",
+   "CANCELLED"
+  ],
+  "AWAITING_APPROVAL": [
+   "APPLYING",
+   "VERIFIED",
+   "PARTIAL",
+   "FAILED",
+   "CANCELLED"
+  ],
+  "VERIFIED": [],
+  "PARTIAL": [],
+  "FAILED": [],
+  "CANCELLED": [],
+  "EXPIRED": []
+ },
+ "item_states": [
+  "declared",
+  "receiving",
+  "staged",
+  "waiting_parent",
+  "pending_approval",
+  "applying",
+  "applied_unverified",
+  "verified",
+  "retryable_error",
+  "conflict",
+  "denied",
+  "cancelled",
+  "expired",
+  "indeterminate",
+  "refused"
+ ],
+ "parent_outcomes": [
+  "waiting_parent",
+  "pending",
+  "reused",
+  "created",
+  "denied",
+  "externally_changed",
+  "indeterminate",
+  "cancelled"
+ ],
+ "receipt_observation": {
+  "meaning": "the entry was observed once at observed_at; not a historical locator",
+  "reader_check": "files.stat, then preview or download that version and hash it",
+  "files.stat version differs": "stale",
+  "files.stat not_found": "unavailable",
+  "access withdrawn": "the ordinary nondisclosing refusal"
+ },
+ "errors": {
+  "type": {
+   "code": "invalid_request",
+   "operations": "all",
+   "meaning": "wrong JSON type"
+  },
+  "unknown_field": {
+   "code": "invalid_request",
+   "operations": "all",
+   "meaning": "a member this schema does not name"
+  },
+  "missing_field": {
+   "code": "invalid_request",
+   "operations": "all",
+   "meaning": "a required member is absent"
+  },
+  "unexpected_field": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "expected_version on a create, null included"
+  },
+  "invalid_value": {
+   "code": "invalid_request",
+   "operations": "all",
+   "meaning": "a member breaks its pattern or bounds"
+  },
+  "unsupported_schema_version": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "schema_version is not 1"
+  },
+  "empty_manifest": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "no entries"
+  },
+  "duplicate_item_id": {
+   "code": "invalid_request",
+   "operations": "begin, stage",
+   "meaning": "an id repeats in the list"
+  },
+  "duplicate_path": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "two entries name one path"
+  },
+  "path_collision": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "a file is also a parent of another entry"
+  },
+  "invalid_path": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "files-workspace contract section 3"
+  },
+  "noncanonical_name": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "not NFC, unassigned, or a trailing slash"
+  },
+  "too_large": {
+   "code": "invalid_request",
+   "operations": "begin, stage",
+   "meaning": "a count or byte bound is exceeded"
+  },
+  "too_many_parents": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "more than 256 distinct parents"
+  },
+  "total_too_large": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "declared bytes exceed the batch total"
+  },
+  "manifest_too_large": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "canonical manifest exceeds its bound"
+  },
+  "request_key_in_future": {
+   "code": "invalid_request",
+   "operations": "begin",
+   "meaning": "beyond the clock tolerance"
+  },
+  "expired_intent": {
+   "code": "conflict",
+   "operations": "begin, status",
+   "meaning": "first use too old, or retention is over"
+  },
+  "intent_conflict": {
+   "code": "conflict",
+   "operations": "begin, stage, finalize",
+   "meaning": "key or digest binds other content"
+  },
+  "stages_incomplete": {
+   "code": "conflict",
+   "operations": "finalize",
+   "meaning": "an item has no verified staged bytes"
+  },
+  "version_conflict": {
+   "code": "conflict",
+   "operations": "begin",
+   "meaning": "the replaced version is not current"
+  },
+  "exists": {
+   "code": "conflict",
+   "operations": "begin",
+   "meaning": "a create names an existing entry"
+  },
+  "unsupported_replacement_strategy": {
+   "code": "unsupported",
+   "operations": "begin",
+   "meaning": "the mount is known to be unable to preserve by hard link"
+  },
+  "unsupported_mount_profile": {
+   "code": "unsupported",
+   "operations": "begin",
+   "meaning": "name semantics are not qualified"
+  },
+  "unsupported_transport": {
+   "code": "unsupported",
+   "operations": "stage",
+   "meaning": "a byte source this workspace cannot stage"
+  },
+  "workspace_read_only": {
+   "code": "unsupported",
+   "operations": "all writes",
+   "meaning": "the workspace takes no write"
+  },
+  "quota": {
+   "code": "unavailable",
+   "operations": "begin, stage",
+   "meaning": "space, live batches, streams or decisions"
+  },
+  "invalid_cursor": {
+   "code": "invalid_request",
+   "operations": "status",
+   "meaning": "not this publication, filter or page size"
+  },
+  "cursor_expired": {
+   "code": "conflict",
+   "operations": "status",
+   "meaning": "pinned over five minutes; restart without it"
+  },
+  "not_found": {
+   "code": "not_found",
+   "operations": "all",
+   "meaning": "unknown, another creator's, or not visible: one answer"
+  },
+  "denied": {
+   "code": "denied",
+   "operations": "all",
+   "meaning": "grant or standing refuses"
+  }
+ },
+ "errors_delta": [
+  "cursor_expired",
+  "denied",
+  "duplicate_item_id",
+  "duplicate_path",
+  "empty_manifest",
+  "expired_intent",
+  "intent_conflict",
+  "invalid_cursor",
+  "invalid_value",
+  "manifest_too_large",
+  "missing_field",
+  "noncanonical_name",
+  "path_collision",
+  "request_key_in_future",
+  "stages_incomplete",
+  "too_many_parents",
+  "total_too_large",
+  "unexpected_field",
+  "unknown_field",
+  "unsupported_mount_profile",
+  "unsupported_replacement_strategy",
+  "unsupported_schema_version",
+  "unsupported_transport"
+ ],
+ "baseline_files_tools_sha256": "14063de7d3eab8459a525e30c9debc9b8892bb160ee3549d475cd86437600545",
+ "strategies": {
+  "replace": "preserve_by_link_v1",
+  "create": "create_exclusive_v1",
+  "carried_by": [
+   "item intent",
+   "pending approval binding",
+   "worker job",
+   "attempt journal",
+   "store invocation"
+  ]
+ },
+ "mode_transport": [
+  {
+   "mode": "direct",
+   "transport": "inline_text",
+   "status": "specified",
+   "note": "needs WP2, WP3 and WP4"
+  },
+  {
+   "mode": "direct",
+   "transport": "http_ticket",
+   "status": "specified",
+   "note": "needs a staging-only ticket; today's completing PATCH installs the file"
+  },
+  {
+   "mode": "direct",
+   "transport": "source_file_handle",
+   "status": "unqualified",
+   "note": "refused unsupported_transport until staged-only ingestion is qualified"
+  },
+  {
+   "mode": "approval",
+   "transport": "inline_text",
+   "status": "specified",
+   "note": "needs WP2, WP3 and WP5; no pending change before seal"
+  },
+  {
+   "mode": "approval",
+   "transport": "http_ticket",
+   "status": "specified",
+   "note": "needs WP2, WP3 and WP5; today's finalize creates the pending change"
+  },
+  {
+   "mode": "approval",
+   "transport": "source_file_handle",
+   "status": "unqualified",
+   "note": "as direct"
+  },
+  {
+   "mode": "read_only",
+   "transport": "any",
+   "status": "unsupported",
+   "note": "workspace_read_only"
+  },
+  {
+   "mode": "any",
+   "transport": "arbitrary_remote_url",
+   "status": "unsupported",
+   "note": "excluded by R01"
+  },
+  {
+   "mode": "any",
+   "transport": "files_upload_ticket",
+   "status": "unsupported",
+   "note": "a single-file ticket never joins a publication"
+  },
+  {
+   "mode": "any",
+   "transport": "operator_group_approval",
+   "status": "unsupported",
+   "note": "one decision per mutation; grouping needs its own binding"
+  }
+ ],
+ "deferred": [
+  "observer discovery, ACLs, grants and status variants (F10, WP7)"
+ ]
+}

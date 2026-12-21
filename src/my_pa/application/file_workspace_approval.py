@@ -49,6 +49,7 @@ from my_pa.contracts.ports import (
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.publication import PublicationBinding, StrategyRefusal
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.files.workspaces import WriteMode
@@ -185,14 +186,14 @@ class FileApprovalOperator:
             )
             try:
                 result = self._perform(_Context(space, rows, now), apply, applying)
-            except FilesRefusal as refusal:
+            except (FilesRefusal, StrategyRefusal) as refusal:
                 decided = decide_change(
                     space,
                     applying,
                     status=FilePendingStatus.FAILED,
                     now=now,
                     decision="approved",
-                    reason=refusal.reason.value,
+                    reason=refusal.code,
                 )
             except FileWorkspaceUnavailableError:
                 decided = decide_change(
@@ -342,6 +343,13 @@ class FileApprovalOperator:
             raise FilesRefusal("pending_change_id", FilesReason.NOT_FOUND)
         path: str = change.arguments["path"]
         expected: str | None = change.arguments["expected_version"]
+        # Bulk publication R04: the key's presence binds, so a record that lost
+        # its strategy is refused by the store, never applied as a standalone write.
+        bound: dict[str, Any] = {}
+        if "publication" in change.arguments:
+            bound["publication"] = PublicationBinding.from_arguments(
+                change.arguments["publication"]
+            )
         apply.ensure_free_space(size)
         upload_id = issue_identifier(IdKind.FILE_UPLOAD)
         apply.begin_upload(upload_id)
@@ -356,7 +364,12 @@ class FileApprovalOperator:
                 raise FilesRefusal("sha256", FilesReason.DIGEST_MISMATCH)
             if expected is None:
                 published = apply.publish_upload(
-                    upload_id, path, length=length, sha256=digest, staged_version=staged_version
+                    upload_id,
+                    path,
+                    length=length,
+                    sha256=digest,
+                    staged_version=staged_version,
+                    **bound,
                 )
             else:
                 current = apply.stat(path)
@@ -373,6 +386,7 @@ class FileApprovalOperator:
                     expected_version=expected,
                     preimage_version_id=version_id,
                     staged_version=staged_version,
+                    **bound,
                 )
                 context.rows.record_version(
                     version_id=version_id,

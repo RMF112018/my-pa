@@ -142,6 +142,7 @@ from my_pa.domain.files.paths import (
     parse_path,
     validate_name,
 )
+from my_pa.domain.files.publication import PublicationBinding, StrategyRefusal
 from my_pa.domain.files.sdcc_placement import PlacementDeniedError, SDCRPlacementGate
 from my_pa.domain.files.transfer import (
     TRASH_ITEM_ID_PREFIX,
@@ -1417,8 +1418,14 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         parent: int,
         current: os.stat_result | None,
         preimage: str | None,
+        publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
-        """Publish a staged file at `path`: a new name, or over `current` keeping its preimage."""
+        """Publish a staged file at `path`: a new name, or over `current` keeping its preimage.
+
+        A publication-bound replacement (`publication`) never displaces the
+        current file: where the preimage cannot be hard-linked it is refused
+        before the fallback rename (bulk publication R04).
+        """
         self._checkpoint("publish")
         source = self._lstat(staging, temporary)
         if source is None or _token(source) != _token(staged):
@@ -1449,6 +1456,8 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             probe = self._lstat(parent, path.name)
             if probe is None or not _same_file(probe, current):
                 raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
+            if publication is not None:
+                raise StrategyRefusal("link_unsupported") from None
             self._rename_absent(parent, path.name, versions, preimage, "preimage_version_id")
         kept = self._lstat(versions, preimage)
         # `current` was single-linked (`_target`); this call's link adds one
@@ -1645,7 +1654,10 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         expected_version: str | None = None,
         preimage_version_id: str | None = None,
         staged_version: str | None = None,
+        publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
+        if publication is not None:
+            publication.require(replace=expected_version is not None)
         file_path = parse_path(path)
         self._sdcr_create(file_path.text, directory=False, expected_version=expected_version)
         claimed_length = _bounded_int(length, "length", 0)
@@ -1682,7 +1694,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             staged = os.fstat(descriptor)
             try:
                 return self._publish(
-                    stack, staging, name, staged, file_path, parent, current, preimage
+                    stack, staging, name, staged, file_path, parent, current, preimage, publication
                 )
             except BaseException:
                 self._keep_private(descriptor, staging, name)

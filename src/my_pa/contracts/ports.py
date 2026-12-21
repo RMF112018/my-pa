@@ -110,6 +110,7 @@ from my_pa.domain.documents.managed import (
 from my_pa.domain.extraction.corpus import CorpusCoverage
 from my_pa.domain.extraction.coverage import AggregateLimitation, CoverageCounts
 from my_pa.domain.extraction.text import ExtractionStatus
+from my_pa.domain.files.publication import PublicationBinding
 from my_pa.domain.files.versions import EntryKind as FileEntryKind
 from my_pa.domain.goodnotes.models import (
     GoodNotesPageRaster,
@@ -15677,8 +15678,14 @@ class FileWorkspaceStore(ABC):
         expected_version: str | None = None,
         preimage_version_id: str | None = None,
         staged_version: str | None = None,
+        publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
         """Publish verified staged bytes: create, or replace with a preserved preimage.
+
+        `publication` marks a bulk-publication item: its strategy is required and
+        a replacement that could only displace the current file is refused
+        (`StrategyRefusal`) before the target is touched. `None` is every
+        standalone caller, unchanged.
 
         As with `write_text`, a `preimage_version_id` given with a create is not used.
         Without `staged_version` the staged bytes are hashed and must match

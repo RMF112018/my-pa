@@ -256,7 +256,8 @@ class World:
         delivery: NotebookDeliveryPort | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> MeetingNotebookDelivery:
-        store = FilesystemFileWorkspaceStore(self.root)
+        # No disk reserve: the 20 GiB default tied these tests to the runner's free space.
+        store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         return MeetingNotebookDelivery(
             unit_of_work=self.unit,  # type: ignore[arg-type]
             stores=lambda _workspace: store,

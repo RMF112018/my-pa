@@ -98,7 +98,7 @@ class Reads:
     logs: list[dict[str, object]] = field(default_factory=list)
 
     def service(self) -> NotebookReadsPull:
-        store = FilesystemFileWorkspaceStore(self.world.root)
+        store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         return NotebookReadsPull(
             sessions=notebook_read_sessions(self.world.engine),
             unit_of_work=ingest_unit_of_work(self.world.engine),

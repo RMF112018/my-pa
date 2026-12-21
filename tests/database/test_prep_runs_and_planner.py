@@ -169,7 +169,7 @@ class World:
 
     def service(self, *, composed: bool = True) -> ApplicationService:
         audit = SqlAlchemyAuditSink(self.audit_engine)
-        store = FilesystemFileWorkspaceStore(self.root)
+        store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         return ApplicationService(
             unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
             limits=DEFAULT_LIMITS,

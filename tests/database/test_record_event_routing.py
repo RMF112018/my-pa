@@ -193,7 +193,8 @@ class Runtime:
             # PREPLOOP WP1: a files workspace over a temporary folder, so the
             # `meeting_record` family's record-ready event can be written.
             file_workspace=FileWorkspaceApplication(
-                store=FilesystemFileWorkspaceStore(root), workspace_id=TRANSCRIPT_WORKSPACE
+                store=FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0),
+                workspace_id=TRANSCRIPT_WORKSPACE,
             ),
             meeting_transcripts_workspace_id=TRANSCRIPT_WORKSPACE,
         )

@@ -149,7 +149,7 @@ def w(db_engine: Engine, tmp_path: Path) -> World:
     _project(db_engine, Q, FOREIGN_PROJECT)
     root = tmp_path / "workspace"
     root.mkdir()
-    return World(db_engine, root, FilesystemFileWorkspaceStore(root))
+    return World(db_engine, root, FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0))
 
 
 def _request(

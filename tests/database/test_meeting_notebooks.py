@@ -126,7 +126,7 @@ class World:
         )
 
     def service(self) -> MeetingNotebookDelivery:
-        store = FilesystemFileWorkspaceStore(self.root)
+        store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         return MeetingNotebookDelivery(
             unit_of_work=ingest_unit_of_work(self.engine),
             stores=lambda _workspace: store,

@@ -53,6 +53,9 @@ pytestmark = pytest.mark.database
 OTHER_CLIENT = "remote_client:gcrt_" + "b" * 40
 SECOND = PublicationCreator(PRINCIPAL, OTHER_CLIENT)
 PLENTY = 10**6
+#: Far above what a case uses: these limits answer `quota` too, and here it must mean space.
+LIMITS = {"lease_seconds": 600, "live_per_client": 100, "live_global": 100,
+          "decisions_per_client": 1000, "decisions_global": 1000}  # fmt: skip
 Say = Callable[[str, object], None]
 
 
@@ -66,7 +69,7 @@ class Disk:
         self.device = base.stat().st_dev
 
     def bench(self, pools: Mapping[str, Any] | None = None) -> Bench:
-        limits = PublicationLimits(admitting=True, lease_seconds=600)
+        limits = PublicationLimits(admitting=True, **LIMITS)
         return Bench(self.engine, self.base, pools=pools or self.shared(), limits=limits)
 
     def _file(self, name: str, blocks: int) -> dict[str, Any]:
@@ -204,7 +207,7 @@ class Case:
         common = {
             "url": str(self.bench.engine.url.render_as_string(hide_password=False)),
             "base": str(self.bench.base),
-            "limits": {"lease_seconds": 600},
+            "limits": LIMITS,
         }
         if act == "resize":
             lease = self.leases[number]
@@ -474,7 +477,7 @@ def test_two_services_that_each_know_one_workspace_share_what_is_held(disk: Disk
             workspaces=[bench.spaces[number]],
             unit_of_work=bench.unit_of_work,
             **storage_of(disk.shared(), ROOMY),
-            limits=PublicationLimits(admitting=True),
+            limits=PublicationLimits(admitting=True, **LIMITS),
             clock=bench.now,
         )
 

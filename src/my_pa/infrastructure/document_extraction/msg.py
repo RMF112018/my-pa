@@ -126,7 +126,9 @@ class _Message:
             unknown = codepage is not None and known is None
         self.codec, self._unknown = codec, unknown
         #: An HTML body's set when it declares none (never its parent's).
-        self._internet = charsets.codepage(self._fixed.get(_INTERNET_CPID))
+        internet = self._fixed.get(_INTERNET_CPID)
+        self._internet = charsets.codepage(internet)
+        self._internet_unknown = internet is not None and self._internet is None
         #: What its narrow strings could not be decoded for (`charsets`).
         self.problems: list[str] = []
 
@@ -157,9 +159,17 @@ class _Message:
             return data.decode(self.codec, errors="replace")
 
     def html(self, data: bytes) -> str:
-        """An HTML body's text, in the message's own set when it declares none."""
-        fallback = self._internet or (None if self._unknown else self.codec)
-        found = charsets.decoded_html(data, fallback, self.problems)
+        """An HTML body's text: its own set, else the internet set, else the message's.
+
+        An internet set that is not known here leaves an undeclared body unknown too.
+        """
+        if self._internet_unknown:
+            found = charsets.decoded_html(data, None, self.problems)
+            if found is None and not data.isascii():
+                self.problems.append(charsets.UNKNOWN)
+        else:
+            fallback = self._internet or (None if self._unknown else self.codec)
+            found = charsets.decoded_html(data, fallback, self.problems)
         return self._narrow(data) if found is None else found
 
     def binary(self, prop: int) -> bytes | None:
@@ -248,14 +258,16 @@ def _body(message: _Message, limits: ExtractionLimits, gaps: list[str]) -> str:
     return ""
 
 
-def _attachment_name(attachment: _Message, number: int) -> str:
+def _attachment_name(attachment: _Message, number: int) -> tuple[str, list[str]]:
+    """Its name, and why it is `attachment-<n>` instead when its own could not be decoded."""
     name = (
         attachment.string(_ATTACH_LONG_NAME)
         or attachment.string(_ATTACH_NAME)
         or attachment.string(_ATTACH_DISPLAY)
-        or f"attachment-{number}"
     )
-    return member_name(name)
+    if name is None or attachment.problems:
+        return member_name(f"attachment-{number}"), list(dict.fromkeys(attachment.problems))
+    return member_name(name), []
 
 
 class MessageContainer:
@@ -287,6 +299,7 @@ class MessageContainer:
         kind = (message.string(_MESSAGE_CLASS) or "").lower()
         if kind.startswith(_PROTECTED) and "multipartsigned" not in kind:
             gaps.append(f"message: {UNSUPPORTED_ENCRYPTION}")
+        gaps.extend(self._names())
         header = _header(message)
         if header and not collector.add("header", header, _METHOD):
             return
@@ -295,12 +308,26 @@ class MessageContainer:
         if body.strip():
             pack_lines(collector, body, _METHOD, prefix="body ")
 
+    def _names(self) -> list[str]:
+        """The gaps of attachments whose names could not be decoded (`member` names them)."""
+        found = []
+        for number, storage in enumerate(self._attachments, start=1):
+            try:
+                attachment = _Message(self._ole, storage, 8, self._message)
+                name, problems = _attachment_name(attachment, number)
+            except _MALFORMED as error:
+                if _machines(error):
+                    raise
+                continue  # `member` says so
+            found.extend(f"attachment:{number}:{name}: {problem}" for problem in problems)
+        return found
+
     def member(self, number: int) -> Member:
         heartbeat.beat()
         storage = self._attachments[number - 1]
         try:
             attachment = _Message(self._ole, storage, 8, self._message)
-            name = _attachment_name(attachment, number)
+            name, _problems = _attachment_name(attachment, number)
             place = f"attachment:{number}:{name}"
             method = attachment.number(_ATTACH_METHOD)
             embedded = [*storage, _EMBEDDED]

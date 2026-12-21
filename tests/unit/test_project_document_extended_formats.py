@@ -646,8 +646,9 @@ def test_an_unclosed_head_never_hides_the_page_and_its_title_is_kept(tmp_path: P
         (50220, "iso2022_jp", None),
     ],
 )
+@pytest.mark.parametrize("prop", ["codepage", "internet_cpid"])
 def test_an_html_body_is_decoded_by_what_it_is_or_says_it_is(
-    tmp_path: Path, declared: int | None, encoding: str, charset: str | None
+    tmp_path: Path, declared: int | None, encoding: str, charset: str | None, prop: str
 ) -> None:
     words = {
         "cp932": "\u6f22\u5b57",
@@ -656,7 +657,7 @@ def test_an_html_body_is_decoded_by_what_it_is_or_says_it_is(
         "koi8-r": "\u0421\u043c\u0435\u0442\u0430",
     }.get(encoding, "Caf\u00e9 45\u00b0 \u201cok\u201d")
     meta = "" if charset is None else f'<meta content="text/html; charset={charset}">'
-    streams = message_streams(body=None, html="x", codepage=declared)
+    streams = message_streams(body=None, html="x", **{prop: declared})
     streams["__substg1.0_10130102"] = f"<html>{meta}<p>{words}</p></html>".encode(encoding)
     result = run(tmp_path, "h.msg", ole_file(streams))
     assert result.units[-1].text == words

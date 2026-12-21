@@ -488,6 +488,11 @@ def test_a_message_in_a_set_that_cannot_be_used_is_a_gap(tmp_path: Path, prop: s
     assert gaps(31337, b"cafe") == ()
     assert gaps(31337, b"caf\xe9") == ("message: charset_unknown",)
     assert gaps(949, b"caf\xff ") == ("message: charset_undecodable",)
+    if prop == "10130102":  # an HTML body: the internet code page is its fallback
+        found = run(tmp_path, "m.msg", ole_file(_coded(html=b"caf\xe9", internet_cpid=31337)))
+        assert found.gaps == ("message: charset_unknown",)
+        found = run(tmp_path, "m.msg", ole_file(_coded(html=b"caf\xff ", internet_cpid=949)))
+        assert found.gaps == ("message: charset_undecodable",)
 
 
 def _coded(
@@ -596,6 +601,62 @@ def test_an_attached_message_in_its_parents_unknown_code_page_is_a_gap(tmp_path:
     streams = message_streams(codepage=31337, attachments=[("inner", inner)])
     found = run(tmp_path, "m.msg", ole_file(streams))
     assert found.gaps == ("attachment:1:inner#message: charset_unknown",)
+
+
+@pytest.mark.parametrize("codepage", [1251, None])
+def test_an_unknown_internet_code_page_leaves_an_undeclared_html_body_unknown(
+    tmp_path: Path, codepage: int | None
+) -> None:
+    def read(html: bytes) -> ExtractionResult:
+        streams = _coded(html=html, codepage=codepage, internet_cpid=31337)
+        return run(tmp_path, "m.msg", ole_file(streams))
+
+    found = read(b"<p>" + WORDS.encode("cp1251"))
+    assert found.gaps == ("message: charset_unknown",)
+    # What declares its own set, is UTF-8 or is plain ASCII needs no other.
+    for html, words in (
+        (b"<meta charset=koi8-r><p>" + WORDS.encode("koi8-r"), WORDS),
+        (b"<p>" + WORDS.encode("utf-8"), WORDS),
+        (b"<p>plain", "plain"),
+    ):
+        found = read(html)
+        assert (found.gaps, found.units[-1].text) == ((), words)
+
+
+def _attached(prefix: str, name: bytes, **fields: Any) -> dict[str, bytes]:  # noqa: ANN401
+    """A message of code page 31337 with one attachment whose name is `name`, 8-bit."""
+    streams = message_streams(codepage=31337, **fields)
+    return _named(streams, name, prefix)
+
+
+def test_an_attachment_whose_name_cannot_be_decoded_is_named_by_its_number(
+    tmp_path: Path,
+) -> None:
+    russian = WORDS.encode("cp1251")
+    streams = _attached("", russian + b".txt", attachments=[("x.txt", b"words")])
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    assert locators(found)[-1] == "attachment:1:attachment-1#line 1"
+    assert found.gaps == ("attachment:1:attachment-1: charset_unknown",)
+    # An attached message: its own gaps are under the same name.
+    inner = embedded(body=None)
+    inner["__substg1.0_1000001E"] = b"caf\xe9"
+    streams = _attached("", russian, attachments=[("inner", inner)])
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    assert "attachment:1:attachment-1#header" in locators(found)
+    assert found.gaps == (
+        "attachment:1:attachment-1: charset_unknown",
+        "attachment:1:attachment-1#message: charset_unknown",
+    )
+
+
+def test_an_attached_message_never_takes_its_parents_internet_code_page(tmp_path: Path) -> None:
+    russian = WORDS.encode("cp1251")
+    inner = embedded(body=None)
+    inner["__substg1.0_10130102"] = b"<p>" + russian
+    streams = message_streams(codepage=1252, internet_cpid=1251, attachments=[("inner", inner)])
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    texts = {unit.locator: unit.text for unit in found.units}
+    assert texts["attachment:1:inner#body line 1"] == russian.decode("cp1252")
 
 
 def test_a_code_page_is_known_by_its_windows_meaning() -> None:

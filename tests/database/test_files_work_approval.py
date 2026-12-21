@@ -86,6 +86,8 @@ class _Deployment:
             ),
             # The apply container's read-write bind of the same folder.
             "MY_PA_FILES_APPLY_ROOTS": f"work={self.work}",
+            # No disk reserve: the 20 GiB default refused writes on low-disk runners.
+            "MY_PA_FILES_DISK_RESERVE_BYTES": "0",
         }
         for name, value in environment.items():
             monkeypatch.setenv(name, value)

@@ -110,7 +110,7 @@ from my_pa.domain.documents.managed import (
 from my_pa.domain.extraction.corpus import CorpusCoverage
 from my_pa.domain.extraction.coverage import AggregateLimitation, CoverageCounts
 from my_pa.domain.extraction.text import ExtractionStatus
-from my_pa.domain.files.publication import PublicationBinding
+from my_pa.domain.files.publication import PublicationBinding, PublicationSupport
 from my_pa.domain.files.versions import EntryKind as FileEntryKind
 from my_pa.domain.goodnotes.models import (
     GoodNotesPageRaster,
@@ -15644,6 +15644,10 @@ class FileWorkspaceStore(ABC):
         """The origin `begin_upload` gave a staged upload, read from the staged object."""
         raise NotImplementedError
 
+    def publication_support(self) -> PublicationSupport:
+        """What a bulk publication can do on this mount now; touches private files only."""
+        raise NotImplementedError
+
     @abstractmethod
     def upload_offset(self, upload_id: str) -> int:
         """The staged byte count of an upload (its current `Upload-Offset`)."""
@@ -15691,11 +15695,10 @@ class FileWorkspaceStore(ABC):
         """Publish verified staged bytes: create, or replace with a preserved preimage.
 
         `publication` is a bulk-publication item's binding, required exactly
-        when the upload was begun as one. Its replacement never displaces and
-        never overwrites another writer's file: where the volume cannot assure
-        that it is refused (`StrategyRefusal`) before the target is touched, and
-        an installed object that could not be observed raises
-        `UncertainInstall`. `None` is every standalone caller, unchanged.
+        when the upload was begun as one. It only creates: a replacement is
+        refused (`StrategyRefusal`) before the target is named, as is a create on
+        a volume without an exclusive one, and an installed object that could
+        not be observed raises `UncertainInstall`. `None` is every standalone caller, unchanged.
 
         As with `write_text`, a `preimage_version_id` given with a create is not used.
         Without `staged_version` the staged bytes are hashed and must match

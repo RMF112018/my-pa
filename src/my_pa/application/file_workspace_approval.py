@@ -367,9 +367,10 @@ class FileApprovalOperator:
             raise StrategyRefusal("origin_mismatch")
         bound: dict[str, Any] = {}
         if origin:
-            bound["publication"] = PublicationBinding.from_arguments(
-                change.arguments["publication"]
-            )
+            binding = PublicationBinding.from_arguments(change.arguments["publication"])
+            # Before the copy: a refused replacement writes nothing to the mount.
+            binding.require(replace=expected is not None)
+            bound["publication"] = binding
         apply.ensure_free_space(size)
         upload_id = issue_identifier(IdKind.FILE_UPLOAD)
         apply.begin_upload(upload_id, publication=origin)

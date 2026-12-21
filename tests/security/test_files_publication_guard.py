@@ -1,4 +1,4 @@
-"""A publication-bound write never displaces, overwrites or miscredits (BWFP R03, R04, F05).
+"""A publication never touches a target it did not create, or miscredits (BWFP R03, R04, WP2 B).
 
 Real store, real pending-change store, real approval operator; two dispatch
 adapters stand in for the absent publication dispatcher (see the harness). Run
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.security import files_publication_guard_harness as harness
 from tests.security.files_publication_guard_harness import (
     ORIGINAL,
     REPLACEMENT,
@@ -92,14 +93,6 @@ def linkless(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[World]:
 
 
 @pytest.fixture
-def swapping(world: World) -> World:
-    """A volume that exchanges names; the others have their own refusal tests."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names: publications are refused on it")
-    return world
-
-
-@pytest.fixture
 def evidence(request: pytest.FixtureRequest) -> Callable[..., None]:
     def write(world: World, cause: str, **facts: Any) -> None:  # noqa: ANN401
         emit(
@@ -110,7 +103,6 @@ def evidence(request: pytest.FixtureRequest) -> Callable[..., None]:
                 "attempt_id": "attempt-1",
                 "history_rows": len(world.rows.versions),
                 "preserved": len(world.preserved),
-                "slots": len(world.slots),
                 **facts,
             }
         )
@@ -175,82 +167,153 @@ def test_the_standalone_fallback_displaces_the_original(
 # ---- the guard ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("code", LINK_ERRNOS, ids=lambda code: errno.errorcode[code])
-@pytest.mark.parametrize("mode", MODES)
-def test_a_link_refused_after_a_passing_preflight_leaves_the_original_bound(
-    world: World, evidence: Callable[..., None], mode: str, code: int
-) -> None:
-    version = world.original()
-    assert world.preflight() is None
-    if not world.exchanges:
-        world.assume_exchange()
-    before = identity(world.target)
-    dispatch = world.apply(mode, version, binding())
-    pause = {"link-refused": 0.02}
-    with (
-        recorded(
-            world.root, "f", fail_link=code, after=lambda event: time.sleep(pause.get(event, 0))
-        ) as calls,
-        Watcher(world.target) as watcher,
-    ):
+def _names_the_target(calls: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+    return [e for e in calls.events if e["original_is_source"] or e["original_is_destination"]]
+
+
+def _refuses(world: World, dispatch: Callable[[], dict[str, Any]]) -> Any:  # noqa: ANN401
+    """Dispatch a replacement: refused, nothing named the target, object and token unmoved."""
+    before, token = identity(world.target), world.store.stat("f").version
+    with recorded(world.root, "f") as calls, Watcher(world.target) as watcher:
         outcome = dispatch()
     assert (outcome["status"], outcome["reason"]) == ("failed", REFUSED)
-    assert "result" not in outcome and "version" not in outcome
-    # The guard was reached at the real preimage link, not at a check before it.
-    assert f"link<original:{errno.errorcode[code]}" in calls.sequence
-    assert calls.mutations == []
-    assert watcher.samples > 0 and watcher.absent == 0
+    assert "version" not in outcome and "result" not in outcome
+    assert _names_the_target(calls) == [] and calls.mutations == []
+    assert "exchange" not in calls.sequence and watcher.absent == 0
     _untouched(world, before)
-    evidence(world, "injected", errno=errno.errorcode[code], mode=mode, outcome=outcome["reason"],
-             before=before, after=identity(world.target), ops=calls.sequence,
-             samples=watcher.samples, absent_samples=watcher.absent)  # fmt: skip
+    assert world.store.stat("f").version == token
+    return calls
 
 
-@pytest.mark.skipif(not hasattr(os, "chflags"), reason="no immutable flag to set")
+def test_the_recorder_sees_an_exchange_when_there_is_one(
+    world: World, evidence: Callable[..., None]
+) -> None:
+    """The positive control, and why a swap back is no preservation: the token moves."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    token = world.original()
+    (world.root / "other").write_bytes(REPLACEMENT)
+    before, directory = identity(world.target), os.open(world.root, os.O_RDONLY)
+    try:
+        with recorded(world.root, "f") as calls:
+            harness.swap(directory, "other", "f")
+            harness.swap(directory, "other", "f")
+    finally:
+        os.close(directory)
+    assert calls.sequence == ["exchange>original"] * 2 and len(calls.mutations) == 2
+    after = identity(world.target)
+    assert (after["ino"], after["sha256"]) == (before["ino"], before["sha256"])
+    moved = world.store.stat("f").version != token
+    if sys.platform == "darwin":
+        assert moved
+    evidence(world, "control", ops=calls.sequence, before=before, after=after, token_moved=moved)
+
+
+def test_the_store_has_no_call_that_exchanges() -> None:
+    """One flagged rename exists, its flag is a constant, and it never replaces a name."""
+    source = Path(store_module.__file__).read_text(encoding="utf-8")
+    code = source.split('"""', 2)[2]
+    assert code.count("libc.renameatx_np") == code.count("libc.renameat2") == 1
+    assert store_module._EXCLUSIVE in ({0x4} if sys.platform == "darwin" else {0x1})
+    assert "_EXCHANGE" not in code and "0x2" not in code
+
+
+@pytest.mark.parametrize(
+    "condition", ["plain", "link-probe-passes", "swap-capable", "immutable", "newer-version"]
+)
 @pytest.mark.parametrize("mode", MODES)
-def test_an_immutable_original_refuses_the_link_naturally(
+def test_a_replacement_is_refused_before_any_call_that_names_the_target(
+    world: World, evidence: Callable[..., None], mode: str, condition: str
+) -> None:
+    """Whatever the volume could do: no label, probe or swap qualifies it."""
+    version = world.original()
+    if condition == "link-probe-passes":
+        assert world.preflight() is None
+        assert world.store.publication_support().create_exclusive is True
+    if condition == "swap-capable" and not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    if condition == "immutable":
+        if not hasattr(os, "chflags"):
+            pytest.skip("no immutable flag to set")
+        os.chflags(world.target, stat.UF_IMMUTABLE)
+        version = world.store.stat("f").version
+    dispatch = world.apply(mode, version, binding())
+    if condition == "newer-version":
+        world.target.write_bytes(b"a later writer\n")
+    calls = _refuses(world, dispatch)
+    assert world.store.publication_support().conditional_replace is False
+    evidence(world, "natural", mode=mode, condition=condition, outcome=REFUSED, ops=calls.sequence)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_volume_without_hard_links_refuses_a_replacement(
+    linkless: World, evidence: Callable[..., None], mode: str
+) -> None:
+    version = linkless.original()
+    assert linkless.preflight() == "ENOTSUP"
+    assert linkless.store.publication_support().create_exclusive is False
+    calls = _refuses(linkless, linkless.apply(mode, version, binding()))
+    evidence(linkless, "natural", mode=mode, outcome=REFUSED, ops=calls.sequence)
+
+
+@pytest.mark.parametrize("claim", ["qualified", "eligible", "force", "replacement_authority"])
+def test_a_persisted_claim_of_qualification_changes_nothing(
+    world: World, evidence: Callable[..., None], claim: str
+) -> None:
+    """A stale or forged flag in the reviewed, digest-bound record is not an authority."""
+    version = world.original()
+    change = world.pend(version, {**binding().as_arguments(), claim: True})
+    _refuses(world, lambda: world.approve(change))
+    evidence(world, "record", mode="approval", kind=claim, outcome=REFUSED)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_refusal_survives_a_changed_write_authority_and_a_restart(
     world: World, evidence: Callable[..., None], mode: str
 ) -> None:
-    """Natural `EPERM` after a passing preflight: the volume links, this file does not."""
-    world.original()
-    os.chflags(world.target, stat.UF_IMMUTABLE)
-    version = world.store.stat("f").version
-    assert world.preflight() is None
-    if not world.exchanges:
-        world.assume_exchange()
-    before = identity(world.target)
-    dispatch = world.apply(mode, version, binding())
-    with recorded(world.root, "f") as calls:
-        outcome = dispatch()
-    assert outcome["reason"] == REFUSED
-    assert "link<original:EPERM" in calls.sequence and calls.mutations == []
-    _untouched(world, before)
-    evidence(world, "natural", errno="EPERM", mode=mode, outcome=outcome["reason"],
-             before=before, after=identity(world.target), ops=calls.sequence)  # fmt: skip
+    """The directory loses, then regains, the write bit between request, retry and restart."""
+    version = world.original()
+    for change, bits in enumerate((0o755, 0o555, 0o755)):
+        dispatch = world.apply(mode, version, binding(attempt=f"attempt-{change}"))
+        world.root.chmod(bits)
+        try:
+            _refuses(world, dispatch)
+        finally:
+            world.root.chmod(0o755)
+        again = World(world.root.parent, world.state.parent)
+        assert again.target.read_bytes() == ORIGINAL
+    evidence(world, "natural", mode=mode, outcome=REFUSED, attempts=3)
 
 
-@pytest.mark.parametrize("preflight", ["real", "assumed"])
 @pytest.mark.parametrize("mode", MODES)
-def test_a_volume_without_hard_links_refuses_naturally(
-    linkless: World, evidence: Callable[..., None], mode: str, preflight: str
+def test_an_uncoordinated_writer_always_keeps_its_file_and_token(
+    world: World, evidence: Callable[..., None], mode: str
 ) -> None:
-    """The private slot link refuses first; the original is not named at all."""
-    version = linkless.original()
-    assert linkless.preflight() == "ENOTSUP"  # a begin preflight would have refused already
-    if preflight == "assumed":
-        linkless.assume_exchange()
-    before = identity(linkless.target)
-    dispatch = linkless.apply(mode, version, binding())
-    with recorded(linkless.root, "f") as calls, Watcher(linkless.target) as watcher:
+    """A free-running thread, no hooks: its write is never displaced, not even briefly."""
+    rounds = 40
+    for seed in range(rounds):
+        dispatch = world.apply(mode, world.original(), binding())
+        theirs: dict[str, Any] = {}
+        go = threading.Event()
+
+        def write(
+            go: threading.Event = go,
+            theirs: dict[str, Any] = theirs,
+            delay: float = random.Random(seed).uniform(0, 0.002),  # noqa: S311
+        ) -> None:
+            go.wait()
+            time.sleep(delay)
+            theirs.update(_write_file(world, b"writer %d\n" % time.time_ns()))
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        go.set()
         outcome = dispatch()
-    assert outcome["reason"] == REFUSED
-    assert "link:ENOTSUP" in calls.sequence and calls.mutations == []
-    assert not any(event["original_is_source"] for event in calls.events)
-    assert watcher.absent == 0
-    _untouched(linkless, before)
-    evidence(linkless, "natural", errno="ENOTSUP", mode=mode, outcome=outcome["reason"],
-             before=before, after=identity(linkless.target), ops=calls.sequence,
-             samples=watcher.samples, absent_samples=watcher.absent)  # fmt: skip
+        writer.join()
+        assert outcome["reason"] == REFUSED
+        assert identity(world.target) == theirs  # `ctime` too: nothing touched it since
+    assert world.preserved == [] and world.rows.versions == {}
+    evidence(world, "natural", mode=mode, outcome=REFUSED, rounds=rounds)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -267,81 +330,6 @@ def test_a_volume_without_hard_links_serves_standalone_but_no_publication_create
     assert linkless.apply(mode, None, None, path="new")()["status"] == "applied"
     evidence(linkless, "natural", errno="ENOTSUP", mode=mode, outcome=REFUSED,
              ops=calls.sequence, note="standalone displaced and created")  # fmt: skip
-
-
-@pytest.mark.parametrize("mode", MODES)
-def test_a_volume_without_an_exchange_refuses_before_naming_the_original(
-    world: World, evidence: Callable[..., None], mode: str
-) -> None:
-    """Natural `ENOTSUP` from the store's own preflight on two private files."""
-    if world.exchanges:
-        pytest.skip("this volume exchanges names")
-    version = world.original()
-    before = identity(world.target)
-    dispatch = world.apply(mode, version, binding())
-    with recorded(world.root, "f") as calls:
-        assert dispatch()["reason"] == REFUSED
-    assert "exchange:ENOTSUP" in calls.sequence and calls.mutations == []
-    assert not any(event["original_is_source"] for event in calls.events)
-    _untouched(world, before)
-    assert world.slots == []
-    evidence(world, "natural", errno="ENOTSUP", mode=mode, outcome=REFUSED,
-             before=before, after=identity(world.target), ops=calls.sequence)  # fmt: skip
-
-
-@pytest.mark.parametrize(
-    ("code", "reason"),
-    [(errno.ENOTSUP, REFUSED), (errno.EINVAL, REFUSED), (errno.EIO, "unavailable")],
-    ids=["ENOTSUP", "EINVAL", "EIO"],
-)
-@pytest.mark.parametrize("mode", MODES)
-def test_an_exchange_refused_after_its_preflight_leaves_the_original_bound(
-    world: World, evidence: Callable[..., None], mode: str, code: int, reason: str
-) -> None:
-    version = world.original()
-    if not world.exchanges:
-        world.assume_exchange()
-    before = identity(world.target)
-    dispatch = world.apply(mode, version, binding())
-    with recorded(world.root, "f", fail_exchange=code) as calls:
-        assert dispatch()["reason"] == reason
-    assert calls.mutations == [] and world.preserved == [] and world.slots == []
-    # The preimage link was made and taken back, which moves `ctime` and nothing else.
-    assert {**identity(world.target), "ctime_ns": 0} == {**before, "ctime_ns": 0}
-    assert world.rows.versions == {}
-    evidence(world, "injected", errno=errno.errorcode[code], mode=mode, outcome=reason,
-             before=before, after=identity(world.target), ops=calls.sequence)  # fmt: skip
-
-
-def test_the_link_count_limit_is_met_before_the_preimage_link(
-    world: World, evidence: Callable[..., None]
-) -> None:
-    """Natural `EMLINK` needs a file at its link limit, which the store never replaces."""
-    if world.root.stat().st_dev == Path(tempfile.gettempdir()).stat().st_dev:
-        pytest.skip("only on a disposable volume")
-    world.original()
-    limit = os.pathconf(world.root, "PC_LINK_MAX")
-    names = world.root / "names"
-    names.mkdir()
-    reached: int | None = None
-    made = 0
-    for made in range(limit + 1):
-        try:
-            os.link(world.target, names / str(made))
-        except OSError as error:
-            reached = error.errno
-            break
-    # HFS+ refuses at its limit; APFS states 32,767 and does not enforce it here.
-    assert (reached, made) in ((errno.EMLINK, limit - 1), (None, limit))
-    before = identity(world.target)
-    with recorded(world.root, "f") as calls:
-        outcome = world.direct(world.store.stat("f").version, binding())
-    assert outcome["reason"] == "unsupported_entry"
-    assert not any(event["original_is_source"] for event in calls.events)
-    _untouched(world, before)
-    evidence(world, "natural", errno="EMLINK" if reached else None, links=made, mode="direct",
-             outcome=outcome["reason"], before=before, after=identity(world.target),
-             ops=calls.sequence)  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -428,20 +416,19 @@ def test_an_ordinary_link_failure_keeps_its_class(
 ) -> None:
     version = world.original()
     before = identity(world.target)
-    if not world.exchanges:
-        world.assume_exchange()
     dispatch = world.apply(mode, version, binding() if bound else None)
     with recorded(world.root, "f", fail_link=code) as calls:
         outcome = dispatch()
-    assert outcome["reason"] == reason and calls.mutations == []
+    wanted = REFUSED if bound else reason  # a publication never reaches the link
+    assert outcome["reason"] == wanted and calls.mutations == []
     _untouched(world, before)
     evidence(world, "injected", errno=errno.errorcode[code], mode=mode, bound=bound,
-             outcome=reason, ops=calls.sequence)  # fmt: skip
+             outcome=wanted, ops=calls.sequence)  # fmt: skip
 
 
 @pytest.mark.parametrize("bound", [True, False], ids=["publication", "standalone"])
 @pytest.mark.parametrize("mode", MODES)
-def test_a_changed_precondition_is_a_conflict_not_a_strategy_refusal(
+def test_a_changed_precondition_is_a_conflict_for_a_standalone_write_only(
     world: World, evidence: Callable[..., None], mode: str, bound: bool
 ) -> None:
     version = world.original()
@@ -451,80 +438,14 @@ def test_a_changed_precondition_is_a_conflict_not_a_strategy_refusal(
     with recorded(world.root, "f", fail_link=errno.EPERM) as calls:
         outcome = dispatch()
     wanted = "version_conflict" if mode == "direct" else "external_change_detected"
+    if bound:
+        wanted = REFUSED  # begin's order too: the strategy is judged before the version
     assert outcome["reason"] == wanted and calls.mutations == []
     _untouched(world, before)
     evidence(world, "natural", mode=mode, bound=bound, outcome=wanted, ops=calls.sequence)
 
 
-@pytest.mark.parametrize("linkable", [True, False], ids=["link-works", "link-refused"])
-@pytest.mark.parametrize("mode", MODES)
-def test_a_same_byte_substitute_is_preserved_and_never_credited(
-    world: World,
-    evidence: Callable[..., None],
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    linkable: bool,
-) -> None:
-    """Another writer's equal bytes, bound between the re-check and the link."""
-    version = world.original()
-    if not world.exchanges:
-        world.assume_exchange()
-    substitute: dict[str, Any] = {}
-
-    def swap(_stage: str) -> None:
-        other = world.root / "other"
-        other.write_bytes(ORIGINAL)
-        # A coarse clock could give both files one `mtime`, and so one identity.
-        os.utime(other, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-        other.rename(world.target)
-        substitute.update(identity(world.target))
-
-    monkeypatch.setattr(world.store, "_after_recheck", swap)
-    dispatch = world.apply(mode, version, binding())
-    with recorded(world.root, "f", fail_link=None if linkable else errno.EPERM) as calls:
-        outcome = dispatch()
-    assert outcome["reason"] == "external_change_detected"
-    after = identity(world.target)
-    # A successful link of the substitute is taken back, which moves its ctime only.
-    assert {**after, "ctime_ns": 0} == {**substitute, "ctime_ns": 0}
-    assert world.preserved == [] and world.rows.versions == {}
-    # `other -> f` in `swap` is a path rename outside the recorder's descriptors.
-    assert calls.mutations == []
-    evidence(world, "natural" if linkable else "injected", mode=mode, outcome=outcome["reason"],
-             before=substitute, after=after, ops=calls.sequence)  # fmt: skip
-
-
-# ---- the admitted path, creates and retries ------------------------------------------------
-
-
-@pytest.mark.parametrize("mode", MODES)
-def test_a_supported_replacement_links_then_exchanges_and_is_recorded_once(
-    swapping: World, evidence: Callable[..., None], mode: str
-) -> None:
-    world = swapping
-    version = world.original()
-    before = identity(world.target)
-    dispatch = world.apply(mode, version, binding())
-    with recorded(world.root, "f") as calls, Watcher(world.target) as watcher:
-        outcome = dispatch()
-    assert outcome["status"] == "applied"
-    steps = [step for step in calls.sequence if step != "open-for-write"]
-    linked, installed = steps.index("link<original"), steps.index("exchange>original")
-    assert linked < installed and DISPLACED not in steps
-    assert "fsync" in steps[linked:installed] and "fsync" in steps[installed:]
-    assert watcher.absent == 0
-    (kept,) = world.preserved
-    preimage = identity(world.root / ".my-pa" / "versions" / kept)
-    assert (preimage["ino"], preimage["sha256"]) == (before["ino"], before["sha256"])
-    assert world.target.read_bytes() == REPLACEMENT
-    # The unchanged-target control: the credited version is the file's own.
-    credited = outcome["version"] if mode == "direct" else outcome["result"]["entry"]["version"]
-    assert credited == world.store.stat("f").version
-    assert len(calls.mutations) == 1 and world.slots == [] and world.staged() == []
-    assert [row.version for row in world.rows.versions.values()] == [version]
-    evidence(world, "natural", mode=mode, outcome="applied", before=before,
-             after=identity(world.target), ops=calls.sequence,
-             samples=watcher.samples, absent_samples=watcher.absent)  # fmt: skip
+# ---- creates and retries ------------------------------------------------
 
 
 @pytest.mark.parametrize("bound", [True, False], ids=["publication", "standalone"])
@@ -546,8 +467,6 @@ def test_a_direct_retry_is_refused_again_and_never_falls_back(
     world: World, evidence: Callable[..., None]
 ) -> None:
     version = world.original()
-    if not world.exchanges:
-        world.assume_exchange()
     before = identity(world.target)
     upload_id: str | None = None
     for attempt in ("attempt-1", "attempt-2", "attempt-3"):
@@ -601,7 +520,6 @@ def _die(world: World, change_id: str, point: str) -> int:
 @pytest.mark.parametrize(
     ("point", "status"),
     [
-        ("at-link-refusal", "applying"),
         ("before-refusal-persisted", "applying"),
         ("after-refusal-persisted", "failed"),
     ],
@@ -625,7 +543,7 @@ def test_a_killed_approval_leaves_the_original_bound_through_two_restarts(
         assert change is not None and change.status.value == status
         assert change.reason == (REFUSED if status == "failed" else None)
         with recorded(again.root, "f") as calls, pytest.raises(ApprovalRefused) as caught:
-            again.approve(change_id)  # the link would now succeed
+            again.approve(change_id)
         assert caught.value.reason == "not_pending" and calls.mutations == []
         _untouched(again, before)
     evidence(world, "injected+killed", errno="EPERM", mode="approval", point=point,
@@ -649,7 +567,7 @@ def test_a_killed_standalone_fallback_loses_the_name(
              before=before, after=identity(world.target), note="standalone")  # fmt: skip
 
 
-# ---- G1: another writer between the preservation and the install -------------------------------
+# ---- what the attempt may say it installed: helpers
 
 
 def _write_file(world: World, payload: bytes = INTRUSION, name: str = "f") -> dict[str, Any]:
@@ -659,179 +577,6 @@ def _write_file(world: World, payload: bytes = INTRUSION, name: str = "f") -> di
     os.utime(other, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     other.rename(world.root / name)
     return identity(world.root / name)
-
-
-def _intrusion(world: World, kind: str) -> dict[str, Any]:
-    if kind == "edit-in-place":
-        with world.target.open("ab") as stream:
-            stream.write(INTRUSION)
-    elif kind == "delete":
-        world.target.unlink()
-    elif kind == "directory":
-        world.target.unlink()
-        world.target.mkdir()
-        (world.target / "inside").write_bytes(INTRUSION)
-        return {"ino": world.target.stat().st_ino}
-    else:
-        return _write_file(world, ORIGINAL if kind == "equal-bytes" else INTRUSION)
-    return identity(world.target)
-
-
-def _once(moment: str, act: Callable[[], None]) -> Callable[[str], None]:
-    """Run `act` at the first `moment` after the preimage link."""
-    seen: list[str] = []
-
-    def hook(event: str) -> None:
-        if moment in seen or (event != "link" and "link" not in seen):
-            return
-        seen.append(event)
-        if event == moment:
-            act()
-
-    return hook
-
-
-@pytest.mark.parametrize("kind", ["replace", "equal-bytes", "edit-in-place", "delete", "directory"])
-@pytest.mark.parametrize("moment", ["link", "fsync", "exchange-next"])
-@pytest.mark.parametrize("mode", MODES)
-def test_g1_an_intervening_write_survives_at_its_name(
-    swapping: World, evidence: Callable[..., None], mode: str, moment: str, kind: str
-) -> None:
-    """Same inode, bytes and `mtime`, at the name; nothing recorded or left behind."""
-    world, theirs = swapping, {}
-    version = world.original()
-    dispatch = world.apply(mode, version, binding())
-    hook = _once(moment, lambda: theirs.update(_intrusion(world, kind)))
-    with recorded(world.root, "f", after=hook) as calls:
-        outcome = dispatch()
-    assert (outcome["status"], outcome["reason"]) == ("failed", "external_change_detected")
-    if kind == "directory":
-        assert world.target.stat().st_ino == theirs["ino"]
-        assert (world.target / "inside").read_bytes() == INTRUSION
-        after = {"ino": theirs["ino"]}
-    else:
-        after = identity(world.target)
-        # Being exchanged out and back moves `ctime`; an in-place edit also keeps
-        # the original's inode, whose preimage link is taken back.
-        ignored = {"ctime_ns": 0, "nlink": 0}
-        assert {**after, **ignored} == {**theirs, **ignored}
-        assert after.get("nlink", 1) == 1
-    assert world.preserved == [] and world.rows.versions == {} and world.slots == []
-    assert DISPLACED not in calls.sequence
-    # Caught before the install, or exchanged in and back out: never one way.
-    assert len(calls.mutations) == (0 if moment == "link" or kind == "delete" else 2)
-    evidence(world, "natural", mode=mode, moment=moment, kind=kind, outcome=outcome["reason"],
-             before=theirs, after=after, mutations=len(calls.mutations),
-             ops=calls.sequence)  # fmt: skip
-
-
-@pytest.mark.parametrize("second", ["replace", "delete", "edit-ours"])
-@pytest.mark.parametrize("mode", MODES)
-def test_g1_a_second_writer_while_ours_is_visible_loses_nothing(
-    swapping: World, evidence: Callable[..., None], mode: str, second: str
-) -> None:
-    """The latest writer keeps the name, the earlier object is kept, and nothing is claimed."""
-    world, late = swapping, b"a second writer\n"
-    version = world.original()
-    dispatch = world.apply(mode, version, binding())
-    first = _once("exchange-next", lambda: _intrusion(world, "replace") and None)
-    fired: list[bool] = []
-
-    def hook(event: str) -> None:
-        first(event)
-        if event == "exchanged" and not fired:
-            fired.append(True)
-            if second == "replace":
-                _write_file(world, late)
-            elif second == "delete":
-                world.target.unlink()
-            else:
-                with world.target.open("ab") as stream:
-                    stream.write(late)
-
-    with recorded(world.root, "f", after=hook) as calls:
-        outcome = dispatch()
-    assert outcome["reason"] == "INDETERMINATE"
-    assert outcome["status"] == ("uncertain" if mode == "direct" else "applying")
-    (kept,) = world.slots
-    if second == "replace":
-        assert (world.target.read_bytes(), kept.read_bytes()) == (late, INTRUSION)
-    elif second == "delete":
-        assert not world.target.exists() and kept.read_bytes() == INTRUSION
-    else:
-        assert world.target.read_bytes() == INTRUSION
-        assert kept.read_bytes() == REPLACEMENT + late
-    assert world.rows.versions == {}
-    evidence(world, "natural", mode=mode, kind=second, outcome="INDETERMINATE",
-             mutations=len(calls.mutations), ops=calls.sequence)  # fmt: skip
-
-
-@pytest.mark.parametrize("mode", MODES)
-def test_g1_an_uncoordinated_writer_never_loses_its_file(
-    swapping: World, evidence: Callable[..., None], mode: str
-) -> None:
-    """A free-running thread, no hooks: its one write always ends up at the name.
-
-    It writes after the version was read. So either the publication finds it and
-    puts it back, or installed first and was then replaced by it.
-    """
-    world = swapping
-    outcomes: dict[str, int] = {}
-    for seed in range(120):
-        dispatch = world.apply(mode, world.original(), binding())
-        theirs: dict[str, Any] = {}
-        go = threading.Event()
-
-        def write(
-            go: threading.Event = go,
-            theirs: dict[str, Any] = theirs,
-            delay: float = random.Random(seed).uniform(0, 0.004),  # noqa: S311
-        ) -> None:
-            go.wait()
-            time.sleep(delay)
-            payload = b"writer %d\n" % time.time_ns()
-            other = world.root / "racing"
-            other.write_bytes(payload)
-            theirs.update(ino=other.stat().st_ino, payload=payload)
-            other.rename(world.target)
-
-        writer = threading.Thread(target=write)
-        writer.start()
-        go.set()
-        outcome = dispatch()
-        writer.join()
-        reason = str(outcome.get("reason") or outcome["status"])
-        outcomes[reason] = outcomes.get(reason, 0) + 1
-        if reason == "INDETERMINATE":
-            held = [world.target, *world.slots]
-            assert any(p.exists() and p.read_bytes() == theirs["payload"] for p in held)
-        else:
-            assert world.target.read_bytes() == theirs["payload"], outcome
-            assert world.target.stat().st_ino == theirs["ino"]
-        for slot in world.slots:
-            slot.unlink()
-    evidence(world, "natural", mode=mode, outcome=outcomes, rounds=120)
-
-
-@pytest.mark.parametrize("raced", [False, True], ids=["alone", "raced"])
-@pytest.mark.parametrize("mode", MODES)
-def test_g1_an_error_from_an_exchange_that_happened_destroys_nothing(
-    swapping: World, evidence: Callable[..., None], mode: str, raced: bool
-) -> None:
-    """An I/O error is not proof that the names stayed; whatever came out is kept."""
-    world = swapping
-    dispatch = world.apply(mode, world.original(), binding())
-    hook = _once("exchange-next", lambda: _intrusion(world, "replace") and None)
-    with recorded(world.root, "f", fail_after=errno.EIO, after=hook if raced else None) as calls:
-        outcome = dispatch()
-    assert outcome["reason"] == "INDETERMINATE"
-    (kept,) = world.slots
-    assert kept.read_bytes() == (INTRUSION if raced else ORIGINAL)
-    (version,) = world.preserved
-    assert (kept.parent / version).read_bytes() == ORIGINAL
-    assert world.target.read_bytes() == REPLACEMENT and world.rows.versions == {}
-    evidence(world, "injected", errno="EIO", mode=mode, raced=raced, outcome="INDETERMINATE",
-             mutations=len(calls.mutations), ops=calls.sequence)  # fmt: skip
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -847,33 +592,6 @@ def test_g2_an_error_from_a_create_that_happened_is_not_a_refusal(
         assert (outcome["status"], outcome["result"]["entry"]) == ("applied", None)
     assert world.target.read_bytes() == REPLACEMENT
     evidence(world, "injected", errno="EIO", mode=mode, outcome=UNVERIFIED)
-
-
-@pytest.mark.parametrize("point", ["exchanged", "exchanged-with-intruder"])
-def test_g1_death_between_the_exchange_and_its_check_destroys_nothing(
-    swapping: World, evidence: Callable[..., None], point: str
-) -> None:
-    """The name is left holding ours: finding that and settling it needs the journal (WP4)."""
-    world = swapping
-    version = world.original()
-    before = identity(world.target)
-    change_id = world.pend(version, binding())
-    assert _die(world, change_id, point) == 9
-    (slot,) = world.slots
-    assert slot.read_bytes() == (INTRUSION if "intruder" in point else ORIGINAL)
-    (kept,) = world.preserved
-    assert identity(world.root / ".my-pa" / "versions" / kept)["ino"] == before["ino"]
-    assert world.target.read_bytes() == REPLACEMENT
-    for _restart in range(2):
-        again = World(world.root.parent, world.state.parent)
-        change = again.pending.get(change_id)
-        assert change is not None and (change.status.value, change.result) == ("applying", None)
-        with recorded(again.root, "f") as calls, pytest.raises(ApprovalRefused) as caught:
-            again.approve(change_id)
-        assert caught.value.reason == "not_pending" and calls.mutations == []
-        assert len(again.slots) == 1
-    evidence(world, "natural+killed", mode="approval", point=point, durable_status="applying",
-             outcome="kept, unsettled")  # fmt: skip
 
 
 # ---- G2: what the attempt may say it installed --------------------------------------------------
@@ -900,25 +618,19 @@ def _substitute(world: World, kind: str, name: str) -> None:
 @pytest.mark.parametrize(
     "kind", ["equal-bytes", "other-bytes", "edit-in-place", "delete", "parent-replaced"]
 )
-@pytest.mark.parametrize("intent", ["replace", "create"])
 @pytest.mark.parametrize("mode", MODES)
 def test_g2_a_substitute_never_supplies_the_version(
-    swapping: World,
+    world: World,
     evidence: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
-    intent: str,
     kind: str,
     moment: str,
 ) -> None:
-    world, name = swapping, "d/f"
+    name = "d/f"
     world.store.mkdir("d")
-    target, expected = world.root / name, None
-    if intent == "replace":
-        target.write_bytes(ORIGINAL)
-        expected = world.store.stat(name).version
-    strategy = "preserve_by_link_v1" if intent == "replace" else "create_exclusive_v1"
-    dispatch = world.apply(mode, expected, binding(strategy), path=name)
+    target = world.root / name
+    dispatch = world.apply(mode, None, binding("create_exclusive_v1"), path=name)
     observe, digest = world.store._observed_install, store_module._hash_descriptor
     if moment == "before-observation":
 
@@ -954,23 +666,20 @@ def test_g2_a_substitute_never_supplies_the_version(
     assert "version" not in outcome
     if target.exists():
         assert world.store.stat(name).version not in json.dumps(outcome)
-    # The original was preserved before all this, so its own history row is true.
-    assert [row.version for row in world.rows.versions.values()] == ([expected] if expected else [])
-    assert len(world.preserved) == len(world.rows.versions)
-    evidence(world, "natural", mode=mode, kind=kind, moment=moment, intent=intent,
+    assert world.rows.versions == {} and world.preserved == []
+    evidence(world, "natural", mode=mode, kind=kind, moment=moment,
              outcome=UNVERIFIED)  # fmt: skip
 
 
 @pytest.mark.parametrize("mode", MODES)
 def test_g2_a_replacement_after_the_observation_leaves_it_standing(
-    swapping: World,
+    world: World,
     evidence: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
     """R03: an observation is an instant. The version given is ours, not the later file's."""
-    world = swapping
-    dispatch = world.apply(mode, world.original(), binding())
+    dispatch = world.apply(mode, None, binding("create_exclusive_v1"))
     observe, seen = world.store._observed_install, []
 
     def then_replaced(*arguments: Any) -> Any:  # noqa: ANN401
@@ -987,10 +696,9 @@ def test_g2_a_replacement_after_the_observation_leaves_it_standing(
 
 
 def test_g2_death_before_the_result_is_saved_credits_nothing(
-    swapping: World, evidence: Callable[..., None]
+    world: World, evidence: Callable[..., None]
 ) -> None:
-    world = swapping
-    change_id = world.pend(world.original(), binding())
+    change_id = world.pend(None, binding("create_exclusive_v1"))
     assert _die(world, change_id, "before-applied-persisted") == 9
     _write_file(world, REPLACEMENT)  # equal bytes, after the death
     for _restart in range(2):

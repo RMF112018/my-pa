@@ -55,16 +55,21 @@ The WP1 coordinator review adopted 1 to 5. `contract.json` gives each a rational
 
 R01's 64 KiB stage metadata bound is kept but cannot be reached: 32 bounded items encode to at most 6,240 bytes.
 
-## Replacement strategy (R04)
+## Replacement strategy (R04, and the coordinator's R02 decision)
 
-A replace carries `preserve_by_link_v1` and a create `create_exclusive_v1`, in the item intent, the pending change's digest-bound arguments, the job, the journal and the store call. A missing, unknown or mismatched value is refused as `UNSUPPORTED_REPLACEMENT_STRATEGY` before the target is touched. The store refuses at the preimage link itself, so a passing preflight never relaxes it.
+**No publication replaces an existing path today.** A replace carries `preserve_by_link_v1` and a create `create_exclusive_v1`, in the item intent, the pending change's digest-bound arguments, the job, the journal and the store call. A missing, unknown or mismatched value is refused as `UNSUPPORTED_REPLACEMENT_STRATEGY`, and so is every well-formed replace.
 
-- **Origin.** Whether a staged object belongs to a publication is part of its name in staging, not something inferred from the strategy fields. A publication object without its binding, or a binding on a single-file object, is refused before anything is displaced. Records from before this rule carry neither and behave as they did.
-- **Replace.** The new object and the target exchange names in one call, and the object that came out is checked against the expected version. If another writer got there first, its object is put back and the item is `version_conflict`. A mount without the exchange call is refused before the target is touched.
+Why: putting another writer's bytes back after an exchange is not preservation. Its version token has changed, and for a moment readers saw other bytes. Refusing that needs a mount where every other writer is excluded by something enforceable, not by a lock only this product takes. No mount in the evidence has that. A filesystem name, a passing link probe or an available swap call does not show it.
+
+- **Where it is refused.** At begin, before anything is reserved; at each attempt; by the operator before it copies; and by the store before it resolves the target. All four use one rule (`PublicationBinding.require`), and the store has no call that exchanges names. No setting or stored value changes the answer.
+- **What is left alone.** The path, the object, its bytes and its version token. No version or history row is credited.
+- **Order.** The strategy is judged before the target's version, so a replace of a changed file is this refusal, not `version_conflict`.
+- **Support is reported separately.** `publication_support` answers for exclusive create (yes, no, or unknown on a read-only mount) and for conditional replacement (no).
+- **Origin.** Whether a staged object belongs to a publication is part of its name in staging. A publication object without its binding, or a binding on a single-file object, is refused. Records from before this rule carry neither and behave as they did.
 - **Create.** Exclusive link, or exclusive rename. A mount with neither is refused.
 - **Receipt.** The version is read from the attempt's own open object while the full path still leads to it. Otherwise there is no version, only `INSTALLED_VERSION_UNVERIFIED`.
 
-Limits of the exchange: other readers can see the new bytes for a moment before a put-back, and the put-back changes the other writer's ctime, so its version token changes though its contents do not. A process that dies between the exchange and the check leaves the change `applying`, with the displaced object kept beside the versions. Resolving that needs the WP4 journal.
+Single-file replacements are unchanged, including the displacing fallback on volumes without hard links.
 
 ## What the vectors do not show
 

@@ -20,7 +20,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final
+from typing import Final, Literal
 
 from my_pa.domain.files.errors import FilesArgumentError, FilesDomainError, FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
@@ -47,6 +47,7 @@ __all__ = [
     "KeyDecision",
     "PublicationBinding",
     "PublicationRefusal",
+    "PublicationSupport",
     "ReplacementStrategy",
     "StrategyRefusal",
     "UncertainInstall",
@@ -106,7 +107,8 @@ class ReplacementStrategy(StrEnum):
     cannot be asked for, stored or defaulted to.
     """
 
-    #: Replace only: hard-link the observed inode into `versions`, then exchange names.
+    #: Replace only: keep the observed inode, never displace. Declared and stored,
+    #: but qualified nowhere (`PublicationBinding.require`).
     PRESERVE_BY_LINK = "preserve_by_link_v1"
     #: Create only: a first name, never over an existing entry.
     CREATE_EXCLUSIVE = "create_exclusive_v1"
@@ -144,6 +146,18 @@ class UncertainInstall(FilesDomainError):  # noqa: N818 - contract vocabulary
 
 
 @dataclass(frozen=True, slots=True)
+class PublicationSupport:
+    """What one mounted root can enforce now, asked with private files; never stored.
+
+    `create_exclusive` is `None` where the caller's mount is read-only and only
+    the apply mount can answer. A passing probe says nothing about replacement.
+    """
+
+    create_exclusive: bool | None
+    conditional_replace: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
 class PublicationBinding:
     """What makes one store call publication-bound; its presence selects the guard.
 
@@ -157,7 +171,14 @@ class PublicationBinding:
     replacement_strategy: object
 
     def require(self, *, replace: bool) -> None:
-        """Refuse a missing, unknown or intent-mismatched strategy."""
+        """Refuse a missing, unknown or mismatched strategy, then every replacement.
+
+        Asked at begin, at each attempt, by the operator before it copies and by
+        the store before it resolves the target. No mount excludes the writers
+        outside the product, so a replacement has no qualified mechanism; there
+        is no setting, argument or stored value that says otherwise. Qualifying
+        one means changing this rule together with the store that enforces it.
+        """
         value = self.replacement_strategy
         if value is None:
             raise StrategyRefusal("strategy_missing")
@@ -170,6 +191,8 @@ class PublicationBinding:
         )
         if value != wanted.value:
             raise StrategyRefusal("strategy_mismatch")
+        if replace:
+            raise StrategyRefusal("replacement_unqualified")
 
     def as_arguments(self) -> dict[str, object]:
         """The record form, inside a pending change's digest-bound `arguments`."""

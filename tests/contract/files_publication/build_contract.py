@@ -471,7 +471,7 @@ ERRORS: dict[str, tuple[str, str, str]] = {
     "unsupported_replacement_strategy": (
         "unsupported",
         "begin",
-        "the mount is known to be unable to preserve by hard link",
+        "a replace, for which no mount is qualified; or a create the mount cannot make exclusive",
     ),
     "unsupported_mount_profile": ("unsupported", "begin", "name semantics are not qualified"),
     "unsupported_transport": ("unsupported", "stage", "a byte source this workspace cannot stage"),
@@ -757,7 +757,7 @@ def contract() -> dict[str, Any]:
             ],
             "origin": "recorded in the staged object itself, apart from the strategy fields; an "
             "object and a record that disagree are refused before displacement",
-            "replace_install": "one name exchange whose displaced object is verified, else refused",
+            "replace_install": "none: refused before the target is named, no mount being qualified",
             "create_install": "exclusive link or exclusive rename, else refused",
             "observation": "the attempt's held object at the full target path; otherwise "
             "INSTALLED_VERSION_UNVERIFIED and no version",

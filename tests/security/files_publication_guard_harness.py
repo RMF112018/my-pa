@@ -1,4 +1,4 @@
-"""Fixture and instruments for the publication replacement guard (BWFP R04, F05).
+"""Fixture and instruments for the publication replacement guard (BWFP R04, F05, WP2 B).
 
 **The seam.** No publication dispatcher exists, so two small adapters stand in
 for it and nothing below them is replaced:
@@ -20,6 +20,7 @@ temporary directory, which is **not** an isolated mount.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
@@ -68,6 +69,15 @@ def binding(strategy: object = LINK, attempt: str = "attempt-1") -> PublicationB
 
 
 # ---- instruments ---------------------------------------------------------------------
+
+
+def swap(directory: int, first: str, second: str) -> None:
+    """The platform's name exchange, which the store has no call for (as 0x2 on both)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
+    if call(directory, first.encode(), directory, second.encode(), ctypes.c_uint(2)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 def _refused_exchange(event: dict[str, Any]) -> bool:
@@ -129,23 +139,22 @@ def recorded(
     name: str,
     *,
     fail_link: int | None = None,
-    fail_exchange: int | None = None,
     fail_after: int | None = None,
     after: Callable[[str], None] | None = None,
 ) -> Iterator[Recorder]:
     """Record every call; `fail_link` injects that errno for a link of the original only.
 
-    `after(event)` runs after `link`, `link-refused`, `rename-original` and `fsync`, and
-    around an exchange with the original's name (`exchange-next`, `exchanged`), so
-    a test can act (or die) between two system calls. `fail_exchange` injects an
-    errno for that exchange, and `fail_after` one for an exchange or a first link
-    that names the original and has already taken effect.
+    `after(event)` runs after `link`, `link-refused`, `rename-original` and `fsync`, so
+    a test can act (or die) between two system calls. `fail_after` injects an errno
+    for a first link that names the original and has already taken effect. An
+    exchange is seen when it goes through `swap`; the store has no other route to
+    one than `ctypes`, which `test_the_store_has_no_call_that_exchanges` reads.
     """
     recorder = Recorder(root.stat().st_ino, name)
     real = {
         call: getattr(os, call) for call in ("link", "rename", "replace", "unlink", "rmdir", "open")
     }
-    real_fsync, real_rename_at = os.fsync, store_module._rename_at
+    real_fsync, real_exclusive = os.fsync, store_module._rename_exclusive
     act = after or (lambda _event: None)
 
     def two_names(call: str) -> Callable[..., None]:
@@ -202,37 +211,45 @@ def recorded(
         recorder.note("fsync", False, False, None)
         act("fsync")
 
-    def flagged(flag: int, source: int, name: str, target: int, target_name: str) -> None:
-        call = "exchange" if flag == store_module._EXCHANGE else "rename-exclusive"
-        hit = recorder._is_target(target_name, target)
+    def exclusive(source: int, name: str, target: int, target_name: str) -> None:
         code: int | None = None
-        if hit and call == "exchange":
-            act("exchange-next")
         try:
-            if hit and call == "exchange" and fail_exchange is not None:
-                raise OSError(fail_exchange, os.strerror(fail_exchange))
-            real_rename_at(flag, source, name, target, target_name)
-            if hit and call == "exchange" and fail_after is not None:
-                raise OSError(fail_after, os.strerror(fail_after))
+            real_exclusive(source, name, target, target_name)
         except OSError as error:
             code = error.errno
             raise
         finally:
-            recorder.note(call, recorder._is_target(name, source), hit, code)
-        if hit and call == "exchange":
-            act("exchanged")
+            recorder.note(
+                "rename-exclusive",
+                recorder._is_target(name, source),
+                recorder._is_target(target_name, target),
+                code,
+            )
 
+    def swapped(directory: int, first: str, second: str) -> None:
+        real_swap(directory, first, second)
+        recorder.note(
+            "exchange",
+            recorder._is_target(first, directory),
+            recorder._is_target(second, directory),
+            None,
+        )
+
+    module = sys.modules[__name__]
+    real_swap = swap
     os.link, os.rename, os.replace = (two_names(c) for c in ("link", "rename", "replace"))
     os.unlink, os.rmdir = (one_name(c) for c in ("unlink", "rmdir"))
     os.open, os.fsync = opened, synced
-    store_module._rename_at = flagged
+    store_module._rename_exclusive = exclusive
+    module.swap = swapped  # type: ignore[attr-defined]
     try:
         yield recorder
     finally:
         for call, function in real.items():
             setattr(os, call, function)
         os.fsync = real_fsync
-        store_module._rename_at = real_rename_at
+        store_module._rename_exclusive = real_exclusive
+        module.swap = real_swap  # type: ignore[attr-defined]
 
 
 def identity(path: Path) -> dict[str, Any]:
@@ -326,9 +343,7 @@ class World:
             name.touch()
         directory = os.open(self.root.parent, os.O_RDONLY)
         try:
-            store_module._rename_at(
-                store_module._EXCHANGE, directory, names[0].name, directory, names[1].name
-            )
+            swap(directory, names[0].name, names[1].name)
         except OSError:
             return False
         finally:
@@ -336,10 +351,6 @@ class World:
             for name in names:
                 name.unlink()
         return True
-
-    def assume_exchange(self) -> None:
-        """Let the store's own preflight pass, so the calls after it are what refuse."""
-        self.store._can_exchange = lambda _versions, _slot: True  # type: ignore[method-assign]
 
     def stage(
         self,
@@ -481,12 +492,6 @@ class World:
         # macOS writes `._` companions on volumes without extended attributes.
         return sorted(p.name for p in versions.iterdir() if not p.name.startswith("."))
 
-    @property
-    def slots(self) -> list[Path]:
-        """What an exchange left behind under `versions` (never a preserved version)."""
-        versions = self.root / ".my-pa" / "versions"
-        return sorted(versions.glob(".install-*")) if versions.exists() else []
-
     def staged(self, store: str = "store") -> list[str]:
         directory = (self.root if store == "store" else self.state) / ".my-pa" / "staging"
         if not directory.exists():
@@ -500,20 +505,9 @@ class World:
 def _child(base: str, state: str, change_id: str, point: str) -> None:
     """Approve `change_id` and die at `point` (the link refused, for the refusal points)."""
     world = World(Path(base), Path(state))
-    if not world.exchanges:
-        world.assume_exchange()
 
     def die(event: str) -> None:
-        if point == "exchanged-with-intruder" and event == "exchange-next":
-            other = world.root / "other"
-            other.write_bytes(b"a competing writer\n")
-            other.rename(world.target)
-        if point.startswith("exchanged") and event == "exchanged":
-            os._exit(9)
-        if (point, event) in {
-            ("at-link-refusal", "link-refused"),
-            ("after-displacement", "rename-original"),
-        }:
+        if (point, event) == ("after-displacement", "rename-original"):
             os._exit(9)
 
     replace = world.pending.replace
@@ -529,7 +523,7 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
             os._exit(9)
 
     world.pending.replace = persisted  # type: ignore[method-assign]
-    refused = None if "applied" in point or "exchanged" in point else errno.EPERM
+    refused = None if "applied" in point else errno.EPERM
     with recorded(world.root, "f", fail_link=refused, after=die):
         world.approve(change_id)
     os._exit(0)

@@ -323,10 +323,11 @@ def _translated() -> Iterator[None]:
 
 def _rename_at(flag: int, source: int, name: str, target: int, target_name: str) -> None:
     """One flagged rename between held directories; `ENOSYS` where libc has none."""
-    symbol = "renameatx_np" if sys.platform == "darwin" else "renameat2"
-    call = getattr(ctypes.CDLL(None, use_errno=True), symbol, None)
-    if call is None:
-        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        call = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from None
     call.argtypes = (
         ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint
     )  # fmt: skip

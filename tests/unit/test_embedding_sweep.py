@@ -127,11 +127,14 @@ class _Model:
         #: Texts the runtime answers with an HTTP error while it stays up.
         self.erroring_texts: set[str] = set()
         self.fresh_probes = 0
+        #: Every availability probe, fresh or cached (idle passes must make none).
+        self.probes = 0
         #: Texts the runtime reports it may have cut to its context (per call).
         self.token_truncated = 0
 
     def available(self, *, fresh: bool = False) -> bool:
         self.fresh_probes += fresh
+        self.probes += 1
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
@@ -199,7 +202,8 @@ def test_cleanup_runs_while_the_model_is_asleep() -> None:
     _sweep(repository, _Model()).sweep(PRINCIPAL)
     repository.sources[SemanticSourceKind.TASK] = {"t0000": ("1", "Task text 0")}
     report = _sweep(repository, _Model(up=False)).sweep(PRINCIPAL)
-    assert report.counts == {"chunks_removed": 1, "skipped_unavailable": 1, "sources_removed": 1}
+    # Nothing left to embed: the asleep model is never probed, so no skip is counted.
+    assert report.counts == {"chunks_removed": 1, "sources_removed": 1}
     assert set(repository.index) == {(SemanticSourceKind.TASK, "t0000")}
 
 
@@ -326,8 +330,18 @@ def test_gated_rows_are_deleted_even_while_the_model_is_asleep() -> None:
     repository = _Repository({})
     _with_gated_rows(repository)
     report = _sweep(repository, _Model(up=False)).sweep(PRINCIPAL)
-    assert report.counts == {"gated_chunks_removed": 3, "skipped_unavailable": 1}
+    assert report.counts == {"gated_chunks_removed": 3}
     assert repository.index == {}
+
+
+def test_an_idle_sweep_never_touches_the_model() -> None:
+    """Nothing pending: no probe and no embed (no model load on the Mac)."""
+    repository = _Repository({SemanticSourceKind.TASK: _tasks(2)})
+    _sweep(repository, _Model()).sweep(PRINCIPAL)
+    model = _Model()
+    report = _sweep(repository, model).sweep(PRINCIPAL)
+    assert report.counts == {}
+    assert (model.probes, model.calls) == (0, 0)
 
 
 def test_with_the_gate_on_captures_and_assertions_are_indexed() -> None:

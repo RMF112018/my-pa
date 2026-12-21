@@ -858,6 +858,15 @@ def test_the_budget_and_the_daytime_rule_bound_a_pass(world: World) -> None:
     assert world.sweep()["skipped_unavailable"] == 1
 
 
+def test_a_pass_with_nothing_pending_never_touches_the_model(world: World) -> None:
+    """No pending record: no judge call and no probe (owner, 2026-12-21: no useless loads)."""
+    world.model.up = False
+    counts = world.sweep()
+    assert counts.get("records_pending", 0) == 0
+    assert "skipped_unavailable" not in counts
+    assert (world.model.probes, world.model.judgements) == (0, [])
+
+
 def test_meetings_context_read_is_byte_identical_around_planning(world: World) -> None:
     upcoming, _ = world.series()
 

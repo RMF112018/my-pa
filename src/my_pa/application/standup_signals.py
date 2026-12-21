@@ -469,6 +469,10 @@ class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of t
     """The model went away mid-pass: stop, mark nothing more."""
 
 
+class _ModelAsleep(Exception):  # noqa: N818 - control flow, never raised out of the pass
+    """The model was asleep when the first standup needing it came up: skip the pass."""
+
+
 class _BadAnswer(Exception):  # noqa: N818 - control flow inside one unit
     """The judge's answer for this unit was unreadable (or its call failed)."""
 
@@ -553,6 +557,8 @@ class StandupSignalPass:
         self._settings = settings
         self._clock = clock
         self._monotonic = monotonic
+        #: Whether this pass has confirmed the model is up (probed lazily, on need).
+        self._model_checked = False
 
     # --- the pass ---------------------------------------------------------------------
 
@@ -571,9 +577,9 @@ class StandupSignalPass:
         counts["standups_seen"] += len(meetings)
         if not meetings:
             return self._report(counts)
-        if not self._model.available():
-            counts["skipped_unavailable"] += 1
-            return self._report(counts)
+        # Probed lazily, only once a standup actually needs judging: a pass whose
+        # standups are all current (or sourceless) never touches the model.
+        self._model_checked = False
         deadline = self._monotonic() + self._settings.max_seconds
         budget = [self._settings.max_items]
         try:
@@ -583,10 +589,12 @@ class StandupSignalPass:
                     break
                 try:
                     self._standup(principal_id, meeting, now, deadline, budget, counts)
-                except _PassEnded:
+                except (_PassEnded, _ModelAsleep):
                     raise
                 except Exception:  # one bad standup never starves the rest
                     counts["standup_failed"] += 1
+        except _ModelAsleep:
+            counts["skipped_unavailable"] += 1
         except _PassEnded:
             counts["model_unavailable"] += 1
         return self._report(counts)
@@ -678,6 +686,10 @@ class StandupSignalPass:
         if standup is None:
             counts["skipped_not_indexed"] += 1
             return
+        if not self._model_checked:
+            if not self._model.available():
+                raise _ModelAsleep
+            self._model_checked = True
         with self._sessions() as session:
             run = session.store.open_run(
                 principal_id,

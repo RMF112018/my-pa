@@ -6,6 +6,7 @@ the real one on a real UNIX socket; its converters are small shell scripts.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -242,6 +243,14 @@ def test_a_network_that_appears_later_stops_the_next_job(tmp_path: Path) -> None
         reasons.append("network_interface_up")
         assert _convert(running, tmp_path) is Conversion.UNAVAILABLE
         assert greeting(str(running.path)) == (convert.REFUSED, {"libreoffice": "libreoffice"})
+        # A client that asks all the same is not served.
+        link = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        link.settimeout(10)
+        link.connect(str(running.path))
+        assert _frame(link)[0] == convert.HELLO
+        with contextlib.suppress(BrokenPipeError):
+            link.sendall(convert.encode(convert.REQUEST, "doc-docx"))
+        assert _closed(link)
     assert not ran.exists()
 
 

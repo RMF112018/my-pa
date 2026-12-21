@@ -36,6 +36,7 @@ from my_pa.infrastructure.document_extraction import (
     convert,
     convert_client,
     convert_server,
+    descendants,
     encrypted,
     heartbeat,
     launch,
@@ -45,6 +46,7 @@ from my_pa.infrastructure.document_extraction import tools as tools_module
 from my_pa.infrastructure.document_extraction.convert import Conversion, ProtocolError
 from my_pa.infrastructure.document_extraction.convert_client import SocketConverter, greeting
 from my_pa.infrastructure.document_extraction.convert_server import NetworkPresentError
+from my_pa.infrastructure.document_extraction.descendants import Descendants, SurvivorsError
 from my_pa.infrastructure.document_extraction.engines import Engines, LibreOffice, MpxjTool
 from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
 from my_pa.infrastructure.document_extraction.legacy import extract_legacy
@@ -141,8 +143,48 @@ def test_a_container_with_only_loopback_and_a_sleeping_fallback_tunnel_may_work(
 ) -> None:
     assert namespace.refusal() is None
     assert namespace.asked == [(socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")]
-    namespace.errors[socket.AF_INET6] = errno.EAFNOSUPPORT  # no IPv6 at all
+    # A kernel without IPv6 answers so, but it has no `if_inet6` either: that is a
+    # refusal (below). Here only the answer differs.
+    namespace.errors[socket.AF_INET6] = errno.EAFNOSUPPORT
     assert namespace.refusal() is None
+
+
+@pytest.mark.parametrize("answer", [errno.EADDRNOTAVAIL, errno.ENETUNREACH])
+def test_the_container_on_bf_nas_may_work(namespace: Namespace, answer: int) -> None:
+    # What a `--network none` container of its Docker 24.0.2 shows (kernel 4.4.302+):
+    # IPv6 is there and off, so `lo` has no address and no route to `::1`.
+    reject = f"{ZERO} 00 {ZERO} 00 {ZERO} ffffffff 00000001 00000001 00200200       lo\n"
+    namespace.write("if_inet6", "")
+    namespace.write("ipv6_route", reject * 2)
+    namespace.write("route", ROUTE)
+    namespace.write("dev", DEV + "  sit0: 0 0 0 0\n    lo: 0 0 0 0\n")
+    namespace.errors[socket.AF_INET6] = answer
+    assert namespace.refusal() is None
+    # The same answer for IPv4 proves nothing.
+    namespace.errors[socket.AF_INET] = errno.EADDRNOTAVAIL
+    assert namespace.refusal() == "network_unreadable"
+
+
+def test_an_interface_without_an_address_is_told_from_one_that_cannot_be_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+
+    def answers(answer: bytes | int) -> str | None:
+        def ioctl(_handle: int, request: int, name: bytes) -> bytes:
+            assert (request, name[:5]) == (0x8915, b"sit0\0")
+            if isinstance(answer, int):
+                raise OSError(answer, "ioctl")
+            return answer
+
+        monkeypatch.setattr(fcntl, "ioctl", ioctl)
+        return network._ipv4_address("sit0")
+
+    assert answers(errno.EADDRNOTAVAIL) is None
+    assert answers(b"\0" * 20 + bytes([198, 51, 100, 7]) + b"\0" * 232) == "198.51.100.7"
+    for error in (errno.ENODEV, errno.EPERM):
+        with pytest.raises(OSError, match="ioctl"):
+            answers(error)
 
 
 ETH0 = "FE800000000000000242ACFFFE110002"
@@ -174,6 +216,15 @@ ETH0 = "FE800000000000000242ACFFFE110002"
         ),
         (lambda n: n.append("if_inet6", f"{ETH0} 05 40 20 80     sit0\n"), "network_address"),
         (lambda n: n.append("if_inet6", f"{ETH0} 01 80 00 80       lo\n"), "network_address"),
+        # Loopback's address and its route, but on another device.
+        (lambda n: n.append("if_inet6", f"{ONE} 05 80 10 80     sit0\n"), "network_address"),
+        (
+            lambda n: n.append(
+                "ipv6_route",
+                f"{ONE} 80 {ZERO} 00 {ZERO} 00000000 00000002 00000000 80200001     sit0\n",
+            ),
+            "network_route",
+        ),
         (
             lambda n: n.append(
                 "ipv6_route",
@@ -200,6 +251,8 @@ ETH0 = "FE800000000000000242ACFFFE110002"
         (lambda n: n.errors.update({socket.AF_INET6: 0}), "network_reachable"),
         # Any other failure proves nothing.
         (lambda n: n.errors.update({socket.AF_INET: errno.EPERM}), "network_unreadable"),
+        (lambda n: n.errors.update({socket.AF_INET6: errno.EPERM}), "network_unreadable"),
+        (lambda n: n.errors.update({socket.AF_INET: errno.EADDRNOTAVAIL}), "network_unreadable"),
         *[
             (lambda n, name=name: (n.proc / name).unlink(), "network_unreadable")
             for name in ("dev", "route", "fib_trie", "if_inet6", "ipv6_route")
@@ -437,7 +490,16 @@ def test_the_service_is_sent_decrypted_bytes_and_never_a_password(
 
 @pytest.mark.parametrize(
     ("body", "expected"),
-    [("exit 1", Conversion.FAILED), ("exit 0", Conversion.FAILED), ("exit 97", "unavailable")],
+    [
+        ("exit 1", Conversion.FAILED),
+        ("exit 0", Conversion.FAILED),
+        ("exit 97", "unavailable"),
+        # It wrote a file, and then said it had failed.
+        (
+            'while [ "$1" != "--outdir" ]; do shift; done; echo half > "$2/document.docx"; exit 1',
+            Conversion.FAILED,
+        ),
+    ],
 )
 def test_a_converter_that_gives_nothing_is_told_apart(
     tmp_path: Path, body: str, expected: str
@@ -542,6 +604,56 @@ def test_a_client_that_stalls_does_not_hold_the_service(tmp_path: Path) -> None:
         link.sendall(convert.encode(convert.REQUEST, "doc-docx"))
         assert _closed(link)
         assert _convert(running, tmp_path) is Conversion.FAILED
+
+
+def test_a_greeted_client_that_asks_nothing_is_let_go_long_before_a_transfer_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(convert_server, "REQUEST_SECONDS", 0.3)
+    with service(_script(tmp_path, "exit 1"), transfer_seconds=60.0) as running:
+        started = time.monotonic()
+        assert _closed(_raw(running))
+        assert time.monotonic() - started < 8
+
+
+def test_a_document_that_stops_coming_ends_the_job(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    with service(_script(tmp_path, f"touch {ran}"), transfer_seconds=0.5) as running:
+        link = _raw(running)
+        link.sendall(convert.encode(convert.REQUEST, "doc-docx"))
+        link.sendall(convert.header(convert.INPUT, 100))
+        assert _frame(link) == (convert.RESULT, b"accepted")
+        link.sendall(b"x")
+        assert _closed(link)
+        assert running.outcomes() == ["abandoned"]
+    assert not ran.exists()
+
+
+def test_a_client_that_stops_reading_its_copy_does_not_hold_the_service(tmp_path: Path) -> None:
+    made = tmp_path / "made"
+    made.write_bytes(b"\0" * 20_000_000)  # more than any socket buffer
+    script = _script(tmp_path, GIVES.format(source=made))
+    with service(script, transfer_seconds=1.0) as running:
+        link = _raw(running)
+        link.sendall(convert.encode(convert.REQUEST, "doc-docx"))
+        link.sendall(convert.header(convert.INPUT, 1))
+        assert _frame(link) == (convert.RESULT, b"accepted")
+        link.sendall(b"x")
+        assert _frame(link) == (convert.RESULT, b"converted")
+        _until(lambda: running.outcomes())
+        assert running.outcomes() == ["abandoned"]
+        assert list(running.work.iterdir()) == []
+        link.close()
+
+
+def test_a_copy_that_is_no_package_is_tried_again_never_final(tmp_path: Path) -> None:
+    made = tmp_path / "made"
+    made.write_bytes(b"not a package")
+    with service(_script(tmp_path, GIVES.format(source=made))) as running:
+        result = extract_legacy(
+            _doc(tmp_path), "doc", LIMITS, running.client, ProtectedScratch(tmp_path / "s"), 5.0
+        )
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "conversion_failed")
 
 
 def _held(running: Service, tmp: Path) -> tuple[socket.socket, list[int]]:
@@ -857,6 +969,215 @@ def test_an_engine_the_child_started_does_not_outlive_it(tmp_path: Path) -> None
     result = extractors.extract(source, "image", LIMITS, PassAllowance(1, 1))
     assert result.status is not JobStatus.STAGED
     assert not alive(int(pid.read_text()))
+
+
+# --- nothing outlives a job ----------------------------------------------------------------
+
+
+def test_what_is_below_a_process_is_read_from_proc(tmp_path: Path) -> None:
+    for pid, name, parent in (
+        (10, "service", 1),
+        (11, "soffice (x) S 99 9", 10),  # a name chosen to look like the fields after it
+        (12, "helper", 11),
+        (13, "another tree", 1),
+        (14, "reparented", 10),
+    ):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(f"{pid} ({name}) S {parent} 7 7 0 -1\n")
+    (tmp_path / "15").mkdir()  # it ended before it was read
+    (tmp_path / "meminfo").write_text("not a process")
+    found = descendants.parents(tmp_path)
+    assert found == {10: 1, 11: 10, 12: 11, 13: 1, 14: 10}
+    assert sorted(descendants.below(found, 10)) == [11, 12, 14]
+    assert descendants.below(found, 12) == []
+
+
+def test_every_round_kills_and_reaps_until_nothing_is_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    rounds = [{7: 5, 8: 7, 9: 1}, {8: 5, 10: 5}, {9: 1}]
+    killed: list[tuple[int, int]] = []
+    waited: list[tuple[int, int]] = []
+
+    def kill(pid: int, number: int) -> None:
+        killed.append((pid, number))
+        if pid == 7:
+            raise ProcessLookupError  # gone meanwhile: the others are killed all the same
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        waited.append((pid, options))
+        if len(waited) % 2:
+            return 7, 0
+        raise ChildProcessError
+
+    monkeypatch.setattr(descendants.os, "getpid", lambda: 5)
+    monkeypatch.setattr(descendants.os, "kill", kill)
+    monkeypatch.setattr(descendants.os, "waitpid", waitpid)
+    monkeypatch.setattr(descendants, "parents", lambda: rounds.pop(0))
+    Descendants().end()
+    assert killed == [(pid, signal.SIGKILL) for pid in (7, 8, 8, 10)]
+    assert waited == [(-1, os.WNOHANG)] * 4
+    monkeypatch.setattr(descendants, "parents", lambda: {7: 5})
+    with pytest.raises(SurvivorsError):
+        Descendants().end(0.05)
+
+
+def test_a_service_that_cannot_adopt_does_not_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    calls: list[tuple[int, ...]] = []
+    result = 0
+
+    class Libc:
+        def prctl(self, *args: int) -> int:
+            calls.append(args)
+            return result
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_k: Libc())
+    monkeypatch.setattr(descendants.sys, "platform", "linux")
+    Descendants().adopt()
+    assert calls == [(36, 1, 0, 0, 0)]
+    result = -1
+    running = Service(descendants=Descendants())
+    try:
+        with pytest.raises(OSError, match="prctl"):
+            running.server.serve(lambda: False)
+        assert not running.path.exists()
+        monkeypatch.setattr(descendants.sys, "platform", "darwin")
+        with pytest.raises(OSError, match="subreaper"):
+            Descendants().adopt()
+    finally:
+        shutil.rmtree(running.directory)
+
+
+class Swept(Descendants):
+    """Records each sweep, and whether the converter was already gone."""
+
+    def __init__(self, tmp: Path, *, fails: bool = False) -> None:
+        self.adopted, self.sweeps, self.fails = False, 0, fails
+        self.pids = tmp / "pids"
+
+    def adopt(self) -> None:
+        self.adopted = True
+
+    def end(self, seconds: float = 1.0) -> None:
+        self.sweeps += 1
+        if self.pids.exists():
+            assert not [pid for pid in self.pids.read_text().split() if alive(int(pid))]
+        if self.fails:
+            raise SurvivorsError
+
+
+@pytest.mark.parametrize("ending", ["exit 0", "exit 1", "close", "deadline"])
+def test_every_job_is_swept_however_it_ends(tmp_path: Path, ending: str) -> None:
+    swept = Swept(tmp_path)
+    script = _script(tmp_path, ending) if ending.startswith("exit") else _staying(tmp_path)
+    seconds = 1.0 if ending == "deadline" else 60.0
+    with service(script, descendants=swept, job_seconds=seconds) as running:
+        assert swept.adopted and swept.sweeps == 0
+        if ending == "close":
+            _held(running, tmp_path)[0].close()
+        else:
+            _convert(running, tmp_path)
+        _until(lambda: running.outcomes())
+        assert swept.sweeps == 1
+        # A sweep that found the converter still there would have ended the job so.
+        assert running.outcomes() != ["error"]
+
+
+def test_a_service_that_could_not_end_everything_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = service(_script(tmp_path, "exit 0"), descendants=Swept(tmp_path, fails=True))
+    stopped: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            running.server.serve()
+        except SurvivorsError as error:
+            stopped.append(error)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        _until(running.path.exists)
+        assert _convert(running, tmp_path) is Conversion.UNAVAILABLE  # no answer it could trust
+        thread.join(10)
+        assert not thread.is_alive() and stopped
+        assert not running.path.exists() and list(running.work.iterdir()) == []
+        assert running.outcomes() == ["survivors"]
+    finally:
+        shutil.rmtree(running.directory)
+
+    given: list[Any] = []
+
+    class Stops:
+        def __init__(self, *_args: object, **options: object) -> None:
+            given.append(options["descendants"])
+
+        def serve(self) -> None:
+            raise SurvivorsError
+
+    monkeypatch.setattr(commands, "ConverterServer", Stops)
+    monkeypatch.setattr(commands.signal, "signal", lambda *_a: None)
+    assert commands.main(["serve"]) == 4
+    assert type(given[0]) is Descendants
+
+
+#: Run in a process of its own (it ends every child it has): programs that leave the
+#: converter's group, session and parent, one of them always moving on.
+ESCAPES = """
+import os, sys, time
+from pathlib import Path
+from my_pa.infrastructure.document_extraction.descendants import (
+    Descendants, SurvivorsError, below, parents)
+from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
+
+home = Path(sys.argv[1])
+START = "import os, time\\nif os.fork():\\n time.sleep(0.5); os._exit(0)\\n"
+STAY = "open('pids', 'a').write(f'{os.getpid()}\\\\n'); time.sleep(300)\\n"
+HOP = "for _ in range(400):\\n if os.fork(): os._exit(0)\\n time.sleep(0.003)\\n"
+FAN = "for _ in range(6):\\n os.fork()\\n"
+ways = {
+    "own session": START + "os.setsid()\\n" + STAY,
+    "own group": START + "os.setpgid(0, 0)\\n" + STAY,
+    "daemon": START + "os.setsid()\\nif os.fork(): os._exit(0)\\n" + STAY,
+    "moving on": START + "os.setsid()\\n" + HOP + STAY,
+    "sixty-four": START + "os.setsid()\\n" + FAN + STAY,
+}
+mine = Descendants()
+mine.adopt()
+for way, code in ways.items():
+    argv = [sys.executable, "-c", code]
+    SubprocessRunner()(argv, seconds=20, home=home)
+    left = below(parents(), os.getpid())
+    assert left, f"{way}: it did not escape the group, so this proves nothing"
+    mine.end()
+    assert not below(parents(), os.getpid()), way
+    assert SubprocessRunner(sweep=mine.end)(argv, seconds=20, home=home) == 0
+    assert not below(parents(), os.getpid()), way
+    gone = [pid for pid in (home / "pids").read_text().split() if Path("/proc", pid).exists()]
+    assert not gone, (way, gone)
+SubprocessRunner()([sys.executable, "-c", ways["own session"]], seconds=20, home=home)
+try:
+    mine.end(0)
+except SurvivorsError:
+    mine.end()
+else:
+    raise AssertionError("a survivor was not told")
+print("all ended:", ", ".join(ways))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a child subreaper is Linux's")
+def test_what_leaves_the_converters_group_is_ended_with_the_job(tmp_path: Path) -> None:
+    done = subprocess.run(  # noqa: S603 - fixed argv
+        [sys.executable, "-c", ESCAPES, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("all ended: own session")
 
 
 # --- starting a converter -----------------------------------------------------------------

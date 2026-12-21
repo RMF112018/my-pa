@@ -65,6 +65,7 @@ Locators:
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import posixpath
 import re
@@ -92,7 +93,13 @@ from my_pa.domain.project_documents.extraction import (
 )
 from my_pa.infrastructure.document_extraction import encrypted, heartbeat
 
-__all__ = ["extract_docx", "extract_macro_enabled", "extract_pptx", "extract_xlsx"]
+__all__ = [
+    "extract_converted",
+    "extract_docx",
+    "extract_macro_enabled",
+    "extract_pptx",
+    "extract_xlsx",
+]
 
 _OLE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP: Final = b"PK\x03\x04"
@@ -498,24 +505,45 @@ class _Gaps:
         return rendered
 
 
+def _raise_fault(refused: _RefusedError) -> None:
+    """Raise the system error behind a refusal, if there is one.
+
+    `EINVAL` is the document's own: `zipfile` seeks where a corrupt one points.
+    """
+    cause = refused.__context__
+    if isinstance(cause, OSError) and cause.errno not in (None, errno.EINVAL):
+        raise cause
+
+
 def _run(
     path: Path,
     limits: ExtractionLimits,
     body: Callable[[_Package, UnitCollector, _Gaps], int],
     window: tuple[int, int] | None = None,
     passwords: Passwords = _no_passwords,
+    *,
+    faults: bool = False,
 ) -> ExtractionResult:
+    """One package read by `body`.
+
+    `faults` (the readers WP-PDI-25 added) raises a system error met while reading
+    instead of calling the package `malformed`; the readers before it do not.
+    """
     collector = UnitCollector.of(limits, window, heartbeat.beat)
     gaps = _Gaps()
     try:
         package = _Package(path, limits, passwords)
     except _RefusedError as refused:
+        if faults:
+            _raise_fault(refused)
         return ExtractionResult(refused.status, refused.code)
     try:
         total = body(package, collector, gaps)
     except _EnoughError:
         total = None
     except _RefusedError as refused:
+        if faults:
+            _raise_fault(refused)
         return ExtractionResult(refused.status, refused.code)
     finally:
         package.close()
@@ -1181,7 +1209,15 @@ def _pptx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
 
 # --- macro-enabled packages (WP-PDI-25) -----------------------------------------------
 
-_MACRO_BODIES: Final = {"docm": "docx", "xlsm": "xlsx", "pptm": "pptx"}
+_BODIES: Final = {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}
+_MACRO_BODIES: Final = {"docm": _docx, "xlsm": _xlsx, "pptm": _pptx}
+
+
+def extract_converted(
+    path: Path, kind: str, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
+    """The OOXML copy (`docx`, `xlsx`, `pptx`) a converter made of a legacy document."""
+    return _run(path, limits, _BODIES[kind], window, faults=True)
 
 
 def extract_macro_enabled(
@@ -1196,11 +1232,11 @@ def extract_macro_enabled(
     The macros are never run, parsed or decompressed: a VBA project part
     (`vbaProject.bin`) is only named, as the gap `macros: macros_not_executed`.
     """
-    body = {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}[_MACRO_BODIES[kind]]
+    body = _MACRO_BODIES[kind]
 
     def macro_body(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
         if any(name.lower().endswith("vbaproject.bin") for name in package.names()):
             gaps.add("macros", MACROS_NOT_EXECUTED)
         return body(package, collector, gaps)
 
-    return _run(path, limits, macro_body, window, passwords)
+    return _run(path, limits, macro_body, window, passwords, faults=True)

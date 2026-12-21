@@ -11,6 +11,8 @@ from __future__ import annotations
 import errno
 import io
 import re
+import struct
+import tempfile
 import time
 import warnings
 import zipfile
@@ -49,6 +51,7 @@ from my_pa.domain.project_documents.extraction import (
     JobStatus,
     PageProgress,
     PassAllowance,
+    Tile,
     Unit,
     backoff,
     due,
@@ -64,7 +67,13 @@ from my_pa.infrastructure.document_extraction.isolated import (
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from tests.unit.pdi_converter_harness import KillsItsClient, Service, office, service
-from tests.unit.pdi_extended_samples import embedded, msg_bytes, zip_bytes
+from tests.unit.pdi_extended_samples import (
+    embedded,
+    message_streams,
+    msg_bytes,
+    ole_file,
+    zip_bytes,
+)
 from tests.unit.test_project_document_extraction import FakeOcr, docx, para, pdf_bytes
 from tests.unit.test_project_document_resumable_extraction import NOW, Passes
 
@@ -286,6 +295,111 @@ def test_changed_ocr_output_never_moves_what_was_settled(box: Containers) -> Non
     whole = dict(box.one()["passages"])
     assert {key: whole[key] for key in first} == first
     assert len(whole) == 56
+
+
+def test_a_pass_stops_at_its_characters(box: Containers) -> None:
+    box.add("a.zip", zip_bytes({f"m{i}.txt": b"x" * 60 for i in range(3)}))
+    box.monkeypatch.setattr(
+        ExtractionSettings,
+        "document_limits",
+        property(lambda _s: replace(LIMITS, max_document_chars=60)),
+    )
+    box.run()
+    assert (box.staged(), box.one()["reason"]) == (["zip:m0.txt#line 1"], "pages_pending")
+    assert _until_settled(box) == 2
+
+
+def test_a_message_body_longer_than_a_pass_is_read_to_its_end(box: Containers) -> None:
+    lines = [f"line {n} " + "x" * 90 for n in range(300)]
+    box.add("m.msg", msg_bytes(body="\n".join(lines), attachments=[("a.txt", b"tail")]))
+    box.monkeypatch.setattr(
+        ExtractionSettings, "document_limits", property(lambda _s: replace(LIMITS, max_passages=3))
+    )
+    box.run()
+    assert (len(box.staged()), box.one()["reason"]) == (3, "pages_pending")
+    assert _until_settled(box) >= 2
+    body = "\n".join(words for _loc, words in box.one()["passages"])
+    assert [int(n) for n in re.findall(r"^line (\d+) ", body, re.M)] == list(range(300))
+    assert (box.staged()[0], box.staged()[-1]) == ("header", "attachment:1:a.txt#line 1")
+
+
+def test_what_was_never_tried_goes_before_what_waits(box: Containers) -> None:
+    box.add("z.zip", zip_bytes({"old.doc": OLE, "a.txt": b"1", "b.txt": b"2", "c.txt": b"3"}))
+    box.monkeypatch.setattr(
+        ExtractionSettings,
+        "document_limits",
+        property(lambda _s: replace(LIMITS, max_archive_entries=2)),
+    )
+    box.run()  # the converter is missing: held
+    assert box.staged() == ["zip:a.txt#line 1"]
+    box.later(days=2)  # now both the hold and the rest are due
+    read = len(box.reads)
+    box.run()
+    assert [kind for kind, _ in box.reads[read:]] == ["zip", "text", "text"]
+    assert box.staged() == [f"zip:{name}.txt#line 1" for name in "abc"]
+
+
+# --- the stored state is this pass's, these bytes' and unchanged ----------------------------
+
+
+def _paced(box: Containers) -> Any:  # noqa: ANN401
+    """A container of four members read halfway; its key."""
+    box.add("a.zip", zip_bytes({f"m{i}.txt": f"member {i}".encode() for i in range(4)}))
+    box.monkeypatch.setattr(
+        ExtractionSettings, "document_limits", property(lambda _s: replace(LIMITS, max_passages=2))
+    )
+    box.run()
+    box.later(minutes=20)
+    (key,) = box.store.rows
+    assert len(box.staged()) == 2
+    return key
+
+
+def test_a_pass_that_lost_its_claim_writes_nothing_more(box: Containers) -> None:
+    _paced(box)
+    before = dict(box.one())
+    box.monkeypatch.setattr(type(box.store), "save_checkpoint", lambda *_a, **_k: False)
+    counts = box.run()
+    assert counts["claim_lost"] == 1
+    row = box.one()
+    # The job is another pass's now: neither staged nor finished by this one.
+    assert (row["status"], row["passages"]) == ("extracting", before["passages"])
+
+
+def test_rows_of_other_bytes_are_dropped_and_the_container_is_read_again(box: Containers) -> None:
+    key = _paced(box)
+    box.store.saved[key] = {
+        number: (replace(source, version="another version"), checkpoint)
+        for number, (source, checkpoint) in box.store.saved[key].items()
+    }
+    read = len(box.reads)
+    assert box.run()["checkpoints_invalidated"] == 1
+    assert [kind for kind, _ in box.reads[read:]] == ["zip", "text", "text"]
+    box.later(minutes=20)
+    _until_settled(box)
+    assert box.staged() == [f"zip:m{i}.txt#line 1" for i in range(4)]
+
+
+def test_a_row_changed_under_the_staging_is_never_staged(box: Containers) -> None:
+    key = _paced(box)
+    before = list(box.one()["passages"])
+    real = type(box.store).checkpoints
+
+    def changed(store: Any, *args: Any, **kw: Any) -> Any:  # noqa: ANN401
+        found = real(store, *args, **kw)
+        if kw.get("limit") != 1:
+            return found
+        other = WalkSpan((99,), (Unit("zip:other#line 1", "not this", "text_decode"),))
+        return [(source, span_row(row.first_page, other)) for source, row in found]
+
+    with box.monkeypatch.context() as patch:
+        patch.setattr(type(box.store), "checkpoints", changed)
+        box.run()
+    assert (box.store.rows[key]["status"], box.one()["reason"]) == ("deferred", "chain_changed")
+    assert box.one()["passages"] == before
+    box.later(minutes=20)
+    _until_settled(box)
+    assert box.staged() == [f"zip:m{i}.txt#line 1" for i in range(4)]
 
 
 # --- nested bounds pace, never drop (B3) --------------------------------------------------
@@ -590,6 +704,65 @@ def test_an_attachment_the_disk_failed_on_is_never_called_malformed(
     assert len(result.gaps) == 1 and result.gaps[0].endswith(": " + outcome)
 
 
+def test_an_attachment_by_reference_is_a_gap_whatever_it_holds(box: Containers) -> None:
+    streams = message_streams(attachments=[("a.txt", b"not the file"), ("b.txt", b"embedded")])
+    place = "__attach_version1.0_#00000000/__properties_version1.0"
+    by_reference = streams[place][:16] + struct.pack("<Q", 2)
+    assert streams[place][:16] == by_reference[:16] and streams[place] != by_reference
+    streams[place] = by_reference
+    box.add("m.msg", ole_file(streams))
+    box.run()
+    assert box.one()["gaps"] == ["attachment:1:a.txt: attachment_not_embedded"]
+    assert box.staged()[2:] == ["attachment:2:b.txt#line 1"]
+
+
+@pytest.mark.parametrize("elevated", [False, True])
+def test_a_pdf_that_stops_opening_is_no_verdict_on_what_was_read(
+    tmp_path: Path, elevated: bool
+) -> None:
+    malformed = ExtractionResult(JobStatus.FAILED, "malformed")
+    read_25 = ExtractionResult(
+        JobStatus.PARTIAL,
+        "pages_pending",
+        units=(Unit("page 1", "words", "pdf_text"),),
+        total_units=60,
+        done_through=25,
+        retry=True,
+    )
+
+    def walk(*results: ExtractionResult, name: str = "a.pdf") -> WalkPart:
+        left = list(results)
+        reader = walk_module.Walk(
+            lambda *_a: left.pop(0),
+            LIMITS,
+            PassAllowance(99, 99),
+            ProtectedScratch(tmp_path / "s"),
+            elevated=elevated,
+        )
+        path = tmp_path / "z.zip"
+        path.write_bytes(zip_bytes({name: b"x"}))
+        root = walk_module.read_container(path, "zip", LIMITS)
+        assert not isinstance(root, ExtractionResult)
+        (part,) = reader.run(root, (WalkItem(),))
+        root.close()
+        return part
+
+    # Pages were read: pdfium says the same of a failed allocation.
+    later = walk(read_25, malformed)
+    assert [(item.at, item.cause) for item in later.items] == [((1, 26), "resource_limit")]
+    assert [unit.locator for span in later.spans for unit in span.units] == ["zip:a.pdf#page 1"]
+    # It never opened: believed only of a child with room.
+    first = walk(malformed)
+    held = [(item.at, item.cause) for item in first.items]
+    gaps = [gap for span in first.spans for gap in span.gaps]
+    assert (held, gaps) == (
+        ([], ["zip:a.pdf: malformed"]) if elevated else ([((1, 1), "pdf_open_failed")], [])
+    )
+    # Any other format's reader is believed at once.
+    other = walk(malformed, name="a.docx")
+    assert [span.gaps for span in other.spans] == [("zip:a.docx: malformed",)]
+
+
 def test_a_child_may_write_any_member_it_admits() -> None:
     for extractor in ("zip", "msg", "xls", "doc", "ppt"):
         assert file_size_limit(LIMITS, extractor) >= LIMITS.max_part_bytes
@@ -678,6 +851,33 @@ def test_a_hold_keeps_its_history_and_a_page_settles_only_after_an_elevated_cras
     assert (second.crashes, second.elevate, second.not_before) == (2, True, None)
     gone = settle_or_hold(second, page, NOW, elevated=True, password_set=None)
     assert gone == WalkSpan((1, 4), gaps=("zip:a.pdf#pages 4: page_render_failed",))
+
+
+def test_a_hold_stays_elevated_and_new_content_starts_its_backoff_again() -> None:
+    prior = WalkItem(scope=(1,), at=(1, 4), through=4, cause="held_memory", elevate=True)
+    prior = replace(prior, attempts=5, progress=_read(1))
+    found = replace(prior, cause="extraction_timeout", elevate=False, attempts=0)
+
+    def held(progress: PageProgress | None) -> WalkItem:
+        item = settle_or_hold(
+            prior, replace(found, progress=progress), NOW, elevated=True, password_set=None
+        )
+        assert isinstance(item, WalkItem)
+        return item
+
+    # Whatever stops it next, it needed the raised bounds and still does.
+    same = held(_read(1))
+    assert (same.elevate, same.attempts, same.not_before) == (True, 6, backoff(6, NOW))
+    more = held(_read(2))
+    assert (more.elevate, more.attempts, more.not_before) == (True, 1, None)
+    assert held(None).progress == prior.progress
+
+
+def _read(regions: int) -> PageProgress:
+    """A page read in part: `regions` of its tiles."""
+    return PageProgress(
+        page=4, lost=tuple(((n,), Tile(0, n, *(0, 0, 9, 9) * 2)) for n in range(regions))
+    )
 
 
 def test_when_a_container_with_only_holds_is_due() -> None:
@@ -850,6 +1050,33 @@ def test_a_child_that_died_on_a_member_leaves_the_rest_in_its_own_scope() -> Non
     alone = WalkItem(scope=(2,), at=(2, 5), through=5, place="zip:s.pdf", cause="pending")
     (part,) = walk_module.stopped(cold, alone, "extraction_timeout", None)
     assert [(i.at, i.through) for i in part.items] == [((2, 5), 5)]
+
+
+def test_what_a_dead_child_used_is_charged_to_the_pass(tmp_path: Path) -> None:
+    def used(allowance: PassAllowance) -> tuple[int, int]:
+        directory = Path(tempfile.mkdtemp(dir=tmp_path))
+        journal = walk_module.Journal(directory / walk_module.STEPS_NAME)
+        journal.write({"begin": 0})
+        at: dict[str, object] = {"now": [1], "at": [1, 1], "place": "zip:s.pdf", "window": None}
+        journal.write({**at, "warm": False, "used": [3, 2]})
+        result = _isolated(directory)._walked(
+            directory,
+            directory / "none",
+            LIMITS,
+            allowance,
+            (WalkItem(),),
+            "resource_limit",
+            0,
+            elevated=False,
+        )
+        assert result.walk is not None and result.walk[0].items[0].cause == "resource_limit"
+        return allowance.used_pages, allowance.used_ocr_pages
+
+    assert used(PassAllowance(9, 9)) == (3, 2)
+    assert used(PassAllowance(2, 1)) == (2, 1)  # never more than the pass had
+    already = PassAllowance(9, 9)
+    already.used_pages, already.used_ocr_pages = 5, 4
+    assert used(already) == (5, 4)
 
 
 def test_a_journal_cut_short_keeps_its_whole_steps(tmp_path: Path) -> None:

@@ -575,20 +575,33 @@ the position is counted.
 **Extended formats (WP-PDI-25, `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`,
 default off).** With the switch on, these are read too, each by a new profile
 (a new job key), so only files whose route changed are extracted again; every
-job the switch-off routing made stays exactly as it was. Off, routing and
-results are byte-identical to before. Every reader runs in the extraction child
-under the same limits, pacing and windows as the others.
+job the switch-off routing made stays exactly as it was. Every reader runs in the
+extraction child under the same limits, pacing and windows as the others.
+
+Off, every file goes to the reader it went to before. These things differ all the
+same, from the moment the new image runs:
+
+- a lone UTF-16 surrogate in a text becomes U+FFFD (a unit that held one could not
+  be stored);
+- a disk or a file size that has run out (`ENOSPC`, `EDQUOT`, `EFBIG`, `ENOMEM`)
+  defers a document as `resource_limit`, which is never counted, where it was a
+  counted `extractor_error`;
+- health leaves out a `none` job when another extractor has a job for the same bytes;
+- the content writer takes one candidate per file, and the classification reads
+  one job per file, by the file's own name, when the same bytes hold several;
+- whatever an extraction child started is killed when the child ends normally too,
+  not only when it is stopped.
 
 | Extractor | Profile | Method | Locators |
 |---|---|---|---|
 | Macro-enabled OOXML `.docm .dotm .xlsm .xltm .pptm .potm .ppsm` (the OOXML readers; the VBA project is never run) | `pdi-docm-v1`, `pdi-xlsm-v1`, `pdi-pptm-v1` | as DOCX/XLSX/PPTX | as DOCX/XLSX/PPTX; gap `macros: macros_not_executed` |
 | Outlook `.msg` (olefile): headers, then the plain body, else HTML (stripped), else RTF (decompressed); attachments read in place by their own readers; attached messages to depth 3 | `pdi-msg-v1` | `outlook_message` (attachments: their reader's) | `header`, `body lines A-B`, `attachment:N:name#<its locator>` |
-| Binary workbook `.xlsb` (pyxlsb records; cached values) | `pdi-xlsb-v1` | `xlsb_cached_values` | `'Sheet'!A1:F40` |
+| Binary workbook `.xlsb` (pyxlsb records; cached values) | `pdi-xlsb-v1` | `xlsb_cached_values` | `'Sheet'!A1:F40`, `'Sheet' comments` |
 | `.zip` members, read in place by their own readers, to depth 3 | `pdi-zip-v1` | per member | `zip:path/in/archive#<its locator>` |
-| P6 `.xer` (read only, never imported to the schedule plane) | `pdi-xer-v1` | `p6_xer_tables` | `TABLE rows A-B` (PROJECT, PROJWBS, TASK, TASKPRED, ...) |
-| MS Project `.mpp` (MPXJ on the image's pinned JRE, heap capped at 512 MiB) | `pdi-mpp-v1` | `mpxj_project` | `project`, `tasks rows A-B` (dates, WBS, predecessors, resources), `resources rows A-B` |
+| P6 `.xer` (read only, never imported to the schedule plane) | `pdi-xer-v1` | `p6_xer_tables` | `TABLE rows A-B` (PROJECT, CALENDAR with its week and exceptions, PROJWBS, TASK, TASKPRED, ...) |
+| MS Project `.mpp` (MPXJ on the image's pinned JRE, heap capped at 512 MiB) | `pdi-mpp-v1` | `mpxj_project` | `project`, `tasks rows A-B` (dates, WBS, predecessors, resources), `resources rows A-B`, `assignments rows A-B` (units, work, cost), `calendars rows A-B` (days, hours, exceptions) |
 | `.json .xml .url` | `pdi-markup-v1` | `text_decode` | `lines A-B` |
-| `.html .htm` (scripts and styles dropped) | `pdi-html-v1` | `html_text` | `lines A-B` |
+| `.html .htm` (scripts and styles dropped; decoded by the charset it declares) | `pdi-html-v1` | `html_text` | `lines A-B` |
 | `.gif` (first frame, OCR) | `pdi-gif-v1` | `ocr_tesseract` | `image` |
 | Legacy `.doc .dot .xls .xlt .ppt .pot` (headless LibreOffice to OOXML, then the OOXML readers) | `pdi-doc-v1`, `pdi-xls-v1`, `pdi-ppt-v1` | `ooxml_*_converted` | as DOCX/XLSX/PPTX |
 | Any other suffix not named unsupported: content-sniffed | `pdi-sniff-v1` | `text_decode` | `lines A-B` |
@@ -610,6 +623,16 @@ dropped when nothing is left.
 | Its reader fails (`extractor_error`) | retried; a permanent gap at the fourth failure |
 | Unsupported, malformed, encrypted inside the archive (`encrypted_member`), deeper than 3 (`nesting_depth_exceeded`) | a permanent gap; the rest is read |
 
+What a reader of these formats sees and does not read is a gap:
+
+| Gap | Where |
+|---|---|
+| `formulas_not_extracted` | an `.xlsb` sheet with formulas; their cached values are read |
+| `sheet_missing`, `sheet_truncated`, `cells_not_extracted`, `comments_not_extracted` | an `.xlsb` sheet listed without its part; one that ends inside its cells; a cell of an unknown kind or a string that is not there; notes that cannot be read |
+| `threaded_comments_not_extracted`, `drawing_text_not_extracted`, `chart_not_extracted`, `smartart_not_extracted`, `embedded_object_not_extracted`, `macros_not_executed` | `.xlsb`, as in `.xlsx` and `.xlsm` |
+| `charset_unknown`, `charset_undecodable` | `.html` (`document:`) and `.msg` (`message:`, its HTML, RTF or narrow text): the declared character set is not known, or does not decode the bytes; the text is read as well as it can be |
+| `calendar_data_not_extracted` | a `.xer` calendar whose data the schedule parser cannot read |
+
 So a job can stay `partial` with everything else staged: its `reason` and `gaps`
 name what it waits for. What is *not* read, ever: the members of the last row,
 the rows of a `.xer` after a line past one of the reader's bounds (gap
@@ -627,7 +650,15 @@ back; it names an operation (`doc-docx`, `xls-xlsx`, `ppt-pptx`, `mpp-json`) and
 nothing else. The service works on one file at a time, in a private directory on
 a tmpfs that is removed after each, under its own memory limit. It kills the
 converter, and all it started, at the child's deadline or when the child goes
-away for any reason. LibreOffice gets a new profile per job with macros disabled
+away for any reason. A process that leaves the converter's group, session and
+parent does not escape: the service is a child subreaper, so it stays below the
+service, which kills and reaps all of its descendants after every job, before it
+answers. What this cannot do is outrun a program that starts processes faster than
+they are found, or end one the kernel holds. If anything is left after ten
+seconds the service stops (exit 4, `outcome: survivors` in its log) and the
+container with it, which ends every process in it; Docker restarts it empty, and
+the file waits as `converter_unavailable`. A process that kills the service
+itself (they have the same user) ends the container in the same way. LibreOffice gets a new profile per job with macros disabled
 (security level "very high", execution off), links from documents blocked and a
 proxy where nothing listens.
 
@@ -659,7 +690,9 @@ per job.
    add `ops/nas/remote/compose.pdi-converter.remote.example.yml` after the
    cycle-scheduler overlay, with the switch still commented out. Start
    `my-pa-pdi-converter`, then recreate `my-pa-cycle-scheduler`, which now mounts
-   the same directory read-only.
+   the same directory read-only. The example gives the converter CPU 1, which it
+   shares with `cloudflared`: during a conversion the tunnel can answer more
+   slowly.
 3. Prove it has only loopback, in the live container:
    `docker exec my-pa-remote-mcp-my-pa-pdi-converter-1 python -m my_pa.bootstrap.project_document_converter check; echo $?`
    must print `"refusal": null` and `0`. Anything else names what it found: leave

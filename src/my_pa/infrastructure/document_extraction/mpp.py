@@ -4,8 +4,11 @@ The extraction child sends the file to the conversion service (`convert`), where
 MPXJ on a pinned JRE writes MPXJ's JSON (`engines`), and stages what comes back.
 
 Units: `project` (the file's properties), `tasks rows A-B` (every task's
-scalar fields -- id, WBS, name, dates, duration, percent complete, ... -- with
-its predecessors and assigned resources by name) and `resources rows A-B`.
+fields -- id, WBS, name, dates, duration, percent complete, ... -- with its
+predecessors and assigned resources by name), `resources rows A-B`, `assignments
+rows A-B` (task and resource by name, then every field: units, work, cost, ...)
+and `calendars rows A-B` (names, working days and hours, exceptions). A field
+that is itself a list or an object is written as JSON.
 
 Outcomes (`conversion_problem`): no service, or one that refused or went away,
 is `deferred` `converter_unavailable`; a conversion stopped at the deadline,
@@ -57,6 +60,8 @@ _PROJECT_FIELDS: Final = (
     "current_date",
     "file_type",
 )
+#: Written out as links by name (`project_units`).
+_LINKS: Final = frozenset({"predecessors"})
 _SAFE_VALUE: Final = re.compile(r"[\r\n]+")
 
 
@@ -69,11 +74,17 @@ def _scalar(value: object) -> str | None:
     return None
 
 
+def _field(value: object) -> str | None:
+    if isinstance(value, dict | list):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if value else None
+    return _scalar(value)
+
+
 def _fields(item: Mapping[str, object], skip: frozenset[str] = frozenset()) -> list[str]:
     return [
         f"{key}={text}"
         for key, value in item.items()
-        if key not in skip and (text := _scalar(value)) is not None
+        if key not in skip and (text := _field(value)) is not None
     ]
 
 
@@ -121,13 +132,14 @@ def project_units(document: Mapping[str, object], collector: UnitCollector) -> N
     names = {item.get("unique_id"): item.get("name") for item in tasks}
     people = {item.get("unique_id"): item.get("name") for item in resources}
     assigned: dict[object, list[str]] = {}
-    for assignment in _dicts(document.get("assignments")):
+    assignments = _dicts(document.get("assignments"))
+    for assignment in assignments:
         person = people.get(assignment.get("resource_unique_id"))
         if isinstance(person, str):
             assigned.setdefault(assignment.get("task_unique_id"), []).append(person)
     task_lines: list[str] = []
     for task in tasks:
-        parts = _fields(task)
+        parts = _fields(task, _LINKS)
         for link in _dicts(task.get("predecessors")):
             other = link.get("predecessor_task_unique_id")
             label = names.get(other) or other
@@ -141,7 +153,28 @@ def project_units(document: Mapping[str, object], collector: UnitCollector) -> N
         task_lines.append(" | ".join(parts))
     if not _rows(collector, "tasks", task_lines):
         return
-    _rows(collector, "resources", [" | ".join(_fields(item)) for item in resources])
+    if not _rows(collector, "resources", [" | ".join(_fields(item)) for item in resources]):
+        return
+    assignment_lines = [
+        " | ".join(
+            [
+                *(
+                    f"{label}={name}"
+                    for label, name in (
+                        ("task", names.get(item.get("task_unique_id"))),
+                        ("resource", people.get(item.get("resource_unique_id"))),
+                    )
+                    if isinstance(name, str)
+                ),
+                *_fields(item),
+            ]
+        )
+        for item in assignments
+    ]
+    if not _rows(collector, "assignments", assignment_lines):
+        return
+    calendars = _dicts(document.get("calendars"))
+    _rows(collector, "calendars", [" | ".join(_fields(item)) for item in calendars])
 
 
 def conversion_problem(outcome: Conversion) -> ExtractionResult | None:

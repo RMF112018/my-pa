@@ -731,7 +731,18 @@ def test_mpp_runs_mpxj_capped_and_reads_tasks_resources_and_links(tmp_path: Path
     source.write_bytes(b"synthetic")
     result = extract_mpp(source, LIMITS, tool, _scratch(tmp_path), 30.0)
     assert result.status is JobStatus.STAGED
-    assert locators(result) == ["project", "tasks rows 1-3", "resources row 1"]
+    assert locators(result) == [
+        "project",
+        "tasks rows 1-3",
+        "resources row 1",
+        "assignments row 1",
+        "calendars row 1",
+    ]
+    assert "task=Synthetic task 1 | resource=Synthetic crew" in text(result)
+    assert "units=100" in text(result) and "work=16.0h" in text(result)
+    # A calendar's hours and exceptions are lists: written out, not left out.
+    assert 'days=[{"day":"MONDAY","hours":[{"from":"08:00","to":"17:00"}]}]' in text(result)
+    assert 'exceptions=[{"from":"2026-01-19","to":"2026-01-19"}]' in text(result)
     assert "predecessor=Synthetic task 1 FS" in text(result)
     assert "resource=Synthetic crew" in text(result)
     argv, seconds, _ = runner.calls[0]

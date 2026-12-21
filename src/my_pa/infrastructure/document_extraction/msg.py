@@ -14,7 +14,9 @@ rendered. Units, in order:
   reference, an OLE object or one with no data is a gap, never a failure.
 
 An S/MIME-encrypted or rights-protected message (its class) is the gap
-`message: unsupported_encryption`; its envelope and attachments (the
+`message: unsupported_encryption`; text whose character set is not known here or
+does not decode it, `message: charset_unknown` or `charset_undecodable`
+(`charsets`). A protected message's envelope and attachments (the
 encrypted payload) are still recorded. A file that is not an OLE compound file
 is `content_type_mismatch`; one `olefile` cannot read, or with no message
 properties, is `malformed`.
@@ -22,8 +24,6 @@ properties, is `malformed`.
 
 from __future__ import annotations
 
-import codecs
-import re
 import struct
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -40,7 +40,7 @@ from my_pa.domain.project_documents.extraction import (
     JobStatus,
     UnitCollector,
 )
-from my_pa.infrastructure.document_extraction import heartbeat
+from my_pa.infrastructure.document_extraction import charsets, heartbeat
 from my_pa.infrastructure.document_extraction.members import Member, member_name
 from my_pa.infrastructure.document_extraction.richtext import (
     RtfError,
@@ -97,73 +97,6 @@ def _machines(error: Exception) -> bool:
     return isinstance(error, OSError) and error.errno is not None
 
 
-#: Windows code page numbers Python knows by another name.
-_CODECS: Final = {
-    20127: "ascii",
-    20866: "koi8-r",
-    21866: "koi8-u",
-    20932: "euc_jp",
-    51932: "euc_jp",
-    51936: "gb2312",
-    51949: "euc_kr",
-    52936: "hz",
-    54936: "gb18030",
-    65001: "utf-8",
-    **{28590 + part: f"iso8859-{part}" for part in (*range(1, 10), 13, 15)},
-    **dict.fromkeys((50220, 50221, 50222), "iso2022_jp"),
-    50225: "iso2022_kr",
-}
-_CHARSET: Final = re.compile(
-    rb"<meta[^>]{0,512}?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]{1,40})", re.I
-)
-#: How far into an HTML body its `charset` is looked for.
-_HEAD_BYTES: Final = 4096
-
-
-def _codec(codepage: object) -> str | None:
-    """The Python codec of a Windows code page number, if there is one."""
-    if not isinstance(codepage, int):
-        return None
-    number = codepage & 0xFFFF
-    return _known(_CODECS.get(number, f"cp{number}"))
-
-
-def _known(name: str) -> str | None:
-    """`name` if it is a text codec of this Python."""
-    try:
-        "".encode(name)
-        return codecs.lookup(name).name
-    except (LookupError, ValueError, TypeError):
-        return None
-
-
-def _decoded_html(data: bytes, codec: str) -> str:
-    """An HTML body's text: its mark, valid UTF-8, its own `charset`, then the message's.
-
-    UTF-8 that holds a non-ASCII character is taken at its word: text of another
-    code page is almost never valid UTF-8, and Outlook's own code page property
-    often disagrees with the bytes. A 7-bit body goes to the declared charset
-    (ISO-2022-JP is plain ASCII to any other).
-    """
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return data.decode("utf-16", errors="replace")
-    if not data.isascii():
-        try:
-            return data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            pass
-    found = _CHARSET.search(data[:_HEAD_BYTES])
-    declared = None if found is None else _known(found.group(1).decode("ascii"))
-    for name in (declared, codec):
-        if name is None or name.startswith(("utf-16", "utf-32")):
-            continue
-        try:
-            return data.decode(name)
-        except UnicodeDecodeError:
-            continue
-    return data.decode(codec, errors="replace")
-
-
 class _Message:
     """One message storage (top level, or an attached message) of an open file."""
 
@@ -172,7 +105,11 @@ class _Message:
         self.storage = storage
         self._fixed = _fixed_properties(ole, [*storage, _PROPERTIES], header)
         codepage = self._fixed.get(_INTERNET_CPID) or self._fixed.get(_CODEPAGE)
-        self.codec = _codec(codepage) or "cp1252"
+        known = charsets.codepage(codepage)
+        self.codec = known or "cp1252"
+        self._unknown = codepage is not None and known is None
+        #: What its narrow strings could not be decoded for (`charsets`).
+        self.problems: list[str] = []
 
     def _stream(self, name: str) -> bytes | None:
         path = [*self.storage, name]
@@ -188,8 +125,22 @@ class _Message:
             return unicode.decode("utf-16-le", errors="replace").rstrip("\x00")
         narrow = self._stream(f"__substg1.0_{prop:04X}001E")
         if narrow is not None:
-            return narrow.decode(self.codec, errors="replace").rstrip("\x00")
+            return self._narrow(narrow).rstrip("\x00")
         return None
+
+    def _narrow(self, data: bytes) -> str:
+        if self._unknown and not data.isascii():
+            self.problems.append(charsets.UNKNOWN)
+        try:
+            return data.decode(self.codec)
+        except UnicodeDecodeError:
+            self.problems.append(charsets.UNDECODABLE)
+            return data.decode(self.codec, errors="replace")
+
+    def html(self, data: bytes) -> str:
+        """An HTML body's text, in the message's own set when it declares none."""
+        found = charsets.decoded_html(data, None if self._unknown else self.codec, self.problems)
+        return self._narrow(data) if found is None else found
 
     def binary(self, prop: int) -> bytes | None:
         return self._stream(f"__substg1.0_{prop:04X}0102")
@@ -263,7 +214,7 @@ def _body(message: _Message, limits: ExtractionLimits, gaps: list[str]) -> str:
     if plain and plain.strip():
         return plain
     html = message.binary(_HTML)
-    markup = None if html is None else _decoded_html(html, message.codec)
+    markup = None if html is None else message.html(html)
     if markup is None:
         markup = message.string(_HTML)
     if markup and markup.strip():
@@ -271,7 +222,7 @@ def _body(message: _Message, limits: ExtractionLimits, gaps: list[str]) -> str:
     compressed = message.binary(_RTF)
     if compressed:
         try:
-            return rtf_text(decompress_rtf(compressed, limits.max_part_bytes))
+            return rtf_text(decompress_rtf(compressed, limits.max_part_bytes), message.problems)
         except RtfError as error:
             gaps.append(f"body: rtf_{error}")
     return ""
@@ -320,6 +271,7 @@ class MessageContainer:
         if header and not collector.add("header", header, _METHOD):
             return
         body = _body(message, self._limits, gaps)
+        gaps.extend(f"message: {problem}" for problem in dict.fromkeys(message.problems))
         if body.strip():
             pack_lines(collector, body, _METHOD, prefix="body ")
 

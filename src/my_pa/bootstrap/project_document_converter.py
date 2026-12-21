@@ -5,7 +5,8 @@
     python -m my_pa.bootstrap.project_document_converter check
 
 `serve` is the conversion service (`infrastructure.document_extraction.convert_server`);
-it exits 3 when the container is not provably without a network. `health` exits
+it exits 3 when the container is not provably without a network, and 4 when it
+could not end what a conversion started (the container restarts, empty). `health` exits
 0 when the service answers and does not refuse (`ready`, or `busy` with a job).
 `check` proves the container's isolation to whoever deploys it: it lists the
 interfaces and exits 0 only when the service would work here.
@@ -31,11 +32,13 @@ from my_pa.infrastructure.document_extraction.convert_server import (
     ConverterServer,
     NetworkPresentError,
 )
+from my_pa.infrastructure.document_extraction.descendants import Descendants, SurvivorsError
 from my_pa.infrastructure.document_extraction.engines import Engines, LibreOffice, MpxjTool
 
 __all__ = ["main"]
 
 _REFUSED_EXIT = 3
+_SURVIVORS_EXIT = 4
 
 
 def _print(line: dict[str, object]) -> None:
@@ -83,9 +86,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _stop)
     engines = Engines(MpxjTool(args.java, args.mpxj_lib), LibreOffice(args.soffice))
     try:
-        ConverterServer(Path(args.socket), Path(args.work), engines, log=_print).serve()
+        ConverterServer(
+            Path(args.socket), Path(args.work), engines, log=_print, descendants=Descendants()
+        ).serve()
     except NetworkPresentError:
         return _REFUSED_EXIT
+    except SurvivorsError:
+        return _SURVIVORS_EXIT
     return 0
 
 

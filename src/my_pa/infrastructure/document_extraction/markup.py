@@ -3,7 +3,9 @@
 * `markup` -- `.json`, `.xml`, `.url`: decoded as text (`extraction.decode_text`)
   and packed by lines exactly as `.txt` is (`lines A-B`). Nothing is parsed,
   validated, resolved or fetched (an XML entity, a URL is text).
-* `html` -- `.html`, `.htm`: decoded, tags dropped (`richtext.html_text`; no
+* `html` -- `.html`, `.htm`: decoded by its mark, as UTF-8, or by the charset it
+  declares (`charsets.decoded_html`; one unknown here or that does not fit is a
+  gap, and the text is read as `.txt` is), tags dropped (`richtext.html_text`; no
   script or style content), packed by lines.
 * `sniff` -- every other suffix that is not deliberately unsupported: the bytes
   decide. Text (`sniff_text`: decodable, and at most 1% control characters in
@@ -28,6 +30,7 @@ from my_pa.domain.project_documents.extraction import (
     partial_reason,
 )
 from my_pa.infrastructure.document_extraction import heartbeat
+from my_pa.infrastructure.document_extraction.charsets import decoded_html
 from my_pa.infrastructure.document_extraction.richtext import html_text
 from my_pa.infrastructure.document_extraction.textfiles import pack_lines
 
@@ -60,17 +63,22 @@ def sniff_text(data: bytes) -> str | None:
 
 
 def _lines(
-    text: str, method: str, limits: ExtractionLimits, window: tuple[int, int] | None
+    text: str,
+    method: str,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None,
+    gaps: tuple[str, ...] = (),
 ) -> ExtractionResult:
     collector = UnitCollector.of(limits, window, heartbeat.beat)
     total, inspected = pack_lines(collector, text, method)
     more = collector.more
     return ExtractionResult(
-        status=JobStatus.PARTIAL if more else JobStatus.STAGED,
-        reason=partial_reason((), more=more),
+        status=JobStatus.PARTIAL if more or gaps else JobStatus.STAGED,
+        reason=partial_reason(gaps, more=more),
         units=tuple(collector.units),
         total_units=total,
         inspected_units=inspected,
+        gaps=gaps,
         retry=more,
         done_through=collector.done_through,
     )
@@ -89,11 +97,17 @@ def extract_markup(
 def extract_html(
     path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
 ) -> ExtractionResult:
+    data = path.read_bytes()
+    problems: list[str] = []
     try:
-        text, _encoding = decode_text(path.read_bytes())
+        # A NUL is UTF-16 or -32 with its mark, or no text at all.
+        text = None if b"\x00" in data else decoded_html(data, None, problems)
+        if text is None:
+            text, _encoding = decode_text(data)
     except UndecodableError as error:
         return ExtractionResult(JobStatus.FAILED, str(error))
-    return _lines(html_text(text), EXTRACTORS["html"].method, limits, window)
+    gaps = tuple(f"document: {problem}" for problem in dict.fromkeys(problems))
+    return _lines(html_text(text), EXTRACTORS["html"].method, limits, window, gaps)
 
 
 def extract_sniffed(

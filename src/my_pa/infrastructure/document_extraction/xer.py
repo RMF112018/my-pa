@@ -4,11 +4,14 @@ The schedule plane's own reader (`domain.schedule.p6.reader.read_xer`: strict
 decoding, `ERMHDR`, `%T`/`%F`/`%R`/`%E`, bounded) turns the bytes into raw
 tables; nothing is imported into the schedule plane and nothing is written.
 Every table is staged in file order as rows of `field=value` (empty values
-omitted; a calendar's `clndr_data` blob is omitted), packed into units
+omitted), packed into units
 located `TABLE rows A-B`. A relationship row (`TASKPRED`) also names both
 activities by code (`task_code=`, `pred_task_code=`), so the project, its WBS,
 its activities (code, name, dates, status) and their relationships read as
-text.
+text. A calendar's `clndr_data` is written out as its working week and its
+exceptions (`week=Mon 08:00-12:00 13:00-17:00; ...`, `exceptions=2026-01-01 off;
+...`); one the schedule plane's own parser cannot read is a gap
+(`CALENDAR rows N: calendar_data_not_extracted`).
 
 A file that stops after some tables -- on a structural error, or past one of the
 reader's bounds -- is `partial` with everything before that line and the gap
@@ -30,8 +33,10 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     UnitCollector,
+    page_ranges,
     partial_reason,
 )
+from my_pa.domain.schedule.p6.calendar import Intervals, parse_calendar_data
 from my_pa.domain.schedule.p6.model import P6IssueCode, P6Limits
 from my_pa.domain.schedule.p6.reader import RawTable, read_xer
 from my_pa.infrastructure.document_extraction import heartbeat
@@ -39,7 +44,8 @@ from my_pa.infrastructure.document_extraction import heartbeat
 __all__ = ["extract_xer", "xer_limits"]
 
 _METHOD: Final = EXTRACTORS["xer"].method
-_OMITTED: Final = frozenset({("CALENDAR", "clndr_data")})
+_CALENDAR_DATA: Final = ("CALENDAR", "clndr_data")
+_DAYS: Final = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 #: The record caps a read-only staging admits: the import contract's, four times over.
 _RECORD_SCALE: Final = 4
 
@@ -80,11 +86,36 @@ def _codes(tables: tuple[RawTable, ...]) -> dict[str, str]:
     return {}
 
 
+def _hours(intervals: Intervals) -> str:
+    return " ".join(
+        f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+        for start, end in intervals
+    )
+
+
+def _calendar(blob: str, bounds: P6Limits) -> list[str]:
+    """A calendar's blob as text; `ValueError` when it is not one that can be read."""
+    data = parse_calendar_data(
+        blob,
+        max_depth=bounds.calendar_tree_depth,
+        max_nodes=bounds.calendar_tree_nodes,
+        max_exceptions=bounds.calendar_exceptions,
+    )
+    parts = []
+    if data.week is not None:
+        days = zip(_DAYS, data.week, strict=True)
+        parts.append("week=" + "; ".join(f"{day} {_hours(hours) or 'off'}" for day, hours in days))
+    if data.exceptions:
+        listed = (f"{day.isoformat()} {_hours(hours) or 'off'}" for day, hours in data.exceptions)
+        parts.append("exceptions=" + "; ".join(listed))
+    return parts
+
+
 def _line(table: RawTable, row: tuple[str, ...], codes: dict[str, str]) -> str:
     parts = [
         f"{field}={value}"
         for field, value in zip(table.fields, row, strict=False)
-        if value and (table.name, field) not in _OMITTED
+        if value and (table.name, field) != _CALENDAR_DATA
     ]
     if table.name == "TASKPRED":
         successor, predecessor = table.index("task_id"), table.index("pred_task_id")
@@ -94,9 +125,16 @@ def _line(table: RawTable, row: tuple[str, ...], codes: dict[str, str]) -> str:
     return " | ".join(parts)
 
 
-def _table(table: RawTable, codes: dict[str, str], collector: UnitCollector) -> bool:
-    """`False` once the collector is full."""
+def _table(
+    table: RawTable,
+    codes: dict[str, str],
+    collector: UnitCollector,
+    bounds: P6Limits,
+    unread: list[int],
+) -> bool:
+    """`False` once the collector is full; `unread` gets the calendars that cannot be read."""
     limits = collector.limits
+    blob = table.index(_CALENDAR_DATA[1]) if table.name == _CALENDAR_DATA[0] else None
     lines: list[str] = []
     first = 1
     chars = 0
@@ -106,6 +144,11 @@ def _table(table: RawTable, codes: dict[str, str], collector: UnitCollector) -> 
         if not lines:
             first = number
         text = _line(table, row, codes)
+        if blob is not None and blob < len(row) and row[blob]:
+            try:
+                text = " | ".join([text, *_calendar(row[blob], bounds)])
+            except (ValueError, OverflowError):
+                unread.append(number)
         lines.append(text)
         chars += len(text) + 1
         if chars >= limits.target_passage_chars or len(lines) >= limits.max_block_units:
@@ -143,13 +186,16 @@ def extract_xer(
         return ExtractionResult(JobStatus.FAILED, "malformed")
     collector = UnitCollector.of(limits, window, heartbeat.beat)
     codes = _codes(read.tables)
+    unread: list[int] = []
     for table in read.tables:
-        if not _table(table, codes, collector):
+        if not _table(table, codes, collector, bounds, unread):
             break
     gaps: tuple[str, ...] = ()
     if read.fatal is not None:
         where = f"line {read.fatal.line}" if read.fatal.line is not None else "file"
         gaps = (f"{where}: {read.fatal.code.value}",)
+    if unread:
+        gaps = (*gaps, f"CALENDAR rows {page_ranges(unread)}: calendar_data_not_extracted")
     more = collector.more
     return ExtractionResult(
         status=JobStatus.PARTIAL if more or gaps else JobStatus.STAGED,

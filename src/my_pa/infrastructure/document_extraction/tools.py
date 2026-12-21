@@ -7,8 +7,9 @@ content) and a minimal environment (`HOME` and the temporary directory inside
 the job's private directory). While it runs, `watch` is called at least every
 quarter second: the service looks there whether the client is still connected,
 and whatever `watch` raises ends the converter. However the call ends, the whole
-group is killed and gone before it returns, so nothing writes in the job's
-directory after it.
+group is killed and gone before it returns, then `sweep` ends what left the group
+(the service gives it `descendants.Descendants.end`), so nothing writes in the
+job's directory after it.
 
 The runner is a port (`ToolRunner`) so the engines are tested through a fake
 process boundary where the real tools are not installed.
@@ -55,8 +56,12 @@ def _environment(home: Path) -> dict[str, str]:
 class SubprocessRunner:
     """The real `ToolRunner` (module docstring)."""
 
-    def __init__(self, watch: Callable[[], None] = lambda: None) -> None:
-        self._watch = watch
+    def __init__(
+        self,
+        watch: Callable[[], None] = lambda: None,
+        sweep: Callable[[], None] = lambda: None,
+    ) -> None:
+        self._watch, self._sweep = watch, sweep
 
     def __call__(self, argv: Sequence[str], *, seconds: float, home: Path) -> int | None:
         limits = (os.getpid(), MEMORY_BYTES, FILE_BYTES, int(seconds) + 5)
@@ -80,6 +85,7 @@ class SubprocessRunner:
                     status = process.wait(timeout=min(_POLL, left))
         finally:
             _kill_group(process)
+            self._sweep()
         return status
 
 

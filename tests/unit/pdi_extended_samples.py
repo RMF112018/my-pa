@@ -391,6 +391,16 @@ def mpxj_json(tasks: int = 2) -> bytes:
             for n in range(1, tasks + 1)
         ],
         "resources": [{"unique_id": 1, "name": "Synthetic crew"}],
-        "assignments": [{"task_unique_id": 1, "resource_unique_id": 1}],
+        "assignments": [
+            {"task_unique_id": 1, "resource_unique_id": 1, "units": 100, "work": "16.0h"}
+        ],
+        "calendars": [
+            {
+                "unique_id": 1,
+                "name": "Synthetic week",
+                "days": [{"day": "MONDAY", "hours": [{"from": "08:00", "to": "17:00"}]}],
+                "exceptions": [{"from": "2026-01-19", "to": "2026-01-19"}],
+            }
+        ],
     }
     return json.dumps(document).encode("utf-8")

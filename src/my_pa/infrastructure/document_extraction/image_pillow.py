@@ -282,7 +282,9 @@ def gif_to_png(source: Path, target: Path, max_pixels: int = GIF_MAX_PIXELS) -> 
 
     `False` when `source` is not a GIF, its frame is over `max_pixels` (checked
     from the header before any decode, and by Pillow's bomb limit) or it does not
-    decode. Only the first frame of an animation is read.
+    decode. Only the first frame of an animation is read. An error of the system
+    (a full disk) is raised: it says nothing of the image (Pillow's own errors
+    carry no `errno`).
     """
     with source.open("rb") as handle:
         head = handle.read(10)
@@ -304,7 +306,9 @@ def gif_to_png(source: Path, target: Path, max_pixels: int = GIF_MAX_PIXELS) -> 
                 gray = _gray(frame, white_is_zero=False)
                 gray.save(target, format="PNG")
                 return True
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Warning):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Warning) as error:
+        if isinstance(error, OSError) and error.errno is not None:
+            raise
         return False
     finally:
         Image.MAX_IMAGE_PIXELS = previous

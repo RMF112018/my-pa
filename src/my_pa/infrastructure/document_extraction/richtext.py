@@ -5,7 +5,11 @@ that has no plain-text form. Nothing is fetched, rendered or executed: tags are
 dropped (`script`, `style` and `template` with their content), entities resolved;
 RTF control words are dropped, destinations (`{\\*...}`, font and colour
 tables, pictures, objects) skipped, `\\par`/`\\line` become new lines and
-`\\'hh` and `\\uN` characters and the named quotes and dashes are decoded.
+`\\'hh` and `\\uN` characters and the named quotes and dashes are decoded. A byte
+is read in the code page of its font (`\\fcharset`, `\\cpg`), else of the document
+(`\\ansicpg`, `\\mac`, `\\pc`, `\\pca`), else `cp1252`. One that is unknown or does
+not decode it is one of the caller's `problems` (`charsets`); so is anything but
+a bullet in a symbol font, whose signs have no code page.
 Compressed RTF (MS-OXRTFCP, the `PR_RTF_COMPRESSED` property of an Outlook
 message) is decompressed with an output bound.
 """
@@ -14,8 +18,11 @@ from __future__ import annotations
 
 import re
 import struct
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from typing import Final
+
+from my_pa.infrastructure.document_extraction.charsets import UNDECODABLE, UNKNOWN, codepage
 
 __all__ = ["RtfError", "decompress_rtf", "html_text", "rtf_text"]
 
@@ -226,56 +233,155 @@ def _utf16_unit(value: int) -> str:
     return chr(value & 0xFFFF) if -0x8000 <= value <= 0xFFFF else "\ufffd"
 
 
-def rtf_text(rtf: bytes) -> str:
+#: `\\fcharsetN`: the code page of a font's bytes; 0 and 1 are the document's own.
+_FONT_CHARSETS: Final = {
+    77: 10000,
+    128: 932,
+    129: 949,
+    130: 1361,
+    134: 936,
+    136: 950,
+    161: 1253,
+    162: 1254,
+    163: 1258,
+    177: 1255,
+    178: 1256,
+    186: 1257,
+    204: 1251,
+    222: 874,
+    238: 1250,
+    254: 437,
+    255: 850,
+}
+_SYMBOL_CHARSET: Final = 2
+#: The document's set by a word of its own, unless `\\ansicpg` names one.
+_DOCUMENT_SETS: Final = {b"mac": 10000, b"pc": 437, b"pca": 850}
+#: The bullet of the Symbol font, the one sign read from a symbol font.
+_SYMBOL_BULLET: Final = b"\xb7"
+
+
+@dataclass(frozen=True, slots=True)
+class _Group:
+    """What a group's end puts back."""
+
+    skip: bool = False
+    skip_unicode: int = 1
+    htmlrtf: bool = False
+    #: Inside the font table, whose words describe a font instead of using it.
+    table: bool = False
+    font: int | None = None
+
+
+class _Bytes:
+    """The document's narrow text: bytes gathered while their font stays, then decoded."""
+
+    def __init__(self, out: list[str], problems: list[str]) -> None:
+        self._out, self._problems = out, problems
+        self._data = bytearray()
+        #: The document's code page, and its fonts' (`None`: a symbol font).
+        self.page = 1252
+        self.fonts: dict[int, int | None] = {}
+        self._font: int | None = None
+
+    def add(self, data: bytes, font: int | None) -> None:
+        if font != self._font:
+            self.flush()
+            self._font = font
+        self._data += data
+
+    def flush(self) -> None:
+        if not self._data:
+            return
+        data, self._data = bytes(self._data), bytearray()
+        page = self.page if self._font is None else self.fonts.get(self._font, self.page)
+        if page is None:
+            if data.strip(b" \t" + _SYMBOL_BULLET):
+                self._problems.append(UNDECODABLE)
+            page = 1252
+        codec = codepage(page)
+        if codec is None:
+            if not data.isascii():
+                self._problems.append(UNKNOWN)
+            codec = "cp1252"
+        try:
+            self._out.append(data.decode(codec))
+        except UnicodeDecodeError:
+            self._problems.append(UNDECODABLE)
+            self._out.append(data.decode(codec, errors="replace"))
+
+
+def rtf_text(rtf: bytes, problems: list[str] | None = None) -> str:
     """The text of an RTF document (module docstring); `\\htmlrtf` runs are skipped."""
     out: list[str] = []
-    stack: list[tuple[bool, int, bool]] = []
-    skip = False
-    skip_unicode = 1
-    htmlrtf = False
+    narrow = _Bytes(out, [] if problems is None else problems)
+    stack: list[_Group] = []
+    now = _Group()
+    default_font: int | None = None
     pending_skip = 0
     star = False
     for match in _RTF_TOKEN.finditer(rtf):
         word, argument, hexa, symbol, brace, text = match.groups()
         if brace == b"{":
-            stack.append((skip, skip_unicode, htmlrtf))
+            stack.append(now)
             star = False
             continue
         if brace == b"}":
             if stack:
-                skip, skip_unicode, htmlrtf = stack.pop()
+                now = stack.pop()
             continue
-        hidden = skip or htmlrtf
+        hidden = now.skip or now.htmlrtf
         if word is not None:
+            number = None if argument is None else int(argument)
+            if word == b"f" and number is not None:
+                now = replace(now, font=number)  # in a hidden run too: it holds after it
+            elif now.table and number is not None and now.font is not None:
+                if word == b"cpg":
+                    narrow.fonts[now.font] = number
+                elif word == b"fcharset" and now.font not in narrow.fonts:
+                    if number == _SYMBOL_CHARSET:
+                        narrow.fonts[now.font] = None
+                    elif number not in (0, 1):
+                        # An unknown set is no code page: the font's text says so.
+                        narrow.fonts[now.font] = _FONT_CHARSETS.get(number, 0)
             if word in _DESTINATIONS or star:
-                skip = True
+                now = replace(now, skip=True, table=now.table or word == b"fonttbl")
                 star = False
                 continue
             if word == b"htmlrtf":
-                htmlrtf = argument != b"0"
-            elif word == b"uc" and argument is not None:
-                skip_unicode = min(max(int(argument), 0), _MAX_UC)
-            elif word == b"u" and argument is not None and not hidden:
-                out.append(_utf16_unit(int(argument)))
-                pending_skip = skip_unicode
+                now = replace(now, htmlrtf=argument != b"0")
+            elif word == b"uc" and number is not None:
+                now = replace(now, skip_unicode=min(max(number, 0), _MAX_UC))
+            elif word == b"ansicpg" and number is not None:
+                narrow.page = number
+            elif word in _DOCUMENT_SETS and narrow.page == 1252:
+                narrow.page = _DOCUMENT_SETS[word]
+            elif word == b"deff":
+                default_font = number
+                now = replace(now, font=number)
+            elif word == b"plain":
+                now = replace(now, font=default_font)
+            elif word == b"u" and number is not None and not hidden:
+                narrow.flush()
+                out.append(_utf16_unit(number))
+                pending_skip = now.skip_unicode
             elif not hidden and word in _CHARACTERS:
+                narrow.flush()
                 out.append(_CHARACTERS[word])
             continue
         if hexa is not None:
             if pending_skip:
                 pending_skip -= 1
             elif not hidden:
-                out.append(bytes([int(hexa, 16)]).decode("cp1252", errors="replace"))
+                narrow.add(bytes([int(hexa, 16)]), now.font)
             continue
         if symbol is not None:
             if symbol == b"*":
                 star = True
             elif not hidden and symbol in (b"\\", b"{", b"}"):
-                out.append(symbol.decode("latin-1"))
-            elif not hidden and symbol == b"~":
-                out.append(" ")
-            elif not hidden and symbol == b"_":
-                out.append("-")
+                narrow.add(symbol, now.font)
+            elif not hidden and symbol in (b"~", b"_"):
+                narrow.flush()
+                out.append(" " if symbol == b"~" else "-")
             continue
         if text is not None:
             chunk = text
@@ -284,7 +390,8 @@ def rtf_text(rtf: bytes) -> str:
                 chunk = chunk[dropped:]
                 pending_skip -= dropped
             if not hidden and chunk:
-                out.append(chunk.decode("cp1252", errors="replace"))
+                narrow.add(chunk, now.font)
+    narrow.flush()
     # An emoji is two `\\uN` code units: joined here; one alone becomes U+FFFD.
     joined = "".join(out).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
     return _tidy(joined)

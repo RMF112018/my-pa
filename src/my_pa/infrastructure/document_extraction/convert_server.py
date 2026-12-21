@@ -11,6 +11,10 @@ only asks for the greeting is no job: the next waits for it, never long.
   the connection; when it closes, sends anything, or the job's own time is over,
   the converter's whole process group is killed (`tools`). So the client's
   deadline and the client's death both end it, across the two containers.
+* **Nothing outlives a job.** The service is a child subreaper: a process that
+  left the converter's group, session or parent is still below it, and is killed
+  and reaped before the job's answer (`descendants`). If one cannot be, the
+  service stops, and the container with it.
 * **Nothing stays.** Each job works in a new private directory, removed when the
   job ends however it ends; what a crash left is removed at start-up.
 * **Nothing is told.** The log has one line per job: the operation, the outcome
@@ -34,6 +38,7 @@ from typing import Final
 
 from my_pa.infrastructure.document_extraction import convert, network
 from my_pa.infrastructure.document_extraction.convert import Conversion, ProtocolError
+from my_pa.infrastructure.document_extraction.descendants import Descendants, SurvivorsError
 from my_pa.infrastructure.document_extraction.engines import Engines
 from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
 
@@ -69,6 +74,8 @@ class ConverterServer:
         engines: Engines,
         *,
         refusal: Callable[[], str | None] = network.refusal,
+        #: Ended after each job; only for a process that does nothing else.
+        descendants: Descendants | None = None,
         log: Callable[[dict[str, object]], None] = lambda _line: None,
         max_input: int = convert.MAX_INPUT_BYTES,
         max_output: int = convert.MAX_OUTPUT_BYTES,
@@ -76,18 +83,23 @@ class ConverterServer:
         transfer_seconds: float = TRANSFER_SECONDS,
     ) -> None:
         self._path, self._work, self._engines = path, work, engines
-        self._refusal, self._log = refusal, log
+        self._refusal, self._log, self._descendants = refusal, log, descendants
         self._max_input, self._max_output = max_input, max_output
         self._job_seconds, self._transfer_seconds = job_seconds, transfer_seconds
         #: Where other clients are told `busy`: the listener, while a job runs.
         self._others: list[socket.socket] = []
 
     def serve(self, running: Callable[[], bool] = lambda: True) -> None:
-        """Serve until `running` is false; `NetworkPresentError` when it must not start."""
+        """Serve until `running` is false; `NetworkPresentError` when it must not start.
+
+        `SurvivorsError` when what a job started could not be ended.
+        """
         reason = self._refusal()
         if reason is not None:
             self._log({"event": "pdi_converter.refused", "reason": reason})
             raise NetworkPresentError(reason)
+        if self._descendants is not None:
+            self._descendants.adopt()
         self._clear_work()
         with self._listen() as listener:
             self._log({"event": "pdi_converter.ready"})
@@ -144,6 +156,9 @@ class ConverterServer:
                 outcome = "abandoned"
             except ProtocolError:
                 outcome = "protocol"
+            except SurvivorsError:
+                outcome = "survivors"
+                raise
             except Exception:
                 outcome = "error"
             finally:
@@ -187,7 +202,7 @@ class ConverterServer:
                 outcome, converted = self._engines.run(
                     operation,
                     directory,
-                    SubprocessRunner(lambda: self._watch(client)),
+                    SubprocessRunner(lambda: self._watch(client), self._sweep),
                     self._job_seconds,
                 )
             except OSError as error:
@@ -200,6 +215,10 @@ class ConverterServer:
             return outcome
         finally:
             shutil.rmtree(directory, ignore_errors=True)
+
+    def _sweep(self) -> None:
+        if self._descendants is not None:
+            self._descendants.end()
 
     def _store(self, client: socket.socket, source: Path, size: int) -> None:
         until = time.monotonic() + self._transfer_seconds

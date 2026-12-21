@@ -39,6 +39,7 @@ at import, in every process that can decrypt (`_silence_library`).
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
 from collections.abc import Iterable
@@ -208,6 +209,12 @@ def _try(office: OOXMLFile, password: str) -> bytes | None:
 # --- legacy binary Office (WP-PDI-25 part B) -------------------------------------------
 
 
+def _raise_fault(error: Exception) -> None:
+    """Raise a system error (the library decrypts through a temporary file): no verdict."""
+    if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
+        raise error
+
+
 def _legacy_class(kind: str) -> type:
     from msoffcrypto.format.doc97 import Doc97File  # type: ignore[import-untyped]
     from msoffcrypto.format.ppt97 import Ppt97File  # type: ignore[import-untyped]
@@ -240,7 +247,8 @@ def decrypt_legacy(path: Path, kind: str, passwords: Iterable[str]) -> bytes | R
             encrypted = bool(office.is_encrypted())
         except (MemoryError, RecursionError):
             raise
-        except Exception:
+        except Exception as error:
+            _raise_fault(error)
             # Not a document the library can parse: left to the converter, which
             # decides (a refusal there is `conversion_failed`).
             return None
@@ -268,13 +276,15 @@ def _try_legacy(office: object, password: str) -> bytes | None:
         return None
     except _UNUSABLE_RECORDS:
         raise _UnusableKeyRecordsError(Refusal.UNSUPPORTED) from None
-    except Exception:
+    except Exception as error:
+        _raise_fault(error)
         raise _UnusableKeyRecordsError(Refusal.MALFORMED) from None
     buffer = io.BytesIO()
     try:
         office.decrypt(buffer)  # type: ignore[attr-defined]
     except (MemoryError, RecursionError):
         raise
-    except Exception:
+    except Exception as error:
+        _raise_fault(error)
         raise _VerifiedButUndecryptableError from None
     return buffer.getvalue()

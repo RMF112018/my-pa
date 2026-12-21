@@ -17,7 +17,10 @@ refusal:
   has no route but, on `lo`, the one to `::1` and the kernel's own entry that
   rejects everything.
 * A UDP `connect` to a documentation address fails for want of a route or of the
-  address family. It sends no packet: it only asks the kernel for a route.
+  address family; for IPv6 also for want of a source address, which is what a
+  kernel answers when IPv6 is there but off (`disable_ipv6`, as older Docker
+  versions leave it: `lo` has no `::1`). It sends no packet: it only asks the kernel for a
+  route.
 """
 
 from __future__ import annotations
@@ -54,7 +57,12 @@ _RTF_REJECT: Final = 0x0200
 _SIOCGIFADDR: Final = 0x8915
 _NO_ROUTE: Final = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EAFNOSUPPORT})
 #: TEST-NET-1 (RFC 5737) and the IPv6 documentation prefix (RFC 3849).
-_PROBES: Final = ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1"))
+#: `EADDRNOTAVAIL` proves nothing for IPv4, where an address may come and go
+#: beside a route that stands.
+_PROBES: Final = (
+    (socket.AF_INET, "192.0.2.1", _NO_ROUTE),
+    (socket.AF_INET6, "2001:db8::1", _NO_ROUTE | {errno.EADDRNOTAVAIL}),
+)
 
 
 def interfaces(proc: Path = Path("/proc/self/net")) -> list[str]:
@@ -164,11 +172,11 @@ def _ipv6(proc: Path) -> str | None:
 
 
 def _reachable(connect: Callable[[int, str], None]) -> str | None:
-    for family, address in _PROBES:
+    for family, address, no_way in _PROBES:
         try:
             connect(family, address)
         except OSError as error:
-            if error.errno in _NO_ROUTE:
+            if error.errno in no_way:
                 continue
             raise
         return "network_reachable"

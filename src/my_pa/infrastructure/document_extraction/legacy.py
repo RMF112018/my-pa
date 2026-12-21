@@ -43,11 +43,6 @@ _KINDS: Final[dict[str, tuple[str, str]]] = {
     "xls": ("xls-xlsx", "xlsx"),
     "ppt": ("ppt-pptx", "pptx"),
 }
-_READERS: Final[dict[str, Callable[..., ExtractionResult]]] = {
-    "docx": ooxml.extract_docx,
-    "xlsx": ooxml.extract_xlsx,
-    "pptx": ooxml.extract_pptx,
-}
 
 
 def extract_legacy(
@@ -75,7 +70,7 @@ def extract_legacy(
         problem = conversion_problem(converter.convert(operation, source, target, seconds=seconds))
         if problem is not None:
             return problem
-        result = _READERS[made](target, limits, window)
+        result = ooxml.extract_converted(target, made, limits, window)
     if result.status is JobStatus.FAILED and result.reason == "content_type_mismatch":
         return ExtractionResult(JobStatus.DEFERRED, CONVERSION_FAILED)
     method = EXTRACTORS[kind].method + ("_decrypted" if decrypted else "")

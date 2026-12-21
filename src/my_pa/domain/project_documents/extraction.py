@@ -466,6 +466,20 @@ def select_extractor(path: str, *, extended: bool = False) -> tuple[Extractor, s
 # --- units, results and limits ------------------------------------------------------
 
 
+def route_rank(path: str, extractor_id: str) -> int:
+    """How well a job of `extractor_id` stands for the file at `path` (lowest first).
+
+    The same bytes can hold jobs of several extractors: a file the extended
+    formats newly route keeps its old `none` job, and two files of the same
+    bytes can differ in suffix. Readers show the job of the extractor the
+    file's own name selects (`0`), then any other that reads it (`1`), and a
+    `none` job only when there is no other (`2`).
+    """
+    if extractor_id == NO_EXTRACTOR.extractor_id:
+        return 2
+    return 0 if extractor_id == select_extractor(path, extended=True)[0].extractor_id else 1
+
+
 @dataclass(frozen=True, slots=True)
 class Unit:
     """One located unit of extracted text (a page, a paragraph run, a row block, a slide)."""

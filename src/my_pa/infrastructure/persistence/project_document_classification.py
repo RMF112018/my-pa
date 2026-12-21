@@ -70,6 +70,7 @@ from my_pa.domain.project_documents.extraction import (
     PAGE_PENDING_METHOD,
     JobKey,
     ObservedFile,
+    route_rank,
     select_extractor,
 )
 from my_pa.domain.project_documents.extraction import JobRow as ExtractionJob
@@ -909,7 +910,7 @@ class SqlProjectDocumentClassificationReads(
     def current_classification(
         self, principal_id: str, project_id: str, drive_id: str, item_id: str
     ) -> NativeRecord | None:
-        row = self._connection.execute(
+        rows = self._connection.execute(
             select(jobs, bindings.c.mirror_path)
             .select_from(self._eligible(principal_id, project_id))
             .where(
@@ -918,10 +919,11 @@ class SqlProjectDocumentClassificationReads(
                 current.c.item_id == item_id,
             )
             .order_by(jobs.c.extractor_id, jobs.c.extractor_version)
-            .limit(1)
-        ).first()
-        if row is None:
+        ).all()
+        if not rows:
             return None
+        # WP-PDI-25: the job of the file's own route, never a superseded `none` one.
+        row = min(rows, key=lambda r: route_rank(r._mapping["mirror_path"], _key_of(r)[2]))
         mapping = row._mapping
         key = _key_of(row)
         found = self._connection.execute(
@@ -959,6 +961,8 @@ class SqlProjectDocumentClassificationReads(
             select(
                 current.c.drive_id,
                 current.c.item_id,
+                bindings.c.mirror_path,
+                jobs.c.extractor_id,
                 jobs.c.classification_status,
                 jobs.c.model_state,
             )
@@ -972,7 +976,12 @@ class SqlProjectDocumentClassificationReads(
             if row._mapping["enrichment_join"] is not None
         }
         native: dict[tuple[str, str], tuple[str, str]] = {}
-        for row in native_rows:
+        # WP-PDI-25: each file counts once, under its own route's job (`route_rank`).
+        ranked = sorted(
+            native_rows,
+            key=lambda r: route_rank(r._mapping["mirror_path"], r._mapping["extractor_id"]),
+        )
+        for row in ranked:
             mapping = row._mapping
             native.setdefault(
                 (mapping["drive_id"], mapping["item_id"]),

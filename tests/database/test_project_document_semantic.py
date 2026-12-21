@@ -97,8 +97,10 @@ class ConceptModel:
     def __init__(self) -> None:
         self.texts: list[str] = []
         self.up = True
+        self.probes = 0
 
     def available(self, *, fresh: bool = False) -> bool:
+        self.probes += 1
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
@@ -390,8 +392,11 @@ def test_the_model_asleep_keeps_the_index_and_lexical_answers(
     service = _indexed(scene, model)
     rows = _chunk_rows(scene)
     model.up = False
+    probes = model.probes
     report = service.run(PRINCIPAL)
-    assert report.outcome == "model_unavailable"
+    # Nothing is pending, so the pass never asks whether the model is there.
+    assert report.outcome == "idle"
+    assert model.probes == probes
     assert _chunk_rows(scene) == rows
     # The query could not be embedded: semantic says so, hybrid is labelled lexical.
     semantic = _content(scene, "switchgear", mode="semantic", vector=False)
@@ -402,12 +407,23 @@ def test_the_model_asleep_keeps_the_index_and_lexical_answers(
     assert hybrid["warnings"][:2] == ["semantic_unavailable_lexical_fallback", "model_unavailable"]
     assert {hit["item_id"] for hit in hybrid["hits"]} == {"E-1", "P-1"}
     assert {hit["retrieval"] for hit in hybrid["hits"]} == {"lexical"}
-    # Everything indexed is still indexed. The pass says the model was away; the
-    # project's own outcome is `idle`, since nothing of its own was pending.
+    # Everything indexed is still indexed, and the project's own outcome is
+    # `idle` like the pass's, since nothing was pending.
     status = service.status(PRINCIPAL, scene.project_id)[0]
     assert status.readiness.value == "ready"
     assert report.outcomes == {scene.project_id: "idle"}
     assert status.state is not None and status.state.last_outcome == "idle"
+
+
+def test_the_model_asleep_with_work_pending_is_reported(scene: Scene, model: ConceptModel) -> None:
+    """The counterpart: with something to embed, the pass does say the model was away."""
+    _ready(scene)
+    service = semantic_index(scene.engine, model)
+    assert service.set_enabled(PRINCIPAL, scene.project_id, enabled=True)
+    model.up = False
+    report = service.run(PRINCIPAL)
+    assert report.outcome == "model_unavailable"
+    assert model.probes > 0 and model.texts == [] and _chunk_rows(scene) == 0
 
 
 def test_unchanged_passages_are_never_re_embedded_and_identical_text_is_reused(

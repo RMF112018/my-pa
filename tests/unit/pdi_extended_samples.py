@@ -171,6 +171,7 @@ def message_streams(
     header: int = 32,
     prefix: str = "",
     codepage: int | None = None,
+    internet_cpid: int | None = None,
 ) -> dict[str, bytes]:
     """The streams of one message; an attachment of `(name, streams)` is an attached message."""
     streams: dict[str, bytes] = {}
@@ -195,7 +196,8 @@ def message_streams(
         header,
         [
             (0x0040, 0x0039, _filetime(sent)),
-            *([] if codepage is None else [(0x0003, 0x3FDE, codepage)]),
+            *([] if codepage is None else [(0x0003, 0x3FFD, codepage)]),
+            *([] if internet_cpid is None else [(0x0003, 0x3FDE, internet_cpid)]),
         ],
     )
     for number, (name, content) in enumerate(attachments):

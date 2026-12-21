@@ -16,8 +16,12 @@ rendered. Units, in order:
 An S/MIME-encrypted or rights-protected message (its class) is the gap
 `message: unsupported_encryption`; text whose character set is not known here or
 does not decode it, `message: charset_unknown` or `charset_undecodable`
-(`charsets`). A protected message's envelope and attachments (the
-encrypted payload) are still recorded. A file that is not an OLE compound file
+(`charsets`). Narrow (8-bit) strings are in the message's code page
+(`PR_MESSAGE_CODEPAGE`): an attachment's are in its message's, and an attached
+message without one of its own uses its parent's. `PR_INTERNET_CPID` is only
+what an HTML body is decoded with when it declares no set of its own. A
+protected message's envelope and attachments (the encrypted payload) are still
+recorded. A file that is not an OLE compound file
 is `content_type_mismatch`; one `olefile` cannot read, or with no message
 properties, is `malformed`.
 """
@@ -100,14 +104,25 @@ def _machines(error: Exception) -> bool:
 class _Message:
     """One message storage (top level, or an attached message) of an open file."""
 
-    def __init__(self, ole: olefile.OleFileIO, storage: list[str], header: int) -> None:
+    def __init__(
+        self,
+        ole: olefile.OleFileIO,
+        storage: list[str],
+        header: int,
+        parent: _Message | None = None,
+    ) -> None:
         self._ole = ole
         self.storage = storage
         self._fixed = _fixed_properties(ole, [*storage, _PROPERTIES], header)
-        codepage = self._fixed.get(_INTERNET_CPID) or self._fixed.get(_CODEPAGE)
-        known = charsets.codepage(codepage)
-        self.codec = known or "cp1252"
-        self._unknown = codepage is not None and known is None
+        codepage = self._fixed.get(_CODEPAGE)
+        if codepage is None and parent is not None:
+            self.codec, self._unknown = parent.codec, parent._unknown
+        else:
+            known = charsets.codepage(codepage)
+            self.codec = known or "cp1252"
+            self._unknown = codepage is not None and known is None
+        #: An HTML body's set when it declares none (never its parent's).
+        self._internet = charsets.codepage(self._fixed.get(_INTERNET_CPID))
         #: What its narrow strings could not be decoded for (`charsets`).
         self.problems: list[str] = []
 
@@ -139,7 +154,8 @@ class _Message:
 
     def html(self, data: bytes) -> str:
         """An HTML body's text, in the message's own set when it declares none."""
-        found = charsets.decoded_html(data, None if self._unknown else self.codec, self.problems)
+        fallback = self._internet or (None if self._unknown else self.codec)
+        found = charsets.decoded_html(data, fallback, self.problems)
         return self._narrow(data) if found is None else found
 
     def binary(self, prop: int) -> bytes | None:
@@ -279,13 +295,13 @@ class MessageContainer:
         heartbeat.beat()
         storage = self._attachments[number - 1]
         try:
-            attachment = _Message(self._ole, storage, 8)
+            attachment = _Message(self._ole, storage, 8, self._message)
             name = _attachment_name(attachment, number)
             place = f"attachment:{number}:{name}"
             method = attachment.number(_ATTACH_METHOD)
             embedded = [*storage, _EMBEDDED]
             if method == _EMBEDDED_MESSAGE or attachment.has_storage(embedded):
-                message = _Message(self._ole, embedded, 24)
+                message = _Message(self._ole, embedded, 24, attachment)
                 inner = MessageContainer(self._ole, message, self._limits, nested=True)
                 return Member(place, container=inner)
             data = attachment.binary(_ATTACH_DATA)

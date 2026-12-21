@@ -328,6 +328,7 @@ def rtf_text(rtf: bytes, problems: list[str] | None = None) -> str:
         if brace == b"}":
             if stack:
                 now = stack.pop()
+            pending_skip = 0  # a `\\u`'s fallback never reaches past its group
             continue
         hidden = now.skip or now.htmlrtf
         if word is not None:

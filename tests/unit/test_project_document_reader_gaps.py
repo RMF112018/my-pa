@@ -12,6 +12,7 @@ import io
 import struct
 import zipfile
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,14 @@ from my_pa.domain.project_documents.extraction import (
     JobStatus,
 )
 from my_pa.domain.schedule.p6.calendar import CalendarData, render_calendar_data
-from my_pa.infrastructure.document_extraction import charsets, encrypted, ooxml
+from my_pa.infrastructure.document_extraction import charsets, encrypted, ooxml, xer
+from my_pa.infrastructure.document_extraction.members import member_name
 from my_pa.infrastructure.document_extraction.richtext import rtf_text
 from tests.unit.pdi_extended_samples import (
     _record,
     _wide,
     compressed_rtf_uncompressed,
+    embedded,
     message_streams,
     msg_bytes,
     ole_file,
@@ -163,6 +166,12 @@ def test_a_cell_that_is_not_read_is_a_gap_and_the_rest_is_read(
     result = run(tmp_path, "a.xlsb", with_records(record))
     assert result.gaps == (f"'S': {code}",)
     assert (result.status, text(result)) == (JobStatus.PARTIAL, "A1: first")
+
+
+def test_a_cell_before_any_row_is_a_gap_and_never_row_zero(tmp_path: Path) -> None:
+    result = run(tmp_path, "a.xlsb", with_records(cell(6, 1, _wide("nowhere")), rows=()))
+    assert result.gaps == ("'S': sheet_limit",)
+    assert "nowhere" not in text(result)
 
 
 def test_a_formula_gives_its_cached_value_and_is_a_gap(tmp_path: Path) -> None:
@@ -424,6 +433,26 @@ def test_rtf_is_decoded_by_its_code_page_and_its_fonts() -> None:
     assert problems == []
 
 
+def test_rtf_fonts_and_document_sets_choose_the_right_page() -> None:
+    def read(body: bytes) -> str:
+        return rtf_text(b"{\\rtf1" + body + b"}")
+
+    # A font's own code page holds over its character set, in either order.
+    for font in (b"\\cpg1251\\fcharset238", b"\\fcharset238\\cpg1251"):
+        assert read(b"{\\fonttbl{\\f1" + font + b" A;}}\\f1 \\'c0") == "\u0410"
+    assert read(b"\\pc \\'9b") == "\u00a2"  # 437; 850 would give \u00f8
+    assert read(b"\\pca \\'9b") == "\u00f8"
+    # The default font is in use from the start.
+    fonts = b"\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 B;}}"
+    assert read(fonts + b"\\'c0") == "\u0410"
+
+
+def test_a_unicode_characters_fallback_ends_with_its_group() -> None:
+    assert rtf_text(b"{\\rtf1 {\\u8212}next}") == "\u2014next"
+    assert rtf_text(b"{\\rtf1 {\\uc2\\u8212?}next}") == "\u2014next"
+    assert rtf_text(b"{\\rtf1 \\u8212?next}") == "\u2014next"
+
+
 @pytest.mark.parametrize(
     ("body", "code"),
     [
@@ -459,6 +488,106 @@ def test_a_message_in_a_set_that_cannot_be_used_is_a_gap(tmp_path: Path, prop: s
     assert gaps(31337, b"cafe") == ()
     assert gaps(31337, b"caf\xe9") == ("message: charset_unknown",)
     assert gaps(949, b"caf\xff ") == ("message: charset_undecodable",)
+
+
+def _coded(
+    subject: bytes | None = None,
+    body: bytes | None = None,
+    html: bytes | None = None,
+    **fields: Any,  # noqa: ANN401
+) -> dict[str, bytes]:
+    streams = message_streams(body=None, **fields)
+    if subject is not None:
+        del streams["__substg1.0_0037001F"]
+        streams["__substg1.0_0037001E"] = subject
+    if body is not None:
+        streams["__substg1.0_1000001E"] = body
+    if html is not None:
+        streams["__substg1.0_10130102"] = html
+    return streams
+
+
+SIGNS = "Caf\u00e9 45\u00b0 \u201cok\u201d"
+
+
+def test_a_messages_narrow_strings_are_in_its_own_code_page(tmp_path: Path) -> None:
+    def read(**fields: Any) -> ExtractionResult:  # noqa: ANN401
+        return run(tmp_path, "m.msg", ole_file(_coded(**fields)))
+
+    western = SIGNS.encode("cp1252")
+    # The internet set is not what the properties are written in.
+    found = read(subject=western, body=western, codepage=1252, internet_cpid=65001)
+    assert found.gaps == ()
+    assert found.units[0].text.endswith(f"Subject: {SIGNS}")
+    assert found.units[-1].text == SIGNS
+    russian = WORDS.encode("cp1251")
+    found = read(subject=russian, body=russian, codepage=1251, internet_cpid=1252)
+    assert (found.gaps, found.units[-1].text) == ((), WORDS)
+    assert found.units[0].text.endswith(f"Subject: {WORDS}")
+    # No code page: cp1252, and what it cannot decode is a gap.
+    found = read(body=western)
+    assert (found.gaps, found.units[-1].text) == ((), SIGNS)
+    found = read(body=b"caf\x81 ok")
+    assert found.gaps == ("message: charset_undecodable",)
+    assert found.units[-1].text == "caf\ufffd ok"
+
+
+@pytest.mark.parametrize(
+    ("html", "internet", "words"),
+    [
+        (b"<p>" + WORDS.encode("cp1251"), 1251, WORDS),  # the internet set, not the message's
+        (b"<meta charset=koi8-r><p>" + WORDS.encode("koi8-r"), 1251, WORDS),  # its own first
+        (b"<p>" + SIGNS.encode("cp1252"), None, SIGNS),  # neither: the message's
+        (SIGNS.encode("utf-16"), 1251, SIGNS),  # a byte order mark says it all
+    ],
+)
+def test_an_html_body_falls_back_to_the_internet_code_page(
+    tmp_path: Path, html: bytes, internet: int | None, words: str
+) -> None:
+    streams = _coded(html=html, codepage=1252, internet_cpid=internet)
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    assert (found.gaps, found.units[-1].text) == ((), words)
+
+
+def _named(streams: dict[str, bytes], name: bytes, prefix: str = "") -> dict[str, bytes]:
+    place = f"{prefix}__attach_version1.0_#00000000/__substg1.0_3707"
+    del streams[place + "001F"]
+    return {**streams, place + "001E": name}
+
+
+def test_an_attachments_narrow_name_is_in_its_messages_code_page(tmp_path: Path) -> None:
+    name = WORDS + ".txt"
+    streams = _named(
+        message_streams(codepage=1251, attachments=[("x.txt", b"words")]), name.encode("cp1251")
+    )
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    assert f"attachment:1:{name}#line 1" in locators(found)
+    assert found.gaps == ()
+
+
+@pytest.mark.parametrize(("own", "expected"), [(None, WORDS), (1253, "\u0391\u0392")])
+def test_an_attached_message_uses_its_own_code_page_else_its_parents(
+    tmp_path: Path, own: int | None, expected: str
+) -> None:
+    inner = embedded(codepage=own, body=None)
+    del inner["__substg1.0_0037001F"]
+    inner["__substg1.0_0037001E"] = expected.encode("cp1253" if own else "cp1251")
+    inner["__substg1.0_1000001E"] = expected.encode("cp1253" if own else "cp1251")
+    attached = embedded(attachments=[("x.txt", b"inner words")])
+    for key, value in list(attached.items()):
+        if key.startswith("__attach_version1.0_#"):
+            inner[key] = value  # the attached message's own attachment
+    streams = message_streams(codepage=1251, attachments=[("inner", inner)])
+    nested = "__attach_version1.0_#00000000/__substg1.0_3701000D/"
+    streams = _named(streams, "\u0418\u043c\u044f".encode("cp1251"))
+    streams = _named(streams, WORDS.encode("cp1253" if own else "cp1251", "replace"), nested)
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    texts = {unit.locator: unit.text for unit in found.units}
+    place = "attachment:1:\u0418\u043c\u044f"
+    assert texts[f"{place}#header"].endswith(f"Subject: {expected}")
+    assert texts[f"{place}#body line 1"] == expected
+    inner_name = WORDS if own is None else WORDS.encode("cp1253", "replace").decode("cp1253")
+    assert f"{place}#attachment:1:{member_name(inner_name)}#line 1" in texts
 
 
 def test_a_code_page_is_known_by_its_windows_meaning() -> None:
@@ -577,6 +706,14 @@ def test_a_locked_document_is_not_judged_by_a_full_disk(
     assert encrypted.decrypt_legacy(path, "doc", ("pw",)) is verdict
 
 
+def test_an_invalid_offset_is_the_documents_fault_and_a_full_disk_is_not() -> None:
+    encrypted._raise_fault(OSError(errno.EINVAL, "seek"))  # zipfile's word for a bad offset
+    encrypted._raise_fault(OSError("no errno"))
+    encrypted._raise_fault(ValueError("bad"))
+    with pytest.raises(OSError, match="write"):
+        encrypted._raise_fault(OSError(errno.ENOSPC, "write"))
+
+
 # --- schedules ----------------------------------------------------------------------------
 
 
@@ -601,6 +738,29 @@ def test_a_p6_calendar_is_read_as_its_week_and_exceptions(tmp_path: Path) -> Non
         "exceptions=2026-01-01 off; 2026-01-03 07:00-11:00",
         "clndr_id=2 | clndr_name=Week 2",
     ]
+
+
+def test_a_p6_calendar_past_the_readers_bounds_is_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = ((480, 720),)
+    data = CalendarData(
+        week=(day, day, (), (), (), (), ()),
+        exceptions=tuple((date(2026, 1, n), ()) for n in (1, 2, 3)),
+    )
+    blob = render_calendar_data(data)
+    assert run(tmp_path, "p.xer", _xer(blob)).gaps == ()
+    real = xer.xer_limits
+    for bound in ({"calendar_exceptions": 2}, {"calendar_tree_depth": 2}):
+        monkeypatch.setattr(xer, "xer_limits", lambda limits, b=bound: replace(real(limits), **b))
+        result = run(tmp_path, "p.xer", _xer(blob))
+        assert result.gaps == ("CALENDAR rows 1: calendar_data_not_extracted",)
+
+
+def test_a_calendar_nested_past_any_stack_is_a_gap_not_a_crash(tmp_path: Path) -> None:
+    deep = "(0||x()(" * 5000 + ")" * 10000
+    result = run(tmp_path, "p.xer", _xer(deep))
+    assert result.gaps == ("CALENDAR rows 1: calendar_data_not_extracted",)
 
 
 def test_a_p6_calendar_that_cannot_be_read_is_a_gap(tmp_path: Path) -> None:

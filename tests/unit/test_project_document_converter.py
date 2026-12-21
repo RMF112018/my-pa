@@ -563,6 +563,22 @@ def test_a_full_work_area_is_a_resource_limit(
     assert (result.status, result.reason) == (JobStatus.DEFERRED, "resource_limit")
 
 
+def test_a_fault_that_is_not_a_full_disk_is_an_error_not_an_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(*_args: object) -> None:
+        raise OSError(errno.EACCES, "open")
+
+    monkeypatch.setattr(convert_server.ConverterServer, "_store", denied)
+    target = tmp_path / "target"
+    target.touch()
+    with service(_script(tmp_path, "exit 1")) as running:
+        found = running.client.convert("doc-docx", b"x", target, seconds=30.0)
+        _until(lambda: running.outcomes())
+        assert running.outcomes() == ["error"]
+    assert found is Conversion.UNAVAILABLE
+
+
 @pytest.mark.parametrize("from_file", [False, True])
 def test_a_job_ended_while_the_document_is_still_sent_is_told_why(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_file: bool

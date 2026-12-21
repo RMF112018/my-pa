@@ -217,15 +217,23 @@ def _legacy_class(kind: str) -> type:
     return classes[kind]
 
 
+#: What Excel encrypts a merely protected workbook with (documented, not a secret).
+_EXCEL_DEFAULT: Final = "VelvetSweatshop"
+
+
 def decrypt_legacy(path: Path, kind: str, passwords: Iterable[str]) -> bytes | Refusal | None:
     """A password-protected `.doc`/`.xls`/`.ppt` decrypted in memory; `None` if not encrypted.
 
     The same rules as `decrypt_ooxml`: each candidate is verified before use, a
     wrong one is the next one's turn, no password is kept, logged or raised;
     `Refusal.NO_PASSWORD` when none opens it, `UNSUPPORTED` for an encryption
-    the library does not implement, `MALFORMED` for unreadable records.
+    the library does not implement, `MALFORMED` for unreadable records. An
+    `.xls` is first tried with Excel's own default password: a workbook that is
+    only protected is encrypted with it, and Excel opens it without asking.
     """
     _silence_library()
+    if kind == "xls":
+        passwords = (_EXCEL_DEFAULT, *passwords)
     with path.open("rb") as handle:
         try:
             office = _legacy_class(kind)(handle)

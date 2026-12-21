@@ -4,7 +4,7 @@
   and packed by lines exactly as `.txt` is (`lines A-B`). Nothing is parsed,
   validated, resolved or fetched (an XML entity, a URL is text).
 * `html` -- `.html`, `.htm`: decoded, tags dropped (`richtext.html_text`; no
-  script, style or head content), packed by lines.
+  script or style content), packed by lines.
 * `sniff` -- every other suffix that is not deliberately unsupported: the bytes
   decide. Text (`sniff_text`: decodable, and at most 1% control characters in
   its first 1 MiB) is read as text; anything else is `unsupported`
@@ -101,8 +101,11 @@ def extract_sniffed(
 ) -> ExtractionResult:
     with path.open("rb") as handle:
         head = handle.read(_SAMPLE)
-    # A binary file is told from its head, never read whole.
-    text = None if sniff_text(head) is None else sniff_text(path.read_bytes())
+    # A binary file is told from its head, never read whole. A head cut at the
+    # sample's size may end inside a character of up to four bytes.
+    cuts = range(4) if len(head) == _SAMPLE else range(1)
+    is_text = any(sniff_text(head[: len(head) - cut]) is not None for cut in cuts)
+    text = sniff_text(path.read_bytes()) if is_text else None
     if text is None:
         return ExtractionResult(JobStatus.UNSUPPORTED, BINARY_UNRECOGNISED)
     return _lines(text, EXTRACTORS["sniff"].method, limits, window)

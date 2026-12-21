@@ -6,14 +6,18 @@ child, `soffice --headless --convert-to` turns the file into OOXML in the
 document's private scratch, with a fresh per-job profile there
 (`-env:UserInstallation`) whose configuration sets the macro security level to
 "very high" and disables macro execution, no restore, no first-start wizard,
-no lock files. It runs through `tools.ToolRunner` (own process group, no stdin,
-output discarded, minimal environment with no network configuration, killed at
-the child's deadline, the child's memory limit inherited). The converted
+no lock files. It runs through `tools.ToolRunner` (no stdin, output discarded,
+minimal environment, killed at the child's deadline and with the child, the
+child's memory limit inherited). A document that links to a remote image or
+template cannot make it connect: the kernel refuses it every network socket
+(`confine`); besides, the profile blocks links from documents outside a trusted
+location and names a proxy where nothing listens. The converted
 package is then read by the unchanged OOXML reader, and every unit's method
 says it was converted (`..._converted`).
 
 A password-protected file is first decrypted in memory with the owner's
-candidate passwords (`encrypted.decrypt_legacy`): none opens it, `deferred`
+candidate passwords, an `.xls` first with the password Excel itself writes into a
+workbook that only carries sheet protection (`encrypted.decrypt_legacy`): none opens it, `deferred`
 `password_required` (never final); an encryption no password opens here,
 `unsupported_encryption`.
 
@@ -43,7 +47,7 @@ from my_pa.domain.project_documents.extraction import (
 from my_pa.infrastructure.document_extraction import encrypted, ooxml
 from my_pa.infrastructure.document_extraction.mpp import CONVERSION_FAILED, CONVERTER_UNAVAILABLE
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
-from my_pa.infrastructure.document_extraction.tools import ToolRunner
+from my_pa.infrastructure.document_extraction.tools import ConverterRefusedError, ToolRunner
 
 __all__ = ["PROFILE_SETTINGS", "VERSION_RECORD", "LibreOffice", "extract_legacy"]
 
@@ -69,6 +73,18 @@ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting">\
 <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting">\
+<prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings">\
+<prop oor:name="ooInetProxyType" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings">\
+<prop oor:name="ooInetHTTPProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings">\
+<prop oor:name="ooInetHTTPProxyPort" oor:op="fuse"><value>9</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings">\
+<prop oor:name="ooInetHTTPSProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings">\
+<prop oor:name="ooInetHTTPSProxyPort" oor:op="fuse"><value>9</value></prop></item>
 <item oor:path="/org.openoffice.Office.Common/Misc">\
 <prop oor:name="UseLocking" oor:op="fuse"><value>false</value></prop></item>
 <item oor:path="/org.openoffice.Office.Common/Misc">\
@@ -158,9 +174,12 @@ def extract_legacy(
         outdir = work / "out"
         outdir.mkdir(mode=0o700)
         profile = _profile(work / "profile")
-        status = office.runner(
-            office.argv(source, outdir, profile, export), seconds=seconds, home=work
-        )
+        try:
+            status = office.runner(
+                office.argv(source, outdir, profile, export), seconds=seconds, home=work
+            )
+        except ConverterRefusedError:
+            return ExtractionResult(JobStatus.DEFERRED, CONVERTER_UNAVAILABLE, retry=True)
         if status is None:
             return ExtractionResult(JobStatus.DEFERRED, "extraction_timeout")
         converted = outdir / f"document.{target_suffix}"

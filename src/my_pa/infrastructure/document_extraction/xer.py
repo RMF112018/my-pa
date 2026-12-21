@@ -10,9 +10,10 @@ activities by code (`task_code=`, `pred_task_code=`), so the project, its WBS,
 its activities (code, name, dates, status) and their relationships read as
 text.
 
-A file past the reader's bounds is `deferred` (`archive_limits_exceeded`,
-never dropped); one that stops on a structural error after some tables is
-`partial` with the gap `line N: <code>`; one with no table read is
+A file that stops after some tables -- on a structural error, or past one of the
+reader's bounds -- is `partial` with everything before that line and the gap
+`line N: <code>`: what follows is not read, and the gap says so. A file past the
+byte bound is `deferred` (`archive_limits_exceeded`); one with no table read is
 `content_type_mismatch` (no `ERMHDR`) or `malformed`.
 """
 
@@ -123,7 +124,16 @@ def extract_xer(
     path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
 ) -> ExtractionResult:
     """One `.xer` file (module docstring)."""
-    read = read_xer(path.read_bytes(), xer_limits(limits))
+    data = path.read_bytes()
+    bounds = xer_limits(limits)
+    read = read_xer(data, bounds)
+    stopped = read.fatal
+    if stopped is not None and stopped.code is P6IssueCode.BOUND_EXCEEDED and stopped.line:
+        # The reader gives no rows of the table it stopped in: read again, ended
+        # before the line that passed the bound.
+        before = data.split(b"\n", stopped.line - 1)[: stopped.line - 1]
+        read = replace(read_xer(b"\n".join([*before, b"%E\n"]), bounds), fatal=stopped)
+    del data
     if read.fatal is not None and not read.tables:
         code = read.fatal.code
         if code is P6IssueCode.BOUND_EXCEEDED:
@@ -131,8 +141,6 @@ def extract_xer(
         if code is P6IssueCode.HEADER_INVALID:
             return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
         return ExtractionResult(JobStatus.FAILED, "malformed")
-    if read.fatal is not None and read.fatal.code is P6IssueCode.BOUND_EXCEEDED:
-        return ExtractionResult(JobStatus.DEFERRED, ARCHIVE_LIMITS_EXCEEDED)
     collector = UnitCollector.of(limits, window, heartbeat.beat)
     codes = _codes(read.tables)
     for table in read.tables:

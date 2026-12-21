@@ -2,12 +2,12 @@
 
 Used by the `.html`/`.htm` reader and by the `.msg` reader for a message body
 that has no plain-text form. Nothing is fetched, rendered or executed: tags are
-dropped (`script`, `style` and `head` with their content), entities resolved;
+dropped (`script`, `style` and `template` with their content), entities resolved;
 RTF control words are dropped, destinations (`{\\*...}`, font and colour
 tables, pictures, objects) skipped, `\\par`/`\\line` become new lines and
-`\\'hh` and `\\uN` characters are decoded. Compressed RTF (MS-OXRTFCP, the
-`PR_RTF_COMPRESSED` property of an Outlook message) is decompressed with an
-output bound.
+`\\'hh` and `\\uN` characters and the named quotes and dashes are decoded.
+Compressed RTF (MS-OXRTFCP, the `PR_RTF_COMPRESSED` property of an Outlook
+message) is decompressed with an output bound.
 """
 
 from __future__ import annotations
@@ -26,7 +26,9 @@ class RtfError(ValueError):
 
 # --- HTML -----------------------------------------------------------------------------
 
-_SKIPPED: Final = frozenset({"script", "style", "head", "title", "noscript", "template"})
+#: Never text. `head` itself is not skipped: its end tag is optional, and all it
+#: holds besides these is the title, which is kept as the first line.
+_SKIPPED: Final = frozenset({"script", "style", "template"})
 _BLOCKS: Final = frozenset(
     {
         "p",
@@ -50,6 +52,8 @@ _BLOCKS: Final = frozenset(
         "article",
         "header",
         "footer",
+        "title",
+        "body",
     }
 )
 _CELLS: Final = frozenset({"td", "th"})
@@ -194,6 +198,34 @@ _DESTINATIONS: Final = frozenset(
 )
 
 
+#: Control words that are a character.
+_CHARACTERS: Final = {
+    b"lquote": "\u2018",
+    b"rquote": "\u2019",
+    b"ldblquote": "\u201c",
+    b"rdblquote": "\u201d",
+    b"endash": "\u2013",
+    b"emdash": "\u2014",
+    b"bullet": "\u2022",
+    b"enspace": " ",
+    b"emspace": " ",
+    b"tab": "\t",
+    b"cell": "\t",
+    b"par": "\n",
+    b"line": "\n",
+    b"row": "\n",
+    b"sect": "\n",
+    b"page": "\n",
+}
+#: The most replacement characters one `\\uN` may be followed by.
+_MAX_UC: Final = 255
+
+
+def _utf16_unit(value: int) -> str:
+    """`\\uN`: one UTF-16 code unit, written signed or not; anything else is no character."""
+    return chr(value & 0xFFFF) if -0x8000 <= value <= 0xFFFF else "\ufffd"
+
+
 def rtf_text(rtf: bytes) -> str:
     """The text of an RTF document (module docstring); `\\htmlrtf` runs are skipped."""
     out: list[str] = []
@@ -222,15 +254,12 @@ def rtf_text(rtf: bytes) -> str:
             if word == b"htmlrtf":
                 htmlrtf = argument != b"0"
             elif word == b"uc" and argument is not None:
-                skip_unicode = int(argument)
+                skip_unicode = min(max(int(argument), 0), _MAX_UC)
             elif word == b"u" and argument is not None and not hidden:
-                value = int(argument)
-                out.append(chr(value + 65536 if value < 0 else value))
+                out.append(_utf16_unit(int(argument)))
                 pending_skip = skip_unicode
-            elif not hidden and word in (b"par", b"line", b"row", b"sect", b"page"):
-                out.append("\n")
-            elif not hidden and word in (b"tab", b"cell"):
-                out.append("\t")
+            elif not hidden and word in _CHARACTERS:
+                out.append(_CHARACTERS[word])
             continue
         if hexa is not None:
             if pending_skip:
@@ -245,6 +274,8 @@ def rtf_text(rtf: bytes) -> str:
                 out.append(symbol.decode("latin-1"))
             elif not hidden and symbol == b"~":
                 out.append(" ")
+            elif not hidden and symbol == b"_":
+                out.append("-")
             continue
         if text is not None:
             chunk = text
@@ -254,4 +285,6 @@ def rtf_text(rtf: bytes) -> str:
                 pending_skip -= dropped
             if not hidden and chunk:
                 out.append(chunk.decode("cp1252", errors="replace"))
-    return _tidy("".join(out))
+    # An emoji is two `\\uN` code units: joined here; one alone becomes U+FFFD.
+    joined = "".join(out).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return _tidy(joined)

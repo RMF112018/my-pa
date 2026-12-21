@@ -40,7 +40,7 @@ from my_pa.domain.project_documents.extraction import (
 )
 from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
-from my_pa.infrastructure.document_extraction.tools import ToolRunner
+from my_pa.infrastructure.document_extraction.tools import ConverterRefusedError, ToolRunner
 
 __all__ = [
     "CONVERSION_FAILED",
@@ -238,7 +238,10 @@ def extract_mpp(
     if not tool.available:
         return ExtractionResult(JobStatus.DEFERRED, CONVERTER_UNAVAILABLE, retry=True)
     with scratch.workfile(".json") as target:
-        status = tool.runner(tool.argv(path, target), seconds=seconds, home=target.parent)
+        try:
+            status = tool.runner(tool.argv(path, target), seconds=seconds, home=target.parent)
+        except ConverterRefusedError:
+            return ExtractionResult(JobStatus.DEFERRED, CONVERTER_UNAVAILABLE, retry=True)
         if status is None:
             return ExtractionResult(JobStatus.DEFERRED, "extraction_timeout")
         if status != 0 or target.stat().st_size == 0:

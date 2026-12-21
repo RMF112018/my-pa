@@ -30,7 +30,7 @@ from my_pa.contracts.file_publications import (
     FilePublicationRepository,
     FilePublicationReservationRecord,
 )
-from my_pa.domain.files.publication_ledger import Hold, Need
+from my_pa.domain.files.publication_ledger import Need
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -49,6 +49,8 @@ from my_pa.infrastructure.persistence.tables import (
 
 __all__ = ["SqlFilePublicationRepository"]
 
+#: What `pool_id` says on every reservation: there is one budget, so it is only a label.
+_POOL: Final = "shared"
 #: `pg_advisory_xact_lock` key, built as `file_workspace.workspace_lock_key` is.
 _ADMISSION_LOCK: Final = int.from_bytes(
     hashlib.sha256(b"file-publication-admission").digest()[:8], byteorder="big", signed=True
@@ -100,26 +102,15 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         ).one()
         return int(row[0]), int(row[1])
 
-    def held(self) -> Sequence[Hold]:
-        table, headers = file_publication_reservations, file_publications
-        place = (headers.c.workspace_id, table.c.kind, table.c.pool_id)
-        rows = self._everyone(
-            select(*place, func.sum(table.c.reserved_bytes), func.sum(table.c.reserved_inodes))
-            .join_from(
-                table,
-                headers,
-                and_(
-                    headers.c.publication_id == table.c.publication_id,
-                    matching_partition_criterion(headers, table),
-                ),
+    def held(self) -> tuple[int, int]:
+        table = file_publication_reservations
+        size, inodes = func.sum(table.c.reserved_bytes), func.sum(table.c.reserved_inodes)
+        row = self._everyone(
+            select(func.coalesce(size, 0), func.coalesce(inodes, 0)).where(
+                table.c.closed_at.is_(None)
             )
-            .where(table.c.closed_at.is_(None))
-            .group_by(*place)
-        )
-        return [
-            Hold(str(workspace), str(kind), str(pool), int(size), int(inodes))
-            for workspace, kind, pool, size, inodes in rows
-        ]
+        ).one()
+        return int(row[0]), int(row[1])
 
     def pending_decisions(self, principal_id: str, client_ref: str) -> tuple[int, int]:
         table = file_publication_reservations
@@ -161,7 +152,7 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             "client_ref": publication.client_ref,
             "subject": need.subject,
             "kind": need.kind.value,
-            "pool_id": need.pool_id,
+            "pool_id": _POOL,
             "reserved_bytes": need.bytes,
             "reserved_inodes": need.inodes,
             "state": "held",

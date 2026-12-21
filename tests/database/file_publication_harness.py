@@ -42,13 +42,10 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import PublicationRefusal, StrategyRefusal, UncertainInstall
 from my_pa.domain.files.publication_ledger import (
-    SHARED_POOL,
-    Area,
     AttemptOutcome,
     PoolBudget,
     PublicationLimits,
     StorageObservation,
-    StoragePools,
 )
 from my_pa.domain.files.workspaces import WriteMode
 from my_pa.domain.source.registry import issue_identifier
@@ -113,7 +110,7 @@ class Bench:
         base: Path,
         *,
         budget: PoolBudget = ROOMY,
-        pools: StoragePools | None = None,
+        pools: Mapping[str, Any] | None = None,
         limits: PublicationLimits | None = None,
         at: int = T0,
     ) -> None:
@@ -151,7 +148,7 @@ class Bench:
         self.ledger = FilePublicationLedger(
             workspaces=self.spaces,
             unit_of_work=self.unit_of_work,
-            pools=pools or StoragePools({SHARED_POOL: budget}),
+            **storage_of(pools, budget),
             limits=limits or PublicationLimits(admitting=True),
             clock=self.now,
         )
@@ -406,18 +403,16 @@ def _limits(options: Mapping[str, Any]) -> PublicationLimits:
     return PublicationLimits(admitting=True, **options.get("limits", {}))
 
 
-def pools_of(said: Mapping[str, Any]) -> StoragePools:
-    """Pools from plain JSON: budgets in bytes, `workspace/area` names, volume sizes."""
-    known = {field.name for field in fields(StoragePools)}
-    more = {name: said[name] for name in ("volumes",) if name in said and name in known}
-    return StoragePools(
-        {name: PoolBudget(size, 100_000, 0, 0) for name, size in said["budgets"].items()},
-        {
-            (name.split("/")[0], Area(name.split("/")[1])): pool
-            for name, pool in said.get("areas", {}).items()
-        },
-        **more,
-    )
+def storage_of(said: Mapping[str, Any] | None, budget: PoolBudget) -> dict[str, Any]:
+    """The ledger's storage settings from plain JSON: named budgets, in `PoolBudget`'s order.
+
+    A case may also say `areas` and `volumes`, the split an earlier candidate
+    accepted. Nothing takes them any more; they are here so the same cases can
+    run on that candidate.
+    """
+    if said is None:
+        return {"budgets": [budget]}
+    return {"budgets": [PoolBudget(*each) for each in said["budgets"].values()]}
 
 
 def _die_after_commit() -> None:
@@ -444,7 +439,7 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
         engine,
         Path(options["base"]),
         budget=_budget(options),
-        pools=pools_of(options["pools"]) if "pools" in options else None,
+        pools=options.get("pools"),
         limits=_limits(options),
         at=options.get("at", T0),
     )

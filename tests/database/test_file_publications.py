@@ -13,7 +13,7 @@ import json
 import os
 import threading
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -33,11 +33,13 @@ from my_pa.application.file_publication import (
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import PublicationRefusal, canonical_bytes
 from my_pa.domain.files.publication_ledger import (
-    Area,
     AttemptOutcome,
+    Need,
     PoolBudget,
     PublicationLimits,
-    StoragePools,
+    ReservationKind,
+    StorageObservation,
+    fits,
 )
 from tests.database.file_publication_harness import (
     CREATOR,
@@ -919,52 +921,33 @@ def test_a_large_old_file_counts_at_its_own_size(migrated_engine: Engine, tmp_pa
     assert bench.space()["held"] == held
 
 
-def test_separate_pools_are_charged_apart_and_refuse_together(
-    migrated_engine: Engine, tmp_path: Path
-) -> None:
-    """Stage and request on the state pool; install and old content on the target's."""
-    observed = Bench(migrated_engine, tmp_path).stores["work"].storage_observation()
-    block = observed.block_size
-    pools = StoragePools(
-        {"nas": _pool(8 * block), "ssd": _pool(4 * block)},
-        {
-            ("work", Area.TARGET): "nas",
-            ("direct", Area.TARGET): "nas",
-            ("work", Area.STATE): "ssd",
-        },
-        {"nas": observed.total_bytes, "ssd": GIB},
-    )
-    bench = Bench(migrated_engine, tmp_path, pools=pools)
-    # One directory is one device, so this configuration is refused as it stands.
-    assert _refused(bench, [entry("a")], workspace="work") == "admissions_paused"
-    bench.disks(state={"device": observed.device + 1, "total_bytes": GIB})
-    lease = _resizable(bench, "work")
-
-    def by_pool() -> dict[str, int]:
-        held: dict[str, int] = {}
-        for row in bench.rows("file_publication_reservations", where="closed_at IS NULL"):
-            held[row["pool_id"]] = held.get(row["pool_id"], 0) + row["reserved_bytes"]
-        return held
-
-    assert by_pool() == {"nas": 2 * block, "ssd": 3 * block}
-    bench.ledger.resize(lease, "a", replaced_length=3 * block)
-    assert by_pool() == {"nas": 6 * block, "ssd": 3 * block}
-    # The state pool has one block left: a second file fits the target pool only.
-    with pytest.raises(PublicationRefusal, match="quota"):
-        bench.begin([entry("b")], workspace="work", request_key=key(1))
-    assert by_pool() == {"nas": 6 * block, "ssd": 3 * block}
-    assert bench.counts()["publications"] == 1
-
-
-def test_unmapped_areas_share_one_pool(migrated_engine: Engine, tmp_path: Path) -> None:
-    """Two device numbers are not evidence of two disks, so they are counted together."""
-    probe = Bench(migrated_engine, tmp_path).stores["state"].storage_observation()
-    block = probe.block_size
+def test_every_area_is_in_one_budget(migrated_engine: Engine, tmp_path: Path) -> None:
+    """An approval's stage, request and install count together, and with a direct workspace."""
+    block = Bench(migrated_engine, tmp_path).stores["state"].storage_observation().block_size
     bench = Bench(migrated_engine, tmp_path, budget=_pool(5 * block))
-    bench.stores["state"].storage_observation = lambda: replace(probe, device=probe.device + 1)  # type: ignore[method-assign]
     bench.begin([entry("a")], workspace="work")
     assert bench.space()["held"][0] == 5 * block
     assert _refused(bench, [entry("b")], request_key=key(1)) == "quota"
+
+
+def test_an_observation_cannot_say_which_disk_it_is() -> None:
+    """No device and no size: there is nothing to build a second budget from."""
+    names = {field.name for field in fields(StorageObservation)}
+    assert names == {"block_size", "free_bytes", "free_inodes"}
+    assert {field.name for field in fields(Need)} == {"subject", "kind", "bytes", "inodes"}
+
+
+def test_no_budget_or_no_observation_is_no_room() -> None:
+    need = [Need("item:a", ReservationKind.STAGE, 1)]
+    budget, seen = PoolBudget(9, 9, 0, 0), StorageObservation(1, 9, None)
+    assert fits(need, held=(8, 8), budgets=[budget], observed=[seen])
+    assert not fits(need, held=(9, 0), budgets=[budget], observed=[seen])
+    assert not fits(need, held=(0, 9), budgets=[budget], observed=[seen])
+    assert not fits(need, held=(0, 0), budgets=[], observed=[seen])
+    assert not fits(need, held=(0, 0), budgets=[budget], observed=[])
+    # An area without an inode limit does not lift another's.
+    full = StorageObservation(1, 9, 0)
+    assert not fits(need, held=(0, 0), budgets=[budget], observed=[seen, full])
 
 
 def test_headroom_for_ordinary_traffic_is_never_admitted_away(

@@ -66,23 +66,19 @@ from my_pa.domain.files.publication_ledger import (
     ATTEMPT_ID_PREFIX,
     PUBLICATION_ID_PREFIX,
     TERMINAL_STATES,
-    Area,
     AttemptOutcome,
     Need,
+    PoolBudget,
     PublicationLimits,
     ReservationKind,
     StageSubject,
     StorageObservation,
-    StoragePools,
-    StorageTopologyError,
-    charged,
     decide_stage,
     fenced_stage,
+    fits,
     issuance_fingerprint,
     item_needs,
     parent_needs,
-    places,
-    pool_shortfall,
 )
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import (
@@ -159,9 +155,11 @@ class AttemptStart:
 
 @dataclass(frozen=True, slots=True)
 class _Storage:
+    """One workspace's target and state, and every area whose space they may share."""
+
     approval: bool
-    pools: tuple[str, str]
-    seen: tuple[StorageObservation, StorageObservation]
+    own: tuple[StorageObservation, StorageObservation]
+    every: tuple[StorageObservation, ...]
 
     def item(self, item_id: str, length: int, replaced: int | None = None) -> tuple[Need, ...]:
         return item_needs(
@@ -169,18 +167,11 @@ class _Storage:
             length,
             replaced_length=replaced,
             approval=self.approval,
-            pools=self.pools,
-            storage=self.seen,
+            storage=self.own,
         )
 
     def parent(self, path: str) -> tuple[Need, ...]:
-        return parent_needs(path, approval=self.approval, pools=self.pools, storage=self.seen)
-
-    def observed(self) -> dict[str, list[StorageObservation]]:
-        areas: dict[str, list[StorageObservation]] = {}
-        for pool, seen in zip(self.pools, self.seen, strict=True):
-            areas.setdefault(pool, []).append(seen)
-        return areas
+        return parent_needs(path, approval=self.approval, storage=self.own)
 
 
 def _mint(prefix: str) -> str:
@@ -204,13 +195,13 @@ class FilePublicationLedger:
         *,
         workspaces: Sequence[ComposedFileWorkspace],
         unit_of_work: Callable[[], UnitOfWork],
-        pools: StoragePools,
+        budgets: Sequence[PoolBudget],
         limits: PublicationLimits | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._spaces: Final = {space.workspace_id: space for space in workspaces}
         self._unit_of_work = unit_of_work
-        self._pools: Final = pools
+        self._budgets: Final = tuple(budgets)
         self._limits: Final = limits or PublicationLimits()
         self._clock = clock
 
@@ -375,38 +366,21 @@ class FilePublicationLedger:
     def _storage(self, space: ComposedFileWorkspace) -> _Storage:
         """The disks as they are now; call it under the admission lock.
 
-        With more than one pool every workspace is observed, not only this one:
-        two maps can each look right and still put one disk in two pools.
+        Every workspace is read, not only this one: any of them may share its
+        disk and be the one that shows how little is left. One that cannot be
+        read stops the admission.
         """
-        stores: dict[tuple[str, Area], FileWorkspaceStore] = {}
-        for each in self._spaces.values():
-            stores[each.workspace_id, Area.TARGET] = each.store
-            state_area = (each.workspace_id, Area.STATE)
-            # A direct workspace charges nothing there, but a map may name it.
-            if each.write_mode is WriteMode.APPROVAL or state_area in self._pools.areas:
-                stores[state_area] = each.staging_store
-        name = space.workspace_id
-        if self._pools.split(stores):
-            seen = {area: store.storage_observation() for area, store in stores.items()}
-            try:
-                self._pools.check(seen)
-            except StorageTopologyError as error:
-                raise PublicationRefusal("request", "admissions_paused") from error
-            target = seen[name, Area.TARGET]
-            state = seen.get((name, Area.STATE), target)
-        else:
-            target = space.store.storage_observation()
-            state = space.staging_store.storage_observation()
+        seen = {
+            each.workspace_id: (
+                each.store.storage_observation(),
+                each.staging_store.storage_observation(),
+            )
+            for each in self._spaces.values()
+        }
         return _Storage(
             approval=space.write_mode is WriteMode.APPROVAL,
-            pools=self._pool_pair(name),
-            seen=(target, state),
-        )
-
-    def _pool_pair(self, workspace_id: str) -> tuple[str, str]:
-        return (
-            self._pools.pool(workspace_id, Area.TARGET),
-            self._pools.pool(workspace_id, Area.STATE),
+            own=seen[space.workspace_id],
+            every=tuple(area for pair in seen.values() for area in pair),
         )
 
     def _admit(
@@ -434,18 +408,7 @@ class FilePublicationLedger:
     def _fits(
         self, rows: FilePublicationRepository, needs: Sequence[Need], storage: _Storage
     ) -> None:
-        placed: dict[tuple[str, str], str] = {}
-        for each in self._spaces.values():
-            approval = each.write_mode is WriteMode.APPROVAL
-            pair = self._pool_pair(each.workspace_id)
-            placed |= places(each.workspace_id, approval=approval, pools=pair)
-        short = pool_shortfall(
-            needs,
-            held=charged(rows.held(), placed),
-            budgets=self._pools.budgets,
-            observed=storage.observed(),
-        )
-        if short is not None:
+        if not fits(needs, held=rows.held(), budgets=self._budgets, observed=storage.every):
             raise PublicationRefusal("entries", "quota")
 
     # ---- the creator's own publication ----------------------------------------------------
@@ -1309,7 +1272,7 @@ class FilePublicationLedger:
     # ---- space ------------------------------------------------------------------------
 
     def resize(self, lease: PublicationLease, item_id: str, *, replaced_length: int | None) -> None:
-        """Hold what an apply needs now; every pool's increase is taken, or none is."""
+        """Hold what an apply needs now; the whole increase is taken, or none is."""
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications

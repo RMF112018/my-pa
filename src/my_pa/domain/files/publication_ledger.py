@@ -4,13 +4,12 @@ Nothing here reads a clock, a row or a disk; the service passes those in. The
 wire contract is `tests/contract/files_publication/`; the feature is not
 registered, so nothing outside the tests reaches this module.
 
-**Storage is counted per pool, not per path.** Two workspaces, or a workspace
-and its state directory, can sit on one disk under different device numbers
-(btrfs shares, APFS volumes), and counting them apart would admit the same free
-space twice. So an area belongs to the one shared pool unless the operator's
-configuration names another, and a configuration with more than one pool has to
-say which volume each pool is alone on (`StoragePools.check`). Held space whose
-place no longer matches the configuration counts against every pool (`charged`).
+**All publication storage is one budget.** Workspaces and their state directories
+can sit on one allocator under different paths, device numbers, sizes and free
+figures (btrfs shares, APFS or thin volumes), and nothing this service can read,
+or an operator can type in, proves that two do not. So everything held anywhere
+is one total, and it has to fit every budget and every area's free space
+(`fits`). Truly separate disks are under-used; one disk is never spent twice.
 """
 
 from __future__ import annotations
@@ -27,11 +26,8 @@ from my_pa.domain.files.publication import MAX_GENERATIONS
 __all__ = [
     "ATTEMPT_ID_PREFIX",
     "PUBLICATION_ID_PREFIX",
-    "SHARED_POOL",
     "TERMINAL_STATES",
-    "Area",
     "AttemptOutcome",
-    "Hold",
     "Need",
     "PoolBudget",
     "PublicationLimits",
@@ -39,21 +35,16 @@ __all__ = [
     "StageDecision",
     "StageSubject",
     "StorageObservation",
-    "StoragePools",
-    "StorageTopologyError",
-    "charged",
     "decide_stage",
     "fenced_stage",
+    "fits",
     "issuance_fingerprint",
     "item_needs",
     "parent_needs",
-    "places",
-    "pool_shortfall",
 ]
 
 PUBLICATION_ID_PREFIX: Final = "fwpub"
 ATTEMPT_ID_PREFIX: Final = "fwatt"
-SHARED_POOL: Final = "shared"
 TERMINAL_STATES: Final = frozenset({"VERIFIED", "PARTIAL", "FAILED", "CANCELLED", "EXPIRED"})
 
 
@@ -186,13 +177,6 @@ class AttemptOutcome(StrEnum):
 # --- storage accounting (R02 clause 6) ------------------------------------------------------
 
 
-class Area(StrEnum):
-    """Which mount bytes land on: the workspace, or an approval workspace's state."""
-
-    TARGET = "target"
-    STATE = "state"
-
-
 class ReservationKind(StrEnum):
     STAGE = "stage"
     INSTALL = "install"
@@ -203,13 +187,13 @@ class ReservationKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class StorageObservation:
-    """One mounted root's filesystem, read now. `free_inodes` is `None` where it has no limit."""
+    """One mounted root's filesystem, read now. `free_inodes` is `None` where it has no limit.
 
-    device: int
+    It says how much is free, not on what: a device number or a size here would
+    only invite counting two areas apart.
+    """
+
     block_size: int
-    #: The whole filesystem's size. APFS volumes and btrfs shares on one disk
-    #: have a device number each and this in common.
-    total_bytes: int
     free_bytes: int
     free_inodes: int | None
 
@@ -220,60 +204,12 @@ class StorageObservation:
 
 @dataclass(frozen=True, slots=True)
 class PoolBudget:
-    """What publications may hold in one pool, and what they must leave for the rest."""
+    """What publications may hold in all, and what they must leave free for the rest."""
 
     bytes: int
     inodes: int
     headroom_bytes: int
     headroom_inodes: int
-
-
-class StorageTopologyError(ValueError):
-    """The configured pools are not shown to be separate storage; nothing is admitted."""
-
-
-@dataclass(frozen=True, slots=True)
-class StoragePools:
-    """The operator's budgets, and which areas are not on the shared pool.
-
-    `volumes` is needed only for more than one pool: the total size of the
-    volume the operator checked each pool to be alone on.
-    """
-
-    budgets: Mapping[str, PoolBudget]
-    areas: Mapping[tuple[str, Area], str] = field(default_factory=dict)
-    volumes: Mapping[str, int] = field(default_factory=dict)
-
-    def pool(self, workspace_id: str, area: Area) -> str:
-        return self.areas.get((workspace_id, area), SHARED_POOL)
-
-    def split(self, areas: Iterable[tuple[str, Area]]) -> bool:
-        """Whether these areas, with every one configured, use more than one pool."""
-        return len({self.pool(*area) for area in (*areas, *self.areas)}) > 1
-
-    def check(self, observed: Mapping[tuple[str, Area], StorageObservation]) -> None:
-        """Refuse split pools unless `observed`, every area there is, bears them out.
-
-        One device in two pools is one budget spent twice. Two devices prove
-        nothing, so each area must be on the very volume its pool names, and two
-        pools whose volumes have one size are taken for one disk. Two thin
-        volumes or disk images over one disk can still pass if an operator
-        vouches for them; no filesystem reports that.
-        """
-        if not self.split(observed):
-            return
-        if not self.areas.keys() <= observed.keys():
-            raise StorageTopologyError("a configured storage area was not observed")
-        pools: dict[int, str] = {}
-        for area, seen in observed.items():
-            pool = self.pool(*area)
-            if pools.setdefault(seen.device, pool) != pool:
-                raise StorageTopologyError("one device is configured in two storage pools")
-            if self.volumes.get(pool) != seen.total_bytes:
-                raise StorageTopologyError("a storage pool is not on the volume it names")
-        sizes = [self.volumes[pool] for pool in set(pools.values())]
-        if len(set(sizes)) != len(sizes):
-            raise StorageTopologyError("two storage pools may share one volume")
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +218,6 @@ class Need:
 
     subject: str
     kind: ReservationKind
-    pool_id: str
     bytes: int
     inodes: int = 1
 
@@ -293,110 +228,63 @@ def item_needs(
     *,
     replaced_length: int | None,
     approval: bool,
-    pools: tuple[str, str],
     storage: tuple[StorageObservation, StorageObservation],
 ) -> tuple[Need, ...]:
-    """What one file may hold at once; `pools` and `storage` are `(target, state)`.
+    """What one file may hold at once; `storage` is `(target, state)`.
 
     The staged bytes and the installed copy are counted apart even in a direct
     workspace, where the install is a link: no sharing is assumed. The old
     content counts at its own size, which can be far above the new one's.
     """
     subject, (target, state) = f"item:{item_id}", storage
-    staged_on, stage = (pools[1], state) if approval else (pools[0], target)
+    stage = state if approval else target
     needs = [
-        Need(subject, ReservationKind.STAGE, staged_on, stage.allocated(length)),
-        Need(subject, ReservationKind.INSTALL, pools[0], target.allocated(length)),
+        Need(subject, ReservationKind.STAGE, stage.allocated(length)),
+        Need(subject, ReservationKind.INSTALL, target.allocated(length)),
     ]
     if replaced_length is not None:
-        kept = target.allocated(replaced_length)
-        needs.append(Need(subject, ReservationKind.PREIMAGE, pools[0], kept))
+        needs.append(Need(subject, ReservationKind.PREIMAGE, target.allocated(replaced_length)))
     if approval:
-        needs.append(Need(subject, ReservationKind.PENDING, pools[1], state.allocated(0)))
+        needs.append(Need(subject, ReservationKind.PENDING, state.allocated(0)))
     return tuple(needs)
 
 
 def parent_needs(
-    path: str,
-    *,
-    approval: bool,
-    pools: tuple[str, str],
-    storage: tuple[StorageObservation, StorageObservation],
+    path: str, *, approval: bool, storage: tuple[StorageObservation, StorageObservation]
 ) -> tuple[Need, ...]:
     subject = f"parent:{path}"
-    needs = [Need(subject, ReservationKind.PARENT, pools[0], storage[0].allocated(0))]
+    needs = [Need(subject, ReservationKind.PARENT, storage[0].allocated(0))]
     if approval:
-        needs.append(Need(subject, ReservationKind.PENDING, pools[1], storage[1].allocated(0)))
+        needs.append(Need(subject, ReservationKind.PENDING, storage[1].allocated(0)))
     return tuple(needs)
 
 
-@dataclass(frozen=True, slots=True)
-class Hold:
-    """Open reservations of one workspace and kind, as they were charged."""
-
-    workspace_id: str
-    kind: str
-    pool_id: str
-    bytes: int
-    inodes: int
-
-
-def places(
-    workspace_id: str, *, approval: bool, pools: tuple[str, str]
-) -> dict[tuple[str, str], str]:
-    """The pool each kind of reservation is charged to now, by workspace and kind."""
-    on_state = {ReservationKind.STAGE, ReservationKind.PENDING} if approval else set()
-    return {(workspace_id, kind.value): pools[kind in on_state] for kind in ReservationKind}
-
-
-def charged(
-    holds: Iterable[Hold], placed: Mapping[tuple[str, str], str]
-) -> dict[str, tuple[int, int]]:
-    """What is held in each pool under the current configuration.
-
-    A hold counts in its pool while that is still where its workspace and kind
-    are placed. After a remap, a mode change or a workspace this service does not
-    know, its bytes are somewhere but not known to be elsewhere, so it counts in
-    every pool until it ends. Its row keeps the pool it was charged to.
-    """
-    totals = dict.fromkeys(placed.values(), (0, 0))
-    for hold in holds:
-        home = placed.get((hold.workspace_id, hold.kind))
-        for pool_id in (home,) if home == hold.pool_id else tuple(totals):
-            size, inodes = totals[pool_id]
-            totals[pool_id] = (size + hold.bytes, inodes + hold.inodes)
-    return totals
-
-
-def pool_shortfall(
+def fits(
     needs: Iterable[Need],
     *,
-    held: Mapping[str, tuple[int, int]],
-    budgets: Mapping[str, PoolBudget],
-    observed: Mapping[str, Sequence[StorageObservation]],
-) -> str | None:
-    """The first pool that cannot take `needs`, or `None`; every pool is asked together.
+    held: tuple[int, int],
+    budgets: Sequence[PoolBudget],
+    observed: Sequence[StorageObservation],
+) -> bool:
+    """Whether `needs` and all that is `held`, in bytes and inodes, fit everything at once.
 
-    `held` is what unsettled publications already hold, in bytes and inodes. It
-    is taken off the free space too, although some of it is on disk by now: that
-    can refuse early, never late. A pool without a budget or an observation has
-    no room.
+    `held` is what every unsettled publication holds, wherever it is. It is taken
+    off each area's free space too, although some of it is on disk by now: that
+    can refuse early, never late. Several budgets do not add up; each binds the
+    whole. Without a budget or an observation there is no room.
     """
-    wanted: dict[str, tuple[int, int]] = {}
-    for need in needs:
-        size, inodes = wanted.get(need.pool_id, (0, 0))
-        wanted[need.pool_id] = (size + need.bytes, inodes + need.inodes)
-    for pool_id, (size, inodes) in sorted(wanted.items()):
-        budget, seen = budgets.get(pool_id), observed.get(pool_id)
-        if budget is None or not seen:
-            return pool_id
-        held_bytes, held_inodes = held.get(pool_id, (0, 0))
-        size, inodes = size + held_bytes, inodes + held_inodes
-        if size > budget.bytes or inodes > budget.inodes:
-            return pool_id
-        for area in seen:
-            if size + budget.headroom_bytes > area.free_bytes:
-                return pool_id
-            if area.free_inodes is not None and inodes + budget.headroom_inodes > area.free_inodes:
-                return pool_id
-    return None
+    wanted = list(needs)
+    if not wanted:
+        return True
+    size = held[0] + sum(need.bytes for need in wanted)
+    inodes = held[1] + sum(need.inodes for need in wanted)
+    if not budgets or not observed:
+        return False
+    return all(
+        size <= budget.bytes
+        and inodes <= budget.inodes
+        and size + budget.headroom_bytes <= area.free_bytes
+        and (area.free_inodes is None or inodes + budget.headroom_inodes <= area.free_inodes)
+        for budget in budgets
+        for area in observed
+    )

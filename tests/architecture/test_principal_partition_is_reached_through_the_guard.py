@@ -895,10 +895,10 @@ PER_MODULE_ONLY: Final = {
         "`partition_criterion`, every INSERT `principal_bound_values`, and the sweep's "
         "correlated reads `matching_partition_criterion`. Three deliberately "
         "unpartitioned statements go through `_everyone`: the live publication count, "
-        "the held bytes and inodes by pool, and the pending decision count. One disk "
+        "the held bytes and inodes, and the pending decision count. Storage "
         "is shared by every owner, so admission must add them all up; each returns "
-        "counts and sums only, never a row or an identifier other than a configured "
-        "pool name. It has not joined a dedicated statement-level scanner."
+        "counts and sums only, never a row or an identifier. It has not joined a "
+        "dedicated statement-level scanner."
     ),
     "infrastructure/persistence/record_lineage.py": (
         "record lineage S1: the read-only head rebuild scopes `record_links` through "

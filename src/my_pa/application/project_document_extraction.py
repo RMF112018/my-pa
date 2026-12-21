@@ -99,9 +99,28 @@ from my_pa.contracts.ports import FileWorkspaceStore, FileWorkspaceUnavailableEr
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
+from my_pa.domain.project_documents.containers import (
+    PDF_OPEN_FAILED,
+    Settled,
+    WalkItem,
+    WalkPart,
+    WalkSpan,
+    due_item,
+    held_reason,
+    item_row,
+    merge_spans,
+    next_hold,
+    ordered,
+    read_row,
+    settle_or_hold,
+    settled_reason,
+    span_row,
+    span_units,
+)
 from my_pa.domain.project_documents.extraction import (
     ARCHIVE_LIMITS_EXCEEDED,
     CHAIN_CHANGED,
+    CONTAINER_EXTRACTORS,
     COUNTED_FAILURES,
     COVERAGE_PARTIAL,
     EXTRACTION_GAPS,
@@ -426,6 +445,7 @@ class DocumentExtractors(Protocol):
         *,
         progress: PageProgress | None = None,
         elevated: bool = False,
+        walk: Sequence[WalkItem] | None = None,
     ) -> ExtractionResult: ...
 
 
@@ -527,7 +547,7 @@ class ProjectDocumentExtraction:
                 project_id,
                 {
                     extractor: checkpoint_profile(limits, extractor)
-                    for extractor in PAGED_EXTRACTORS
+                    for extractor in PAGED_EXTRACTORS | CONTAINER_EXTRACTORS
                 },
             )
         total: Counter[str] = Counter()
@@ -990,28 +1010,23 @@ class ProjectDocumentExtraction:
                     raise _ChangedError
                 outcome = _Paged(ExtractionResult(JobStatus.DEFERRED, None), False)
                 try:
+                    read_document: Callable[..., _Paged]
                     if candidate.extractor_id in PAGED_EXTRACTORS:
-                        outcome = self._paged(
-                            principal_id,
-                            candidate,
-                            captured.path,
-                            allowance,
-                            report,
-                            deadline,
-                            lease,
-                        )
-                        result, progressed = outcome.result, outcome.progressed
+                        read_document = self._paged
+                    elif candidate.extractor_id in CONTAINER_EXTRACTORS:
+                        read_document = self._container
                     else:
-                        outcome = self._units(
-                            principal_id,
-                            candidate,
-                            captured.path,
-                            allowance,
-                            report,
-                            deadline,
-                            lease,
-                        )
-                        result, progressed = outcome.result, outcome.progressed
+                        read_document = self._units
+                    outcome = read_document(
+                        principal_id,
+                        candidate,
+                        captured.path,
+                        allowance,
+                        report,
+                        deadline,
+                        lease,
+                    )
+                    result, progressed = outcome.result, outcome.progressed
                 except BudgetWaitError:
                     # Started, so not released: deferred (uncounted), due at the next pass.
                     report.counts["deferred_page_budget"] += 1
@@ -1048,6 +1063,9 @@ class ProjectDocumentExtraction:
                     # Only held pages are left: due when the first of them is (its own
                     # backoff, by attempts in a row that read nothing more).
                     retry = max(started, outcome.retry_at)
+            elif result.retry and candidate.extractor_id in CONTAINER_EXTRACTORS:
+                # WP-PDI-25: only held members are left, each with its own backoff.
+                retry = None if outcome.retry_at is None else max(started, outcome.retry_at)
             reason = result.reason if status is JobStatus.PARTIAL else None
             if status is JobStatus.PARTIAL and reason is None:
                 reason = EXTRACTION_GAPS
@@ -1257,6 +1275,285 @@ class ProjectDocumentExtraction:
             limits=limits,
         )
         return _Paged(pending, progressed, staged=streamed)
+
+    def _container(
+        self,
+        principal_id: str,
+        candidate: Candidate,
+        path: Path,
+        allowance: PassAllowance,
+        report: ExtractionReport,
+        deadline: float | None,
+        lease: datetime,
+    ) -> _Paged:
+        """A container (`.msg`, `.zip`) read member by member (WP-PDI-25, `containers`).
+
+        Its state is its open items and settled spans, one checkpoint row each. A
+        pass gives a child the items that are due -- what is still `pending`
+        first, then the holds -- and stores what became of them in one
+        transaction; the items that need an elevated child (raised archive
+        bounds, no address-space limit) go to one after it. Settled spans are
+        never read again. The job is staged from its spans in position order, on
+        its first pass, every `UNIT_RESTAGE_WINDOWS` attempts, and whenever new
+        content came and nothing is pending; between those only how far it read
+        is recorded. With only holds left it is `partial` and due again when the
+        first of them is (`held_reason`, `next_hold`).
+        """
+        key = _key(candidate)
+        limits = self._settings.document_limits
+        source = CheckpointSource(
+            candidate.drive_id,
+            candidate.path,
+            candidate.version,
+            checkpoint_profile(limits, candidate.extractor_id),
+        )
+        rows = self._walk_rows(principal_id, key, source, report)
+        fresh = not rows
+        if fresh:
+            rows = {1: WalkItem()}
+        mine = PassAllowance(
+            pages=self._page_share(candidate, allowance),
+            ocr_pages=self._ocr_share(candidate, allowance),
+        )
+        ocr = self._extractors.ocr_available
+        settled = moved = 0
+        pages = ocr_pages = 0
+        tried: set[int] = set()
+        for elevated in (False, True):
+            now = self._clock()
+            due = sorted(
+                (
+                    (number, row)
+                    for number, row in rows.items()
+                    if isinstance(row, WalkItem)
+                    and row.elevate is elevated
+                    and number not in tried
+                    and due_item(row, now, ocr=ocr, password_set=self._passwords)
+                ),
+                key=lambda entry: (not entry[1].pending, entry[1].at, entry[0]),
+            )
+            if not due or (tried and deadline is not None and time.monotonic() >= deadline):
+                continue
+            if elevated:
+                report.counts["container_elevated_retry"] += 1
+            result = self._extractors.extract(
+                path,
+                candidate.extractor_id,
+                elevated_archive_limits(limits) if elevated else limits,
+                mine,
+                deadline,
+                elevated=elevated,
+                walk=tuple(row for _number, row in due),
+            )
+            _count_ocr(report, result)
+            if result.walk is None:
+                # The container itself was not read (malformed, a dead child).
+                if fresh and not tried:
+                    self._charge(allowance, mine)
+                    return _Paged(result, False)
+                report.counts["container_attempt_failed"] += 1
+                break
+            pages += result.pages
+            ocr_pages += result.ocr_pages
+            replaced = self._replaced(result.walk, due, rows, now, elevated=elevated)
+            self._save_walk(principal_id, key, source, replaced, lease)
+            tried.update(number for number, _row in due)
+            spans = [row for row in replaced.values() if isinstance(row, WalkSpan)]
+            settled += len(spans)
+            moved += sum(1 for part in result.walk if part.spans)
+            report.counts["checkpoints_saved"] += len(replaced)
+            for number, row in replaced.items():
+                rows[number] = (
+                    Settled(row.at, len(row.units), row.gaps) if isinstance(row, WalkSpan) else row
+                )
+        self._charge(allowance, mine)
+        return self._walked(
+            principal_id,
+            candidate,
+            key,
+            rows,
+            report,
+            settled=settled,
+            progressed=moved > 0,
+            pages=pages,
+            ocr_pages=ocr_pages,
+        )
+
+    @staticmethod
+    def _charge(allowance: PassAllowance, mine: PassAllowance) -> None:
+        """What a document used of its own share, charged to the pass."""
+        allowance.used_pages = min(allowance.pages, allowance.used_pages + mine.used_pages)
+        allowance.used_ocr_pages = min(
+            allowance.ocr_pages, allowance.used_ocr_pages + mine.used_ocr_pages
+        )
+
+    def _walk_rows(
+        self, principal_id: str, key: JobKey, source: CheckpointSource, report: ExtractionReport
+    ) -> dict[int, WalkItem | Settled]:
+        """A container's stored state; `{}` when there is none for these bytes and profile."""
+        with self._sessions() as session:
+            stored = session.checkpoints(principal_id, key, units=False)
+        try:
+            if any(found != source for found, _checkpoint in stored):
+                raise ValueError("checkpoint_source")
+            return {checkpoint.first_page: read_row(checkpoint) for _source, checkpoint in stored}
+        except ValueError:
+            with self._sessions() as session:
+                session.drop_checkpoints(principal_id, key)
+            report.counts["checkpoints_invalidated"] += 1
+            return {}
+
+    def _replaced(
+        self,
+        walk: Sequence[WalkPart],
+        due: Sequence[tuple[int, WalkItem]],
+        rows: Mapping[int, WalkItem | Settled],
+        now: datetime,
+        *,
+        elevated: bool,
+    ) -> dict[int, WalkItem | WalkSpan]:
+        """The rows a child's parts replace: each item's own number first, then new ones."""
+        free = itertools.count(max(rows, default=0) + 1)
+        replaced: dict[int, WalkItem | WalkSpan] = {}
+        for part in walk:
+            number, prior = due[part.index]
+            held = [
+                settle_or_hold(prior, item, now, elevated=elevated, password_set=self._passwords)
+                for item in part.items
+            ]
+            records: list[WalkItem | WalkSpan] = [
+                *merge_spans(part.spans, [item.at for item in part.items]),
+                *held,
+            ]
+            for position, record in enumerate(records or [WalkSpan(prior.at)]):
+                replaced[number if position == 0 else next(free)] = record
+        return replaced
+
+    def _save_walk(
+        self,
+        principal_id: str,
+        key: JobKey,
+        source: CheckpointSource,
+        replaced: Mapping[int, WalkItem | WalkSpan],
+        lease: datetime,
+    ) -> None:
+        """Store one child's rows in one transaction: all of them or none."""
+        now = self._clock()
+        progressed = any(isinstance(row, WalkSpan) and row.units for row in replaced.values())
+        with self._sessions() as session:
+            for number, row in sorted(replaced.items()):
+                stored = (
+                    span_row(number, row) if isinstance(row, WalkSpan) else (item_row(number, row))
+                )
+                if not session.save_checkpoint(
+                    principal_id,
+                    key,
+                    source,
+                    stored,
+                    now,
+                    lease_until=lease,
+                    progressed=progressed,
+                ):
+                    raise _ClaimLostError
+        self._saved_progress = self._saved_progress or progressed
+
+    def _walked(
+        self,
+        principal_id: str,
+        candidate: Candidate,
+        key: JobKey,
+        rows: Mapping[int, WalkItem | Settled],
+        report: ExtractionReport,
+        *,
+        settled: int,
+        progressed: bool,
+        pages: int,
+        ocr_pages: int,
+    ) -> _Paged:
+        """The attempt's outcome from the container's rows (`_container`)."""
+        limits = self._settings.document_limits
+        chain = ordered(rows)
+        items = sorted(
+            (row for row in rows.values() if isinstance(row, WalkItem)), key=lambda i: i.at
+        )
+        pending = [item for item in items if item.pending]
+        holds = [item for item in items if not item.pending]
+        count = sum(row.count for _number, row in chain)
+        if holds:
+            report.counts["container_places_held"] += len(holds)
+        gaps = tuple(
+            dict.fromkeys(
+                (
+                    *(item.gap for item in holds),
+                    *(gap for _number, row in chain for gap in row.gaps),
+                    *((f"units {count + 1}+: {PENDING}",) if pending else ()),
+                )
+            )
+        )
+        if pending:
+            reason: str | None = PAGES_PENDING
+            report.counts["documents_paced"] += 1
+        else:
+            reason = held_reason(holds) if holds else settled_reason(gaps)
+        retry_at = (
+            None if pending else next_hold(holds, self._clock(), ocr=self._extractors.ocr_available)
+        )
+        result = ExtractionResult(
+            status=JobStatus.PARTIAL if items or gaps else JobStatus.STAGED,
+            reason=reason,
+            total_units=None if items else count,
+            inspected_units=count,
+            gaps=gaps,
+            pages=pages,
+            ocr_pages=ocr_pages,
+            retry=bool(items),
+        )
+        since = candidate.attempts + 1 - (candidate.staged_attempt or 0)
+        if (
+            items
+            and candidate.has_content
+            and since < UNIT_RESTAGE_WINDOWS
+            and (pending or not settled)
+        ):
+            report.counts["unit_restage_deferred"] += 1
+            return _Paged(result, progressed, retry_at, restage=False)
+        report.counts["unit_restaged"] += 1
+        streamed = stage_stream(
+            self._walk_units(principal_id, key, chain, report),
+            gaps,
+            partial=bool(items),
+            limits=limits,
+        )
+        return _Paged(result, progressed, retry_at, staged=streamed)
+
+    def _walk_units(
+        self,
+        principal_id: str,
+        key: JobKey,
+        chain: Sequence[tuple[int, Settled]],
+        report: ExtractionReport,
+    ) -> Iterator[Unit]:
+        """The units of a container's spans in position order, one row held at a time.
+
+        A row gone or changed meanwhile rolls the staging back (`_ChainChangedError`),
+        as for any other checkpointed document (`_chain`).
+        """
+        for number, expected in chain:
+            if not expected.count:
+                continue
+            with self._sessions() as session:
+                batch = session.checkpoints(principal_id, key, after=number - 1, limit=1)
+            report.counts["unit_stage_batches"] += 1
+            if not batch or batch[0][1].first_page != number:
+                raise _ChainChangedError
+            checkpoint = batch[0][1]
+            try:
+                stored = read_row(checkpoint)
+            except ValueError:
+                raise _ChainChangedError from None
+            if stored != expected:
+                raise _ChainChangedError
+            yield from span_units(checkpoint)
 
     def _settled_units(
         self,
@@ -1905,8 +2202,6 @@ _BARE_EVENTS: Final = frozenset(
         "page_ocr_reduced_scale",
     }
 )
-#: A PDF pdfium could not open, deferred once before it is judged `malformed`.
-PDF_OPEN_FAILED: Final = "pdf_open_failed"
 
 
 @dataclass(slots=True)

@@ -19,17 +19,22 @@ dispatched here too, so each runs in the same per-document child with the same
 limits: macro-enabled OOXML, `.msg`, `.xlsb`, `.zip`, `.xer`, `.mpp` (MPXJ on
 the image's JRE, `mpxj`), text-shaped files, sniffed files, `.gif`, and legacy
 binary Office (LibreOffice, `office`). A container's members (`members`) are
-read by `_inline`, through this same dispatch, to `MAX_NESTING_DEPTH`.
+read by `walk.Walk`, through this same dispatch, to `MAX_NESTING_DEPTH`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import contextlib
+import errno
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import BinaryIO, Final
+from typing import Final
 
+from my_pa.domain.project_documents.containers import WalkItem
 from my_pa.domain.project_documents.extraction import (
+    CONTAINER_EXTRACTORS,
     IMAGE_EXTRACTORS,
     BudgetWaitError,
     ExtractionLimits,
@@ -38,10 +43,8 @@ from my_pa.domain.project_documents.extraction import (
     OcrEngine,
     PageProgress,
     PassAllowance,
-    select_extractor,
 )
 from my_pa.infrastructure.document_extraction import (
-    archive,
     images,
     markup,
     msg,
@@ -53,10 +56,6 @@ from my_pa.infrastructure.document_extraction import (
 )
 from my_pa.infrastructure.document_extraction.image_pillow import gif_to_png
 from my_pa.infrastructure.document_extraction.legacy import LibreOffice, extract_legacy
-from my_pa.infrastructure.document_extraction.members import (
-    member_allowance,
-    member_limits,
-)
 from my_pa.infrastructure.document_extraction.mpp import MpxjTool, extract_mpp
 from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import (
@@ -65,13 +64,14 @@ from my_pa.infrastructure.document_extraction.scratch import (
 )
 from my_pa.infrastructure.document_extraction.tesseract import OcrResourceLimitError
 from my_pa.infrastructure.document_extraction.tools import SubprocessRunner, tool_seconds
+from my_pa.infrastructure.document_extraction.walk import Journal, Walk, flat, read_container
 
 __all__ = ["NativeExtractors"]
 
 _MACRO: Final = frozenset({"docm", "xlsm", "pptm"})
 _LEGACY: Final = frozenset({"doc", "xls", "ppt"})
-#: Characters of a member's name suffix kept on its scratch work file.
-_SUFFIX_CHARS: Final = 16
+#: A write the machine has no room for: a limit, never the document's fault.
+_NO_ROOM: Final = frozenset({errno.EFBIG, errno.ENOSPC, errno.EDQUOT, errno.ENOMEM})
 
 
 class NativeExtractors:
@@ -128,7 +128,8 @@ class NativeExtractors:
         *,
         progress: PageProgress | None = None,
         elevated: bool = False,
-        depth: int = 0,
+        walk: Sequence[WalkItem] | None = None,
+        journal: Journal | None = None,
     ) -> ExtractionResult:
         """One file; `window` (paged extractors) extracts only those pages, resumably.
 
@@ -138,6 +139,10 @@ class NativeExtractors:
 
         `progress` (WP-PDI-20d) is the window's first page as a previous window
         left it unfinished: resumed from there, never read again from the start.
+
+        A container (`.msg`, `.zip`, WP-PDI-25) has no window: `walk` names its open
+        items to read (`None`: the whole of it) and `journal` records each settled
+        step (`walk.Walk`); what became of them is the result's `walk`.
 
         `hard_deadline` (an extraction child's) is the last moment any single
         recognition may start; a page's tiles are gated against it one by one.
@@ -185,11 +190,17 @@ class NativeExtractors:
                 )
             if extractor_id == "xlsb":
                 return xlsb.extract_xlsb(path, limits, window, self._candidates)
-            if extractor_id == "msg":
-                return msg.extract_msg(path, limits, self._inline(limits, allowance), window, depth)
-            if extractor_id == "zip":
-                return archive.extract_zip(
-                    path, limits, self._inline(limits, allowance), window, depth
+            if extractor_id in CONTAINER_EXTRACTORS:
+                return self._container(
+                    path,
+                    extractor_id,
+                    limits,
+                    allowance,
+                    deadline,
+                    hard_deadline,
+                    elevated=elevated,
+                    walk=walk,
+                    journal=journal,
                 )
             if extractor_id == "xer":
                 return xer.extract_xer(path, limits, window)
@@ -234,38 +245,74 @@ class NativeExtractors:
             raise
         except (MemoryError, RecursionError, OcrResourceLimitError):
             return ExtractionResult(JobStatus.DEFERRED, "resource_limit")
+        except OSError as error:
+            reason = "resource_limit" if error.errno in _NO_ROOM else "extractor_error"
+            return ExtractionResult(JobStatus.DEFERRED, reason)
         except Exception:
             return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
         return ExtractionResult(JobStatus.UNSUPPORTED, "unknown_format")
 
-    def _inline(
-        self, limits: ExtractionLimits, allowance: PassAllowance
-    ) -> Callable[[str, Callable[[BinaryIO], None], int], ExtractionResult]:
-        """Reads one container member through this dispatch (`members`)."""
+    def _container(
+        self,
+        path: Path,
+        extractor_id: str,
+        limits: ExtractionLimits,
+        allowance: PassAllowance,
+        deadline: float | None,
+        hard_deadline: float | None,
+        *,
+        elevated: bool,
+        walk: Sequence[WalkItem] | None,
+        journal: Journal | None,
+    ) -> ExtractionResult:
+        """A container's open items, each member read by `extract` itself (`walk.Walk`)."""
+        root = read_container(path, extractor_id, limits)
+        if isinstance(root, ExtractionResult):
+            return root
 
-        def inline(name: str, write: Callable[[BinaryIO], None], depth: int) -> ExtractionResult:
-            extractor, unsupported = select_extractor(name, extended=True)
-            if unsupported is not None:
-                return ExtractionResult(JobStatus.UNSUPPORTED, unsupported)
-            dot = name.rfind(".")
-            suffix = name[dot:].lower() if dot > 0 else ""
-            if not suffix[1:].isalnum() or len(suffix) > _SUFFIX_CHARS:
-                suffix = ""
-            own = member_allowance(limits)
-            with self._scratch.workfile(suffix) as path:
-                with path.open("wb") as handle:
-                    write(handle)
-                result = self.extract(
-                    path, extractor.extractor_id, member_limits(limits), own, depth=depth
-                )
-            # What the member used is charged to the pass, never waiting.
-            allowance.grant_pages_upto(own.used_pages)
-            allowance.spend_ocr(own.used_ocr_pages)
-            if result.status is JobStatus.DEFERRED and result.retry:
-                return replace(result, retry=False)
-            return result
+        def read(
+            path: Path,
+            extractor_id: str,
+            limits: ExtractionLimits,
+            window: tuple[int, int],
+            progress: PageProgress | None,
+        ) -> ExtractionResult:
+            return self.extract(
+                path,
+                extractor_id,
+                limits,
+                allowance,
+                deadline,
+                window,
+                hard_deadline,
+                progress=progress,
+                elevated=elevated,
+            )
 
-        return inline
+        reader = Walk(
+            read,
+            limits,
+            allowance,
+            self._scratch,
+            deadline=deadline,
+            elevated=elevated,
+            journal=journal,
+        )
+        with contextlib.closing(root):
+            parts = reader.run(root, (WalkItem(),) if walk is None else walk)
+        return replace(
+            flat(parts),
+            pages=reader.pages,
+            ocr_pages=reader.ocr_pages,
+            ocr_events=_summed(reader.events),
+        )
+
+
+def _summed(events: Sequence[tuple[str, int]]) -> tuple[tuple[str, int], ...]:
+    total: Counter[str] = Counter()
+    for name, count in events:
+        total[name] += count
+    return tuple(sorted(total.items()))
 
 
 def extended_engine_version(extractor_id: str, mpxj: MpxjTool, office: LibreOffice) -> str | None:

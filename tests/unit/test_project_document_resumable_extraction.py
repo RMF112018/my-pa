@@ -32,6 +32,7 @@ from my_pa.application.project_document_extraction import (
     ExtractionSettings,
     ProjectDocumentExtraction,
 )
+from my_pa.domain.project_documents.containers import ITEM_LOCATOR, SPAN_LOCATOR
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_COMPLETE,
     LEGACY_RESUMABLE,
@@ -72,6 +73,7 @@ from my_pa.domain.project_documents.extraction import (
 )
 from my_pa.infrastructure.document_extraction import images as images_module
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
+from my_pa.infrastructure.document_extraction import walk as walk_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
@@ -481,6 +483,13 @@ class CheckViolationError(Exception):
     """The fake store refused a row the table's CHECK refuses."""
 
 
+def _light(checkpoint: PageCheckpoint) -> PageCheckpoint:
+    """No content units; a container's row keeps its state, its first (WP-PDI-25)."""
+    state = checkpoint.units[:1]
+    kept = state and state[0].locator in (SPAN_LOCATOR, ITEM_LOCATOR)
+    return replace(checkpoint, units=state if kept else ())
+
+
 @dataclass
 class MemoryStore:
     """The `ExtractionStore` protocol over dictionaries (one shared state)."""
@@ -532,6 +541,7 @@ class MemoryStore:
                 inspected_units=row["inspected_units"],
                 gaps=tuple(row["gaps"]),
                 lease_expiries=row.get("lease_expiries", 0),
+                password_set=row.get("password_set"),
             )
             for key, row in self.rows.items()
         }
@@ -608,6 +618,7 @@ class MemoryStore:
             next_attempt_at=outcome.next_attempt_at,
             lease_until=None,
             claimed_from=None,
+            password_set=outcome.password_set,
         )
         row["attempts"] += 1
         row["lease_expiries"] = 0
@@ -680,7 +691,7 @@ class MemoryStore:
         if not units:
             # A progress row keeps its one unit (its regions, corrective 2).
             found = [
-                (source, checkpoint if is_progress(checkpoint) else replace(checkpoint, units=()))
+                (source, checkpoint if is_progress(checkpoint) else _light(checkpoint))
                 for source, checkpoint in found
             ]
         return found
@@ -791,6 +802,7 @@ class Passes:
         fake = SimpleNamespace(monotonic=self.clock.monotonic)
         self.monkeypatch.setattr(service_module, "time", fake)
         self.monkeypatch.setattr(pdf_module, "time", fake)
+        self.monkeypatch.setattr(walk_module, "time", fake)
         self.ocr = PageOcr(self.clock)
 
     def add(self, path: str, data: bytes, *, verified: bool = True, tag: str = "v1") -> JobKey:

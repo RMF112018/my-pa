@@ -68,14 +68,16 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final
 
 import my_pa
+from my_pa.domain.project_documents.containers import WalkItem
 from my_pa.domain.project_documents.extraction import (
     CHILD_MARGIN_SECONDS,
+    CONTAINER_EXTRACTORS,
     HELD_MEMORY,
     IMAGE_EXTRACTORS,
     MAX_UNIT_CHARS,
@@ -98,6 +100,7 @@ from my_pa.infrastructure.document_extraction.scratch import (
 )
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
+from my_pa.infrastructure.document_extraction.walk import STEPS_NAME, flat, read_steps, stopped
 
 __all__ = [
     "CHILD_STALL_MARGIN_SECONDS",
@@ -256,13 +259,29 @@ def _result_bound(limits: ExtractionLimits) -> int:
     return chars * 4 + (limits.max_passages + 1) * 2048 + 1024 * 1024
 
 
-def file_size_limit(limits: ExtractionLimits) -> int:
+def _walk_bound(limits: ExtractionLimits) -> int:
+    """The largest steps journal: the share's units, and a few records a member."""
+    return _result_bound(limits) + (limits.max_archive_entries + 1) * 4096
+
+
+#: Extractors whose child writes whole files besides its result (WP-PDI-25): a
+#: container's members, and the converters' copies and output.
+_WRITES_FILES: Final = CONTAINER_EXTRACTORS | {"doc", "xls", "ppt", "mpp"}
+
+
+def file_size_limit(limits: ExtractionLimits, extractor_id: str = "", size: int = 0) -> int:
     """The child's `RLIMIT_FSIZE`: its result, one page image, and a margin.
 
     The OCR engine inherits it; an engine that writes past it is stopped by
     `SIGXFSZ` (`resource_limit`), as is a child whose own write would.
+    WP-PDI-25: a child that writes a container's members or a converted copy may
+    write one as large as a member is admitted (`max_part_bytes`) or as the
+    document itself (`size`).
     """
-    return _result_bound(limits) + limits.max_ocr_pixels + 1024 * 1024
+    most = _result_bound(limits) + limits.max_ocr_pixels
+    if extractor_id in _WRITES_FILES:
+        most = max(most, _walk_bound(limits), limits.max_part_bytes, size)
+    return most + 1024 * 1024
 
 
 class IsolatedExtractors:
@@ -329,6 +348,7 @@ class IsolatedExtractors:
         *,
         progress: PageProgress | None = None,
         elevated: bool = False,
+        walk: Sequence[WalkItem] | None = None,
     ) -> ExtractionResult:
         """One document (or page `window`) in a child, in its own scratch directory, removed.
 
@@ -350,6 +370,8 @@ class IsolatedExtractors:
             ocr_seconds=math.ceil(self._ocr_timeout),
             ocr_window_seconds=max(1, math.floor(self._window)),
         )
+        if extractor_id in CONTAINER_EXTRACTORS and walk is None:
+            walk = (WalkItem(),)  # the whole of it (`walk.Walk`)
         with self._scratch.document_directory() as directory:
             try:
                 return self._run(
@@ -363,6 +385,7 @@ class IsolatedExtractors:
                     progress,
                     self._child.memory_for(elevated=elevated),
                     elevated=elevated,
+                    walk=walk,
                 )
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
@@ -380,6 +403,7 @@ class IsolatedExtractors:
         memory_bytes: int | None = None,
         *,
         elevated: bool = False,
+        walk: Sequence[WalkItem] | None = None,
     ) -> ExtractionResult:
         memory = self._child.memory_bytes if memory_bytes is None else memory_bytes
         result = directory / "result.json"
@@ -400,6 +424,7 @@ class IsolatedExtractors:
             "spawned_at": time.monotonic(),
             "window": None if window is None else [window[0], window[1]],
             "progress": None if progress is None else progress.to_json(),
+            "walk": None if walk is None else [item.to_json() for item in walk],
             "scratch": str(directory),
             "result": str(result),
             "tesseract": self._tesseract,
@@ -412,7 +437,7 @@ class IsolatedExtractors:
             "elevated": elevated,
             "elevated_render_bytes": self._child.elevated_render_bytes,
             "cpu_seconds": self._child.cpu_seconds,
-            "file_bytes": file_size_limit(limits),
+            "file_bytes": file_size_limit(limits, extractor_id, path.stat().st_size),
             "password_file": None if self._password_file is None else str(self._password_file),
             "java": self._java,
             "mpxj_lib": self._mpxj_lib,
@@ -420,6 +445,10 @@ class IsolatedExtractors:
         }
         self._exit = None
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
+        if walk is not None:
+            return self._walked(
+                directory, result, limits, allowance, walk, outcome, memory, elevated=elevated
+            )
         if outcome is not None:
             if _journal_kind(directory, limits) == "done":
                 # The window's pages were done (WP-PDI-20d corrective 3): a death in
@@ -447,12 +476,67 @@ class IsolatedExtractors:
             return ExtractionResult(
                 JobStatus.DEFERRED, outcome, ocr_events=((f"child_{outcome}", 1),)
             )
-        size = result.stat().st_size
-        if size == 0 or size > _result_bound(limits):
-            return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
-        with result.open("rb") as handle:
-            payload = handle.read(size)
-        return _decode(payload, allowance)
+        return _read_result(result, limits, allowance)
+
+    def _walked(
+        self,
+        directory: Path,
+        written: Path,
+        limits: ExtractionLimits,
+        allowance: PassAllowance,
+        walk: Sequence[WalkItem],
+        outcome: str | None,
+        memory: int,
+        *,
+        elevated: bool,
+    ) -> ExtractionResult:
+        """A container's child, however it ended (WP-PDI-25): its journalled steps.
+
+        A clean end is whole; after any other, every settled step is kept and the
+        place it stopped in is held or read first next (`walk.stopped`). Without
+        a journal the child's own result or failure stands (a root that is not a
+        container, a crash before anything was read).
+        """
+        result = None
+        if outcome is None:
+            result = _read_result(written, limits, allowance)
+            if result.status in (JobStatus.FAILED, JobStatus.UNSUPPORTED):
+                return result
+        steps = read_steps(directory / STEPS_NAME, _walk_bound(limits))
+        if steps is None:
+            return result or ExtractionResult(
+                JobStatus.DEFERRED, outcome, ocr_events=((f"child_{outcome}", 1),)
+            )
+        events: tuple[tuple[str, int], ...] = () if result is None else result.ocr_events
+        cause = outcome or (None if result is None else result.reason) or "extractor_error"
+        page = None
+        if steps.index is not None:
+            allowance.used_pages = min(allowance.pages, max(allowance.used_pages, steps.used[0]))
+            allowance.used_ocr_pages = min(
+                allowance.ocr_pages, max(allowance.used_ocr_pages, steps.used[1])
+            )
+            if outcome is not None and _journal_kind(directory, limits) != "done":
+                page = _journal(
+                    directory,
+                    limits,
+                    steps.window,
+                    allowance,
+                    outcome,
+                    memory,
+                    elevated=elevated,
+                    returncode=self._exit,
+                )
+            if not 0 <= steps.index < len(walk):
+                return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
+            ended = (("child_stopped", 1), (f"child_{cause}", 1))
+            events = (*events, *(ended if page is None else page.ocr_events))
+        parts = stopped(steps, walk[steps.index or 0], cause, page)
+        return replace(
+            flat(parts),
+            pages=0 if result is None else result.pages,
+            ocr_pages=0 if result is None else result.ocr_pages,
+            ocr_events=events,
+        )
 
     def _spawn(self, request: bytes) -> str | None:
         """Run the child under the watchdog; `None` when it exited cleanly, else the failure."""
@@ -480,8 +564,8 @@ class IsolatedExtractors:
                 return "extraction_stalled" if stopped == "stalled" else "extraction_timeout"
         finally:
             os.close(reader)
-            if process.returncode is None:
-                _kill_group(process)
+            # However it ended: a converter in its group never outlives it (WP-PDI-25).
+            _kill_group(process)
         self._exit = process.returncode
         if process.returncode != 0:
             return child_failure(process.returncode)
@@ -565,6 +649,18 @@ def _journal_kind(directory: Path, limits: ExtractionLimits) -> str | None:
     except (OSError, ValueError, AttributeError):
         return None
     return kind if isinstance(kind, str) else None
+
+
+def _read_result(
+    written: Path, limits: ExtractionLimits, allowance: PassAllowance
+) -> ExtractionResult:
+    """The result a child that ended cleanly wrote."""
+    size = written.stat().st_size
+    if size == 0 or size > _result_bound(limits):
+        return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
+    with written.open("rb") as handle:
+        payload = handle.read(size)
+    return _decode(payload, allowance)
 
 
 def _complete_result(

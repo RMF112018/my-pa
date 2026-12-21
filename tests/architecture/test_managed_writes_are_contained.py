@@ -249,6 +249,16 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "deletes it when the recognition returns; beats on the parent's pipe. No "
         "workspace, managed or source bytes."
     ),
+    "src/my_pa/infrastructure/document_extraction/walk.py": (
+        "WP-PDI-25 container walk, in the extraction child: writes one member's bytes at a "
+        "time to a work file the private extraction scratch names (deleted after it is "
+        "read), and appends each settled step (JSON) to the child's journal in the same "
+        "private directory (0600, O_NOFOLLOW). No workspace, managed or source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/confine.py": (
+        "WP-PDI-25 converter launcher: writes one byte to a pipe its caller opened, when "
+        "it could not confine the converter and so did not run it. No file is opened."
+    ),
     "src/my_pa/infrastructure/document_extraction/raster.py": (
         "WP-PDI-20 page raster OCR: writes one rendered page image, or one tile of a "
         "page over the OCR pixel limit (a grayscale PGM), to a scratch work file the "

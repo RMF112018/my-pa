@@ -8,8 +8,11 @@ Synthetic.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -20,7 +23,10 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import DBAPIError
 
 import tests.database.test_project_document_extraction as base
-from my_pa.domain.project_documents.extraction import EXTRACTORS
+from my_pa.application.project_document_extraction import ExtractionSettings
+from my_pa.domain.project_documents.extraction import EXTRACTORS, ExtractionLimits
+from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.legacy import LibreOffice
 from my_pa.infrastructure.persistence.project_document_classification import (
     SqlProjectDocumentClassificationReads,
 )
@@ -47,7 +53,7 @@ from tests.database.test_project_document_mirror import g
 from tests.database.test_project_documents import PRINCIPAL
 from tests.pdi_publication_samples import Item
 from tests.unit.pdi_extended_samples import msg_bytes, zip_bytes
-from tests.unit.test_project_document_extraction import xlsx
+from tests.unit.test_project_document_extraction import docx, para, xlsx
 
 pytestmark = pytest.mark.database
 
@@ -72,7 +78,7 @@ JSON: Final = b'{"note": "synthetic sheet pile proposal"}'
 ZIP: Final = zip_bytes({"a.txt": b"synthetic sheet pile proposal", "b/c.txt": b"two"})
 MSG: Final = msg_bytes()
 #: item -> (library-relative path, bytes, the extractor it is routed to when ON).
-NEW: Final = {
+NEW: Final[dict[str, tuple[str, bytes, str]]] = {
     "XM-1": ("A/m.xlsm", MACRO, "xlsm"),
     "JS-1": ("A/d.json", JSON, "markup"),
     "ZP-1": ("A/z.zip", ZIP, "zip"),
@@ -184,6 +190,96 @@ def test_the_downgrade_refuses_while_a_row_of_an_extended_format_exists(
     run(f"UPDATE {jobs} SET extractor_id = 'pdf'")  # noqa: S608
     command.downgrade(_config(), PARENT)
     assert _constraints(empty_engine) == before
+
+
+# --- a container over passes (B2, B3, B5) -----------------------------------------------
+
+
+OLE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1synthetic legacy bytes"
+WALKED: Final = zip_bytes(
+    {
+        "a.txt": b"first member",
+        "in.zip": zip_bytes({"b.txt": b"second", "old.doc": OLE, "c.txt": b"fourth"}),
+        "d.txt": b"fifth member",
+        "e.txt": b"sixth member",
+    }
+)
+
+
+@pytest.fixture
+def wworld(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Iterator[CWorld]:
+    """The library with one archive that takes several passes and holds a member."""
+    monkeypatch.setitem(NEW, "ZP-1", ("A/z.zip", WALKED, "zip"))
+    yield request.getfixturevalue("eworld")
+
+
+def _walk_rows(world: CWorld) -> list[tuple[str, str]]:
+    """`(kind, state)` of every stored row of the archive, in row order."""
+    with world.engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT units->0->>0 AS kind, units->0->>1 AS state, first_page, last_page "
+                "FROM knowledge.project_document_extraction_checkpoints "
+                "WHERE extractor_id = 'zip' ORDER BY first_page"
+            )
+        ).all()
+    assert [row.first_page for row in rows] == list(range(1, len(rows) + 1))
+    assert all(row.first_page == row.last_page for row in rows)
+    return [(row.kind, row.state) for row in rows]
+
+
+def test_a_container_is_read_over_passes_and_its_held_member_filled_in_place(
+    wworld: CWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = wworld.x
+    limits = property(lambda _s: replace(ExtractionLimits(), max_passages=2))
+    monkeypatch.setattr(ExtractionSettings, "document_limits", limits)
+    x.run(extended_formats=True)
+    assert x.by_extractor()["zip"] == [("partial", "pages_pending")]
+    status = x.service(extended_formats=True).status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 1)
+    for _pass in range(3):
+        x.world.clock.now += timedelta(minutes=30)
+        x.run(extended_formats=True)
+    # Everything but the member with no converter; its hold is one stored row.
+    assert x.by_extractor()["zip"] == [("partial", "converter_unavailable")]
+    before = {locator: body for locator, _method, body in x.passages("zip")}
+    assert list(before.values()) == [
+        "first member",
+        "second",
+        "fourth",
+        "fifth member",
+        "sixth member",
+    ]
+    held = [json.loads(state) for kind, state in _walk_rows(wworld) if kind == "container item"]
+    assert [(item["at"], item["cause"]) for item in held] == [([2, 2, 1], "converter_unavailable")]
+    status = x.service(extended_formats=True).status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 1)
+
+    def converts(argv: Any, *, seconds: float, home: Path) -> int:  # noqa: ANN401
+        outdir = Path(argv[argv.index("--outdir") + 1])
+        (outdir / "document.docx").write_bytes(docx(para("third, converted")))
+        return 0
+
+    reads: list[str] = []
+
+    class WithOffice(NativeExtractors):
+        def extract(self, path: Path, extractor_id: str, *args: Any, **kw: Any) -> Any:  # noqa: ANN401
+            reads.append(extractor_id)
+            return super().extract(path, extractor_id, *args, **kw)
+
+    x.wrap = lambda native: WithOffice(
+        ocr=native._ocr, scratch=native._scratch, office=LibreOffice("/bin/sh", converts)
+    )
+    x.world.clock.now += timedelta(days=2)
+    x.run(extended_formats=True)
+    assert x.by_extractor()["zip"] == [("staged", None)]
+    assert reads == ["zip", "doc"]  # the archive, and in it the held member alone
+    after = [(locator, body) for locator, _method, body in x.passages("zip")]
+    assert [body for _locator, body in after][2] == "third, converted"
+    assert {locator: body for locator, body in after if locator in before} == before
+    assert len(after) == len(before) + 1
+    assert _walk_rows(wworld) == []
 
 
 # --- one job per file (B8, S1) ----------------------------------------------------------

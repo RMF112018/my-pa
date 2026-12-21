@@ -8,10 +8,13 @@ runs real MPXJ when `MY_PA_TEST_MPXJ_LIB` and `MY_PA_TEST_JAVA` point at them.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
 import struct
+import subprocess
+import sys
 import time
 import zipfile
 from collections.abc import Sequence
@@ -36,10 +39,15 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     PassAllowance,
+    clean_text,
     select_extractor,
 )
+from my_pa.infrastructure.document_extraction import confine, image_pillow
+from my_pa.infrastructure.document_extraction import encrypted as encrypted_module
+from my_pa.infrastructure.document_extraction import tools as tools_module
 from my_pa.infrastructure.document_extraction import xer as xer_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
 from my_pa.infrastructure.document_extraction.legacy import (
     PROFILE_SETTINGS,
     LibreOffice,
@@ -58,13 +66,16 @@ from my_pa.infrastructure.document_extraction.richtext import (
     rtf_text,
 )
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
 from tests.unit.pdi_extended_samples import (
     compressed_rtf_lzfu,
     compressed_rtf_uncompressed,
     embedded,
+    message_streams,
     mpxj_json,
     msg_bytes,
+    ole_file,
     xer_text,
     xlsb_bytes,
     zip_bytes,
@@ -463,17 +474,6 @@ def test_attached_messages_nest_to_depth_three_and_deeper_is_a_gap(tmp_path: Pat
     assert any(gap.endswith("nesting_depth_exceeded") for gap in result.gaps), result.gaps
 
 
-def test_a_message_bound_defers_the_rest_and_the_next_window_resumes(tmp_path: Path) -> None:
-    data = msg_bytes(attachments=[(f"n{i}.txt", f"member {i}".encode()) for i in range(6)])
-    whole = run(tmp_path, "w.msg", data)
-    small = ExtractionLimits(max_passages=3)
-    first = run(tmp_path, "a.msg", data, limits=small, window=(1, 3))
-    assert first.status is JobStatus.PARTIAL and first.retry
-    assert first.done_through == 3
-    second = run(tmp_path, "b.msg", data, limits=small, window=(4, 6))
-    assert locators(first) + locators(second) == locators(whole)[:6]
-
-
 # --- .zip --------------------------------------------------------------------------------
 
 
@@ -511,26 +511,6 @@ def test_an_encrypted_member_is_a_gap_and_the_rest_is_read(tmp_path: Path) -> No
     assert result.status is JobStatus.PARTIAL
     assert "zip:secret.txt: encrypted_member" in result.gaps
     assert "visible" in text(result) and "hidden" not in text(result)
-
-
-def test_a_compression_bomb_member_is_a_gap_never_inflated(tmp_path: Path) -> None:
-    data = zip_bytes({"bomb.txt": b"a" * (8 << 20), "ok.txt": b"fine"})
-    result = run(tmp_path, "b.zip", data)
-    assert any(gap.startswith("zip:bomb.txt: archive_limits_exceeded") for gap in result.gaps)
-    assert "fine" in text(result)
-
-
-def test_the_member_bound_defers_the_rest_and_the_next_window_resumes(tmp_path: Path) -> None:
-    members = {f"m{i}.txt": f"member {i}".encode() for i in range(5)}
-    data = zip_bytes(members)
-    bounded = ExtractionLimits(max_archive_entries=2)
-    first = run(tmp_path, "a.zip", data, limits=bounded, window=(1, 10_000))
-    assert first.status is JobStatus.PARTIAL and first.retry
-    assert locators(first) == ["zip:m0.txt#line 1", "zip:m1.txt#line 1"]
-    assert not first.gaps  # deferred, never a gap and never dropped
-    assert first.done_through == 2
-    second = run(tmp_path, "b.zip", data, limits=bounded, window=(3, 10_000))
-    assert locators(second) == ["zip:m2.txt#line 1", "zip:m3.txt#line 1"]
 
 
 def test_archives_nest_to_depth_three_and_deeper_is_a_gap(tmp_path: Path) -> None:
@@ -598,6 +578,25 @@ def test_a_corrupt_or_over_bound_p6_export(tmp_path: Path, monkeypatch: pytest.M
     assert (over.status, over.reason) == (JobStatus.DEFERRED, "archive_limits_exceeded")
 
 
+def test_a_p6_export_past_a_record_bound_keeps_every_row_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    whole = run(tmp_path, "w.xer", xer_text(5))
+    tight = replace(xer_module.xer_limits(LIMITS), task_records=3)
+    monkeypatch.setattr(xer_module, "xer_limits", lambda _limits: tight)
+    result = run(tmp_path, "b.xer", xer_text(5))
+    assert (result.status, result.reason, result.retry) == (
+        JobStatus.PARTIAL,
+        "p6_bound_exceeded",
+        False,
+    )
+    assert result.gaps == ("line 13: p6_bound_exceeded",)  # the fourth activity's line
+    # The tables before it whole, and the open table's rows up to the bound.
+    assert "Synthetic Area" in text(result)
+    assert "A1003" in text(result) and "A1004" not in text(result)
+    assert "A1004" in text(whole)
+
+
 # --- text-shaped files and sniffing ------------------------------------------------------
 
 
@@ -615,6 +614,57 @@ def test_sniffing_reads_text_and_refuses_binary(tmp_path: Path) -> None:
     assert plain.status is JobStatus.STAGED and "line two" in text(plain)
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        ("x" + "\u6f22\u5b57\u4eee\u540d" * 120_000).encode(),
+        ("xx" + "\u6f22\u5b57\u4eee\u540d" * 120_000).encode(),
+        ("xx" + "\U0001f600" * 300_000).encode(),
+        ("x" + "\U0001f600" * 300_000).encode(),
+        b"\xff\xfe" + ("x" + "\U0001f600" * 300_000).encode("utf-16-le"),
+        b"\xff\xfe" + ("\U0001f600" * 300_000).encode("utf-16-le"),
+    ],
+)
+def test_a_long_text_is_text_wherever_its_sample_ends(tmp_path: Path, data: bytes) -> None:
+    assert len(data) > (1 << 20)
+    assert run(tmp_path, "long.dat", data).status is not JobStatus.UNSUPPORTED
+
+
+def test_an_unclosed_head_never_hides_the_page_and_its_title_is_kept(tmp_path: Path) -> None:
+    page = b"<!DOCTYPE html><html><head><title>A synthetic title</title><style>x{}</style>"
+    result = run(tmp_path, "h.html", page + b"<body><p>visible <b>content</b></p></body></html>")
+    assert text(result) == "A synthetic title\nvisible content"
+    assert html_text("<noscript><p>fallback</p></noscript><script>no()</script>") == "fallback"
+
+
+@pytest.mark.parametrize(
+    ("declared", "encoding", "charset"),
+    [
+        (1252, "cp1252", None),
+        (1252, "utf-8", None),  # the property is wrong, the bytes are not
+        (932, "cp932", None),
+        (28592, "iso8859-2", None),
+        (None, "cp1252", None),
+        (1252, "koi8-r", "koi8-r"),
+        (50220, "iso2022_jp", None),
+    ],
+)
+def test_an_html_body_is_decoded_by_what_it_is_or_says_it_is(
+    tmp_path: Path, declared: int | None, encoding: str, charset: str | None
+) -> None:
+    words = {
+        "cp932": "\u6f22\u5b57",
+        "iso2022_jp": "\u6f22\u5b57",
+        "iso8859-2": "\u0141\u00f3d\u017a",
+        "koi8-r": "\u0421\u043c\u0435\u0442\u0430",
+    }.get(encoding, "Caf\u00e9 45\u00b0 \u201cok\u201d")
+    meta = "" if charset is None else f'<meta content="text/html; charset={charset}">'
+    streams = message_streams(body=None, html="x", codepage=declared)
+    streams["__substg1.0_10130102"] = f"<html>{meta}<p>{words}</p></html>".encode(encoding)
+    result = run(tmp_path, "h.msg", ole_file(streams))
+    assert result.units[-1].text == words
+
+
 def test_html_is_stripped_to_its_text(tmp_path: Path) -> None:
     result = run(
         tmp_path,
@@ -622,7 +672,14 @@ def test_html_is_stripped_to_its_text(tmp_path: Path) -> None:
         b"<html><head><title>T</title><style>b{}</style></head>"
         b"<body><h1>Head</h1><table><tr><td>a</td><td>b</td></tr></table></body></html>",
     )
-    assert text(result).splitlines() == ["Head", "a | b"]
+    assert text(result).splitlines() == ["T", "Head", "a | b"]
+
+
+def test_a_sheet_never_splits_a_row_between_units(tmp_path: Path) -> None:
+    rows = [[f"r{r}c{c}" for c in range(4)] for r in range(3)]
+    small = replace(LIMITS, max_block_units=2)
+    result = run(tmp_path, "a.xlsb", xlsb_bytes({"S": rows}), limits=small)
+    assert locators(result) == ["'S'!A1:D1", "'S'!A2:D2", "'S'!A3:D3"]
 
 
 # --- .gif --------------------------------------------------------------------------------
@@ -897,6 +954,233 @@ def test_a_tool_is_killed_with_its_whole_process_group_at_its_deadline(tmp_path:
         time.sleep(0.1)
     else:
         pytest.fail("the grandchild outlived the deadline")
+
+
+def _alive(pid: int) -> bool:
+    listing = subprocess.run(  # noqa: S603 - fixed argv
+        ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    return bool(listing.stdout.strip()) and not listing.stdout.strip().startswith("Z")
+
+
+def test_no_converter_survives_a_hard_kill_of_its_child(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    # The converter starts a helper, kills the extraction child, and stays.
+    soffice = tmp_path / "soffice"
+    soffice.write_text(f"#!/bin/sh\nsleep 60 &\necho $! $$ > {pids}\nkill -9 $PPID\nsleep 60\n")
+    soffice.chmod(0o755)
+    scratch = ProtectedScratch(tmp_path / "s")
+    scratch.prepare()
+    extractors = IsolatedExtractors(
+        ocr=TesseractOcr("tesseract-absent-in-this-test"),
+        tesseract="tesseract",
+        ocr_timeout_seconds=1.0,
+        scratch=scratch,
+        child=ChildLimits(seconds=30.0),
+        soffice=str(soffice),
+    )
+    path = tmp_path / "a.doc"
+    path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1x")
+    started = time.monotonic()
+    result = extractors.extract(path, "doc", LIMITS, PassAllowance(1, 1))
+    assert time.monotonic() - started < 20
+    assert result.status is JobStatus.DEFERRED
+    found = [int(pid) for pid in pids.read_text().split()]
+    assert len(found) == 2
+    time.sleep(0.2)
+    assert not [pid for pid in found if _alive(pid)]
+
+
+def test_a_contained_converter_is_killed_whole_and_its_child_goes_on(tmp_path: Path) -> None:
+    marker = tmp_path / "helper"
+    program = (
+        "import sys; from pathlib import Path; "
+        "from my_pa.infrastructure.document_extraction.tools import SubprocessRunner; "
+        "status = SubprocessRunner(contained=True)(['/bin/sh', '-c', sys.argv[1]], "
+        "seconds=1.0, home=Path(sys.argv[2])); "
+        "sys.exit(7 if status is None else 8)"
+    )
+    started = time.monotonic()
+    done = subprocess.run(  # noqa: S603 - fixed argv
+        [sys.executable, "-c", program, f"sleep 30 & echo $! > {marker}; wait", str(tmp_path)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
+        start_new_session=True,
+        check=False,
+        timeout=30,
+    )
+    assert time.monotonic() - started < 10  # at its deadline, not rounds later
+    assert done.returncode == 7
+    assert not _alive(int(marker.read_text()))
+
+
+# --- no network (B7) --------------------------------------------------------------------
+
+
+def _decide(machine: str, number: int, first: int = 0, *, arch: int | None = None) -> int:
+    """The filter's verdict on one system call, by running its BPF steps."""
+    program = confine.network_filter(machine)
+    data = struct.pack("<IIQ6Q", number, arch or confine._MACHINES[machine][0], 0, first, *[0] * 5)
+    value = at = 0
+    while True:
+        code, true, false, k = program[at]
+        at += 1
+        if code == confine._RET:
+            return k
+        if code == confine._LOAD:
+            value = struct.unpack_from("<I", data, k)[0]
+        else:
+            assert code in (confine._JEQ, confine._JGE)
+            at += true if (value == k if code == confine._JEQ else value >= k) else false
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
+def test_the_filter_refuses_every_socket_but_a_unix_one(machine: str) -> None:
+    allow, refuse = 0x7FFF0000, 0x00050000 | errno.EACCES
+    _arch, make_socket, make_pair = confine._MACHINES[machine]
+    for number in (make_socket, make_pair):
+        assert _decide(machine, number, 1) == allow
+        # AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK, and high bits the kernel drops.
+        for family in (0, 2, 10, 16, 17, 40, (7 << 32) | 2):
+            assert _decide(machine, number, family) == refuse
+    assert [_decide(machine, number) for number in (425, 426, 427)] == [refuse] * 3
+    assert _decide(machine, 0) == _decide(machine, 59) == _decide(machine, 424) == allow
+    assert _decide(machine, 0, arch=0x40000003) == refuse  # i386: `socketcall`
+    if machine == "x86_64":
+        assert _decide(machine, 0x40000000 + make_socket, 2) == refuse  # x32
+
+
+def test_the_launcher_runs_no_converter_it_cannot_confine(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[list[str]] = []
+    monkeypatch.setattr(os, "execvpe", lambda _file, argv, _env: ran.append(argv))
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def attempt() -> bytes:
+        reader, writer = os.pipe()
+        try:
+            confine.main([str(writer), str(os.getppid()), "converter", "file"])
+            os.set_blocking(reader, False)
+            try:
+                return os.read(reader, 8)
+            except BlockingIOError:
+                return b""
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    calls: list[int] = []
+    monkeypatch.setattr(confine, "_prctl", lambda option, *_rest: calls.append(option))
+    monkeypatch.setattr(confine.platform, "machine", lambda: "x86_64")
+    # The filter "installed" yet a network socket still opens: refused.
+    assert (attempt(), ran) == (b"x", [])
+    assert calls == [1, 38, 22]
+    # A machine it has no filter for: refused.
+    monkeypatch.setattr(confine, "_proved", lambda: True)
+    monkeypatch.setattr(confine.platform, "machine", lambda: "riscv64")
+    assert (attempt(), ran) == (b"x", [])
+    monkeypatch.setattr(confine.platform, "machine", lambda: "aarch64")
+
+    # The kernel takes no filter: refused.
+    def refuse(option: int, *_rest: int) -> None:
+        if option == 22:
+            raise OSError(errno.EINVAL, "prctl")
+
+    monkeypatch.setattr(confine, "_prctl", refuse)
+    assert (attempt(), ran) == (b"x", [])
+    monkeypatch.setattr(confine, "_prctl", lambda *_a: None)
+    assert (attempt(), ran) == (b"", [["converter", "file"]])
+    # Its parent already gone: refused.
+    monkeypatch.setattr(os, "getppid", lambda: 1)
+    reader, writer = os.pipe()
+    assert confine.main([str(writer), "4242", "converter"]) == confine.REFUSED_STATUS
+    assert os.read(reader, 8) == b"x"
+    os.close(reader)
+    os.close(writer)
+    assert len(ran) == 1
+
+
+def test_a_converter_that_was_refused_waits_as_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text("import os, sys\nos.write(int(sys.argv[1]), b'x')\nsys.exit(97)\n")
+    monkeypatch.setattr(tools_module, "_LAUNCHER", str(launcher))
+    scratch = ProtectedScratch(tmp_path / "s")
+    scratch.prepare()
+    path = tmp_path / "a.doc"
+    path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1x")
+    office = LibreOffice(_office_install(tmp_path), SubprocessRunner())
+    legacy = extract_legacy(path, "doc", LIMITS, office, scratch, 20.0)
+    assert (legacy.status, legacy.reason) == (JobStatus.DEFERRED, "converter_unavailable")
+    java, lib = _mpxj_install(tmp_path)
+    plan = extract_mpp(path, LIMITS, MpxjTool(java, lib, SubprocessRunner()), scratch, 20.0)
+    assert (plan.status, plan.reason) == (JobStatus.DEFERRED, "converter_unavailable")
+
+
+def test_a_gif_over_the_pixel_bound_is_refused_from_its_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, target = tmp_path / "a.gif", tmp_path / "a.png"
+    Image.new("L", (20, 10), 255).save(source, "GIF")
+    assert image_pillow.gif_to_png(source, target, 200)
+    opened: list[object] = []
+    monkeypatch.setattr(image_pillow.Image, "open", lambda *a, **_k: opened.append(a))
+    assert not image_pillow.gif_to_png(source, target, 199)
+    assert opened == []  # the library is never given it
+
+
+def test_rtf_characters_that_no_text_can_hold_never_fail_a_message() -> None:
+    emoji = rtf_text(rb"{\rtf1\uc1 hi \u-10179?\u-8704? bye}")
+    assert emoji == "hi \U0001f600 bye"
+    assert rtf_text(rb"{\rtf1 a \u-10179? b}") == "a \ufffd b"
+    for wild in (rb"\u-70000?", rb"\u9999999?", rb"\u2147483648?"):
+        assert rtf_text(rb"{\rtf1 hi " + wild + rb" bye}") == "hi \ufffd bye"
+    assert rtf_text(rb"{\rtf1\uc-3 a\u8364 kept}") == "a\u20ackept"
+    named = rtf_text(rb"{\rtf1 don\rquote t \ldblquote q\rdblquote  a\emdash b\endash c\par}")
+    assert named == "don\u2019t \u201cq\u201d a\u2014b\u2013c"
+    assert clean_text("a\ud83d b\U0001f600") == "a\ufffd b\U0001f600"
+
+
+def test_compressed_rtf_is_bounded_by_what_it_says_and_by_what_it_gives() -> None:
+    says = struct.pack("<IIII", 12, 1000, 0x414C454D, 0) + b"short"
+    with pytest.raises(RtfError, match="too_large"):
+        decompress_rtf(says, 999)
+    assert decompress_rtf(says, 1000) == b"short"
+    lies = bytearray(compressed_rtf_lzfu(b"a" * 504))
+    lies[4:8] = struct.pack("<I", 1)  # declares one byte, gives five hundred and four
+    with pytest.raises(RtfError, match="too_large"):
+        decompress_rtf(bytes(lies), 100)
+    assert decompress_rtf(bytes(lies), 504) == b"a" * 504
+
+
+def test_the_profile_blocks_remote_links_and_names_a_dead_proxy() -> None:
+    assert '"BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value>' in PROFILE_SETTINGS
+    assert '"ooInetProxyType" oor:op="fuse"><value>1</value>' in PROFILE_SETTINGS
+    assert PROFILE_SETTINGS.count("<value>127.0.0.1</value>") == 2
+
+
+def test_a_protected_xls_opens_with_excels_own_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tried: list[str] = []
+
+    class Office:
+        def __init__(self, _handle: object) -> None: ...
+
+        def is_encrypted(self) -> bool:
+            return True
+
+    def attempt(_office: object, password: str) -> bytes | None:
+        tried.append(password)
+        return b"plain" if password == "VelvetSweatshop" else None  # noqa: S105
+
+    monkeypatch.setattr(encrypted_module, "_legacy_class", lambda _kind: Office)
+    monkeypatch.setattr(encrypted_module, "_try_legacy", attempt)
+    path = tmp_path / "a"
+    path.write_bytes(b"x")
+    assert encrypted_module.decrypt_legacy(path, "xls", ()) == b"plain"
+    tried.clear()
+    refused = encrypted_module.decrypt_legacy(path, "doc", ("owner",))
+    assert (refused, tried) == (encrypted_module.Refusal.NO_PASSWORD, ["owner"])
 
 
 def test_a_tool_sees_only_a_minimal_environment(

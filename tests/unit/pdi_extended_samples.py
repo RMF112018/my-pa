@@ -170,6 +170,7 @@ def message_streams(
     attachments: Sequence[tuple[str, bytes] | tuple[str, Mapping[str, bytes]]] = (),
     header: int = 32,
     prefix: str = "",
+    codepage: int | None = None,
 ) -> dict[str, bytes]:
     """The streams of one message; an attachment of `(name, streams)` is an attached message."""
     streams: dict[str, bytes] = {}
@@ -191,7 +192,11 @@ def message_streams(
     if rtf is not None:
         put(_binary(0x1009, rtf))
     streams[prefix + "__properties_version1.0"] = _properties(
-        header, [(0x0040, 0x0039, _filetime(sent))]
+        header,
+        [
+            (0x0040, 0x0039, _filetime(sent)),
+            *([] if codepage is None else [(0x0003, 0x3FDE, codepage)]),
+        ],
     )
     for number, (name, content) in enumerate(attachments):
         place = f"{prefix}__attach_version1.0_#{number:08X}/"

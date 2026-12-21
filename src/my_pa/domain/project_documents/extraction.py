@@ -48,9 +48,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_passage
+
+if TYPE_CHECKING:
+    from my_pa.domain.project_documents.containers import WalkPart
 
 __all__ = [
     "ARCHIVE_ELEVATION",
@@ -58,6 +61,7 @@ __all__ = [
     "BINARY_UNRECOGNISED",
     "CHAIN_CHANGED",
     "CHILD_MARGIN_SECONDS",
+    "CONTAINER_EXTRACTORS",
     "COUNTED_FAILURES",
     "COVERAGE_COMPLETE",
     "COVERAGE_METADATA_ONLY",
@@ -88,6 +92,7 @@ __all__ = [
     "MEMORY_FILESYSTEMS",
     "NESTING_DEPTH_EXCEEDED",
     "NO_EXTRACTOR",
+    "OCR_ENGINE_UNAVAILABLE",
     "OCR_FAILED",
     "OCR_IN_PROGRESS",
     "OCR_METHOD",
@@ -284,6 +289,7 @@ def decrypted_method(method: str) -> str:
 
 
 _CONTROL: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
 _PLACEHOLDER: Final = re.compile(r"page ([1-9][0-9]{0,6})")
 
 
@@ -547,6 +553,8 @@ class TimedOcrEngine(OcrEngine, Protocol):
 #: so a unit's ordinal never depends on a pacing setting; it also bounds what one
 #: unit adds to a child's result past the pass's share (`isolated._result_bound`).
 MAX_UNIT_CHARS: Final = 16 * 1024 * 1024
+#: Pages (or a member) that need OCR while no engine is installed: due once it is.
+OCR_ENGINE_UNAVAILABLE: Final = "ocr_engine_unavailable"
 #: The reason of a `partial` result whose gaps name no code (WP-PDI-20e).
 EXTRACTION_GAPS: Final = "extraction_gaps"
 #: Reasons and gap codes a limit recorded before WP-PDI-20e, when a per-document
@@ -631,6 +639,9 @@ class ExtractionResult:
     #: what is still to read, resumed by a later window (`PageProgress`). Its page
     #: is `done_through + 1`.
     progress: PageProgress | None = None
+    #: A container's walk (WP-PDI-25): what became of each open item the call was
+    #: given (`containers.WalkPart`); `None` when the container was not read.
+    walk: tuple[WalkPart, ...] | None = None
 
 
 #: Seconds a document's child keeps in hand beyond its last OCR page: the child
@@ -837,8 +848,12 @@ def partial_reason(gaps: Sequence[str], *, more: bool = False) -> str | None:
 
 
 def clean_text(text: str) -> str:
-    """Newlines normalized; NUL and other control characters (except tab, newline) removed."""
-    return _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    """Newlines normalized; NUL and other control characters (except tab, newline) removed.
+
+    A lone UTF-16 surrogate, which no encoding can store, becomes U+FFFD (WP-PDI-25).
+    """
+    cleaned = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    return _SURROGATE.sub("\ufffd", cleaned)
 
 
 def page_ranges(numbers: Iterable[int]) -> str:
@@ -1452,6 +1467,9 @@ def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
 PAGED_EXTRACTORS: Final = frozenset({"pdf", "image", "gif"})
 #: The extractors that OCR an image file (WP-PDI-25: `gif` is an image too).
 IMAGE_EXTRACTORS: Final = frozenset({"image", "gif"})
+#: The extractors that read a container's members through their own readers
+#: (WP-PDI-25), resumed member by member (`containers`), never by unit ordinal.
+CONTAINER_EXTRACTORS: Final = frozenset({"msg", "zip"})
 #: The gap code of pages a later pass will extract (`pages N-M: pending`).
 PENDING: Final = "pending"
 #: The reason of a `partial` job with pages still pending (replaces `pass_deadline`).
@@ -1599,7 +1617,11 @@ def checkpoint_profile(limits: ExtractionLimits, extractor_id: str) -> str:
     if extractor_id not in PAGED_EXTRACTORS:
         segmentation = UNIT_SEGMENTATION.get(extractor_id, 0)
         values += f",segmentation={segmentation},unit_chars={MAX_UNIT_CHARS}"
-
+    if extractor_id in CONTAINER_EXTRACTORS:
+        # WP-PDI-25: a container's units are its members' readers' units.
+        paged = ",".join(f"{name}={getattr(limits, name)}" for name in _PROFILE_FIELDS)
+        members = sorted({**UNIT_SEGMENTATION, **_PROFILE_REVISIONS}.items())
+        values += f",{paged},members={members}"
     digest = hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     return f"cp{_PROFILE_REVISIONS.get(extractor_id, 1)}-{digest}"
 
@@ -1797,7 +1819,8 @@ def pending_of(document: ResumableDocument) -> int:
         # A unit document's checkpoints are ordinals, never pages: what is left
         # is its open `units N+: pending` gap (corrective 1).
         return max(0, total - len(settled)) + units_pending(document.gaps)
-    return unsettled_pages(document.gaps)
+    # A container (WP-PDI-25) has no pages: its open rest, and its held places.
+    return unsettled_pages(document.gaps) + len(document.held)
 
 
 def resumable_counts(documents: Sequence[ResumableDocument]) -> dict[str, int]:
@@ -2207,6 +2230,15 @@ def due(
         return True
     if status is JobStatus.DEFERRED and reason == PASSWORD_REQUIRED:
         return password_set is not None and password_set != tried_password_set
+    if (
+        status is JobStatus.PARTIAL
+        and reason == PASSWORD_REQUIRED
+        and password_set is not None
+        and password_set != tried_password_set
+    ):
+        # WP-PDI-25: a container read but for a member that needs a password. Its
+        # other held members, if any, wait on time (below) as before.
+        return True
     if status is JobStatus.FAILED and reason == ARCHIVE_LIMITS_EXCEEDED:
         # Corrective 1: settled `failed` before an archive bound only deferred;
         # reopened (once: it is never `failed` for it again), so it is retried
@@ -2225,7 +2257,7 @@ def due(
         return True
     if status not in (JobStatus.DEFERRED, JobStatus.PARTIAL) or next_attempt_at is None:
         return False
-    if reason == "ocr_engine_unavailable":
+    if reason == OCR_ENGINE_UNAVAILABLE:
         # Waiting on the engine, not on time: due as soon as it is installed.
         return ocr_available
     return next_attempt_at <= now

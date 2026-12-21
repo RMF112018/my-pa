@@ -8,10 +8,10 @@ rendered. Units, in order:
 * `body lines A-B` -- the plain-text body; without one, the HTML body as text
   (`richtext.html_text`); without either, the compressed RTF body decompressed
   and reduced to text (`richtext.rtf_text`);
-* each attachment inline (`members`): `attachment:<n>:<name>#<unit>`, read by
-  the member's own reader; an attached message (`PR_ATTACH_METHOD` 5) is read
-  as a message in place, recursively, to `MAX_NESTING_DEPTH`. An attachment
-  by reference, an OLE object or one with no data is a gap, never a failure.
+* each attachment (`members`, read by `walk.Walk`): `attachment:<n>:<name>#<unit>`,
+  by the member's own reader; an attached message (`PR_ATTACH_METHOD` 5) is a
+  container in place, recursively, to `MAX_NESTING_DEPTH`. An attachment by
+  reference, an OLE object or one with no data is a gap, never a failure.
 
 An S/MIME-encrypted or rights-protected message (its class) is the gap
 `message: unsupported_encryption`; its envelope and attachments (the
@@ -22,6 +22,8 @@ properties, is `malformed`.
 
 from __future__ import annotations
 
+import codecs
+import re
 import struct
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -37,17 +39,9 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     UnitCollector,
-    partial_reason,
 )
 from my_pa.infrastructure.document_extraction import heartbeat
-from my_pa.infrastructure.document_extraction.members import (
-    Inline,
-    MemberFullError,
-    add_member,
-    depth_gap,
-    member_name,
-    nested_too_deep,
-)
+from my_pa.infrastructure.document_extraction.members import Member, member_name
 from my_pa.infrastructure.document_extraction.richtext import (
     RtfError,
     decompress_rtf,
@@ -56,7 +50,7 @@ from my_pa.infrastructure.document_extraction.richtext import (
 )
 from my_pa.infrastructure.document_extraction.textfiles import pack_lines
 
-__all__ = ["ENGINE_VERSION", "extract_msg"]
+__all__ = ["ENGINE_VERSION", "MessageContainer", "open_msg"]
 
 ENGINE_VERSION: Final = f"olefile {olefile.__version__}"
 _OLE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -91,6 +85,85 @@ _EMBEDDED_MESSAGE: Final = 5
 _PROTECTED: Final = ("ipm.note.smime", "ipm.note.rpmsg", "ipm.note.secure")
 
 
+#: What `olefile` and the property readers raise for a file's own bad records.
+_MALFORMED: Final = (OSError, ValueError, struct.error, IndexError, TypeError)
+
+
+def _machines(error: Exception) -> bool:
+    """Whether an error is the machine's (no space, a file-size limit), never the file's.
+
+    `olefile` raises its own `OSError`s without an `errno`; the system's carry one.
+    """
+    return isinstance(error, OSError) and error.errno is not None
+
+
+#: Windows code page numbers Python knows by another name.
+_CODECS: Final = {
+    20127: "ascii",
+    20866: "koi8-r",
+    21866: "koi8-u",
+    20932: "euc_jp",
+    51932: "euc_jp",
+    51936: "gb2312",
+    51949: "euc_kr",
+    52936: "hz",
+    54936: "gb18030",
+    65001: "utf-8",
+    **{28590 + part: f"iso8859-{part}" for part in (*range(1, 10), 13, 15)},
+    **dict.fromkeys((50220, 50221, 50222), "iso2022_jp"),
+    50225: "iso2022_kr",
+}
+_CHARSET: Final = re.compile(
+    rb"<meta[^>]{0,512}?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]{1,40})", re.I
+)
+#: How far into an HTML body its `charset` is looked for.
+_HEAD_BYTES: Final = 4096
+
+
+def _codec(codepage: object) -> str | None:
+    """The Python codec of a Windows code page number, if there is one."""
+    if not isinstance(codepage, int):
+        return None
+    number = codepage & 0xFFFF
+    return _known(_CODECS.get(number, f"cp{number}"))
+
+
+def _known(name: str) -> str | None:
+    """`name` if it is a text codec of this Python."""
+    try:
+        "".encode(name)
+        return codecs.lookup(name).name
+    except (LookupError, ValueError, TypeError):
+        return None
+
+
+def _decoded_html(data: bytes, codec: str) -> str:
+    """An HTML body's text: its mark, valid UTF-8, its own `charset`, then the message's.
+
+    UTF-8 that holds a non-ASCII character is taken at its word: text of another
+    code page is almost never valid UTF-8, and Outlook's own code page property
+    often disagrees with the bytes. A 7-bit body goes to the declared charset
+    (ISO-2022-JP is plain ASCII to any other).
+    """
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    if not data.isascii():
+        try:
+            return data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    found = _CHARSET.search(data[:_HEAD_BYTES])
+    declared = None if found is None else _known(found.group(1).decode("ascii"))
+    for name in (declared, codec):
+        if name is None or name.startswith(("utf-16", "utf-32")):
+            continue
+        try:
+            return data.decode(name)
+        except UnicodeDecodeError:
+            continue
+    return data.decode(codec, errors="replace")
+
+
 class _Message:
     """One message storage (top level, or an attached message) of an open file."""
 
@@ -99,7 +172,7 @@ class _Message:
         self.storage = storage
         self._fixed = _fixed_properties(ole, [*storage, _PROPERTIES], header)
         codepage = self._fixed.get(_INTERNET_CPID) or self._fixed.get(_CODEPAGE)
-        self._codepage = f"cp{codepage & 0xFFFF}" if isinstance(codepage, int) else "cp1252"
+        self.codec = _codec(codepage) or "cp1252"
 
     def _stream(self, name: str) -> bytes | None:
         path = [*self.storage, name]
@@ -115,10 +188,7 @@ class _Message:
             return unicode.decode("utf-16-le", errors="replace").rstrip("\x00")
         narrow = self._stream(f"__substg1.0_{prop:04X}001E")
         if narrow is not None:
-            try:
-                return narrow.decode(self._codepage, errors="replace").rstrip("\x00")
-            except LookupError:
-                return narrow.decode("cp1252", errors="replace").rstrip("\x00")
+            return narrow.decode(self.codec, errors="replace").rstrip("\x00")
         return None
 
     def binary(self, prop: int) -> bytes | None:
@@ -188,12 +258,12 @@ def _header(message: _Message) -> str:
     return "\n".join(f"{label}: {value}" for label, value in fields if value)
 
 
-def _body(message: _Message, limits: ExtractionLimits, gaps: list[str], where: str) -> str:
+def _body(message: _Message, limits: ExtractionLimits, gaps: list[str]) -> str:
     plain = message.string(_BODY)
     if plain and plain.strip():
         return plain
     html = message.binary(_HTML)
-    markup = None if html is None else html.decode("utf-8", errors="replace")
+    markup = None if html is None else _decoded_html(html, message.codec)
     if markup is None:
         markup = message.string(_HTML)
     if markup and markup.strip():
@@ -203,7 +273,7 @@ def _body(message: _Message, limits: ExtractionLimits, gaps: list[str], where: s
         try:
             return rtf_text(decompress_rtf(compressed, limits.max_part_bytes))
         except RtfError as error:
-            gaps.append(f"{where}body: rtf_{error}")
+            gaps.append(f"body: rtf_{error}")
     return ""
 
 
@@ -217,55 +287,68 @@ def _attachment_name(attachment: _Message, number: int) -> str:
     return member_name(name)
 
 
-def _read(
-    ole: olefile.OleFileIO,
-    message: _Message,
-    collector: UnitCollector,
-    gaps: list[str],
-    limits: ExtractionLimits,
-    inline: Inline,
-    depth: int,
-    prefix: str,
-) -> None:
-    """One message's units (`prefix` names an attached message's place)."""
-    heartbeat.beat()
-    where = f"{prefix}#" if prefix else ""
-    kind = (message.string(_MESSAGE_CLASS) or "").lower()
-    if kind.startswith(_PROTECTED) and "multipartsigned" not in kind:
-        gaps.append(f"{where}message: {UNSUPPORTED_ENCRYPTION}")
-    header = _header(message)
-    if header and not collector.add(f"{where}header", header, _METHOD):
-        raise MemberFullError
-    body = _body(message, limits, gaps, where)
-    if body.strip():
-        before = collector.more
-        pack_lines(collector, body, _METHOD, prefix=f"{where}body ")
-        if collector.more and not before:
-            raise MemberFullError
-    for number, storage in enumerate(message.attachments(), start=1):
+class MessageContainer:
+    """One message: its headers and body (member 0), then its attachments in order."""
+
+    has_own = True
+
+    def __init__(
+        self,
+        ole: olefile.OleFileIO,
+        message: _Message,
+        limits: ExtractionLimits,
+        *,
+        nested: bool = False,
+    ) -> None:
+        self._ole = ole
+        self._message = message
+        self._limits = limits
+        self._nested = nested
+        self._attachments = message.attachments()
+
+    @property
+    def count(self) -> int:
+        return len(self._attachments)
+
+    def own(self, collector: UnitCollector, gaps: list[str]) -> None:
         heartbeat.beat()
-        attachment = _Message(ole, storage, 8)
-        name = _attachment_name(attachment, number)
-        place = f"{where}attachment:{number}:{name}"
-        method = attachment.number(_ATTACH_METHOD)
-        embedded = [*storage, _EMBEDDED]
-        if method == _EMBEDDED_MESSAGE or attachment.has_storage(embedded):
-            if nested_too_deep(depth + 1):
-                gaps.append(depth_gap(place))
-                continue
-            _read(
-                ole, _Message(ole, embedded, 24), collector, gaps, limits, inline, depth + 1, place
-            )
-            continue
-        data = attachment.binary(_ATTACH_DATA)
+        message = self._message
+        kind = (message.string(_MESSAGE_CLASS) or "").lower()
+        if kind.startswith(_PROTECTED) and "multipartsigned" not in kind:
+            gaps.append(f"message: {UNSUPPORTED_ENCRYPTION}")
+        header = _header(message)
+        if header and not collector.add("header", header, _METHOD):
+            return
+        body = _body(message, self._limits, gaps)
+        if body.strip():
+            pack_lines(collector, body, _METHOD, prefix="body ")
+
+    def member(self, number: int) -> Member:
+        heartbeat.beat()
+        storage = self._attachments[number - 1]
+        try:
+            attachment = _Message(self._ole, storage, 8)
+            name = _attachment_name(attachment, number)
+            place = f"attachment:{number}:{name}"
+            method = attachment.number(_ATTACH_METHOD)
+            embedded = [*storage, _EMBEDDED]
+            if method == _EMBEDDED_MESSAGE or attachment.has_storage(embedded):
+                message = _Message(self._ole, embedded, 24)
+                inner = MessageContainer(self._ole, message, self._limits, nested=True)
+                return Member(place, container=inner)
+            data = attachment.binary(_ATTACH_DATA)
+        except _MALFORMED as error:
+            if _machines(error):
+                raise
+            # One attachment's records are unreadable: the others are not.
+            return Member(f"attachment:{number}", gap="malformed")
         if method not in (None, _BY_VALUE) or data is None:
-            gaps.append(f"{place}: attachment_not_embedded")
-            continue
-        if nested_too_deep(depth + 1):
-            gaps.append(depth_gap(place))
-            continue
-        result = inline(name, _writer(data), depth + 1)
-        add_member(collector, gaps, place, result)
+            return Member(place, gap="attachment_not_embedded")
+        return Member(place, name=name, size=len(data), write=_writer(data))
+
+    def close(self) -> None:
+        if not self._nested:
+            self._ole.close()
 
 
 def _writer(data: bytes) -> Callable[[BinaryIO], None]:
@@ -275,43 +358,24 @@ def _writer(data: bytes) -> Callable[[BinaryIO], None]:
     return write
 
 
-def extract_msg(
-    path: Path,
-    limits: ExtractionLimits,
-    inline: Inline,
-    window: tuple[int, int] | None = None,
-    depth: int = 0,
-) -> ExtractionResult:
-    """One `.msg` file (module docstring)."""
+def open_msg(path: Path, limits: ExtractionLimits) -> MessageContainer | ExtractionResult:
+    """The open message, or why it is not one."""
     with path.open("rb") as handle:
         if handle.read(8) != _OLE:
             return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
     try:
         ole = olefile.OleFileIO(str(path))
-    except (OSError, ValueError, struct.error, IndexError, TypeError):
+    except _MALFORMED as error:
+        if _machines(error):
+            raise
         return ExtractionResult(JobStatus.FAILED, "malformed")
-    collector = UnitCollector.of(limits, window, heartbeat.beat)
-    gaps: list[str] = []
     try:
-        if not ole.exists(_PROPERTIES):
-            return ExtractionResult(JobStatus.FAILED, "malformed")
-        try:
-            _read(ole, _Message(ole, [], 32), collector, gaps, limits, inline, depth, "")
-        except MemberFullError:
-            pass
-        except (OSError, ValueError, struct.error, IndexError, TypeError):
-            return ExtractionResult(JobStatus.FAILED, "malformed")
-    finally:
+        if ole.exists(_PROPERTIES):
+            return MessageContainer(ole, _Message(ole, [], 32), limits)
+    except BaseException as error:
         ole.close()
-    more = collector.more
-    unique = tuple(dict.fromkeys(gaps))
-    return ExtractionResult(
-        status=JobStatus.PARTIAL if more or unique else JobStatus.STAGED,
-        reason=partial_reason(unique, more=more),
-        units=tuple(collector.units),
-        total_units=None if more else len(collector.units),
-        inspected_units=None,
-        gaps=unique,
-        retry=more,
-        done_through=collector.done_through,
-    )
+        if not isinstance(error, _MALFORMED) or _machines(error):
+            raise
+        return ExtractionResult(JobStatus.FAILED, "malformed")
+    ole.close()
+    return ExtractionResult(JobStatus.FAILED, "malformed")

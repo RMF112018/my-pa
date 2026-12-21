@@ -927,14 +927,17 @@ def test_separate_pools_are_charged_apart_and_refuse_together(
     block = observed.block_size
     pools = StoragePools(
         {"nas": _pool(8 * block), "ssd": _pool(4 * block)},
-        {("work", Area.TARGET): "nas", ("work", Area.STATE): "ssd"},
+        {
+            ("work", Area.TARGET): "nas",
+            ("direct", Area.TARGET): "nas",
+            ("work", Area.STATE): "ssd",
+        },
+        {"nas": observed.total_bytes, "ssd": GIB},
     )
     bench = Bench(migrated_engine, tmp_path, pools=pools)
     # One directory is one device, so this configuration is refused as it stands.
-    with pytest.raises(ValueError, match="two storage pools"):
-        bench.begin([entry("a")], workspace="work")
-    state = bench.stores["state"]
-    state.storage_observation = lambda: replace(observed, device=observed.device + 1)  # type: ignore[method-assign]
+    assert _refused(bench, [entry("a")], workspace="work") == "admissions_paused"
+    bench.disks(state={"device": observed.device + 1, "total_bytes": GIB})
     lease = _resizable(bench, "work")
 
     def by_pool() -> dict[str, int]:

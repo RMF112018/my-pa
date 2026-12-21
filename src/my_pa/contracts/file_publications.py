@@ -9,11 +9,11 @@ Principal's use of one disk and return numbers only.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from my_pa.domain.files.publication_ledger import Need
+from my_pa.domain.files.publication_ledger import Hold, Need
 
 __all__ = [
     "FilePublicationAttemptRecord",
@@ -125,8 +125,8 @@ class FilePublicationRepository(ABC):
         """Unsettled publications of this client in this workspace, and of everyone."""
 
     @abstractmethod
-    def held(self) -> Mapping[str, tuple[int, int]]:
-        """Bytes and inodes open reservations hold, by pool, for everyone."""
+    def held(self) -> Sequence[Hold]:
+        """What open reservations hold, for everyone, by workspace, kind and pool."""
 
     @abstractmethod
     def pending_decisions(self, principal_id: str, client_ref: str) -> tuple[int, int]:

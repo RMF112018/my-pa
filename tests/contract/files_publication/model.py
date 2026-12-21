@@ -114,6 +114,9 @@ class Model:
             if item.state in {"declared", "receiving", "staged", "waiting_parent"}:
                 item.prior_stage = item.state.upper()
                 item.state = state
+        for name, outcome in self.publication.parents.items():
+            if outcome in {"waiting_parent", "pending"}:
+                self.publication.parents[name] = "cancelled"
 
     def _settled(self, state: str, now: int) -> None:
         record = self.publication
@@ -297,9 +300,6 @@ class Model:
         for item in record.items.values():
             if item.state == "pending_approval":
                 item.state = "cancelled"
-        for name, outcome in record.parents.items():
-            if outcome in {"waiting_parent", "pending"}:
-                record.parents[name] = "cancelled"
         return {
             "disposition": "CANCEL_REQUESTED",
             "reason": "APPLY_IN_FLIGHT",

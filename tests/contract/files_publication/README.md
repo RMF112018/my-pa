@@ -79,7 +79,9 @@ Single-file replacements are unchanged, including the displacing fallback on vol
 - **No token.** The ledger says a ticket is due; it never has one to store or repeat.
 - **A row is not proof of an install.** `verified` needs an observed version, length and digest. A lost observation is `applied_unverified`, and a dead worker's attempt is `indeterminate` unless the staged object is provably untouched.
 - **Space.** Stage, install, old content, directories and approval requests are held from begin and end once: transferred, released after the staged bytes are gone, or retained with an unknown outcome.
-- **Configuration inputs, not measurements:** every number in `PublicationLimits`, each pool's budget and headroom, and which areas are on separate storage. Unmapped areas share one pool.
+- **One disk, one budget.** Unmapped areas share one pool. More than one pool needs, for each, the size of the volume it is alone on. Under the admission lock every workspace is then observed, and a shared device, another volume or two volumes of one size refuse all admission (`admissions_paused`). A hold whose workspace or kind has moved counts in every pool until it ends. Thin volumes or disk images over one disk look separate to a filesystem; keep them in one pool.
+- **An end ends directories too.** A cancel or an expiry settles every `waiting_parent` or `pending` directory as `cancelled` with the header and its outbox row. Directories have no `expired`; the header says why.
+- **Configuration inputs, not measurements:** every number in `PublicationLimits`, each pool's budget and headroom, and which areas are on separate volumes.
 
 ## What the vectors do not show
 

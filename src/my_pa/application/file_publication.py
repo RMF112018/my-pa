@@ -17,6 +17,9 @@ be right about after a lost reply, a second worker or a crash:
   an earlier fence must be reconciled, never repeated.
 * **space** is held from begin until the bytes are known to be the installed
   file's, or seen to be gone. An unknown outcome keeps its space and evidence.
+  Disks and holds are read under the admission lock, never before a wait for it.
+* **an end** settles every undecided file and directory with the header and its
+  outbox row, so a terminal publication never has one waiting.
 
 Files are written only through `FileWorkspaceStore`, under a staging id given at
 begin, so a crash cannot leave staged bytes no row accounts for.
@@ -71,11 +74,14 @@ from my_pa.domain.files.publication_ledger import (
     StageSubject,
     StorageObservation,
     StoragePools,
+    StorageTopologyError,
+    charged,
     decide_stage,
     fenced_stage,
     issuance_fingerprint,
     item_needs,
     parent_needs,
+    places,
     pool_shortfall,
 )
 from my_pa.domain.files.versions import EntryKind
@@ -249,13 +255,13 @@ class FilePublicationLedger:
                 raise PublicationRefusal("request", "admissions_paused")
             entries: list[Mapping[str, Any]] = request["entries"]
             self._preflight(space, str(request["destination_root"]), entries, inventory.parents)
-            storage = self._storage(space)
             self._expire_idle(rows, creator.principal_id, now, limit=self._limits.live_global)
             rows.lock_admission()
             # The same request may have been admitted while this one waited.
             replayed = retained(rows)
             if replayed is not None:
                 return replayed
+            storage = self._storage(space)
             needs = [need for path in inventory.parents for need in storage.parent(path)]
             for entry in entries:
                 needs.extend(storage.item(entry["item_id"], entry["byte_length"]))
@@ -367,13 +373,40 @@ class FilePublicationLedger:
                 raise PublicationRefusal("relative_path", "exists", index)
 
     def _storage(self, space: ComposedFileWorkspace) -> _Storage:
-        target, state = space.store.storage_observation(), space.staging_store.storage_observation()
+        """The disks as they are now; call it under the admission lock.
+
+        With more than one pool every workspace is observed, not only this one:
+        two maps can each look right and still put one disk in two pools.
+        """
+        stores: dict[tuple[str, Area], FileWorkspaceStore] = {}
+        for each in self._spaces.values():
+            stores[each.workspace_id, Area.TARGET] = each.store
+            state_area = (each.workspace_id, Area.STATE)
+            # A direct workspace charges nothing there, but a map may name it.
+            if each.write_mode is WriteMode.APPROVAL or state_area in self._pools.areas:
+                stores[state_area] = each.staging_store
         name = space.workspace_id
-        self._pools.check({(name, Area.TARGET): target, (name, Area.STATE): state})
+        if self._pools.split(stores):
+            seen = {area: store.storage_observation() for area, store in stores.items()}
+            try:
+                self._pools.check(seen)
+            except StorageTopologyError as error:
+                raise PublicationRefusal("request", "admissions_paused") from error
+            target = seen[name, Area.TARGET]
+            state = seen.get((name, Area.STATE), target)
+        else:
+            target = space.store.storage_observation()
+            state = space.staging_store.storage_observation()
         return _Storage(
             approval=space.write_mode is WriteMode.APPROVAL,
-            pools=(self._pools.pool(name, Area.TARGET), self._pools.pool(name, Area.STATE)),
+            pools=self._pool_pair(name),
             seen=(target, state),
+        )
+
+    def _pool_pair(self, workspace_id: str) -> tuple[str, str]:
+        return (
+            self._pools.pool(workspace_id, Area.TARGET),
+            self._pools.pool(workspace_id, Area.STATE),
         )
 
     def _admit(
@@ -401,8 +434,16 @@ class FilePublicationLedger:
     def _fits(
         self, rows: FilePublicationRepository, needs: Sequence[Need], storage: _Storage
     ) -> None:
+        placed: dict[tuple[str, str], str] = {}
+        for each in self._spaces.values():
+            approval = each.write_mode is WriteMode.APPROVAL
+            pair = self._pool_pair(each.workspace_id)
+            placed |= places(each.workspace_id, approval=approval, pools=pair)
         short = pool_shortfall(
-            needs, held=rows.held(), budgets=self._pools.budgets, observed=storage.observed()
+            needs,
+            held=charged(rows.held(), placed),
+            budgets=self._pools.budgets,
+            observed=storage.observed(),
         )
         if short is not None:
             raise PublicationRefusal("entries", "quota")
@@ -433,7 +474,8 @@ class FilePublicationLedger:
         self, rows: FilePublicationRepository, publication: FilePublicationRecord, now: datetime
     ) -> None:
         self._end_items(rows, publication, _UNDECIDED, "expired", now)
-        self._close(rows, publication, "EXPIRED", now, fence="expired")
+        self._end_parents(rows, publication, now)
+        self._aggregate(rows, publication, now, fence="expired")
 
     def _expire_idle(
         self, rows: FilePublicationRepository, principal_id: str, now: datetime, *, limit: int
@@ -795,15 +837,14 @@ class FilePublicationLedger:
                 return {"disposition": publication.state, "changed": False}
             if publication.state in {"OPEN", "SEALED"}:
                 prior = self._end_items(rows, publication, _UNDECIDED, "cancelled", now)
-                self._close(rows, publication, "CANCELLED", now, fence="cancelled")
-                return {"disposition": "CANCELLED", "changed": True, "prior_stages": prior}
+                self._end_parents(rows, publication, now)
+                state = self._aggregate(rows, publication, now, fence="cancelled")
+                return {"disposition": state, "changed": True, "prior_stages": prior}
             changed = publication.fence is None
             if changed:
                 rows.update(creator.principal_id, publication_id, fence="cancelled")
                 self._end_items(rows, publication, _CANCELLABLE, "cancelled", now)
-                for parent in rows.parents(creator.principal_id, publication_id):
-                    if parent.outcome in _OPEN_PARENTS:
-                        self._end_parent(rows, publication, parent.path, "cancelled", now)
+                self._end_parents(rows, publication, now)
         return {
             "disposition": "CANCEL_REQUESTED",
             "reason": "APPLY_IN_FLIGHT",
@@ -893,21 +934,30 @@ class FilePublicationLedger:
         return publication
 
     def _aggregate(
-        self, rows: FilePublicationRepository, publication: FilePublicationRecord, now: datetime
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        now: datetime,
+        *,
+        fence: str | None = None,
     ) -> str:
-        """The publication's state from its rows; terminal exactly when nothing is pending."""
+        """The publication's state from its rows; terminal exactly when nothing is pending.
+
+        `fence` is one being set now; without it, the fence the row has.
+        """
         owner, name = publication.owner_principal_id, publication.publication_id
         current = rows.get(owner, name)
         assert current is not None  # noqa: S101 - its row is locked
+        fence = fence or current.fence
         found = settle(
             [(item.state, item.reason) for item in rows.items(owner, name)],
             [parent.outcome for parent in rows.parents(owner, name)],
-            fence=current.fence,
+            fence=fence,
         )
         if found.terminal:
-            self._close(rows, current, found.state, now, fence=current.fence)
+            self._close(rows, current, found.state, now, fence=fence)
         else:
-            rows.update(owner, name, state=found.state)
+            rows.update(owner, name, state=found.state, fence=fence)
         return found.state
 
     def refresh(self, lease: PublicationLease) -> str:
@@ -949,6 +999,22 @@ class FilePublicationLedger:
             rows.close_reservations(owner, name, "transferred", now, subject=subject, kinds=made)
         rows.close_reservations(owner, name, "released", now, subject=subject)
 
+    def _end_parents(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        now: datetime,
+        *,
+        inside: str = "",
+    ) -> None:
+        """End every undecided directory. Nothing was made, so its space is free again.
+
+        A directory has no `expired` outcome: the header says why it ended.
+        """
+        for parent in rows.parents(publication.owner_principal_id, publication.publication_id):
+            if parent.path.startswith(inside) and parent.outcome in _OPEN_PARENTS:
+                self._end_parent(rows, publication, parent.path, "cancelled", now)
+
     def _end_below(
         self,
         rows: FilePublicationRepository,
@@ -958,9 +1024,7 @@ class FilePublicationLedger:
     ) -> None:
         owner, name = publication.owner_principal_id, publication.publication_id
         inside = path + "/"
-        for parent in rows.parents(owner, name):
-            if parent.path.startswith(inside) and parent.outcome in _OPEN_PARENTS:
-                self._end_parent(rows, publication, parent.path, "cancelled", now)
+        self._end_parents(rows, publication, now, inside=inside)
         for item in rows.items(owner, name):
             if item.relative_path.startswith(inside) and item.state in _STARTABLE:
                 rows.update_item(
@@ -1253,9 +1317,9 @@ class FilePublicationLedger:
             items = {
                 item.item_id: item for item in rows.items(lease.principal_id, lease.publication_id)
             }
+            rows.lock_admission()
             storage = self._storage(self._space_of(publication))
             needs = storage.item(item_id, items[item_id].byte_length, replaced_length)
-            rows.lock_admission()
             held = {
                 (each.subject, each.kind): each
                 for each in rows.reservations(lease.principal_id, lease.publication_id)

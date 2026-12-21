@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,15 +37,17 @@ from my_pa.application.file_publication import (
 )
 from my_pa.application.file_workspace import ComposedFileWorkspace, pending_binding
 from my_pa.application.file_workspace_approval import FileApprovalOperator
-from my_pa.contracts.ports import FilePendingChange
+from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import PublicationRefusal, StrategyRefusal, UncertainInstall
 from my_pa.domain.files.publication_ledger import (
     SHARED_POOL,
+    Area,
     AttemptOutcome,
     PoolBudget,
     PublicationLimits,
+    StorageObservation,
     StoragePools,
 )
 from my_pa.domain.files.workspaces import WriteMode
@@ -139,6 +142,8 @@ class Bench:
                 pending=self.pending,
             ),
         )
+        for name, store in (*self.stores.items(), ("work", self.spaces[1].store)):
+            self._overlay(name, store)
         audit = SqlAlchemyAuditSink(engine)
         self.unit_of_work: Callable[[], SqlAlchemyUnitOfWork] = lambda: SqlAlchemyUnitOfWork(
             engine, audit=audit
@@ -158,6 +163,33 @@ class Bench:
             apply_stores={"work": self.stores["work"]},
             clock=self.now,
         )
+
+    # ---- the disks: read for real, then what a case says is different ------------------------
+
+    def disks(self, **changes: Mapping[str, Any]) -> None:
+        """Say what the areas named report from now on, here and in child processes.
+
+        Only these fields are injected; the rest is the real `statvfs` answer.
+        """
+        path = self.base / "disks.json"
+        held = json.loads(path.read_text()) if path.exists() else {}
+        for name, values in changes.items():
+            held[name] = {**held.get(name, {}), **values}
+        fresh = self.base / "disks.new"
+        fresh.write_text(json.dumps(held))
+        fresh.replace(path)  # whole or not at all: another process may be reading
+
+    def _overlay(self, name: str, store: Any) -> None:
+        real, path = store.storage_observation, self.base / "disks.json"
+        known = {field.name for field in fields(StorageObservation)}
+
+        def observed() -> StorageObservation:
+            said = json.loads(path.read_text()).get(name, {}) if path.exists() else {}
+            if said.get("missing"):
+                raise FileWorkspaceUnavailableError
+            return replace(real(), **{key: value for key, value in said.items() if key in known})
+
+        store.storage_observation = observed
 
     def now(self) -> datetime:
         return datetime.fromtimestamp(self.at, UTC)
@@ -374,6 +406,20 @@ def _limits(options: Mapping[str, Any]) -> PublicationLimits:
     return PublicationLimits(admitting=True, **options.get("limits", {}))
 
 
+def pools_of(said: Mapping[str, Any]) -> StoragePools:
+    """Pools from plain JSON: budgets in bytes, `workspace/area` names, volume sizes."""
+    known = {field.name for field in fields(StoragePools)}
+    more = {name: said[name] for name in ("volumes",) if name in said and name in known}
+    return StoragePools(
+        {name: PoolBudget(size, 100_000, 0, 0) for name, size in said["budgets"].items()},
+        {
+            (name.split("/")[0], Area(name.split("/")[1])): pool
+            for name, pool in said.get("areas", {}).items()
+        },
+        **more,
+    )
+
+
 def _die_after_commit() -> None:
     """Exit as the next transaction has committed, before anyone hears of it."""
     original = SqlAlchemyUnitOfWork.__exit__
@@ -398,15 +444,32 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
         engine,
         Path(options["base"]),
         budget=_budget(options),
+        pools=pools_of(options["pools"]) if "pools" in options else None,
         limits=_limits(options),
         at=options.get("at", T0),
     )
     if options.get("die") == "before" and job != "finalize":
         _die_before_commit()
+    if options.get("die") == "after" and job == "cancel":
+        _die_after_commit()
     _wait(options.get("start", 0))
     try:
         if job == "begin":
-            return bench.ledger.begin(CREATOR, options["request"])
+            creator = PublicationCreator(PRINCIPAL, options.get("client", LOCAL))
+            return bench.ledger.begin(creator, options["request"])
+        if job == "resize":
+            held = PublicationLease(
+                PRINCIPAL, options["publication"], options["worker"], options["fence"], bench.now()
+            )
+            bench.ledger.resize(held, options["item"], replaced_length=options["replaced"])
+            return {"resized": options["publication"]}
+        if job == "cancel":
+            return bench.ledger.cancel(CREATOR, options["publication"])
+        if job == "settle_parent":
+            held = PublicationLease(
+                PRINCIPAL, options["publication"], options["worker"], options["fence"], bench.now()
+            )
+            return bench.ledger.settle_parent(held, options["path"], options["outcome"])
         if job == "stage":
             return bench.ledger.stage(
                 CREATOR, options["publication"], options["manifest"], options["items"]

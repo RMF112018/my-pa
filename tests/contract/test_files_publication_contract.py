@@ -242,6 +242,21 @@ def test_transition_vector(vector: dict[str, Any]) -> None:
             assert ("token" in result) is (result["disposition"] == "ISSUED")
 
 
+@pytest.mark.parametrize("way", ["cancel", "expiry"])
+def test_an_early_end_leaves_no_parent_waiting_in_the_model(way: str) -> None:
+    """No vector has parents here, so the model said nothing about them (WP2 R02, C02)."""
+    model, at = Model(), VECTORS["t0"]
+    key = f"fpk1_{at}_{0:032x}"
+    begun = {"key": key, "manifest": "m", "items": ["a"], "parents": ["d", "d/e"]}
+    model.step("begin", begun, at)
+    if way == "cancel":
+        model.step("cancel", {}, at + 1)
+    else:
+        model.step("cancel", {}, at + 24 * 3600 + 1)
+    assert model.publication.state == {"cancel": "CANCELLED", "expiry": "EXPIRED"}[way]
+    assert model.publication.parents == {"d": "cancelled", "d/e": "cancelled"}
+
+
 STAGING = {"begin", "stage", "write", "complete"}
 
 

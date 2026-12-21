@@ -30,7 +30,7 @@ from my_pa.contracts.file_publications import (
     FilePublicationRepository,
     FilePublicationReservationRecord,
 )
-from my_pa.domain.files.publication_ledger import Need
+from my_pa.domain.files.publication_ledger import Hold, Need
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -100,18 +100,26 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         ).one()
         return int(row[0]), int(row[1])
 
-    def held(self) -> Mapping[str, tuple[int, int]]:
-        table = file_publication_reservations
+    def held(self) -> Sequence[Hold]:
+        table, headers = file_publication_reservations, file_publications
+        place = (headers.c.workspace_id, table.c.kind, table.c.pool_id)
         rows = self._everyone(
-            select(
-                table.c.pool_id,
-                func.sum(table.c.reserved_bytes),
-                func.sum(table.c.reserved_inodes),
+            select(*place, func.sum(table.c.reserved_bytes), func.sum(table.c.reserved_inodes))
+            .join_from(
+                table,
+                headers,
+                and_(
+                    headers.c.publication_id == table.c.publication_id,
+                    matching_partition_criterion(headers, table),
+                ),
             )
             .where(table.c.closed_at.is_(None))
-            .group_by(table.c.pool_id)
+            .group_by(*place)
         )
-        return {str(pool): (int(size), int(inodes)) for pool, size, inodes in rows}
+        return [
+            Hold(str(workspace), str(kind), str(pool), int(size), int(inodes))
+            for workspace, kind, pool, size, inodes in rows
+        ]
 
     def pending_decisions(self, principal_id: str, client_ref: str) -> tuple[int, int]:
         table = file_publication_reservations

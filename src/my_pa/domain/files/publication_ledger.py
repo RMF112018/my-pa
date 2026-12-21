@@ -8,8 +8,9 @@ registered, so nothing outside the tests reaches this module.
 and its state directory, can sit on one disk under different device numbers
 (btrfs shares, APFS volumes), and counting them apart would admit the same free
 space twice. So an area belongs to the one shared pool unless the operator's
-configuration names another (`StoragePools`), and an area on one device cannot
-be in two pools.
+configuration names another, and a configuration with more than one pool has to
+say which volume each pool is alone on (`StoragePools.check`). Held space whose
+place no longer matches the configuration counts against every pool (`charged`).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ __all__ = [
     "TERMINAL_STATES",
     "Area",
     "AttemptOutcome",
+    "Hold",
     "Need",
     "PoolBudget",
     "PublicationLimits",
@@ -38,11 +40,14 @@ __all__ = [
     "StageSubject",
     "StorageObservation",
     "StoragePools",
+    "StorageTopologyError",
+    "charged",
     "decide_stage",
     "fenced_stage",
     "issuance_fingerprint",
     "item_needs",
     "parent_needs",
+    "places",
     "pool_shortfall",
 ]
 
@@ -202,6 +207,9 @@ class StorageObservation:
 
     device: int
     block_size: int
+    #: The whole filesystem's size. APFS volumes and btrfs shares on one disk
+    #: have a device number each and this in common.
+    total_bytes: int
     free_bytes: int
     free_inodes: int | None
 
@@ -220,23 +228,52 @@ class PoolBudget:
     headroom_inodes: int
 
 
+class StorageTopologyError(ValueError):
+    """The configured pools are not shown to be separate storage; nothing is admitted."""
+
+
 @dataclass(frozen=True, slots=True)
 class StoragePools:
-    """The operator's budgets, and which areas are not on the shared pool."""
+    """The operator's budgets, and which areas are not on the shared pool.
+
+    `volumes` is needed only for more than one pool: the total size of the
+    volume the operator checked each pool to be alone on.
+    """
 
     budgets: Mapping[str, PoolBudget]
     areas: Mapping[tuple[str, Area], str] = field(default_factory=dict)
+    volumes: Mapping[str, int] = field(default_factory=dict)
 
     def pool(self, workspace_id: str, area: Area) -> str:
         return self.areas.get((workspace_id, area), SHARED_POOL)
 
+    def split(self, areas: Iterable[tuple[str, Area]]) -> bool:
+        """Whether these areas, with every one configured, use more than one pool."""
+        return len({self.pool(*area) for area in (*areas, *self.areas)}) > 1
+
     def check(self, observed: Mapping[tuple[str, Area], StorageObservation]) -> None:
-        """Refuse a configuration that puts one device in two pools."""
+        """Refuse split pools unless `observed`, every area there is, bears them out.
+
+        One device in two pools is one budget spent twice. Two devices prove
+        nothing, so each area must be on the very volume its pool names, and two
+        pools whose volumes have one size are taken for one disk. Two thin
+        volumes or disk images over one disk can still pass if an operator
+        vouches for them; no filesystem reports that.
+        """
+        if not self.split(observed):
+            return
+        if not self.areas.keys() <= observed.keys():
+            raise StorageTopologyError("a configured storage area was not observed")
         pools: dict[int, str] = {}
-        for (workspace_id, area), seen in observed.items():
-            pool = self.pool(workspace_id, area)
+        for area, seen in observed.items():
+            pool = self.pool(*area)
             if pools.setdefault(seen.device, pool) != pool:
-                raise ValueError("one device is configured in two storage pools")
+                raise StorageTopologyError("one device is configured in two storage pools")
+            if self.volumes.get(pool) != seen.total_bytes:
+                raise StorageTopologyError("a storage pool is not on the volume it names")
+        sizes = [self.volumes[pool] for pool in set(pools.values())]
+        if len(set(sizes)) != len(sizes):
+            raise StorageTopologyError("two storage pools may share one volume")
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +328,44 @@ def parent_needs(
     if approval:
         needs.append(Need(subject, ReservationKind.PENDING, pools[1], storage[1].allocated(0)))
     return tuple(needs)
+
+
+@dataclass(frozen=True, slots=True)
+class Hold:
+    """Open reservations of one workspace and kind, as they were charged."""
+
+    workspace_id: str
+    kind: str
+    pool_id: str
+    bytes: int
+    inodes: int
+
+
+def places(
+    workspace_id: str, *, approval: bool, pools: tuple[str, str]
+) -> dict[tuple[str, str], str]:
+    """The pool each kind of reservation is charged to now, by workspace and kind."""
+    on_state = {ReservationKind.STAGE, ReservationKind.PENDING} if approval else set()
+    return {(workspace_id, kind.value): pools[kind in on_state] for kind in ReservationKind}
+
+
+def charged(
+    holds: Iterable[Hold], placed: Mapping[tuple[str, str], str]
+) -> dict[str, tuple[int, int]]:
+    """What is held in each pool under the current configuration.
+
+    A hold counts in its pool while that is still where its workspace and kind
+    are placed. After a remap, a mode change or a workspace this service does not
+    know, its bytes are somewhere but not known to be elsewhere, so it counts in
+    every pool until it ends. Its row keeps the pool it was charged to.
+    """
+    totals = dict.fromkeys(placed.values(), (0, 0))
+    for hold in holds:
+        home = placed.get((hold.workspace_id, hold.kind))
+        for pool_id in (home,) if home == hold.pool_id else tuple(totals):
+            size, inodes = totals[pool_id]
+            totals[pool_id] = (size + hold.bytes, inodes + hold.inodes)
+    return totals
 
 
 def pool_shortfall(

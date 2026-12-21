@@ -1,0 +1,449 @@
+"""The publication ledger on PostgreSQL (BWFP WP2; see `contracts/file_publications.py`).
+
+Statements only: which change is due is the service's. Every statement composes
+`_mine` (`partition_criterion`) or stamps `principal_bound_values`, except the
+three admission totals, which must add up every Principal's use of the shared
+disk and answer counts and sums only (`_everyone`).
+
+Admissions and growth take one advisory lock, so two of them never both see the
+same free space. Everything else takes the publication's row lock first, then
+the admission lock if it needs it, so the two cannot wait on each other.
+Nothing is deleted; the row triggers refuse what these statements never ask.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, fields
+from datetime import datetime
+from typing import Any, Final
+
+from sqlalchemy import Connection, Select, Table, and_, exists, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from my_pa.contracts.file_publications import (
+    FilePublicationAttemptRecord,
+    FilePublicationItemRecord,
+    FilePublicationParentRecord,
+    FilePublicationRecord,
+    FilePublicationRepository,
+    FilePublicationReservationRecord,
+)
+from my_pa.domain.files.publication_ledger import Need
+from my_pa.infrastructure.persistence.principal_scope import (
+    capture_context,
+    matching_partition_criterion,
+    partition_criterion,
+    principal_bound_values,
+)
+from my_pa.infrastructure.persistence.tables import (
+    file_publication_attempts,
+    file_publication_issuances,
+    file_publication_items,
+    file_publication_outbox,
+    file_publication_parents,
+    file_publication_reservations,
+    file_publications,
+)
+
+__all__ = ["SqlFilePublicationRepository"]
+
+#: `pg_advisory_xact_lock` key, built as `file_workspace.workspace_lock_key` is.
+_ADMISSION_LOCK: Final = int.from_bytes(
+    hashlib.sha256(b"file-publication-admission").digest()[:8], byteorder="big", signed=True
+)
+_OPEN: Final = ("held", "retained")
+
+
+def _record[RecordT](kind: type[RecordT], row: Mapping[str, Any]) -> RecordT:
+    names = [field.name for field in fields(kind)]  # type: ignore[arg-type]
+    return kind(**{name: row[name] for name in names})
+
+
+def _mine(table: Table, principal_id: str, *criteria: Any) -> Any:  # noqa: ANN401
+    return and_(partition_criterion(table, capture_context(principal_id)), *criteria)
+
+
+class SqlFilePublicationRepository(FilePublicationRepository):
+    def __init__(self, connection: Connection) -> None:
+        self._connection: Final = connection
+
+    def _all(self, statement: Select[Any]) -> Sequence[Any]:
+        return self._connection.execute(statement).mappings().all()
+
+    def _insert(self, table: Table, principal_id: str, rows: Sequence[dict[str, Any]]) -> None:
+        if rows:
+            context = capture_context(principal_id)
+            bound = [principal_bound_values(row, table, context) for row in rows]
+            self._connection.execute(pg_insert(table), bound)
+
+    # ---- admission ------------------------------------------------------------------
+
+    def lock_admission(self) -> None:
+        self._connection.execute(select(func.pg_advisory_xact_lock(_ADMISSION_LOCK))).scalar_one()
+
+    def _everyone(self, statement: Select[Any]) -> Any:  # noqa: ANN401
+        """A total over every Principal: counts and sums, never a row."""
+        return self._connection.execute(statement)
+
+    def live_counts(self, principal_id: str, client_ref: str, workspace_id: str) -> tuple[int, int]:
+        table = file_publications
+        own = _mine(
+            table,
+            principal_id,
+            table.c.client_ref == client_ref,
+            table.c.workspace_id == workspace_id,
+        )
+        row = self._everyone(
+            select(func.count().filter(own), func.count()).where(table.c.settled_at.is_(None))
+        ).one()
+        return int(row[0]), int(row[1])
+
+    def held(self) -> Mapping[str, tuple[int, int]]:
+        table = file_publication_reservations
+        rows = self._everyone(
+            select(
+                table.c.pool_id,
+                func.sum(table.c.reserved_bytes),
+                func.sum(table.c.reserved_inodes),
+            )
+            .where(table.c.closed_at.is_(None))
+            .group_by(table.c.pool_id)
+        )
+        return {str(pool): (int(size), int(inodes)) for pool, size, inodes in rows}
+
+    def pending_decisions(self, principal_id: str, client_ref: str) -> tuple[int, int]:
+        table = file_publication_reservations
+        own = _mine(table, principal_id, table.c.client_ref == client_ref)
+        row = self._everyone(
+            select(func.count().filter(own), func.count()).where(
+                table.c.closed_at.is_(None), table.c.kind == "pending"
+            )
+        ).one()
+        return int(row[0]), int(row[1])
+
+    def insert(
+        self,
+        publication: FilePublicationRecord,
+        *,
+        parents: Sequence[FilePublicationParentRecord],
+        items: Sequence[FilePublicationItemRecord],
+        needs: Sequence[Need],
+    ) -> None:
+        header = asdict(publication)
+        principal_id = header.pop("owner_principal_id")
+        self._insert(file_publications, principal_id, [header])
+        key = {"publication_id": publication.publication_id}
+        for table, records in (
+            (file_publication_parents, parents),
+            (file_publication_items, items),
+        ):
+            self._insert(table, principal_id, [{**key, **asdict(record)} for record in records])
+        self._insert(
+            file_publication_reservations,
+            principal_id,
+            [self._reservation(publication, need) for need in needs],
+        )
+
+    @staticmethod
+    def _reservation(publication: FilePublicationRecord, need: Need) -> dict[str, Any]:
+        return {
+            "publication_id": publication.publication_id,
+            "client_ref": publication.client_ref,
+            "subject": need.subject,
+            "kind": need.kind.value,
+            "pool_id": need.pool_id,
+            "reserved_bytes": need.bytes,
+            "reserved_inodes": need.inodes,
+            "state": "held",
+            "closed_at": None,
+        }
+
+    # ---- reads ----------------------------------------------------------------------
+
+    def _publications(
+        self,
+        principal_id: str,
+        *criteria: Any,  # noqa: ANN401
+        limit: int = 1,
+        lock: str | None = None,
+    ) -> tuple[FilePublicationRecord, ...]:
+        table = file_publications
+        statement = (
+            select(table)
+            .where(_mine(table, principal_id, *criteria))
+            .order_by(table.c.touched_at, table.c.publication_id)
+            .limit(limit)
+        )
+        if lock is not None:
+            statement = statement.with_for_update(skip_locked=lock == "skip")
+        return tuple(_record(FilePublicationRecord, row) for row in self._all(statement))
+
+    def get(
+        self, principal_id: str, publication_id: str, *, for_update: bool = False
+    ) -> FilePublicationRecord | None:
+        found = self._publications(
+            principal_id,
+            file_publications.c.publication_id == publication_id,
+            lock="wait" if for_update else None,
+        )
+        return found[0] if found else None
+
+    def by_key(
+        self, principal_id: str, client_ref: str, workspace_id: str, request_key: str
+    ) -> FilePublicationRecord | None:
+        table = file_publications
+        found = self._publications(
+            principal_id,
+            table.c.client_ref == client_ref,
+            table.c.workspace_id == workspace_id,
+            table.c.request_key == request_key,
+        )
+        return found[0] if found else None
+
+    def _children(self, table: Table, principal_id: str, publication_id: str) -> Select[Any]:
+        return select(table).where(
+            _mine(table, principal_id, table.c.publication_id == publication_id)
+        )
+
+    def items(
+        self, principal_id: str, publication_id: str
+    ) -> tuple[FilePublicationItemRecord, ...]:
+        rows = self._all(self._children(file_publication_items, principal_id, publication_id))
+        # Sorted here: a database collation need not be the contract's byte order.
+        found = (_record(FilePublicationItemRecord, row) for row in rows)
+        return tuple(sorted(found, key=lambda item: item.item_id))
+
+    def parents(
+        self, principal_id: str, publication_id: str
+    ) -> tuple[FilePublicationParentRecord, ...]:
+        rows = self._all(self._children(file_publication_parents, principal_id, publication_id))
+        found = (_record(FilePublicationParentRecord, row) for row in rows)
+        return tuple(sorted(found, key=lambda parent: parent.path))
+
+    def attempts(
+        self, principal_id: str, publication_id: str
+    ) -> tuple[FilePublicationAttemptRecord, ...]:
+        table = file_publication_attempts
+        rows = self._all(
+            self._children(table, principal_id, publication_id).order_by(
+                table.c.lease_fence, table.c.started_at, table.c.attempt_id
+            )
+        )
+        return tuple(_record(FilePublicationAttemptRecord, row) for row in rows)
+
+    def reservations(
+        self, principal_id: str, publication_id: str
+    ) -> tuple[FilePublicationReservationRecord, ...]:
+        table = file_publication_reservations
+        rows = self._all(
+            self._children(table, principal_id, publication_id).order_by(
+                table.c.subject, table.c.kind
+            )
+        )
+        return tuple(_record(FilePublicationReservationRecord, row) for row in rows)
+
+    def issuance(
+        self, principal_id: str, publication_id: str, item_id: str, issuance_id: str
+    ) -> tuple[str, int] | None:
+        table = file_publication_issuances
+        rows = self._all(
+            self._children(table, principal_id, publication_id).where(
+                table.c.item_id == item_id, table.c.issuance_id == issuance_id
+            )
+        )
+        return (rows[0]["fingerprint"], rows[0]["issued_generation"]) if rows else None
+
+    def origin(
+        self,
+        principal_id: str,
+        *,
+        staged_upload_id: str | None = None,
+        pending_change_id: str | None = None,
+    ) -> tuple[str, str] | None:
+        table = file_publication_items
+        if (staged_upload_id is None) is (pending_change_id is None):
+            raise ValueError("name one staged upload or one pending change")
+        named = (
+            table.c.staged_upload_id == staged_upload_id
+            if pending_change_id is None
+            else table.c.pending_change_id == pending_change_id
+        )
+        rows = self._all(select(table).where(_mine(table, principal_id, named)))
+        return (rows[0]["publication_id"], rows[0]["item_id"]) if rows else None
+
+    def undelivered(self, principal_id: str, topic: str) -> tuple[str, ...]:
+        table = file_publication_outbox
+        rows = self._all(
+            select(table)
+            .where(
+                _mine(table, principal_id, table.c.topic == topic, table.c.delivered_at.is_(None))
+            )
+            .order_by(table.c.created_at, table.c.publication_id)
+        )
+        return tuple(row["publication_id"] for row in rows)
+
+    # ---- guarded writes ----------------------------------------------------------------
+
+    def _change(self, table: Table, principal_id: str, *criteria: Any, **values: object) -> int:  # noqa: ANN401
+        return self._connection.execute(
+            update(table).where(_mine(table, principal_id, *criteria)).values(**values)
+        ).rowcount
+
+    def update(self, principal_id: str, publication_id: str, **values: object) -> None:
+        table = file_publications
+        self._change(
+            table,
+            principal_id,
+            table.c.publication_id == publication_id,
+            revision=table.c.revision + 1,
+            **values,
+        )
+
+    def update_item(
+        self, principal_id: str, publication_id: str, item_id: str, **values: object
+    ) -> None:
+        table = file_publication_items
+        named = (table.c.publication_id == publication_id, table.c.item_id == item_id)
+        self._change(table, principal_id, *named, **values)
+
+    def update_parent(
+        self, principal_id: str, publication_id: str, path: str, **values: object
+    ) -> None:
+        table = file_publication_parents
+        named = (table.c.publication_id == publication_id, table.c.path == path)
+        self._change(table, principal_id, *named, **values)
+
+    def record_issuance(
+        self,
+        principal_id: str,
+        publication_id: str,
+        item_id: str,
+        issuance_id: str,
+        *,
+        fingerprint: str,
+        supplied_generation: int,
+        issued_generation: int,
+        disposition: str,
+        now: datetime,
+    ) -> None:
+        row = {
+            "publication_id": publication_id,
+            "item_id": item_id,
+            "issuance_id": issuance_id,
+            "fingerprint": fingerprint,
+            "supplied_generation": supplied_generation,
+            "issued_generation": issued_generation,
+            "disposition": disposition,
+            "issued_at": now,
+        }
+        self._insert(file_publication_issuances, principal_id, [row])
+
+    def insert_attempt(self, principal_id: str, attempt: FilePublicationAttemptRecord) -> None:
+        self._insert(file_publication_attempts, principal_id, [asdict(attempt)])
+
+    def settle_attempt(self, principal_id: str, attempt_id: str, **values: object) -> bool:
+        table = file_publication_attempts
+        open_attempt = (table.c.attempt_id == attempt_id, table.c.outcome.is_(None))
+        return self._change(table, principal_id, *open_attempt, **values) == 1
+
+    def write_outbox(
+        self, principal_id: str, publication_id: str, topic: str, now: datetime
+    ) -> None:
+        row = {"publication_id": publication_id, "topic": topic, "created_at": now}
+        self._insert(file_publication_outbox, principal_id, [row])
+
+    def deliver_outbox(
+        self, principal_id: str, publication_id: str, topic: str, now: datetime
+    ) -> bool:
+        table = file_publication_outbox
+        waiting = (
+            table.c.publication_id == publication_id,
+            table.c.topic == topic,
+            table.c.delivered_at.is_(None),
+        )
+        return self._change(table, principal_id, *waiting, delivered_at=now) == 1
+
+    def close_reservations(
+        self,
+        principal_id: str,
+        publication_id: str,
+        state: str,
+        now: datetime,
+        *,
+        subject: str | None = None,
+        kinds: Sequence[str] = (),
+    ) -> int:
+        table = file_publication_reservations
+        chosen = [table.c.publication_id == publication_id, table.c.state == "held"]
+        if subject is not None:
+            chosen.append(table.c.subject == subject)
+        if kinds:
+            chosen.append(table.c.kind.in_(kinds))
+        closed = None if state in _OPEN else now
+        return self._change(table, principal_id, *chosen, state=state, closed_at=closed)
+
+    def grow_reservation(self, principal_id: str, publication_id: str, need: Need) -> None:
+        publication = self.get(principal_id, publication_id)
+        if publication is None:  # pragma: no cover - the caller holds its row lock
+            raise ValueError("no such publication")
+        table = file_publication_reservations
+        row = principal_bound_values(
+            self._reservation(publication, need), table, capture_context(principal_id)
+        )
+        statement = pg_insert(table).values(row)
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                constraint="file_publication_reservations_pkey",
+                set_={
+                    "reserved_bytes": func.greatest(table.c.reserved_bytes, need.bytes),
+                    "reserved_inodes": func.greatest(table.c.reserved_inodes, need.inodes),
+                },
+                where=_mine(table, principal_id, table.c.state == "held"),
+            )
+        )
+
+    # ---- workers --------------------------------------------------------------------
+
+    def lock_claimable(self, principal_id: str, now: datetime) -> FilePublicationRecord | None:
+        table = file_publications
+        found = self._publications(
+            principal_id,
+            or_(
+                table.c.state == "SEALED",
+                and_(
+                    table.c.state.in_(("APPLYING", "AWAITING_APPROVAL")),
+                    or_(table.c.lease_expires_at.is_(None), table.c.lease_expires_at <= now),
+                ),
+            ),
+            lock="skip",
+        )
+        return found[0] if found else None
+
+    def lock_idle(
+        self, principal_id: str, before: datetime, limit: int
+    ) -> tuple[FilePublicationRecord, ...]:
+        table = file_publications
+        idle = (table.c.state == "OPEN", table.c.touched_at < before)
+        return self._publications(principal_id, *idle, limit=limit, lock="skip")
+
+    def lock_unreleased(self, principal_id: str, limit: int) -> tuple[FilePublicationRecord, ...]:
+        table, held, items = (
+            file_publications,
+            file_publication_reservations,
+            file_publication_items,
+        )
+        settled_item = exists().where(
+            matching_partition_criterion(items, held),
+            items.c.publication_id == held.c.publication_id,
+            held.c.subject == "item:" + items.c.item_id,
+            items.c.settled_at.is_not(None),
+        )
+        due = exists().where(
+            matching_partition_criterion(held, table),
+            held.c.publication_id == table.c.publication_id,
+            held.c.state == "held",
+            or_(table.c.settled_at.is_not(None), settled_item),
+        )
+        return self._publications(principal_id, due, limit=limit, lock="skip")

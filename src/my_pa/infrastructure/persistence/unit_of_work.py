@@ -215,6 +215,7 @@ from my_pa.infrastructure.persistence.entity_reenrichment import (
     SqlReenrichmentWorkRepository,
 )
 from my_pa.infrastructure.persistence.extraction import coverage_for
+from my_pa.infrastructure.persistence.file_publications import SqlFilePublicationRepository
 from my_pa.infrastructure.persistence.file_workspace import SqlFileWorkspaceRepository
 from my_pa.infrastructure.persistence.goodnotes import (
     decide_goodnotes_review,
@@ -1507,6 +1508,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def file_workspace(self) -> SqlFileWorkspaceRepository:
         """The files workspace rows, on this transaction's connection (files WP5)."""
         return SqlFileWorkspaceRepository(self._open)
+
+    @property
+    def file_publications(self) -> SqlFilePublicationRepository:
+        """The bulk publication ledger, on this transaction's connection (BWFP WP2)."""
+        return SqlFilePublicationRepository(self._open)
 
     @property
     def meeting_notebooks(self) -> SqlMeetingNotebookRepository:

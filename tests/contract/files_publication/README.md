@@ -71,6 +71,16 @@ Why: putting another writer's bytes back after an exchange is not preservation. 
 
 Single-file replacements are unchanged, including the displacing fallback on volumes without hard links.
 
+## The ledger (WP2)
+
+`application/file_publication.py` keeps these rules in PostgreSQL (seven `knowledge.file_publication*` tables, revision and parent provisional until the integrator assigns them). `tests/database/test_file_publications.py` replays the transition vectors against it, except the three `tr-status-*` paging ones, which are the transport's. Nothing composes the service, and its limits admit nothing by default.
+
+- **Rows are kept.** Nothing deletes one. After 30 days a settled key answers `expired_intent` by its time, so no purge can revive it.
+- **No token.** The ledger says a ticket is due; it never has one to store or repeat.
+- **A row is not proof of an install.** `verified` needs an observed version, length and digest. A lost observation is `applied_unverified`, and a dead worker's attempt is `indeterminate` unless the staged object is provably untouched.
+- **Space.** Stage, install, old content, directories and approval requests are held from begin and end once: transferred, released after the staged bytes are gone, or retained with an unknown outcome.
+- **Configuration inputs, not measurements:** every number in `PublicationLimits`, each pool's budget and headroom, and which areas are on separate storage. Unmapped areas share one pool.
+
 ## What the vectors do not show
 
-They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. Those need WP2 to WP6.
+They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. The WP2 tests show the ledger half of quota, concurrency and recovery; the rest needs WP3 to WP6.

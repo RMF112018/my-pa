@@ -811,6 +811,18 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "9c4e2a7f1b3d": frozenset({"project_document_associations"}),
     # WP-PDI-20: resumable page-range extraction checkpoints.
     "a4c7e2b9d150": frozenset({"project_document_extraction_checkpoints"}),
+    # BWFP WP2 (provisional revision): the file publication ledger.
+    "b1d4d3c449c9": frozenset(
+        {
+            "file_publications",
+            "file_publication_parents",
+            "file_publication_items",
+            "file_publication_issuances",
+            "file_publication_attempts",
+            "file_publication_outbox",
+            "file_publication_reservations",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

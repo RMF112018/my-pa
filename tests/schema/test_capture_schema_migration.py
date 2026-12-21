@@ -372,6 +372,20 @@ LINEAGE_TRIGGERS: Final[frozenset[str]] = frozenset(
         ),
         "a_file_workspace_transfer_moves_forward",
         "a_file_workspace_trash_item_is_restored_once",
+        # BWFP WP2: each ledger row only moves forward, and refuses TRUNCATE.
+        *(
+            f"{table}_{suffix}"
+            for table in (
+                "file_publications",
+                "file_publication_parents",
+                "file_publication_items",
+                "file_publication_issuances",
+                "file_publication_attempts",
+                "file_publication_outbox",
+                "file_publication_reservations",
+            )
+            for suffix in ("move_forward", "refuse_truncate")
+        ),
         # PREPLOOP WP1: the Meeting record -- transcripts retire only their
         # current version, record-ready pairs are append-only, and both refuse
         # TRUNCATE.

@@ -161,6 +161,7 @@ from my_pa.domain.files.publication import (
     StrategyRefusal,
     UncertainInstall,
 )
+from my_pa.domain.files.publication_ledger import StorageObservation
 from my_pa.domain.files.sdcc_placement import PlacementDeniedError, SDCRPlacementGate
 from my_pa.domain.files.transfer import (
     TRASH_ITEM_ID_PREFIX,
@@ -1937,6 +1938,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             usage = os.statvfs(self._open_root(stack))
         if usage.f_bavail * usage.f_frsize - required < self._reserve:
             raise _refuse("workspace", FilesReason.QUOTA)
+
+    def storage_observation(self) -> StorageObservation:
+        with ExitStack() as stack, _translated():
+            root = self._open_root(stack)
+            usage, device = os.statvfs(root), os.fstat(root).st_dev
+        return StorageObservation(
+            device=device,
+            block_size=usage.f_frsize,
+            free_bytes=usage.f_bavail * usage.f_frsize,
+            # btrfs answers zero total inodes: it has no fixed table to run out of.
+            free_inodes=usage.f_favail if usage.f_files else None,
+        )
 
     # ---- cleanup -------------------------------------------------------------------
 

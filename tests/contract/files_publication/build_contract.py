@@ -98,6 +98,14 @@ ITEM_REASONS = [
     "parent_unsatisfied",
     "unavailable",
 ]
+#: `refused` is a definitive refusal before any visible change, and says which.
+REFUSED_REASONS = [
+    "UNSUPPORTED_REPLACEMENT_STRATEGY",
+    "unsupported_entry",
+    "digest_mismatch",
+    "quota",
+    "denied",
+]
 
 
 def obj(properties: dict[str, Any], *optional: str, **extra: Any) -> dict[str, Any]:
@@ -338,6 +346,18 @@ def schemas() -> dict[str, Any]:
                                 "else": {"properties": {"receipt": {"type": "null"}}},
                             },
                             {
+                                "if": {"properties": {"state": {"const": "refused"}}},
+                                "then": {"properties": {"reason": {"enum": REFUSED_REASONS}}},
+                            },
+                            {
+                                "if": {"properties": {"state": {"const": "expired"}}},
+                                "then": {
+                                    "properties": {
+                                        "reason": nullable({"const": "approval_expired"}),
+                                    }
+                                },
+                            },
+                            {
                                 "if": {
                                     "properties": {
                                         "state": {
@@ -553,7 +573,7 @@ def contract() -> dict[str, Any]:
                 (
                     "manifest_bytes",
                     p.MAX_MANIFEST_BYTES,
-                    f"{new}; R01 proposed 262144",
+                    "adopted by the coordinator; R01 proposed 262144",
                     "largest bound whose worst ensure_ascii request, plus 4096 bytes of framing, "
                     "fits MAX_REQUEST_BYTES 762288; 262092 bytes escape to 765149",
                 ),
@@ -582,7 +602,8 @@ def contract() -> dict[str, Any]:
                     "generations_per_item",
                     p.MAX_GENERATIONS,
                     new,
-                    "bounds issuance rows at 16384 per publication",
+                    "adopted by the coordinator; bounds issuance rows at 16384 per publication; "
+                    "counts fresh tickets only, never a replay",
                 ),
                 (
                     "key_future_tolerance_seconds",
@@ -654,7 +675,7 @@ def contract() -> dict[str, Any]:
                 "CANCELLED or EXPIRED with prior_stage",
                 "CANCEL_REQUESTED",
                 "SEALED",
-                "INTENT_CONFLICT for a reused issuance_id",
+                "INTENT_CONFLICT for an issuance_id this item used with other fields",
                 "STAGED",
                 "SUPERSEDED",
                 "TICKET_EXPIRED",
@@ -734,6 +755,12 @@ def contract() -> dict[str, Any]:
                 "attempt journal",
                 "store invocation",
             ],
+            "origin": "recorded in the staged object itself, apart from the strategy fields; an "
+            "object and a record that disagree are refused before displacement",
+            "replace_install": "one name exchange whose displaced object is verified, else refused",
+            "create_install": "exclusive link or exclusive rename, else refused",
+            "observation": "the attempt's held object at the full target path; otherwise "
+            "INSTALLED_VERSION_UNVERIFIED and no version",
         },
         "mode_transport": [
             {"mode": mode, "transport": transport, "status": status, "note": note}

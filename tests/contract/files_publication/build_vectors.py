@@ -550,6 +550,16 @@ ok(
     expand=big(_count, _prefix, _pad, _pad + _last),
     canonical_bytes=252 * 1024,
 )
+ok(
+    "inv-manifest-bound-minus-1",
+    "AC-03",
+    r(),
+    _count,
+    5,
+    0,
+    expand=big(_count, _prefix, _pad, _pad + _last - 1),
+    canonical_bytes=252 * 1024 - 1,
+)
 bad(
     "inv-manifest-bound-plus-1",
     "AC-03",
@@ -604,6 +614,7 @@ request_keys = [
 
 LOST = "INSTALLED_VERSION_UNVERIFIED"
 STRATEGY = "UNSUPPORTED_REPLACEMENT_STRATEGY"
+LATE = "approval_expired"
 
 
 def s(
@@ -660,6 +671,24 @@ settlement = [
         terminal=False,
     ),
     s("parent-externally-changed", "FAILED", ["conflict"], ("externally_changed",)),
+    s("approvals-expired-with-reasons", "FAILED", [["expired", LATE], ["expired", LATE]]),
+    s("approvals-expired-reused-parent", "FAILED", [["expired", LATE]], ("reused",)),
+    s("approvals-expired-created-parent", "PARTIAL", [["expired", LATE]], ("created",)),
+    s("approvals-expired-applied-sibling", "PARTIAL", ["verified", ["expired", LATE]]),
+    s(
+        "approvals-expired-one-still-pending",
+        "AWAITING_APPROVAL",
+        [["expired", LATE], "pending_approval"],
+        terminal=False,
+    ),
+    s("publication-expired-created-parent", "PARTIAL", ["expired"], ("created",), "expired"),
+    s("publication-expired-applied-sibling", "PARTIAL", ["verified", "expired"], fence="expired"),
+    s("refused-with-indeterminate-sibling", "PARTIAL", [["refused", STRATEGY], "indeterminate"]),
+    s(
+        "refused-with-unverified-sibling",
+        "PARTIAL",
+        [["refused", STRATEGY], ["applied_unverified", LOST]],
+    ),
 ]
 
 
@@ -712,6 +741,26 @@ def sealed(*items: str, parents: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     ]
 
 
+def rotated(count: int) -> list[dict[str, Any]]:
+    """Issue generations 1 to `count` of item `a`, one a second."""
+    return [
+        stage(n, [ticket("a", f"id-{n}", n - 1)], {"disposition": "ISSUED", "generation": n})
+        for n in range(1, count + 1)
+    ]
+
+
+KEY2 = f"fpk1_{T0}_{'fedcba9876543210' * 2}"
+FIRST = {"disposition": "ISSUED", "generation": 1, "token": True}
+AGAIN = {"disposition": "ALREADY_ISSUED", "generation": 1, "token": None}
+LIMITED = {"disposition": "ROTATION_LIMIT", "generation": 64, "token": None}
+#: One success of each kind among one refusal of each kind.
+MIXED = [
+    text("a", "same"),
+    ticket("c", "same", 1),
+    text("zz", "same"),
+    ticket("b", "same", 0),
+    ticket("d", "same", 7),
+]
 claim = do("claim", 3, {"claimed": True})
 IN_FLIGHT = {"disposition": "CANCEL_REQUESTED", "reason": "APPLY_IN_FLIGHT"}
 
@@ -838,7 +887,10 @@ transitions = [
         begin("a", "b"),
         stage(1, [ticket("a", "id-1", 0)], "ISSUED"),
         stage(2, [ticket("a", "id-1", 1)], {"disposition": "INTENT_CONFLICT", "token": None}),
-        stage(3, [ticket("b", "id-1", 0)], {"disposition": "INTENT_CONFLICT", "token": None}),
+        # C01: `b` never used this id. R01 expected INTENT_CONFLICT here.
+        stage(
+            3, [ticket("b", "id-1", 0)], {"disposition": "ISSUED", "generation": 1, "token": True}
+        ),
     ),
     t(
         "ticket-expiry",
@@ -900,6 +952,179 @@ transitions = [
             {"index": 0, "disposition": "ALREADY_ISSUED", "token": None},
             {"index": 1, "disposition": "STAGED"},
         ),
+    ),
+    # C01: an issuance is `(publication, item, issuance_id)`.
+    t(
+        "issuance-id-shared-by-two-items",
+        "AC-01 AC-02",
+        begin("a", "b"),
+        stage(
+            1,
+            [ticket("a", "same", 0), ticket("b", "same", 0)],
+            FIRST | {"index": 0},
+            FIRST | {"index": 1},
+        ),
+        stage(2, [ticket("a", "same", 0), ticket("b", "same", 0)], AGAIN, AGAIN),
+        stage(3, [ticket("a", "next", 1)], {"disposition": "ISSUED", "generation": 2}),
+    ),
+    t(
+        "issuance-id-shared-then-one-item-changes",
+        "AC-02",
+        begin("a", "b"),
+        stage(1, [ticket("a", "same", 0), ticket("b", "same", 0)], FIRST, FIRST),
+        stage(
+            2,
+            [ticket("a", "same", 0, ttl=600), ticket("b", "same", 0)],
+            {"disposition": "INTENT_CONFLICT", "token": None},
+            AGAIN,
+        ),
+        stage(3, [ticket("a", "same", 0)], AGAIN),
+    ),
+    t(
+        "issuance-id-shared-stale-after-rotation",
+        "AC-02 AC-11",
+        begin("a", "b"),
+        stage(1, [ticket("a", "same", 0), ticket("b", "same", 0)], FIRST, FIRST),
+        stage(2, [ticket("a", "next", 1)], {"disposition": "ISSUED", "generation": 2}),
+        stage(
+            3,
+            [ticket("b", "same", 0), ticket("a", "same", 0)],
+            AGAIN | {"index": 0, "item_id": "b"},
+            {
+                "index": 1,
+                "item_id": "a",
+                "disposition": "SUPERSEDED",
+                "issued_generation": 1,
+                "generation": 2,
+                "token": None,
+            },
+        ),
+    ),
+    t(
+        "issuance-id-shared-by-text-and-ticket",
+        "AC-01 AC-02",
+        begin("a", "b"),
+        stage(1, [text("a", "same"), ticket("b", "same", 0)], "STAGED", FIRST),
+        stage(2, [text("a", "same"), ticket("b", "same", 0)], "STAGED", AGAIN),
+        stage(3, [text("a", "same", "other", matches=False)], "INTENT_CONFLICT"),
+    ),
+    t(
+        "issuance-id-reused-in-another-publication",
+        "AC-02",
+        begin("a"),
+        stage(1, [ticket("a", "same", 0)], FIRST),
+        do("begin", 2, {"replayed": False}, key=KEY2, manifest=D1, items=["a"]),
+        stage(3, [ticket("a", "same", 0, ttl=600)], FIRST),
+        do("begin", 4, {"replayed": True}, key=KEY, manifest=D1, items=["a"]),
+        stage(5, [ticket("a", "same", 0)], AGAIN),
+    ),
+    t(
+        "mixed-list-retry-keeps-indices-and-siblings",
+        "AC-01 AC-02 AC-11",
+        begin("a", "b", "c", "d"),
+        stage(1, [ticket("c", "same", 0)], FIRST),
+        stage(
+            2,
+            MIXED,
+            {"index": 0, "item_id": "a", "disposition": "STAGED"},
+            {"index": 1, "item_id": "c", "disposition": "INTENT_CONFLICT", "token": None},
+            {"index": 2, "item_id": "zz", "disposition": "UNKNOWN_ITEM"},
+            FIRST | {"index": 3, "item_id": "b"},
+            {"index": 4, "item_id": "d", "disposition": "GENERATION_CONFLICT", "generation": 0},
+        ),
+        stage(
+            3,
+            MIXED[::-1],
+            {"index": 0, "item_id": "d", "disposition": "GENERATION_CONFLICT", "generation": 0},
+            AGAIN | {"index": 1, "item_id": "b"},
+            {"index": 2, "item_id": "zz", "disposition": "UNKNOWN_ITEM"},
+            {"index": 3, "item_id": "c", "disposition": "INTENT_CONFLICT", "token": None},
+            {"index": 4, "item_id": "a", "disposition": "STAGED"},
+        ),
+    ),
+    t(
+        "stage-manifest-mismatch-changes-nothing",
+        "AC-02",
+        begin("a", "b"),
+        do(
+            "stage",
+            1,
+            {"error": "intent_conflict"},
+            manifest=D2,
+            items=[ticket("a", "same", 0), text("b", "same")],
+        ),
+        stage(2, [ticket("a", "same", 0), text("b", "same")], FIRST, "STAGED"),
+    ),
+    t(
+        "ticket-generations-63-64-65",
+        "AC-03 AC-11",
+        begin("a"),
+        rotated(63),
+        stage(64, [ticket("a", "id-64", 63)], {"disposition": "ISSUED", "generation": 64}),
+        do("write", 65, {"disposition": "RECEIVING"}, item="a", generation=64, offset=10),
+        stage(66, [ticket("a", "id-65", 64)], LIMITED | {"offset": 10}),
+        # The refusal cost the live ticket nothing, and a replay is not an issuance.
+        stage(
+            67,
+            [ticket("a", "id-64", 63)],
+            {"disposition": "ALREADY_ISSUED", "generation": 64, "offset": 10, "token": None},
+        ),
+        stage(68, [ticket("a", "id-63", 62)], {"disposition": "SUPERSEDED", "generation": 64}),
+        do("write", 69, {"disposition": "RECEIVING"}, item="a", generation=64, offset=20),
+        do("complete", 70, {"disposition": "STAGED"}, item="a", generation=64),
+    ),
+    t(
+        "ticket-limit-expired-then-inline-text",
+        "AC-03 AC-11",
+        begin("a"),
+        rotated(64),
+        stage(3664, [ticket("a", "id-64", 63)], {"disposition": "TICKET_EXPIRED", "token": None}),
+        stage(3665, [ticket("a", "id-65", 64)], LIMITED),
+        stage(3666, [text("a", "id-66", expected_generation=64)], "STAGED"),
+        do("finalize", 3667, {"state": "SEALED"}, manifest=D1),
+    ),
+    t(
+        "ticket-limit-expired-then-cancel-and-fresh-intent",
+        "AC-03 AC-11",
+        begin("a"),
+        rotated(64),
+        stage(3665, [ticket("a", "id-65", 64)], LIMITED),
+        do("cancel", 3666, {"disposition": "CANCELLED", "changed": True}),
+        do("begin", 3667, {"replayed": False}, key=KEY2, manifest=D1, items=["a"]),
+        stage(3668, [ticket("a", "id-1", 0)], FIRST),
+    ),
+    t(
+        "approvals-all-expire",
+        "AC-11",
+        sealed("a", "b"),
+        claim,
+        do(
+            "outcomes",
+            4,
+            {"state": "AWAITING_APPROVAL", "terminal": False},
+            items={"a": "pending_approval", "b": "pending_approval"},
+        ),
+        do(
+            "outcomes",
+            5,
+            {"state": "AWAITING_APPROVAL", "terminal": False},
+            items={"a": ["expired", LATE]},
+        ),
+        do("outcomes", 6, {"state": "FAILED", "terminal": True}, items={"b": ["expired", LATE]}),
+    ),
+    t(
+        "approvals-expire-after-a-parent-was-created",
+        "AC-11",
+        sealed("a", parents=("p",)),
+        claim,
+        do(
+            "outcomes",
+            4,
+            {"state": "AWAITING_APPROVAL", "terminal": False},
+            items={"a": "pending_approval"},
+            parents={"p": "created"},
+        ),
+        do("outcomes", 5, {"state": "PARTIAL", "terminal": True}, items={"a": ["expired", LATE]}),
     ),
     t(
         "cancel-first-then-completion",
@@ -1169,6 +1394,8 @@ RESULT = {
 }
 STAGED = {"publication_id": P, "state": "OPEN", "results": [RESULT]}
 
+UNDONE = ROW | {"reason": None, "receipt": None, "installed": False}
+
 
 def w(name: str, schema: str, payload: Any, valid: bool, acs: str) -> dict[str, Any]:
     return {
@@ -1294,6 +1521,35 @@ wire = [
         True,
         "AC-11",
     ),
+    w(
+        "stage-without-digest",
+        "stage.request",
+        without(STAGE, "manifest_sha256") | {"items": [ISSUE | {"text": ""}]},
+        False,
+        "AC-02",
+    ),
+    w(
+        "stage-two-items-one-issuance-id",
+        "stage.request",
+        STAGE
+        | {"items": [ISSUE | {"item_id": item, "request_ticket": True} for item in ("a", "b")]},
+        True,
+        "AC-01 AC-02",
+    ),
+    w(
+        "stage-expected-generation-64",
+        "stage.request",
+        STAGE | {"items": [ISSUE | {"expected_generation": 64, "text": ""}]},
+        True,
+        "AC-03",
+    ),
+    w(
+        "stage-expected-generation-65",
+        "stage.request",
+        STAGE | {"items": [ISSUE | {"expected_generation": 65, "text": ""}]},
+        False,
+        "AC-03",
+    ),
     w("finalize", "finalize.request", STAGE, True, "AC-01"),
     w("finalize-without-digest", "finalize.request", {"publication_id": P}, False, "AC-02"),
     w("finalize-single-file-fields", "finalize.request", STAGE | {"length": 1}, False, "AC-12"),
@@ -1349,6 +1605,34 @@ wire = [
             ],
         },
         True,
+        "AC-11",
+    ),
+    w(
+        "status-refused-without-reason",
+        "status.response",
+        STATUS | {"state": "FAILED", "rows": [UNDONE | {"state": "refused"}]},
+        False,
+        "AC-11",
+    ),
+    w(
+        "status-refused-but-uncertain",
+        "status.response",
+        STATUS | {"state": "PARTIAL", "rows": [UNDONE | {"state": "refused", "reason": LOST}]},
+        False,
+        "AC-11",
+    ),
+    w(
+        "status-approval-expired",
+        "status.response",
+        STATUS | {"state": "FAILED", "rows": [UNDONE | {"state": "expired", "reason": LATE}]},
+        True,
+        "AC-11",
+    ),
+    w(
+        "status-expired-for-another-reason",
+        "status.response",
+        STATUS | {"state": "FAILED", "rows": [UNDONE | {"state": "expired", "reason": STRATEGY}]},
+        False,
         "AC-11",
     ),
     w(

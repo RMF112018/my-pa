@@ -46,7 +46,8 @@ class Publication:
     fence: str | None = None
     revision: int = 1
     settled_at: int | None = None
-    issued: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    #: `(item_id, issuance_id)` to the entry's fingerprint and the generation it got.
+    issued: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     cursors: dict[str, dict[str, Any]] = field(default_factory=dict)
     snapshots: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
 
@@ -158,16 +159,17 @@ class Model:
         if fenced is not None:
             return fenced
         fingerprint = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
-        known = record.issued.get(entry["issuance_id"])
-        if known is not None and known[:2] != (entry["item_id"], fingerprint):
+        issuance = (entry["item_id"], entry["issuance_id"])
+        known = record.issued.get(issuance)
+        if known is not None and known[0] != fingerprint:
             return {"disposition": "INTENT_CONFLICT"}
         if item.state == "staged":
             matches = entry.get("matches", True)
             return {"disposition": "STAGED" if matches else "INTENT_CONFLICT"}
         live = {"generation": item.generation, "offset": item.offset}
         if known is not None:
-            if known[2] != item.generation:
-                return {"disposition": "SUPERSEDED", "issued_generation": known[2], **live}
+            if known[1] != item.generation:
+                return {"disposition": "SUPERSEDED", "issued_generation": known[1], **live}
             if now >= item.ticket_expires_at:
                 return {"disposition": "TICKET_EXPIRED", **live}
             return {"disposition": "ALREADY_ISSUED", **live}
@@ -177,7 +179,7 @@ class Model:
             if not entry.get("matches", True):
                 return {"disposition": "DIGEST_MISMATCH"}
             item.state = "staged"
-            record.issued[entry["issuance_id"]] = (entry["item_id"], fingerprint, item.generation)
+            record.issued[issuance] = (fingerprint, item.generation)
             record.touched_at = now
             return {"disposition": "STAGED"}
         if item.generation >= MAX_GENERATIONS:
@@ -185,7 +187,7 @@ class Model:
         item.generation += 1
         item.state = "receiving"
         item.ticket_expires_at = now + entry.get("ttl", 3600)
-        record.issued[entry["issuance_id"]] = (entry["item_id"], fingerprint, item.generation)
+        record.issued[issuance] = (fingerprint, item.generation)
         record.touched_at = now
         return {
             "disposition": "ISSUED",

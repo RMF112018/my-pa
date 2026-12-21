@@ -883,6 +883,51 @@
        "if": {
         "properties": {
          "state": {
+          "const": "refused"
+         }
+        }
+       },
+       "then": {
+        "properties": {
+         "reason": {
+          "enum": [
+           "UNSUPPORTED_REPLACEMENT_STRATEGY",
+           "unsupported_entry",
+           "digest_mismatch",
+           "quota",
+           "denied"
+          ]
+         }
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "state": {
+          "const": "expired"
+         }
+        }
+       },
+       "then": {
+        "properties": {
+         "reason": {
+          "anyOf": [
+           {
+            "const": "approval_expired"
+           },
+           {
+            "type": "null"
+           }
+          ]
+         }
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "state": {
           "enum": [
            "declared",
            "receiving",

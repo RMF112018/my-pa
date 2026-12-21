@@ -1,7 +1,7 @@
 // An independent client of the files.publication.* contract: TypeScript, no
 // dependency, no shared code with the Python reference. It validates an
 // inventory, writes the canonical bytes itself (no JSON.stringify of objects),
-// decides the request-key window and aggregates a settlement.
+// decides the request-key window, aggregates a settlement and answers stage calls.
 //
 //   node --experimental-strip-types client.ts vectors.json   -> results as JSON
 //
@@ -218,6 +218,110 @@ export function expand(spec: Expand): Json[] {
   });
 }
 
+// The staging ledger, for traces of begin, stage, write and complete only.
+type Step = { op: string; at: number; args: any };
+type Slot = {
+  state: "declared" | "receiving" | "staged";
+  prior: string | null;
+  issued: { [issuance: string]: { asked: string; generation: number } };
+  generation: number;
+  until: number;
+  offset: number;
+};
+type Ledger = { digest: string; slots: Map<string, Slot>; touched: number; expired: boolean };
+
+const stable = (value: Json): string =>
+  isObject(value)
+    ? `{${Object.keys(value).sort().map((name) => `${name}:${stable(value[name])}`).join()}}`
+    : JSON.stringify(value);
+
+export function trace(steps: Step[], start: number): Obj[] {
+  const ledgers = new Map<string, Ledger>();
+  let open: Ledger;
+  const lapse = (now: number): void => {
+    if (open.expired || now <= open.touched + 86400) return;
+    open.expired = true;
+    for (const slot of open.slots.values()) slot.prior = slot.state.toUpperCase();
+  };
+  const bytesRoute = (slot: Slot, generation: number, now: number): Obj | null => {
+    if (open.expired) return { disposition: "EXPIRED", prior_stage: slot.prior };
+    if (slot.state === "staged") return { disposition: "STAGED" };
+    if (generation !== slot.generation) return { disposition: "SUPERSEDED", generation: slot.generation };
+    return now < slot.until ? null : { disposition: "TICKET_EXPIRED", generation: slot.generation };
+  };
+  const one = (ask: any, now: number): Obj => {
+    const slot = open.slots.get(ask.item_id);
+    if (slot === undefined) return { disposition: "UNKNOWN_ITEM" };
+    if (open.expired) return { disposition: "EXPIRED", prior_stage: slot.prior };
+    const asked = stable(ask);
+    const before = Object.hasOwn(slot.issued, ask.issuance_id) ? slot.issued[ask.issuance_id] : undefined;
+    if (before !== undefined && before.asked !== asked) return { disposition: "INTENT_CONFLICT" };
+    const agrees = ask.matches !== false;
+    if (slot.state === "staged") return { disposition: agrees ? "STAGED" : "INTENT_CONFLICT" };
+    const live = { generation: slot.generation, offset: slot.offset };
+    if (before !== undefined) {
+      if (before.generation < slot.generation)
+        return { disposition: "SUPERSEDED", issued_generation: before.generation, ...live };
+      return { disposition: now < slot.until ? "ALREADY_ISSUED" : "TICKET_EXPIRED", ...live };
+    }
+    if (ask.expected_generation !== slot.generation) return { disposition: "GENERATION_CONFLICT", ...live };
+    const inline = typeof ask.text === "string";
+    if (inline && !agrees) return { disposition: "DIGEST_MISMATCH" };
+    if (!inline && slot.generation === 64) return { disposition: "ROTATION_LIMIT", ...live };
+    if (!inline) {
+      slot.generation += 1;
+      slot.until = now + (ask.ttl ?? 3600);
+    }
+    slot.state = inline ? "staged" : "receiving";
+    slot.issued[ask.issuance_id] = { asked, generation: slot.generation };
+    open.touched = now;
+    return inline
+      ? { disposition: "STAGED" }
+      : { disposition: "ISSUED", generation: slot.generation, offset: slot.offset, token: true };
+  };
+  return steps.map(({ op, at, args }): Obj => {
+    const now = start + at;
+    if (op === "begin") {
+      const scope = `${args.creator ?? "client-a"} ${args.key}`;
+      const held = ledgers.get(scope);
+      if (held !== undefined && held.digest !== args.manifest) return { error: "intent_conflict" };
+      const fresh = (): Slot =>
+        ({ state: "declared", prior: null, issued: {}, generation: 0, until: 0, offset: 0 });
+      open = held ?? {
+        digest: args.manifest,
+        slots: new Map(args.items.map((id: string) => [id, fresh()])),
+        touched: now,
+        expired: false,
+      };
+      ledgers.set(scope, open);
+      return { replayed: held !== undefined, state: open.expired ? "EXPIRED" : "OPEN" };
+    }
+    lapse(now);
+    if (op === "stage") {
+      if (args.items.some((ask: any) => !ask.issuance_id)) return { error: "missing_field" };
+      if (new Set(args.items.map((ask: any) => ask.item_id)).size < args.items.length)
+        return { error: "duplicate_item_id" };
+      if (args.manifest !== open.digest) return { error: "intent_conflict" };
+      return {
+        results: args.items.map((ask: any, index: number) => ({ index, item_id: ask.item_id, ...one(ask, now) })),
+      };
+    }
+    const slot = open.slots.get(args.item)!;
+    const stopped = bytesRoute(slot, args.generation, now);
+    if (stopped !== null) return stopped;
+    if (op === "complete" && args.matches === false) return { disposition: "DIGEST_MISMATCH" };
+    open.touched = now;
+    if (op === "complete") {
+      slot.state = "staged";
+      return { disposition: "STAGED" };
+    }
+    slot.offset = args.offset;
+    return { disposition: "RECEIVING", offset: args.offset };
+  });
+}
+
+const STAGING = new Set(["begin", "stage", "write", "complete"]);
+
 function main(path: string): void {
   const vectors = JSON.parse(readFileSync(path, "utf8"));
   const results: { [id: string]: unknown } = {};
@@ -235,6 +339,9 @@ function main(path: string): void {
   }
   for (const vector of vectors.request_keys) results[vector.id] = keyDecision(vector.input);
   for (const vector of vectors.settlement) results[vector.id] = settlement(vector.input);
+  for (const vector of vectors.transitions)
+    if (vector.steps.every((step: Step) => STAGING.has(step.op)))
+      results[vector.id] = trace(vector.steps, vectors.t0);
   process.stdout.write(JSON.stringify(results));
 }
 

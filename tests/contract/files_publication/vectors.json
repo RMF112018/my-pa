@@ -3154,6 +3154,35 @@
    "canonical_bytes": 258048
   },
   {
+   "id": "inv-manifest-bound-minus-1",
+   "ac": [
+    "AC-03"
+   ],
+   "request": {
+    "workspace_id": "mcp",
+    "destination_root": "pub",
+    "schema_version": 1,
+    "request_key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+    "entries": []
+   },
+   "schema": "valid",
+   "expect": {
+    "files": 223,
+    "parents": 5,
+    "total_bytes": 0,
+    "manifest_sha256": "d29af1eb57a86aaff031d78660afbead787a5ba268b4a064bdf87580881ef144",
+    "canonical_bytes": 258047
+   },
+   "expand": {
+    "count": 223,
+    "prefix": "sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss/sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss/sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss/sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss/sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss/",
+    "pad": 3,
+    "last_pad": 184,
+    "byte_length": 0
+   },
+   "canonical_bytes": 258047
+  },
+  {
    "id": "inv-manifest-bound-plus-1",
    "ac": [
     "AC-03"
@@ -3985,6 +4014,216 @@
     ],
     "fence": null
    }
+  },
+  {
+   "id": "settle-approvals-expired-with-reasons",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "FAILED",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "expired",
+      "approval_expired"
+     ],
+     [
+      "expired",
+      "approval_expired"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-approvals-expired-reused-parent",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "FAILED",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "expired",
+      "approval_expired"
+     ]
+    ],
+    "parents": [
+     "reused"
+    ],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-approvals-expired-created-parent",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "expired",
+      "approval_expired"
+     ]
+    ],
+    "parents": [
+     "created"
+    ],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-approvals-expired-applied-sibling",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "verified",
+      null
+     ],
+     [
+      "expired",
+      "approval_expired"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-approvals-expired-one-still-pending",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "AWAITING_APPROVAL",
+    "terminal": false
+   },
+   "input": {
+    "items": [
+     [
+      "expired",
+      "approval_expired"
+     ],
+     [
+      "pending_approval",
+      null
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-publication-expired-created-parent",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "expired",
+      null
+     ]
+    ],
+    "parents": [
+     "created"
+    ],
+    "fence": "expired"
+   }
+  },
+  {
+   "id": "settle-publication-expired-applied-sibling",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "verified",
+      null
+     ],
+     [
+      "expired",
+      null
+     ]
+    ],
+    "parents": [],
+    "fence": "expired"
+   }
+  },
+  {
+   "id": "settle-refused-with-indeterminate-sibling",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "refused",
+      "UNSUPPORTED_REPLACEMENT_STRATEGY"
+     ],
+     [
+      "indeterminate",
+      null
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-refused-with-unverified-sibling",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "refused",
+      "UNSUPPORTED_REPLACEMENT_STRATEGY"
+     ],
+     [
+      "applied_unverified",
+      "INSTALLED_VERSION_UNVERIFIED"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
   }
  ],
  "transitions": [
@@ -4756,8 +4995,9 @@
      "expect": {
       "results": [
        {
-        "disposition": "INTENT_CONFLICT",
-        "token": null
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
        }
       ]
      }
@@ -6617,6 +6857,5858 @@
         "disposition": "STAGED"
        }
       ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-issuance-id-shared-by-two-items",
+   "ac": [
+    "AC-01",
+    "AC-02"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true,
+        "index": 0
+       },
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true,
+        "index": 1
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       },
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "next",
+        "expected_generation": 1,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 2
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-issuance-id-shared-then-one-item-changes",
+   "ac": [
+    "AC-02"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       },
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true,
+        "ttl": 600
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "INTENT_CONFLICT",
+        "token": null
+       },
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-issuance-id-shared-stale-after-rotation",
+   "ac": [
+    "AC-02",
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       },
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "next",
+        "expected_generation": 1,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 2
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null,
+        "index": 0,
+        "item_id": "b"
+       },
+       {
+        "index": 1,
+        "item_id": "a",
+        "disposition": "SUPERSEDED",
+        "issued_generation": 1,
+        "generation": 2,
+        "token": null
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-issuance-id-shared-by-text-and-ticket",
+   "ac": [
+    "AC-01",
+    "AC-02"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "STAGED"
+       },
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "STAGED"
+       },
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "other",
+        "matches": false
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "INTENT_CONFLICT"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-issuance-id-reused-in-another-publication",
+   "ac": [
+    "AC-02"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "begin",
+     "at": 2,
+     "args": {
+      "key": "fpk1_1798000000_fedcba9876543210fedcba9876543210",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ]
+     },
+     "expect": {
+      "replayed": false
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true,
+        "ttl": 600
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "begin",
+     "at": 4,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ]
+     },
+     "expect": {
+      "replayed": true
+     }
+    },
+    {
+     "op": "stage",
+     "at": 5,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-mixed-list-retry-keeps-indices-and-siblings",
+   "ac": [
+    "AC-01",
+    "AC-02",
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b",
+       "c",
+       "d"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "c",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "c",
+        "issuance_id": "same",
+        "expected_generation": 1,
+        "request_ticket": true
+       },
+       {
+        "item_id": "zz",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "d",
+        "issuance_id": "same",
+        "expected_generation": 7,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "index": 0,
+        "item_id": "a",
+        "disposition": "STAGED"
+       },
+       {
+        "index": 1,
+        "item_id": "c",
+        "disposition": "INTENT_CONFLICT",
+        "token": null
+       },
+       {
+        "index": 2,
+        "item_id": "zz",
+        "disposition": "UNKNOWN_ITEM"
+       },
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true,
+        "index": 3,
+        "item_id": "b"
+       },
+       {
+        "index": 4,
+        "item_id": "d",
+        "disposition": "GENERATION_CONFLICT",
+        "generation": 0
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "d",
+        "issuance_id": "same",
+        "expected_generation": 7,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "zz",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "c",
+        "issuance_id": "same",
+        "expected_generation": 1,
+        "request_ticket": true
+       },
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "index": 0,
+        "item_id": "d",
+        "disposition": "GENERATION_CONFLICT",
+        "generation": 0
+       },
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 1,
+        "token": null,
+        "index": 1,
+        "item_id": "b"
+       },
+       {
+        "index": 2,
+        "item_id": "zz",
+        "disposition": "UNKNOWN_ITEM"
+       },
+       {
+        "index": 3,
+        "item_id": "c",
+        "disposition": "INTENT_CONFLICT",
+        "token": null
+       },
+       {
+        "index": 4,
+        "item_id": "a",
+        "disposition": "STAGED"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-stage-manifest-mismatch-changes-nothing",
+   "ac": [
+    "AC-02"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "2222222222222222222222222222222222222222222222222222222222222222",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "error": "intent_conflict"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "request_ticket": true
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "same",
+        "expected_generation": 0,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       },
+       {
+        "disposition": "STAGED"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-ticket-generations-63-64-65",
+   "ac": [
+    "AC-03",
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-1",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-2",
+        "expected_generation": 1,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 2
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-3",
+        "expected_generation": 2,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 3
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 4,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-4",
+        "expected_generation": 3,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 4
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 5,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-5",
+        "expected_generation": 4,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 5
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 6,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-6",
+        "expected_generation": 5,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 6
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 7,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-7",
+        "expected_generation": 6,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 7
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 8,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-8",
+        "expected_generation": 7,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 8
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 9,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-9",
+        "expected_generation": 8,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 9
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 10,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-10",
+        "expected_generation": 9,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 10
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 11,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-11",
+        "expected_generation": 10,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 11
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 12,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-12",
+        "expected_generation": 11,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 12
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 13,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-13",
+        "expected_generation": 12,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 13
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 14,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-14",
+        "expected_generation": 13,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 14
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 15,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-15",
+        "expected_generation": 14,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 15
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 16,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-16",
+        "expected_generation": 15,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 16
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 17,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-17",
+        "expected_generation": 16,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 17
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 18,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-18",
+        "expected_generation": 17,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 18
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 19,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-19",
+        "expected_generation": 18,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 19
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 20,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-20",
+        "expected_generation": 19,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 20
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 21,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-21",
+        "expected_generation": 20,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 21
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 22,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-22",
+        "expected_generation": 21,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 22
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 23,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-23",
+        "expected_generation": 22,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 23
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 24,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-24",
+        "expected_generation": 23,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 24
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 25,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-25",
+        "expected_generation": 24,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 25
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 26,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-26",
+        "expected_generation": 25,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 26
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 27,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-27",
+        "expected_generation": 26,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 27
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 28,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-28",
+        "expected_generation": 27,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 28
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 29,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-29",
+        "expected_generation": 28,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 29
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 30,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-30",
+        "expected_generation": 29,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 30
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 31,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-31",
+        "expected_generation": 30,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 31
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 32,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-32",
+        "expected_generation": 31,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 32
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 33,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-33",
+        "expected_generation": 32,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 33
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 34,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-34",
+        "expected_generation": 33,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 34
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 35,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-35",
+        "expected_generation": 34,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 35
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 36,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-36",
+        "expected_generation": 35,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 36
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 37,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-37",
+        "expected_generation": 36,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 37
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 38,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-38",
+        "expected_generation": 37,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 38
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 39,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-39",
+        "expected_generation": 38,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 39
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 40,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-40",
+        "expected_generation": 39,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 40
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 41,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-41",
+        "expected_generation": 40,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 41
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 42,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-42",
+        "expected_generation": 41,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 42
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 43,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-43",
+        "expected_generation": 42,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 43
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 44,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-44",
+        "expected_generation": 43,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 44
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 45,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-45",
+        "expected_generation": 44,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 45
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 46,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-46",
+        "expected_generation": 45,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 46
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 47,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-47",
+        "expected_generation": 46,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 47
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 48,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-48",
+        "expected_generation": 47,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 48
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 49,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-49",
+        "expected_generation": 48,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 49
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 50,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-50",
+        "expected_generation": 49,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 50
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 51,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-51",
+        "expected_generation": 50,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 51
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 52,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-52",
+        "expected_generation": 51,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 52
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 53,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-53",
+        "expected_generation": 52,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 53
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 54,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-54",
+        "expected_generation": 53,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 54
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 55,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-55",
+        "expected_generation": 54,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 55
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 56,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-56",
+        "expected_generation": 55,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 56
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 57,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-57",
+        "expected_generation": 56,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 57
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 58,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-58",
+        "expected_generation": 57,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 58
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 59,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-59",
+        "expected_generation": 58,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 59
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 60,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-60",
+        "expected_generation": 59,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 60
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 61,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-61",
+        "expected_generation": 60,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 61
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 62,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-62",
+        "expected_generation": 61,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 62
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 63,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-63",
+        "expected_generation": 62,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 63
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 64,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-64",
+        "expected_generation": 63,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 64
+       }
+      ]
+     }
+    },
+    {
+     "op": "write",
+     "at": 65,
+     "args": {
+      "item": "a",
+      "generation": 64,
+      "offset": 10
+     },
+     "expect": {
+      "disposition": "RECEIVING"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 66,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-65",
+        "expected_generation": 64,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ROTATION_LIMIT",
+        "generation": 64,
+        "token": null,
+        "offset": 10
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 67,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-64",
+        "expected_generation": 63,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ALREADY_ISSUED",
+        "generation": 64,
+        "offset": 10,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 68,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-63",
+        "expected_generation": 62,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "SUPERSEDED",
+        "generation": 64
+       }
+      ]
+     }
+    },
+    {
+     "op": "write",
+     "at": 69,
+     "args": {
+      "item": "a",
+      "generation": 64,
+      "offset": 20
+     },
+     "expect": {
+      "disposition": "RECEIVING"
+     }
+    },
+    {
+     "op": "complete",
+     "at": 70,
+     "args": {
+      "item": "a",
+      "generation": 64
+     },
+     "expect": {
+      "disposition": "STAGED"
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-ticket-limit-expired-then-inline-text",
+   "ac": [
+    "AC-03",
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-1",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-2",
+        "expected_generation": 1,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 2
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-3",
+        "expected_generation": 2,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 3
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 4,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-4",
+        "expected_generation": 3,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 4
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 5,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-5",
+        "expected_generation": 4,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 5
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 6,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-6",
+        "expected_generation": 5,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 6
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 7,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-7",
+        "expected_generation": 6,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 7
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 8,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-8",
+        "expected_generation": 7,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 8
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 9,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-9",
+        "expected_generation": 8,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 9
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 10,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-10",
+        "expected_generation": 9,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 10
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 11,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-11",
+        "expected_generation": 10,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 11
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 12,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-12",
+        "expected_generation": 11,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 12
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 13,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-13",
+        "expected_generation": 12,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 13
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 14,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-14",
+        "expected_generation": 13,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 14
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 15,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-15",
+        "expected_generation": 14,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 15
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 16,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-16",
+        "expected_generation": 15,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 16
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 17,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-17",
+        "expected_generation": 16,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 17
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 18,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-18",
+        "expected_generation": 17,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 18
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 19,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-19",
+        "expected_generation": 18,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 19
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 20,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-20",
+        "expected_generation": 19,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 20
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 21,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-21",
+        "expected_generation": 20,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 21
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 22,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-22",
+        "expected_generation": 21,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 22
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 23,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-23",
+        "expected_generation": 22,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 23
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 24,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-24",
+        "expected_generation": 23,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 24
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 25,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-25",
+        "expected_generation": 24,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 25
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 26,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-26",
+        "expected_generation": 25,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 26
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 27,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-27",
+        "expected_generation": 26,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 27
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 28,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-28",
+        "expected_generation": 27,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 28
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 29,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-29",
+        "expected_generation": 28,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 29
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 30,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-30",
+        "expected_generation": 29,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 30
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 31,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-31",
+        "expected_generation": 30,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 31
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 32,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-32",
+        "expected_generation": 31,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 32
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 33,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-33",
+        "expected_generation": 32,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 33
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 34,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-34",
+        "expected_generation": 33,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 34
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 35,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-35",
+        "expected_generation": 34,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 35
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 36,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-36",
+        "expected_generation": 35,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 36
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 37,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-37",
+        "expected_generation": 36,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 37
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 38,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-38",
+        "expected_generation": 37,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 38
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 39,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-39",
+        "expected_generation": 38,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 39
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 40,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-40",
+        "expected_generation": 39,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 40
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 41,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-41",
+        "expected_generation": 40,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 41
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 42,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-42",
+        "expected_generation": 41,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 42
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 43,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-43",
+        "expected_generation": 42,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 43
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 44,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-44",
+        "expected_generation": 43,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 44
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 45,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-45",
+        "expected_generation": 44,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 45
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 46,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-46",
+        "expected_generation": 45,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 46
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 47,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-47",
+        "expected_generation": 46,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 47
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 48,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-48",
+        "expected_generation": 47,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 48
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 49,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-49",
+        "expected_generation": 48,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 49
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 50,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-50",
+        "expected_generation": 49,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 50
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 51,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-51",
+        "expected_generation": 50,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 51
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 52,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-52",
+        "expected_generation": 51,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 52
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 53,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-53",
+        "expected_generation": 52,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 53
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 54,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-54",
+        "expected_generation": 53,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 54
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 55,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-55",
+        "expected_generation": 54,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 55
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 56,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-56",
+        "expected_generation": 55,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 56
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 57,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-57",
+        "expected_generation": 56,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 57
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 58,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-58",
+        "expected_generation": 57,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 58
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 59,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-59",
+        "expected_generation": 58,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 59
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 60,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-60",
+        "expected_generation": 59,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 60
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 61,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-61",
+        "expected_generation": 60,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 61
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 62,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-62",
+        "expected_generation": 61,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 62
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 63,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-63",
+        "expected_generation": 62,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 63
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 64,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-64",
+        "expected_generation": 63,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 64
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3664,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-64",
+        "expected_generation": 63,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "TICKET_EXPIRED",
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3665,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-65",
+        "expected_generation": 64,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ROTATION_LIMIT",
+        "generation": 64,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3666,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-66",
+        "expected_generation": 64,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "STAGED"
+       }
+      ]
+     }
+    },
+    {
+     "op": "finalize",
+     "at": 3667,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     "expect": {
+      "state": "SEALED"
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-ticket-limit-expired-then-cancel-and-fresh-intent",
+   "ac": [
+    "AC-03",
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-1",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-2",
+        "expected_generation": 1,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 2
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-3",
+        "expected_generation": 2,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 3
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 4,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-4",
+        "expected_generation": 3,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 4
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 5,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-5",
+        "expected_generation": 4,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 5
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 6,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-6",
+        "expected_generation": 5,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 6
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 7,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-7",
+        "expected_generation": 6,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 7
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 8,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-8",
+        "expected_generation": 7,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 8
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 9,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-9",
+        "expected_generation": 8,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 9
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 10,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-10",
+        "expected_generation": 9,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 10
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 11,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-11",
+        "expected_generation": 10,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 11
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 12,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-12",
+        "expected_generation": 11,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 12
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 13,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-13",
+        "expected_generation": 12,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 13
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 14,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-14",
+        "expected_generation": 13,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 14
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 15,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-15",
+        "expected_generation": 14,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 15
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 16,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-16",
+        "expected_generation": 15,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 16
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 17,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-17",
+        "expected_generation": 16,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 17
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 18,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-18",
+        "expected_generation": 17,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 18
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 19,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-19",
+        "expected_generation": 18,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 19
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 20,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-20",
+        "expected_generation": 19,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 20
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 21,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-21",
+        "expected_generation": 20,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 21
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 22,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-22",
+        "expected_generation": 21,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 22
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 23,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-23",
+        "expected_generation": 22,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 23
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 24,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-24",
+        "expected_generation": 23,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 24
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 25,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-25",
+        "expected_generation": 24,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 25
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 26,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-26",
+        "expected_generation": 25,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 26
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 27,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-27",
+        "expected_generation": 26,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 27
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 28,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-28",
+        "expected_generation": 27,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 28
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 29,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-29",
+        "expected_generation": 28,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 29
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 30,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-30",
+        "expected_generation": 29,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 30
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 31,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-31",
+        "expected_generation": 30,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 31
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 32,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-32",
+        "expected_generation": 31,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 32
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 33,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-33",
+        "expected_generation": 32,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 33
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 34,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-34",
+        "expected_generation": 33,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 34
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 35,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-35",
+        "expected_generation": 34,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 35
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 36,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-36",
+        "expected_generation": 35,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 36
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 37,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-37",
+        "expected_generation": 36,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 37
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 38,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-38",
+        "expected_generation": 37,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 38
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 39,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-39",
+        "expected_generation": 38,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 39
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 40,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-40",
+        "expected_generation": 39,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 40
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 41,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-41",
+        "expected_generation": 40,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 41
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 42,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-42",
+        "expected_generation": 41,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 42
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 43,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-43",
+        "expected_generation": 42,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 43
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 44,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-44",
+        "expected_generation": 43,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 44
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 45,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-45",
+        "expected_generation": 44,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 45
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 46,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-46",
+        "expected_generation": 45,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 46
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 47,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-47",
+        "expected_generation": 46,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 47
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 48,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-48",
+        "expected_generation": 47,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 48
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 49,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-49",
+        "expected_generation": 48,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 49
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 50,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-50",
+        "expected_generation": 49,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 50
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 51,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-51",
+        "expected_generation": 50,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 51
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 52,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-52",
+        "expected_generation": 51,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 52
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 53,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-53",
+        "expected_generation": 52,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 53
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 54,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-54",
+        "expected_generation": 53,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 54
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 55,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-55",
+        "expected_generation": 54,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 55
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 56,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-56",
+        "expected_generation": 55,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 56
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 57,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-57",
+        "expected_generation": 56,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 57
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 58,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-58",
+        "expected_generation": 57,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 58
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 59,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-59",
+        "expected_generation": 58,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 59
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 60,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-60",
+        "expected_generation": 59,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 60
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 61,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-61",
+        "expected_generation": 60,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 61
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 62,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-62",
+        "expected_generation": 61,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 62
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 63,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-63",
+        "expected_generation": 62,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 63
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 64,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-64",
+        "expected_generation": 63,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 64
+       }
+      ]
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3665,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-65",
+        "expected_generation": 64,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ROTATION_LIMIT",
+        "generation": 64,
+        "token": null
+       }
+      ]
+     }
+    },
+    {
+     "op": "cancel",
+     "at": 3666,
+     "args": {},
+     "expect": {
+      "disposition": "CANCELLED",
+      "changed": true
+     }
+    },
+    {
+     "op": "begin",
+     "at": 3667,
+     "args": {
+      "key": "fpk1_1798000000_fedcba9876543210fedcba9876543210",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ]
+     },
+     "expect": {
+      "replayed": false
+     }
+    },
+    {
+     "op": "stage",
+     "at": 3668,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "id-1",
+        "expected_generation": 0,
+        "request_ticket": true
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "ISSUED",
+        "generation": 1,
+        "token": true
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-approvals-all-expire",
+   "ac": [
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a",
+       "b"
+      ],
+      "parents": []
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "issue-a",
+        "expected_generation": 0,
+        "text": "t"
+       },
+       {
+        "item_id": "b",
+        "issuance_id": "issue-b",
+        "expected_generation": 0,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "STAGED"
+       },
+       {
+        "disposition": "STAGED"
+       }
+      ]
+     }
+    },
+    {
+     "op": "finalize",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     "expect": {
+      "state": "SEALED",
+      "joined": false
+     }
+    },
+    {
+     "op": "claim",
+     "at": 3,
+     "args": {},
+     "expect": {
+      "claimed": true
+     }
+    },
+    {
+     "op": "outcomes",
+     "at": 4,
+     "args": {
+      "items": {
+       "a": "pending_approval",
+       "b": "pending_approval"
+      }
+     },
+     "expect": {
+      "state": "AWAITING_APPROVAL",
+      "terminal": false
+     }
+    },
+    {
+     "op": "outcomes",
+     "at": 5,
+     "args": {
+      "items": {
+       "a": [
+        "expired",
+        "approval_expired"
+       ]
+      }
+     },
+     "expect": {
+      "state": "AWAITING_APPROVAL",
+      "terminal": false
+     }
+    },
+    {
+     "op": "outcomes",
+     "at": 6,
+     "args": {
+      "items": {
+       "b": [
+        "expired",
+        "approval_expired"
+       ]
+      }
+     },
+     "expect": {
+      "state": "FAILED",
+      "terminal": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "tr-approvals-expire-after-a-parent-was-created",
+   "ac": [
+    "AC-11"
+   ],
+   "steps": [
+    {
+     "op": "begin",
+     "at": 0,
+     "args": {
+      "key": "fpk1_1798000000_0123456789abcdef0123456789abcdef",
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       "a"
+      ],
+      "parents": [
+       "p"
+      ]
+     },
+     "expect": {
+      "replayed": false,
+      "state": "OPEN"
+     }
+    },
+    {
+     "op": "stage",
+     "at": 1,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "items": [
+       {
+        "item_id": "a",
+        "issuance_id": "issue-a",
+        "expected_generation": 0,
+        "text": "t"
+       }
+      ]
+     },
+     "expect": {
+      "results": [
+       {
+        "disposition": "STAGED"
+       }
+      ]
+     }
+    },
+    {
+     "op": "finalize",
+     "at": 2,
+     "args": {
+      "manifest": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     "expect": {
+      "state": "SEALED",
+      "joined": false
+     }
+    },
+    {
+     "op": "claim",
+     "at": 3,
+     "args": {},
+     "expect": {
+      "claimed": true
+     }
+    },
+    {
+     "op": "outcomes",
+     "at": 4,
+     "args": {
+      "items": {
+       "a": "pending_approval"
+      },
+      "parents": {
+       "p": "created"
+      }
+     },
+     "expect": {
+      "state": "AWAITING_APPROVAL",
+      "terminal": false
+     }
+    },
+    {
+     "op": "outcomes",
+     "at": 5,
+     "args": {
+      "items": {
+       "a": [
+        "expired",
+        "approval_expired"
+       ]
+      }
+     },
+     "expect": {
+      "state": "PARTIAL",
+      "terminal": true
      }
     }
    ]
@@ -8847,6 +14939,92 @@
    "valid": true
   },
   {
+   "id": "wire-stage-without-digest",
+   "ac": [
+    "AC-02"
+   ],
+   "schema": "stage.request",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "items": [
+     {
+      "item_id": "a",
+      "issuance_id": "0123456789abcdef",
+      "expected_generation": 0,
+      "text": ""
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "wire-stage-two-items-one-issuance-id",
+   "ac": [
+    "AC-01",
+    "AC-02"
+   ],
+   "schema": "stage.request",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "items": [
+     {
+      "item_id": "a",
+      "issuance_id": "0123456789abcdef",
+      "expected_generation": 0,
+      "request_ticket": true
+     },
+     {
+      "item_id": "b",
+      "issuance_id": "0123456789abcdef",
+      "expected_generation": 0,
+      "request_ticket": true
+     }
+    ]
+   },
+   "valid": true
+  },
+  {
+   "id": "wire-stage-expected-generation-64",
+   "ac": [
+    "AC-03"
+   ],
+   "schema": "stage.request",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "items": [
+     {
+      "item_id": "a",
+      "issuance_id": "0123456789abcdef",
+      "expected_generation": 64,
+      "text": ""
+     }
+    ]
+   },
+   "valid": true
+  },
+  {
+   "id": "wire-stage-expected-generation-65",
+   "ac": [
+    "AC-03"
+   ],
+   "schema": "stage.request",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "items": [
+     {
+      "item_id": "a",
+      "issuance_id": "0123456789abcdef",
+      "expected_generation": 65,
+      "text": ""
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
    "id": "wire-finalize",
    "ac": [
     "AC-01"
@@ -9193,6 +15371,174 @@
     "next_cursor": null
    },
    "valid": true
+  },
+  {
+   "id": "wire-status-refused-without-reason",
+   "ac": [
+    "AC-11"
+   ],
+   "schema": "status.response",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "state": "FAILED",
+    "terminal": true,
+    "cancel_requested": false,
+    "revision": 4,
+    "observed_at": "2026-12-21T12:00:00Z",
+    "expires_at": null,
+    "retained_until": "2026-12-21T12:00:00Z",
+    "files": 1,
+    "verified_bytes": 1,
+    "item_counts": {
+     "verified": 1
+    },
+    "parent_counts": {},
+    "rows": [
+     {
+      "row": "item",
+      "item_id": "a",
+      "relative_path": "x",
+      "intent": "create",
+      "state": "refused",
+      "reason": null,
+      "retryable": false,
+      "installed": false,
+      "generation": 0,
+      "offset": 0,
+      "pending_change_id": null,
+      "receipt": null
+     }
+    ],
+    "next_cursor": null
+   },
+   "valid": false
+  },
+  {
+   "id": "wire-status-refused-but-uncertain",
+   "ac": [
+    "AC-11"
+   ],
+   "schema": "status.response",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "state": "PARTIAL",
+    "terminal": true,
+    "cancel_requested": false,
+    "revision": 4,
+    "observed_at": "2026-12-21T12:00:00Z",
+    "expires_at": null,
+    "retained_until": "2026-12-21T12:00:00Z",
+    "files": 1,
+    "verified_bytes": 1,
+    "item_counts": {
+     "verified": 1
+    },
+    "parent_counts": {},
+    "rows": [
+     {
+      "row": "item",
+      "item_id": "a",
+      "relative_path": "x",
+      "intent": "create",
+      "state": "refused",
+      "reason": "INSTALLED_VERSION_UNVERIFIED",
+      "retryable": false,
+      "installed": false,
+      "generation": 0,
+      "offset": 0,
+      "pending_change_id": null,
+      "receipt": null
+     }
+    ],
+    "next_cursor": null
+   },
+   "valid": false
+  },
+  {
+   "id": "wire-status-approval-expired",
+   "ac": [
+    "AC-11"
+   ],
+   "schema": "status.response",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "state": "FAILED",
+    "terminal": true,
+    "cancel_requested": false,
+    "revision": 4,
+    "observed_at": "2026-12-21T12:00:00Z",
+    "expires_at": null,
+    "retained_until": "2026-12-21T12:00:00Z",
+    "files": 1,
+    "verified_bytes": 1,
+    "item_counts": {
+     "verified": 1
+    },
+    "parent_counts": {},
+    "rows": [
+     {
+      "row": "item",
+      "item_id": "a",
+      "relative_path": "x",
+      "intent": "create",
+      "state": "expired",
+      "reason": "approval_expired",
+      "retryable": false,
+      "installed": false,
+      "generation": 0,
+      "offset": 0,
+      "pending_change_id": null,
+      "receipt": null
+     }
+    ],
+    "next_cursor": null
+   },
+   "valid": true
+  },
+  {
+   "id": "wire-status-expired-for-another-reason",
+   "ac": [
+    "AC-11"
+   ],
+   "schema": "status.response",
+   "payload": {
+    "publication_id": "fwpub_abcdefgh12345678",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "state": "FAILED",
+    "terminal": true,
+    "cancel_requested": false,
+    "revision": 4,
+    "observed_at": "2026-12-21T12:00:00Z",
+    "expires_at": null,
+    "retained_until": "2026-12-21T12:00:00Z",
+    "files": 1,
+    "verified_bytes": 1,
+    "item_counts": {
+     "verified": 1
+    },
+    "parent_counts": {},
+    "rows": [
+     {
+      "row": "item",
+      "item_id": "a",
+      "relative_path": "x",
+      "intent": "create",
+      "state": "expired",
+      "reason": "UNSUPPORTED_REPLACEMENT_STRATEGY",
+      "retryable": false,
+      "installed": false,
+      "generation": 0,
+      "offset": 0,
+      "pending_change_id": null,
+      "receipt": null
+     }
+    ],
+    "next_cursor": null
+   },
+   "valid": false
   },
   {
    "id": "wire-status-refused-claimed-installed",

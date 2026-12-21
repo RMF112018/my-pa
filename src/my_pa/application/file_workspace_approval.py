@@ -49,7 +49,11 @@ from my_pa.contracts.ports import (
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
-from my_pa.domain.files.publication import PublicationBinding, StrategyRefusal
+from my_pa.domain.files.publication import (
+    PublicationBinding,
+    StrategyRefusal,
+    UncertainInstall,
+)
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.files.workspaces import WriteMode
@@ -154,7 +158,11 @@ class FileApprovalOperator:
     # ---- approve ----------------------------------------------------------------------
 
     def approve(self, workspace_id: str, pending_change_id: str, binding: str) -> dict[str, Any]:
-        """Apply one change; answers its final item (`applied`, `failed` or `expired`)."""
+        """Apply one change; answers its final item (`applied`, `failed` or `expired`).
+
+        A publication's `INDETERMINATE` install is not final: the change stays
+        `applying` with that reason, and is never applied again.
+        """
         space = self._space(workspace_id)
         apply = self._apply.get(workspace_id)
         if apply is None:
@@ -194,6 +202,15 @@ class FileApprovalOperator:
                     now=now,
                     decision="approved",
                     reason=refusal.code,
+                )
+            except UncertainInstall as uncertain:
+                decided = decide_change(
+                    space,
+                    applying,
+                    status=FilePendingStatus.APPLYING,
+                    now=now,
+                    decision="approved",
+                    reason=uncertain.code,
                 )
             except FileWorkspaceUnavailableError:
                 decided = decide_change(
@@ -343,16 +360,19 @@ class FileApprovalOperator:
             raise FilesRefusal("pending_change_id", FilesReason.NOT_FOUND)
         path: str = change.arguments["path"]
         expected: str | None = change.arguments["expected_version"]
-        # Bulk publication R04: the key's presence binds, so a record that lost
-        # its strategy is refused by the store, never applied as a standalone write.
+        # Bulk publication R04: the staged object says what it is. A record that
+        # lost its binding, or gained one, disagrees with it and is refused.
+        origin = staging.upload_is_publication(staged_id)
+        if origin is not ("publication" in change.arguments):
+            raise StrategyRefusal("origin_mismatch")
         bound: dict[str, Any] = {}
-        if "publication" in change.arguments:
+        if origin:
             bound["publication"] = PublicationBinding.from_arguments(
                 change.arguments["publication"]
             )
         apply.ensure_free_space(size)
         upload_id = issue_identifier(IdKind.FILE_UPLOAD)
-        apply.begin_upload(upload_id)
+        apply.begin_upload(upload_id, publication=origin)
         try:
             reader = staging.open_staged_upload(staged_id)
             try:
@@ -362,32 +382,39 @@ class FileApprovalOperator:
             length, digest, staged_version = apply.upload_digest(upload_id)
             if length != size or not hmac.compare_digest(digest, sha256):
                 raise FilesRefusal("sha256", FilesReason.DIGEST_MISMATCH)
-            if expected is None:
-                published = apply.publish_upload(
-                    upload_id,
-                    path,
-                    length=length,
-                    sha256=digest,
-                    staged_version=staged_version,
-                    **bound,
-                )
-            else:
+            entry: dict[str, Any] | None
+            version_id: str | None = None
+            current = None
+            replacing: dict[str, Any] = {}
+            if expected is not None:
                 current = apply.stat(path)
                 if current.kind is not EntryKind.FILE:
                     raise FilesRefusal("path", FilesReason.UNSUPPORTED_ENTRY)
                 if current.version != expected:
                     raise FilesRefusal("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
                 version_id = issue_identifier(IdKind.FILE_VERSION)
+                replacing = {"expected_version": expected, "preimage_version_id": version_id}
+            unverified: dict[str, Any] = {}
+            try:
                 published = apply.publish_upload(
                     upload_id,
                     path,
                     length=length,
                     sha256=digest,
-                    expected_version=expected,
-                    preimage_version_id=version_id,
                     staged_version=staged_version,
+                    **replacing,
                     **bound,
                 )
+                entry = entry_shape(change.workspace_id, published.entry)
+                preimage = published.preimage_version_id
+            except UncertainInstall as uncertain:
+                if uncertain.code != UncertainInstall.UNVERIFIED:
+                    raise
+                # Installed, and its preimage kept, but never observed: no
+                # version is given, least of all the one now at the path.
+                entry, preimage = None, uncertain.preimage_version_id
+                unverified = {"observation": uncertain.code}
+            if current is not None and version_id is not None:
                 context.rows.record_version(
                     version_id=version_id,
                     principal_id=change.owner_principal_id,
@@ -399,10 +426,7 @@ class FileApprovalOperator:
                     cause=cause,
                     captured_at=context.now,
                 )
-            return {
-                "entry": entry_shape(change.workspace_id, published.entry),
-                "preimage_version_id": published.preimage_version_id,
-            }
+            return {"entry": entry, "preimage_version_id": preimage, **unverified}
         finally:
             # Published bytes were renamed out of the apply staging; anything
             # left belongs to a refused apply and is never needed.

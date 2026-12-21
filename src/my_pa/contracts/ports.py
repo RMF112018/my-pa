@@ -15633,8 +15633,16 @@ class FileWorkspaceStore(ABC):
         """
 
     @abstractmethod
-    def begin_upload(self, upload_id: str) -> None:
-        """Create the empty staging file of an upload."""
+    def begin_upload(self, upload_id: str, *, publication: bool = False) -> None:
+        """Create the empty staging file of an upload.
+
+        `publication` makes it a bulk publication's, for as long as it is staged:
+        `publish_upload` then refuses it without a binding.
+        """
+
+    def upload_is_publication(self, upload_id: str) -> bool:
+        """The origin `begin_upload` gave a staged upload, read from the staged object."""
+        raise NotImplementedError
 
     @abstractmethod
     def upload_offset(self, upload_id: str) -> int:
@@ -15682,10 +15690,12 @@ class FileWorkspaceStore(ABC):
     ) -> FileWorkspacePublication:
         """Publish verified staged bytes: create, or replace with a preserved preimage.
 
-        `publication` marks a bulk-publication item: its strategy is required and
-        a replacement that could only displace the current file is refused
-        (`StrategyRefusal`) before the target is touched. `None` is every
-        standalone caller, unchanged.
+        `publication` is a bulk-publication item's binding, required exactly
+        when the upload was begun as one. Its replacement never displaces and
+        never overwrites another writer's file: where the volume cannot assure
+        that it is refused (`StrategyRefusal`) before the target is touched, and
+        an installed object that could not be observed raises
+        `UncertainInstall`. `None` is every standalone caller, unchanged.
 
         As with `write_text`, a `preimage_version_id` given with a create is not used.
         Without `staged_version` the staged bytes are hashed and must match

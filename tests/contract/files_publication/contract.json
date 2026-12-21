@@ -87,7 +87,7 @@
   },
   "manifest_bytes": {
    "value": 258048,
-   "source": "chosen here; R01 proposed 262144",
+   "source": "adopted by the coordinator; R01 proposed 262144",
    "rationale": "largest bound whose worst ensure_ascii request, plus 4096 bytes of framing, fits MAX_REQUEST_BYTES 762288; 262092 bytes escape to 765149"
   },
   "file_bytes": {
@@ -123,7 +123,7 @@
   "generations_per_item": {
    "value": 64,
    "source": "chosen here",
-   "rationale": "bounds issuance rows at 16384 per publication"
+   "rationale": "adopted by the coordinator; bounds issuance rows at 16384 per publication; counts fresh tickets only, never a replay"
   },
   "key_future_tolerance_seconds": {
    "value": 300,
@@ -218,7 +218,7 @@
    "CANCELLED or EXPIRED with prior_stage",
    "CANCEL_REQUESTED",
    "SEALED",
-   "INTENT_CONFLICT for a reused issuance_id",
+   "INTENT_CONFLICT for an issuance_id this item used with other fields",
    "STAGED",
    "SUPERSEDED",
    "TICKET_EXPIRED",
@@ -493,7 +493,11 @@
    "worker job",
    "attempt journal",
    "store invocation"
-  ]
+  ],
+  "origin": "recorded in the staged object itself, apart from the strategy fields; an object and a record that disagree are refused before displacement",
+  "replace_install": "one name exchange whose displaced object is verified, else refused",
+  "create_install": "exclusive link or exclusive rename, else refused",
+  "observation": "the attempt's held object at the full target path; otherwise INSTALLED_VERSION_UNVERIFIED and no version"
  },
  "mode_transport": [
   {

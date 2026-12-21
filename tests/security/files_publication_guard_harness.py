@@ -5,6 +5,7 @@ for it and nothing below them is replaced:
 
 * `World.direct` performs the store and history calls of
   `FileWorkspaceApplication._finalize_open` with a `PublicationBinding`;
+  it stages with the publication origin, as a WP3 stage would have to;
 * `World.pend` writes the pending change `PendingWrites.pend_upload` writes, with
   the binding inside its digest-bound `arguments`; the real
   `FileApprovalOperator` then applies it through the real store.
@@ -45,9 +46,14 @@ from my_pa.application.file_workspace_approval import FileApprovalOperator
 from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
-from my_pa.domain.files.publication import PublicationBinding, StrategyRefusal
+from my_pa.domain.files.publication import (
+    PublicationBinding,
+    StrategyRefusal,
+    UncertainInstall,
+)
 from my_pa.domain.files.workspaces import WriteMode
 from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.file_workspace import store as store_module
 from my_pa.infrastructure.file_workspace.pending import FilesystemPendingChanges
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 
@@ -62,6 +68,11 @@ def binding(strategy: object = LINK, attempt: str = "attempt-1") -> PublicationB
 
 
 # ---- instruments ---------------------------------------------------------------------
+
+
+def _refused_exchange(event: dict[str, Any]) -> bool:
+    """An exchange or exclusive rename that failed changed nothing."""
+    return event["call"] in {"exchange", "rename-exclusive"} and event["errno"] is not None
 
 
 @dataclass
@@ -97,7 +108,7 @@ class Recorder:
         return [
             event
             for event in self.events
-            if event["original_is_destination"]
+            if (event["original_is_destination"] and not _refused_exchange(event))
             or (event["original_is_source"] and event["call"] != "link")
         ]
 
@@ -118,18 +129,23 @@ def recorded(
     name: str,
     *,
     fail_link: int | None = None,
+    fail_exchange: int | None = None,
+    fail_after: int | None = None,
     after: Callable[[str], None] | None = None,
 ) -> Iterator[Recorder]:
     """Record every call; `fail_link` injects that errno for a link of the original only.
 
-    `after(event)` runs after `link`, `link-refused`, `rename-original` and `fsync`, so a
-    test can act (or die) between two system calls.
+    `after(event)` runs after `link`, `link-refused`, `rename-original` and `fsync`, and
+    around an exchange with the original's name (`exchange-next`, `exchanged`), so
+    a test can act (or die) between two system calls. `fail_exchange` injects an
+    errno for that exchange, and `fail_after` one for an exchange or a first link
+    that names the original and has already taken effect.
     """
     recorder = Recorder(root.stat().st_ino, name)
     real = {
         call: getattr(os, call) for call in ("link", "rename", "replace", "unlink", "rmdir", "open")
     }
-    real_fsync = os.fsync
+    real_fsync, real_rename_at = os.fsync, store_module._rename_at
     act = after or (lambda _event: None)
 
     def two_names(call: str) -> Callable[..., None]:
@@ -148,6 +164,8 @@ def recorded(
                 if call == "link" and is_source and fail_link is not None:
                     raise OSError(fail_link, os.strerror(fail_link))
                 real[call](source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **more)
+                if call == "link" and is_target and fail_after is not None:
+                    raise OSError(fail_after, os.strerror(fail_after))
             except OSError as error:
                 code = error.errno
                 raise
@@ -184,15 +202,37 @@ def recorded(
         recorder.note("fsync", False, False, None)
         act("fsync")
 
+    def flagged(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        call = "exchange" if flag == store_module._EXCHANGE else "rename-exclusive"
+        hit = recorder._is_target(target_name, target)
+        code: int | None = None
+        if hit and call == "exchange":
+            act("exchange-next")
+        try:
+            if hit and call == "exchange" and fail_exchange is not None:
+                raise OSError(fail_exchange, os.strerror(fail_exchange))
+            real_rename_at(flag, source, name, target, target_name)
+            if hit and call == "exchange" and fail_after is not None:
+                raise OSError(fail_after, os.strerror(fail_after))
+        except OSError as error:
+            code = error.errno
+            raise
+        finally:
+            recorder.note(call, recorder._is_target(name, source), hit, code)
+        if hit and call == "exchange":
+            act("exchanged")
+
     os.link, os.rename, os.replace = (two_names(c) for c in ("link", "rename", "replace"))
     os.unlink, os.rmdir = (one_name(c) for c in ("unlink", "rmdir"))
     os.open, os.fsync = opened, synced
+    store_module._rename_at = flagged
     try:
         yield recorder
     finally:
         for call, function in real.items():
             setattr(os, call, function)
         os.fsync = real_fsync
+        store_module._rename_at = real_rename_at
 
 
 def identity(path: Path) -> dict[str, Any]:
@@ -278,9 +318,38 @@ class World:
         self.target.write_bytes(ORIGINAL)
         return self.store.stat("f").version
 
-    def stage(self, store: FilesystemFileWorkspaceStore, payload: bytes = REPLACEMENT) -> str:
+    @property
+    def exchanges(self) -> bool:
+        """Whether this volume swaps two names in one call, asked outside the store."""
+        names = [self.root.parent / f"swap-{n}" for n in range(2)]
+        for name in names:
+            name.touch()
+        directory = os.open(self.root.parent, os.O_RDONLY)
+        try:
+            store_module._rename_at(
+                store_module._EXCHANGE, directory, names[0].name, directory, names[1].name
+            )
+        except OSError:
+            return False
+        finally:
+            os.close(directory)
+            for name in names:
+                name.unlink()
+        return True
+
+    def assume_exchange(self) -> None:
+        """Let the store's own preflight pass, so the calls after it are what refuse."""
+        self.store._can_exchange = lambda _versions, _slot: True  # type: ignore[method-assign]
+
+    def stage(
+        self,
+        store: FilesystemFileWorkspaceStore,
+        payload: bytes = REPLACEMENT,
+        *,
+        origin: bool = False,
+    ) -> str:
         upload_id = issue_identifier(IdKind.FILE_UPLOAD)
-        store.begin_upload(upload_id)
+        store.begin_upload(upload_id, publication=origin)
         store.append_upload(upload_id, 0, [payload], limit=len(payload))
         return upload_id
 
@@ -293,8 +362,10 @@ class World:
         path: str = "f",
         payload: bytes = REPLACEMENT,
         upload_id: str | None = None,
+        origin: bool | None = None,
     ) -> dict[str, Any]:
-        upload_id = upload_id or self.stage(self.store, payload)
+        origin = publication is not None if origin is None else origin
+        upload_id = upload_id or self.stage(self.store, payload, origin=origin)
         length, sha256, staged = self.store.upload_digest(upload_id)
         replaced = None if expected is None else self.store.stat(path)
         try:
@@ -310,21 +381,29 @@ class World:
             )
         except (FilesRefusal, StrategyRefusal) as refusal:
             return {"status": "failed", "reason": refusal.code, "upload_id": upload_id}
+        except UncertainInstall as uncertain:
+            if replaced is not None and uncertain.code == UncertainInstall.UNVERIFIED:
+                self._history(uncertain.preimage_version_id, path, replaced)
+            return {"status": "uncertain", "reason": uncertain.code, "upload_id": upload_id}
         except FileWorkspaceUnavailableError:
             return {"status": "failed", "reason": "unavailable", "upload_id": upload_id}
         if replaced is not None and done.preimage_version_id is not None:
-            self.rows.record_version(
-                version_id=done.preimage_version_id,
-                principal_id=PRINCIPAL,
-                workspace_id="work",
-                path=path,
-                version=replaced.version,
-                size=replaced.size or 0,
-                sha256=None,
-                cause="files.upload.finalize",
-                captured_at=self.at,
-            )
+            self._history(done.preimage_version_id, path, replaced)
         return {"status": "applied", "reason": None, "version": done.entry.version}
+
+    def _history(self, version_id: str | None, path: str, replaced: Any) -> None:  # noqa: ANN401
+        assert version_id is not None
+        self.rows.record_version(
+            version_id=version_id,
+            principal_id=PRINCIPAL,
+            workspace_id="work",
+            path=path,
+            version=replaced.version,
+            size=replaced.size or 0,
+            sha256=None,
+            cause="files.upload.finalize",
+            captured_at=self.at,
+        )
 
     # The approval adapter: `pend_upload`'s record, bound; the operator is real.
     def pend(
@@ -335,7 +414,9 @@ class World:
         path: str = "f",
         payload: bytes = REPLACEMENT,
         absent: bool = False,
+        origin: bool | None = None,
     ) -> str:
+        origin = not absent if origin is None else origin
         arguments: dict[str, Any] = {"path": path, "expected_version": expected}
         if not absent:
             arguments["publication"] = (
@@ -352,7 +433,7 @@ class World:
             arguments=arguments,
             size=len(payload),
             sha256=hashlib.sha256(payload).hexdigest(),
-            staged_upload_id=self.stage(self.staging, payload),
+            staged_upload_id=self.stage(self.staging, payload, origin=origin),
             created_at=self.at,
             expires_at=self.at + timedelta(seconds=900),
         )
@@ -398,7 +479,13 @@ class World:
         if not versions.exists():
             return []
         # macOS writes `._` companions on volumes without extended attributes.
-        return sorted(p.name for p in versions.iterdir() if not p.name.startswith("._"))
+        return sorted(p.name for p in versions.iterdir() if not p.name.startswith("."))
+
+    @property
+    def slots(self) -> list[Path]:
+        """What an exchange left behind under `versions` (never a preserved version)."""
+        versions = self.root / ".my-pa" / "versions"
+        return sorted(versions.glob(".install-*")) if versions.exists() else []
 
     def staged(self, store: str = "store") -> list[str]:
         directory = (self.root if store == "store" else self.state) / ".my-pa" / "staging"
@@ -411,10 +498,18 @@ class World:
 
 
 def _child(base: str, state: str, change_id: str, point: str) -> None:
-    """Approve `change_id` with the preimage link refused, and die at `point`."""
+    """Approve `change_id` and die at `point` (the link refused, for the refusal points)."""
     world = World(Path(base), Path(state))
+    if not world.exchanges:
+        world.assume_exchange()
 
     def die(event: str) -> None:
+        if point == "exchanged-with-intruder" and event == "exchange-next":
+            other = world.root / "other"
+            other.write_bytes(b"a competing writer\n")
+            other.rename(world.target)
+        if point.startswith("exchanged") and event == "exchanged":
+            os._exit(9)
         if (point, event) in {
             ("at-link-refusal", "link-refused"),
             ("after-displacement", "rename-original"),
@@ -425,6 +520,8 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
 
     def persisted(change: FilePendingChange) -> None:
         final = change.status.value == "failed"
+        if change.status.value == "applied" and point == "before-applied-persisted":
+            os._exit(9)
         if final and point == "before-refusal-persisted":
             os._exit(9)
         replace(change)
@@ -432,7 +529,8 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
             os._exit(9)
 
     world.pending.replace = persisted  # type: ignore[method-assign]
-    with recorded(world.root, "f", fail_link=errno.EPERM, after=die):
+    refused = None if "applied" in point or "exchanged" in point else errno.EPERM
+    with recorded(world.root, "f", fail_link=refused, after=die):
         world.approve(change_id)
     os._exit(0)
 

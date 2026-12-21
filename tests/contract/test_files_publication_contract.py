@@ -6,6 +6,7 @@ tests at the end hold that they are registered, composed and served nowhere.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import shutil
@@ -16,10 +17,13 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
+from mcp.server.streamable_http_manager import RequestBodyLimitMiddleware
+from mcp.types import JSONRPCRequest
 from tests.contract.files_publication.build_contract import render
 from tests.contract.files_publication.model import Model
 
 from my_pa.adapters.http.files_transfer import build_file_transfer_routes
+from my_pa.adapters.mcp.server import _document
 from my_pa.adapters.mcp.tools import TOOLS
 from my_pa.adapters.normalization import _BUILDERS, MAX_REQUEST_BYTES
 from my_pa.application.errors import InvalidRequestError, SafeDetail
@@ -238,6 +242,37 @@ def test_transition_vector(vector: dict[str, Any]) -> None:
             assert ("token" in result) is (result["disposition"] == "ISSUED")
 
 
+STAGING = {"begin", "stage", "write", "complete"}
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        case
+        for case in cases("transitions")
+        if {s["op"] for s in case.values[0]["steps"]} <= STAGING
+    ],
+)
+def test_staging_trace_in_typescript(vector: dict[str, Any]) -> None:
+    """The second implementation of the issuance ledger, step by step and whole answers.
+
+    C01 passed every vector while only the Python model ran them.
+    """
+    model = Model()
+    answers = typescript()[vector["id"]]
+    assert len(answers) == len(vector["steps"])
+    for number, (step, theirs) in enumerate(zip(vector["steps"], answers, strict=True)):
+        ours = model.step(step["op"], step["args"], VECTORS["t0"] + step["at"])
+        assert theirs == ours, number
+
+
+def test_a_refusal_must_be_definitive() -> None:
+    """`refused` never stands for an effect that could not be proven either way."""
+    for reason in (None, "INSTALLED_VERSION_UNVERIFIED", "UNVERIFIED", "INDETERMINATE"):
+        with pytest.raises(ValueError, match="definitive"):
+            contract.settle([("refused", reason)], [])
+
+
 @pytest.mark.parametrize("vector", cases("wire"))
 def test_wire_vector(vector: dict[str, Any]) -> None:
     errors = list(validator(vector["schema"]).iter_errors(vector["payload"]))
@@ -247,56 +282,206 @@ def test_wire_vector(vector: dict[str, Any]) -> None:
 # ---- bounds and vocabulary ------------------------------------------------------------
 
 
-def test_the_largest_manifest_fits_the_transport_in_every_encoding() -> None:
-    """The bound's reason: at 252 KiB no valid begin exceeds `MAX_REQUEST_BYTES`."""
+def begin_of(count: int, path_bytes: int, last: int = 0, char: str = "é") -> dict[str, Any]:
+    """`count` creates with paths of `path_bytes`, nearly all of it two-byte characters."""
 
-    def request(count: int, path_bytes: int) -> dict[str, Any]:
-        parts, left = [], path_bytes - 4
-        while left > 1:
-            size = min(left, 254) // 2 * 2
-            parts.append("é" * (size // 2))
-            left -= size + 1
-        prefix = "/".join(parts)
-        entries = [
+    width = len(char.encode())
+
+    def path(at: int, size: int) -> str:
+        parts, left = [], size - 4
+        while (taken := min(254, left) // width) > 0:
+            parts.append(char * taken)
+            left -= taken * width
+            if left <= width:
+                break
+            left -= 1  # the separator
+        found = f"{'/'.join(parts)}/{at:03d}{'x' * left}"
+        assert len(found.encode()) == size
+        return found
+
+    return {
+        "workspace_id": "mcp",
+        "destination_root": "",
+        "schema_version": 1,
+        "request_key": f"fpk1_1798000000_{'0' * 32}",
+        "entries": [
             {
                 "item_id": f"i{at}",
-                "relative_path": f"{prefix}/{at:03d}",
+                "relative_path": path(at, path_bytes + (last if at == count - 1 else 0)),
                 "byte_length": 1,
                 "sha256": "a" * 64,
                 "intent": "create",
             }
             for at in range(count)
-        ]
-        return {
-            "workspace_id": "mcp",
-            "destination_root": "",
-            "schema_version": 1,
-            "request_key": f"fpk1_1798000000_{'0' * 32}",
-            "entries": entries,
-        }
+        ],
+    }
 
-    def canonical_size(found: dict[str, Any]) -> int:
-        kept = {name: value for name, value in found.items() if name != "request_key"}
-        return len(contract.canonical_bytes(kept))
 
-    worst = 0
-    for count in range(56, 72):
-        fixed = canonical_size(request(count, 6)) - 6 * count
-        found = request(count, min(4090, (contract.MAX_MANIFEST_BYTES - fixed) // count))
+def canonical_size(found: dict[str, Any]) -> int:
+    kept = {name: value for name, value in found.items() if name != "request_key"}
+    return len(contract.canonical_bytes(kept))
+
+
+def frames(name: str, payload: dict[str, Any]) -> dict[str, bytes]:
+    """The whole HTTP body, direct and through the facade, by each serializer in use."""
+    direct = {"name": name, "arguments": {"payload": payload}}
+    facade = {
+        "name": "my_pa_write",
+        "arguments": {"capability": name, "arguments": {"payload": payload}},
+    }
+    found: dict[str, bytes] = {}
+    for route, params in (("direct", direct), ("facade", facade)):
+        message = {"jsonrpc": "2.0", "id": 2**53 - 1, "method": "tools/call", "params": params}
+        found[f"{route}, ASCII, default separators"] = json.dumps(message).encode()
+        found[f"{route}, ASCII, compact"] = json.dumps(message, separators=(",", ":")).encode()
+        sdk = JSONRPCRequest.model_validate(message)
+        found[f"{route}, the MCP SDK"] = sdk.model_dump_json(by_alias=True).encode()
+    return found
+
+
+def transport_admits(body: bytes, *, declared: bool = True) -> bool:
+    """Whether the SDK middleware that `mcp/remote.py` configures passes this body on."""
+    received: list[bytes] = []
+    statuses: list[int] = []
+
+    async def app(_scope: Any, receive: Any, _send: Any) -> None:  # noqa: ANN401
+        more = True
+        while more:
+            message = await receive()
+            received.append(message.get("body", b""))
+            more = message.get("more_body", False)
+
+    chunks = [body[at : at + 65536] for at in range(0, len(body), 65536)]
+    parts = iter(chunks)
+    left = len(chunks)
+
+    async def receive() -> dict[str, Any]:
+        nonlocal left
+        left -= 1
+        return {"type": "http.request", "body": next(parts), "more_body": left > 0}
+
+    async def send(message: Any) -> None:  # noqa: ANN401
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    headers = [(b"content-length", str(len(body)).encode())] if declared else []
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": headers}
+    asyncio.run(RequestBodyLimitMiddleware(app, MAX_REQUEST_BYTES)(scope, receive, send))
+    admitted = b"".join(received) == body
+    assert admitted or statuses == [413]
+    return admitted
+
+
+def admitted_by_the_application(payload: dict[str, Any]) -> bool:
+    try:
+        _document({"payload": payload})
+    except InvalidRequestError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_the_manifest_bound_and_the_transport_cap_at_their_edges(offset: int) -> None:
+    """At one byte under, on and over 258,048, with the largest escape per byte."""
+    count = 63
+    size = (contract.MAX_MANIFEST_BYTES - canonical_size(begin_of(count, 40))) // count + 40
+    found = begin_of(count, size)
+    left = contract.MAX_MANIFEST_BYTES + offset - canonical_size(found)
+    found = begin_of(count, size, left)
+    assert canonical_size(found) == contract.MAX_MANIFEST_BYTES + offset
+    if offset > 0:
+        with pytest.raises(PublicationRefusal, match="manifest_too_large"):
+            parse_inventory(found)
+    else:
+        assert len(parse_inventory(found).canonical) == contract.MAX_MANIFEST_BYTES + offset
+    # Either way the transport delivers it, so the refusal is the named one.
+    for name, body in frames("files.publication.begin", found).items():
+        assert transport_admits(body), (name, len(body))
+    assert admitted_by_the_application(found)
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["content-length", "chunked"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_the_encoded_request_cap_is_its_own_limit(offset: int, declared: bool) -> None:
+    """Exact bytes, reached with insignificant whitespace around a valid small manifest."""
+    message = frames("files.publication.begin", begin_of(1, 40))["direct, ASCII, compact"]
+    body = message[:-1] + b" " * (MAX_REQUEST_BYTES + offset - len(message)) + b"}"
+    assert len(body) == MAX_REQUEST_BYTES + offset
+    assert transport_admits(body, declared=declared) is (offset <= 0)
+    parse_inventory(json.loads(body)["params"]["arguments"]["payload"])  # valid either way
+
+
+@pytest.mark.parametrize(
+    "char", ["é", "日", "😀", '"', "x"], ids=["2B", "3B", "4B", "quote", "ascii"]
+)
+def test_escape_heavy_manifests_fit_every_real_frame(char: str) -> None:
+    largest = 0
+    for count in (61, 64, 96, 256):
+        size = (contract.MAX_MANIFEST_BYTES - canonical_size(begin_of(count, 40))) // count + 40
+        if char == '"':
+            size //= 2  # canonical JSON escapes it already
+        found = begin_of(count, min(size, 4090), char=char)
         assert len(parse_inventory(found).canonical) <= contract.MAX_MANIFEST_BYTES
-        worst = max(worst, len(json.dumps(found, separators=(",", ":"))))
-    assert 740_000 < worst <= MAX_REQUEST_BYTES - 4096
-    # The bound R01 proposed is not reachable: this manifest is under 256 KiB.
-    proposed = request(63, 4012)
+        for name, body in frames("files.publication.begin", found).items():
+            largest = max(largest, len(body))
+            assert transport_admits(body), (name, len(body))
+    assert largest <= MAX_REQUEST_BYTES - 4096
+
+
+def test_no_valid_manifest_can_pass_the_transport_cap() -> None:
+    """The proof the sweep above only samples; why byte equality is unreachable.
+
+    A non-ASCII character costs at most three encoded bytes for each canonical
+    one (two bytes to `\\uXXXX`, four to a pair), an ASCII one at most one for one.
+    So the encoding is longest when the least of the manifest is ASCII, which
+    is with the fewest entries, each with its unavoidable ASCII.
+    """
+    longest_path = 4096
+    entry = begin_of(1, 40)["entries"][0]
+    least = len(contract.canonical_bytes({**entry, "item_id": "i", "relative_path": ""})) + 1
+    widest = {**entry, "item_id": "i" * 64, "relative_path": "", "byte_length": 10**10}
+    widest |= {"intent": "replace", "expected_version": "fv1_" + "a" * 64}
+    most = len(contract.canonical_bytes(widest)) + 1 + longest_path
+    fewest = -(-(contract.MAX_MANIFEST_BYTES - 200) // most)
+    ascii_bytes = fewest * least
+    bound = 3 * (contract.MAX_MANIFEST_BYTES - ascii_bytes) + ascii_bytes
+    # Default separators add at most a dozen spaces an entry, far less than the
+    # escapes a further entry's ASCII displaces.
+    spaces = fewest * 14
+    small = begin_of(1, 40)
+    frame = max(map(len, frames("files.publication.begin", small).values())) - canonical_size(small)
+    assert bound + spaces + frame <= MAX_REQUEST_BYTES
+    # R01's 256 KiB is not safe: this manifest is under it and does not arrive.
+    proposed = begin_of(63, 4012)
     assert canonical_size(proposed) < 262_144
-    assert len(json.dumps(proposed, separators=(",", ":"))) > MAX_REQUEST_BYTES
+    refused = frames("files.publication.begin", proposed)
+    assert not transport_admits(refused["direct, ASCII, compact"])
+    assert not admitted_by_the_application(proposed)
 
 
-def test_a_full_stage_call_fits_the_transport_and_never_reaches_its_metadata_bound() -> None:
-    item = {"item_id": "a" * 64, "issuance_id": "a" * 64, "expected_generation": 64, "text": ""}
-    metadata = contract.MAX_STAGE_ITEMS * (len(json.dumps(item, separators=(",", ":"))) + 1)
+@pytest.mark.parametrize("char", ["\x01", "\x7f", "é", "😀", '"', "\\"])
+def test_a_full_stage_call_fits_every_real_frame(char: str) -> None:
+    """32 items sharing the whole text bound, escaped as badly as it can be."""
+    each = contract.MAX_STAGE_TEXT_BYTES // contract.MAX_STAGE_ITEMS // len(char.encode())
+    payload = {
+        "publication_id": f"fwpub_{'a' * 64}",
+        "manifest_sha256": "a" * 64,
+        "items": [
+            {
+                "item_id": f"{at:02d}{'a' * 62}",
+                "issuance_id": "a" * 64,
+                "expected_generation": 64,
+                "text": char * each,
+            }
+            for at in range(contract.MAX_STAGE_ITEMS)
+        ],
+    }
+    assert validator("stage.request").is_valid(payload)
+    for name, body in frames("files.publication.stage", payload).items():
+        assert transport_admits(body), (name, len(body))
+    bare = [{**item, "text": ""} for item in payload["items"]]
+    metadata = len(json.dumps(bare, separators=(",", ":")))
     assert metadata < contract.MAX_STAGE_METADATA_BYTES
-    assert 6 * contract.MAX_STAGE_TEXT_BYTES + metadata + 4096 <= MAX_REQUEST_BYTES
 
 
 def test_refusal_details_map_to_existing_public_codes() -> None:

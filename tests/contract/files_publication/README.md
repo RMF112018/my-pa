@@ -8,8 +8,8 @@ Sources, later ones controlling: CAPABILITY_SPEC R01, then R02, R03 and R04.
 |---|---|
 | `schemas.json` | JSON Schema 2020-12 for every request, response and the error |
 | `contract.json` | Limits with source and rationale, precedence, transitions, errors, strategies, mode and transport matrix |
-| `vectors.json` | 212 golden cases, each mapped to AC-01, 02, 03, 11 or 12 |
-| `client.ts` | Independent TypeScript client: inventory, digest, key window, settlement |
+| `vectors.json` | 242 golden cases, each mapped to AC-01, 02, 03, 11 or 12 |
+| `client.ts` | Independent TypeScript client: inventory, digest, key window, settlement, staging ledger |
 | `model.py` | In-memory reference of the state tables, for the transition vectors |
 | `build_contract.py`, `build_vectors.py` | Write the JSON; the vector digests come from `client.ts` |
 
@@ -33,7 +33,7 @@ Every unknown member is refused before anything is reserved.
 - A publication is one `(principal, client, workspace, request_key)`. The same key with the same digest replays it; another digest is `intent_conflict`. Another client's identical key is another record.
 - A key is `fpk1_<Unix seconds>_<128 random bits>`. After authorization the retained record is looked up first, so a replay works past the 24 hours. Only then is the stamp judged: more than 300 s ahead is `request_key_in_future`, more than 24 h old is `expired_intent`.
 - Retention is 30 days from settlement. A record past it counts as purged whether or not a sweep ran, so the answer does not depend on garbage collection. No separate tombstone is needed after the purge: the key is then always older than 24 h.
-- An issuance is `(publication, item, issuance_id)`. The token appears only with `ISSUED`; the schema refuses it anywhere else.
+- An issuance is `(publication, item, issuance_id)`, and its fingerprint is compared inside that scope only. Two items, or two publications, may use one id independently. One item reusing an id with other fields is `INTENT_CONFLICT`. The token appears only with `ISSUED`; the schema refuses it anywhere else.
 
 ## Canonical digest
 
@@ -41,15 +41,15 @@ RFC 8785 UTF-8 JSON of `{destination_root, entries, schema_version, workspace_id
 
 Schema and code split the validation. The schema refuses shape faults. Paths, duplicates, collisions, totals and manifest size need code, and those vectors are marked `"schema": "valid"`.
 
-## Choices made here
+## Choices, with the coordinator's decisions
 
-`contract.json` gives each a rationale. These need a reviewer's eye:
+The WP1 coordinator review adopted 1 to 5. `contract.json` gives each a rationale.
 
-1. **Manifest bound 252 KiB, not the 256 KiB R01 proposed.** A valid 256 KiB manifest of two-byte characters is over the transport cap once escaped, so the caller would get an unnamed refusal.
-2. **`manifest_sha256` added to stage.** R02 wants item intent in a stage request; the digest binds it without repeating each entry.
-3. **Item state `refused` added.** R01 has no terminal state for a refusal that is neither a conflict nor a denial, and R04 needs one.
-4. **All approvals expiring is `FAILED`, not `EXPIRED`.** R02 keeps `EXPIRED` for the publication's own expiry.
-5. **At most 64 ticket generations per item**, answered `ROTATION_LIMIT`, to bound the ledger.
+1. **Manifest bound 258,048 bytes (252 KiB), not the 256 KiB R01 proposed.** A valid 256 KiB manifest of two-byte characters is over the transport cap once escaped, so the caller would get an unnamed refusal. The whole encoded request has its own limit, `MAX_REQUEST_BYTES` (762,288). No valid manifest can reach that one: three encoded bytes for one canonical byte is the worst case, and at least 4,096 bytes stay free. The tests drive both limits at one byte under, on and over, the second through the MCP SDK's own middleware with JSON whitespace as filler.
+2. **`manifest_sha256` is required on stage.** A mismatch is `intent_conflict` for the whole call, before any item is looked at.
+3. **Item state `refused` means a definitive refusal before any visible change,** and carries its reason. An effect that cannot be proven either way is `indeterminate`, or `applied_unverified` with `INSTALLED_VERSION_UNVERIFIED`; both make the publication `PARTIAL`.
+4. **All approvals expiring with nothing visible is `FAILED`,** each item `expired` with `approval_expired`. `EXPIRED` is the publication's own expiry. A created parent or an applied sibling makes either one `PARTIAL`, and an undecided sibling keeps it open.
+5. **At most 64 fresh ticket generations per item,** then `ROTATION_LIMIT`. The 64th ticket and its offset stay usable, and a replay is not counted. If that ticket expires, send the item as inline text if it fits, or cancel and begin again under a new request key.
 6. **Status pages hold parent rows, then item rows,** under one page size and one filter.
 7. **`status_scope: "creator"`** reports the creator-only limit R03 asks begin to state. Nothing else about observers is present.
 
@@ -58,6 +58,13 @@ R01's 64 KiB stage metadata bound is kept but cannot be reached: 32 bounded item
 ## Replacement strategy (R04)
 
 A replace carries `preserve_by_link_v1` and a create `create_exclusive_v1`, in the item intent, the pending change's digest-bound arguments, the job, the journal and the store call. A missing, unknown or mismatched value is refused as `UNSUPPORTED_REPLACEMENT_STRATEGY` before the target is touched. The store refuses at the preimage link itself, so a passing preflight never relaxes it.
+
+- **Origin.** Whether a staged object belongs to a publication is part of its name in staging, not something inferred from the strategy fields. A publication object without its binding, or a binding on a single-file object, is refused before anything is displaced. Records from before this rule carry neither and behave as they did.
+- **Replace.** The new object and the target exchange names in one call, and the object that came out is checked against the expected version. If another writer got there first, its object is put back and the item is `version_conflict`. A mount without the exchange call is refused before the target is touched.
+- **Create.** Exclusive link, or exclusive rename. A mount with neither is refused.
+- **Receipt.** The version is read from the attempt's own open object while the full path still leads to it. Otherwise there is no version, only `INSTALLED_VERSION_UNVERIFIED`.
+
+Limits of the exchange: other readers can see the new bytes for a moment before a put-back, and the put-back changes the other writer's ctime, so its version token changes though its contents do not. A process that dies between the exchange and the check leaves the change `applying`, with the displaced object kept beside the versions. Resolving that needs the WP4 journal.
 
 ## What the vectors do not show
 

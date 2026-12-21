@@ -49,6 +49,7 @@ __all__ = [
     "PublicationRefusal",
     "ReplacementStrategy",
     "StrategyRefusal",
+    "UncertainInstall",
     "canonical_bytes",
     "decide_request_key",
     "parse_inventory",
@@ -105,7 +106,7 @@ class ReplacementStrategy(StrEnum):
     cannot be asked for, stored or defaulted to.
     """
 
-    #: Replace only: hard-link the observed inode into `versions`, then rename over.
+    #: Replace only: hard-link the observed inode into `versions`, then exchange names.
     PRESERVE_BY_LINK = "preserve_by_link_v1"
     #: Create only: a first name, never over an existing entry.
     CREATE_EXCLUSIVE = "create_exclusive_v1"
@@ -123,6 +124,23 @@ class StrategyRefusal(FilesDomainError):  # noqa: N818 - contract vocabulary
     def __init__(self, cause: str) -> None:
         super().__init__("replacement_strategy", self.CODE)
         self.cause = cause
+
+
+class UncertainInstall(FilesDomainError):  # noqa: N818 - contract vocabulary
+    """The name was changed and the outcome is not proven; never a refusal (R03).
+
+    `UNVERIFIED`: this attempt's object was installed, but no observation of it
+    at the path was made, so no version is given (another writer's object is
+    never described instead). `INDETERMINATE`: the attempt could not prove what
+    the name holds; every object it took out of the name is kept.
+    """
+
+    UNVERIFIED: Final = "INSTALLED_VERSION_UNVERIFIED"
+    INDETERMINATE: Final = "INDETERMINATE"
+
+    def __init__(self, code: str, *, preimage_version_id: str | None = None) -> None:
+        super().__init__("path", code)
+        self.preimage_version_id = preimage_version_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,8 +184,8 @@ class PublicationBinding:
     def from_arguments(cls, value: object) -> PublicationBinding:
         """The binding a record holds; a malformed one still binds, and is refused.
 
-        Never answers "not publication-bound": the caller decides that by the
-        key's presence alone, so a damaged record cannot become a standalone write.
+        Never answers "not publication-bound": the staged object's own origin
+        decides that, so a damaged or absent binding cannot become a standalone write.
         """
         if not isinstance(value, Mapping):
             return cls("", "", "", None)
@@ -413,6 +431,8 @@ _SETTLED_PARENTS: Final = frozenset(
     {"reused", "created", "denied", "externally_changed", "indeterminate", "cancelled"}
 )
 _UNVERIFIED: Final = "INSTALLED_VERSION_UNVERIFIED"
+#: What `refused` may never say: it means nothing visible was done.
+_NOT_A_REFUSAL: Final = frozenset({None, _UNVERIFIED, "UNVERIFIED", "INDETERMINATE"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +476,8 @@ def settle(
             approval = approval or state == "pending_approval"
         elif state not in _UNSATISFIED_ITEMS:
             raise ValueError("unknown item state")
+        elif state == "refused" and reason in _NOT_A_REFUSAL:
+            raise ValueError("a refusal states its definitive reason")
     for outcome in folders:
         if outcome in _PENDING_PARENTS:
             pending += 1

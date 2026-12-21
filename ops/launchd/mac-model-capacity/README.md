@@ -11,6 +11,8 @@ Every other answer is busy, and so is no answer.
 
 ## Install (owner)
 
+**Unexecuted procedure.** Only the one-off check in step 1 and a loopback smoke test of the endpoint have been run. Installing it opens a new port on the Mac's tailnet address, so it needs the owner's go-ahead.
+
 1. Check the decision once: `/usr/bin/python3 -I mac_model_capacity.py --host 127.0.0.1 --once`.
 2. Copy `com.mypa.model-capacity.plist.template` to `~/Library/LaunchAgents/com.mypa.model-capacity.plist`. In it, replace `__SCRIPT__` with this script's absolute path and `__TAILNET_IP__` with the Mac's tailnet address. Then run `launchctl load` on that path.
 3. From the NAS, `curl http://<tailnet-ip>:11435/capacity` should return JSON.

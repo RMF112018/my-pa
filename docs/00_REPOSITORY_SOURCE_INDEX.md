@@ -101,6 +101,7 @@ Running the local candidate on one machine. A procedure under `ops/runbooks/` is
 - [`apps/cli/README.md`](../apps/cli/README.md) — the four operator programs: the capability transport, the source configuration plane, the runtime probe, and the migration control plane.
 - [`ops/postgres/README.md`](../ops/postgres/README.md) — the PostgreSQL instance itself: image, tuning, locale, collation contract, cluster-creation settings, and reset procedure.
 - [`ops/compose/README.md`](../ops/compose/README.md) — the container definition the instance is started from.
+- [`ops/launchd/mac-model-capacity/README.md`](../ops/launchd/mac-model-capacity/README.md) — the optional Mac endpoint a scheduler sweep asks before it uses a local model (`MY_PA_LOCAL_MODEL_CAPACITY_URL`, default off). Not installed; its install procedure is unexecuted.
 - [`ops/nas/README.md`](../ops/nas/README.md) — non-deploying NAS runtime contract and the NAS-01 through NAS-10 implementation boundary.
 
 ## Schema, fixtures, and evidence

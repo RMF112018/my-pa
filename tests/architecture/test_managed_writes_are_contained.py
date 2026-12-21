@@ -261,6 +261,13 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "extraction scratch (0600, O_EXCL; opened O_NOFOLLOW). No workspace, managed or "
         "source bytes."
     ),
+    "src/my_pa/infrastructure/document_extraction/legacy.py": (
+        "WP-PDI-25 legacy Office conversion: in a new private directory (0700, random "
+        "name) under the extraction scratch, writes the job's LibreOffice profile and a "
+        "copy of the document (decrypted first when the owner's password opens it) for "
+        "LibreOffice to convert there, and removes the whole directory after the call. "
+        "No workspace, managed or source bytes: the source file is only read."
+    ),
     "src/my_pa/infrastructure/document_extraction/tesseract.py": (
         "WP-PDI-10 OCR adapter: the engine's TSV goes to a new private file beside the "
         "page image in the extraction scratch (0600, O_EXCL, O_NOFOLLOW), size-checked "

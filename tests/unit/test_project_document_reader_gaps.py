@@ -590,6 +590,14 @@ def test_an_attached_message_uses_its_own_code_page_else_its_parents(
     assert f"{place}#attachment:1:{member_name(inner_name)}#line 1" in texts
 
 
+def test_an_attached_message_in_its_parents_unknown_code_page_is_a_gap(tmp_path: Path) -> None:
+    inner = embedded(body=None)
+    inner["__substg1.0_1000001E"] = b"caf\xe9"
+    streams = message_streams(codepage=31337, attachments=[("inner", inner)])
+    found = run(tmp_path, "m.msg", ole_file(streams))
+    assert found.gaps == ("attachment:1:inner#message: charset_unknown",)
+
+
 def test_a_code_page_is_known_by_its_windows_meaning() -> None:
     assert charsets.codepage(28591) == charsets.codepage(20127) == "cp1252"
     assert (charsets.codepage(936), charsets.codepage(10000)) == ("gb18030", "mac-roman")
@@ -751,7 +759,11 @@ def test_a_p6_calendar_past_the_readers_bounds_is_a_gap(
     blob = render_calendar_data(data)
     assert run(tmp_path, "p.xer", _xer(blob)).gaps == ()
     real = xer.xer_limits
-    for bound in ({"calendar_exceptions": 2}, {"calendar_tree_depth": 2}):
+    for bound in (
+        {"calendar_exceptions": 2},
+        {"calendar_tree_depth": 2},
+        {"calendar_tree_nodes": 5},
+    ):
         monkeypatch.setattr(xer, "xer_limits", lambda limits, b=bound: replace(real(limits), **b))
         result = run(tmp_path, "p.xer", _xer(blob))
         assert result.gaps == ("CALENDAR rows 1: calendar_data_not_extracted",)

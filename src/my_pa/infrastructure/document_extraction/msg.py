@@ -104,6 +104,9 @@ def _machines(error: Exception) -> bool:
 class _Message:
     """One message storage (top level, or an attached message) of an open file."""
 
+    codec: str
+    _unknown: bool
+
     def __init__(
         self,
         ole: olefile.OleFileIO,
@@ -116,11 +119,12 @@ class _Message:
         self._fixed = _fixed_properties(ole, [*storage, _PROPERTIES], header)
         codepage = self._fixed.get(_CODEPAGE)
         if codepage is None and parent is not None:
-            self.codec, self._unknown = parent.codec, parent._unknown
+            codec, unknown = parent.codec, parent._unknown
         else:
             known = charsets.codepage(codepage)
-            self.codec = known or "cp1252"
-            self._unknown = codepage is not None and known is None
+            codec = known or "cp1252"
+            unknown = codepage is not None and known is None
+        self.codec, self._unknown = codec, unknown
         #: An HTML body's set when it declares none (never its parent's).
         self._internet = charsets.codepage(self._fixed.get(_INTERNET_CPID))
         #: What its narrow strings could not be decoded for (`charsets`).

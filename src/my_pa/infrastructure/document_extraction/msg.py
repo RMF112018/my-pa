@@ -312,10 +312,12 @@ class MessageContainer:
         """The gaps of attachments whose names could not be decoded (`member` names them)."""
         found: list[str] = []
         for number, storage in enumerate(self._attachments, start=1):
+            if not number % 256:
+                heartbeat.beat()
             try:
                 attachment = _Message(self._ole, storage, 8, self._message)
                 name, problems = _attachment_name(attachment, number)
-            except _MALFORMED as error:
+            except Exception as error:
                 if _machines(error):
                     raise
                 continue  # `member` says so

@@ -27,7 +27,7 @@ from my_pa.domain.project_documents.extraction import (
     JobStatus,
 )
 from my_pa.domain.schedule.p6.calendar import CalendarData, render_calendar_data
-from my_pa.infrastructure.document_extraction import charsets, encrypted, ooxml, xer
+from my_pa.infrastructure.document_extraction import charsets, encrypted, msg, ooxml, xer
 from my_pa.infrastructure.document_extraction.members import member_name
 from my_pa.infrastructure.document_extraction.richtext import rtf_text
 from tests.unit.pdi_extended_samples import (
@@ -647,6 +647,63 @@ def test_an_attachment_whose_name_cannot_be_decoded_is_named_by_its_number(
         "attachment:1:attachment-1: charset_unknown",
         "attachment:1:attachment-1#message: charset_unknown",
     )
+
+
+def _broken_first(**fields: Any) -> dict[str, bytes]:  # noqa: ANN401
+    """A message whose first attachment's properties are a storage, not a stream."""
+    streams = message_streams(attachments=[("a.txt", b"one"), ("b.txt", b"two")], **fields)
+    place = "__attach_version1.0_#00000000/__properties_version1.0"
+    streams[place + "/inside"] = streams.pop(place)
+    return streams
+
+
+def test_an_attachment_with_unreadable_records_costs_only_itself(tmp_path: Path) -> None:
+    found = run(tmp_path, "m.msg", ole_file(_broken_first()))
+    assert found.gaps == ("attachment:1: malformed",)
+    assert locators(found)[:2] == ["header", "body lines 1-2"]
+    assert locators(found)[-1] == "attachment:2:b.txt#line 1"
+
+
+def test_no_fault_of_the_name_scan_costs_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = msg._Message
+
+    def failing(ole: Any, storage: list[str], *args: Any) -> Any:  # noqa: ANN401
+        if storage and storage[-1].endswith("#00000000"):
+            raise RuntimeError("synthetic")
+        return real(ole, storage, *args)
+
+    monkeypatch.setattr(msg, "_Message", failing)
+    found = run(tmp_path, "m.msg", msg_bytes(attachments=[("a.txt", b"one"), ("b.txt", b"two")]))
+    # Only `member` speaks of attachment 1: a reader failure, tried again later.
+    assert locators(found) == ["header", "body lines 1-2", "attachment:2:b.txt#line 1"]
+    assert (found.status, found.reason, found.gaps) == (
+        JobStatus.PARTIAL,
+        "extractor_error",
+        ("document: extractor_error",),  # the walk's name for a member that raised
+    )
+
+    # A machine's error is never hidden by it.
+    def full(ole: Any, storage: list[str], *args: Any) -> Any:  # noqa: ANN401
+        if storage and storage[-1].endswith("#00000000"):
+            raise OSError(errno.ENOSPC, "write")
+        return real(ole, storage, *args)
+
+    monkeypatch.setattr(msg, "_Message", full)
+    found = run(tmp_path, "m.msg", msg_bytes(attachments=[("a.txt", b"one")]))
+    assert (found.status, found.reason) != (JobStatus.STAGED, None)
+    assert "header" not in locators(found)
+
+
+def test_the_name_scan_beats_for_a_long_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    beats: list[int] = []
+    monkeypatch.setattr(msg.heartbeat, "beat", lambda: beats.append(1))
+    monkeypatch.setattr(msg, "_Message", lambda *_a: (_ for _ in ()).throw(ValueError("x")))
+    box = object.__new__(msg.MessageContainer)
+    box._ole, box._message, box._attachments = None, None, [["a"]] * 600
+    assert box._names() == []
+    assert len(beats) == 2
 
 
 def test_an_attached_message_never_takes_its_parents_internet_code_page(tmp_path: Path) -> None:

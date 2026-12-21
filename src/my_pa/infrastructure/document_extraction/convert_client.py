@@ -159,10 +159,14 @@ class SocketConverter:
         answer = link.name()
         if answer != convert.ACCEPTED:
             return _outcome(answer, refusal=True)
-        if isinstance(source, bytes):
-            link.send(source)
-        else:
-            self._send_file(link, source, size)
+        try:
+            if isinstance(source, bytes):
+                link.send(source)
+            else:
+                self._send_file(link, source, size)
+        except _LostError:
+            # It ended the job before it had the whole document; it may have said why.
+            return _outcome(link.name(), refusal=True)
         outcome = _outcome(link.name())
         if outcome is not Conversion.CONVERTED:
             return outcome
@@ -179,7 +183,7 @@ class SocketConverter:
             while size:
                 data = handle.read(min(size, convert.CHUNK))
                 if not data:  # shorter than it was: the service sees the connection end
-                    raise _LostError
+                    raise ProtocolError("input")
                 link.send(data)
                 size -= len(data)
 

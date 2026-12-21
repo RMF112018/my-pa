@@ -563,6 +563,40 @@ def test_a_full_work_area_is_a_resource_limit(
     assert (result.status, result.reason) == (JobStatus.DEFERRED, "resource_limit")
 
 
+@pytest.mark.parametrize("from_file", [False, True])
+def test_a_job_ended_while_the_document_is_still_sent_is_told_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_file: bool
+) -> None:
+    def full(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "write")
+
+    monkeypatch.setattr(convert_server.ConverterServer, "_store", full)
+    data = b"\0" * 20_000_000  # more than any socket buffer: the sending always fails
+    source, target = tmp_path / "big", tmp_path / "target"
+    source.write_bytes(data)
+    target.touch()
+    with service(_script(tmp_path, "exit 1")) as running:
+        found = running.client.convert(
+            "doc-docx", source if from_file else data, target, seconds=30.0
+        )
+    assert found is Conversion.TOO_LARGE
+
+
+def test_a_document_that_became_shorter_is_not_waited_for(tmp_path: Path) -> None:
+    source, target = tmp_path / "short", tmp_path / "target"
+    source.write_bytes(b"x")
+    target.touch()
+
+    class Longer(type(source)):  # type: ignore[misc]
+        def stat(self, **_options: Any) -> Any:  # noqa: ANN401
+            return os.stat_result((0o600, 0, 0, 1, 0, 0, 100, 0, 0, 0))
+
+    with service(_script(tmp_path, "exit 1")) as running:
+        started = time.monotonic()
+        found = running.client.convert("doc-docx", Longer(source), target, seconds=30.0)
+        assert found is Conversion.UNAVAILABLE and time.monotonic() - started < 10
+
+
 @pytest.mark.parametrize(
     "data",
     [

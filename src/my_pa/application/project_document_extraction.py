@@ -109,6 +109,7 @@ from my_pa.domain.project_documents.extraction import (
     HELD_MEMORY,
     HELD_PLAN,
     HOLD_REASONS,
+    IMAGE_EXTRACTORS,
     LEASE_SUSPECTED,
     MAX_FAILURES,
     PAGE_CRASHED,
@@ -226,6 +227,10 @@ class ExtractionSettings:
     #: watchdog's absolute ceiling): a pass may overrun its deadline by that
     #: much, so every lease covers it.
     child_ceiling_seconds: float = 0.0
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED` -- route files by
+    #: `select_extractor(..., extended=True)`. Off (the default), routing and
+    #: results are exactly those before WP-PDI-25.
+    extended_formats: bool = False
 
     def __post_init__(self) -> None:
         if self.checkpoint_pages < 1:
@@ -299,7 +304,12 @@ class ExtractionStore(Protocol):
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int: ...
 
     def library_counts(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        *,
+        extended: bool = False,
     ) -> list[dict[str, object]]: ...
 
     def checkpoints(
@@ -504,7 +514,12 @@ class ProjectDocumentExtraction:
     def status(self, principal_id: str, project_id: str | None = None) -> dict[str, object]:
         """Counts by job status per library (current profiles only), and the budgets."""
         with self._sessions() as session:
-            libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
+            libraries = session.library_counts(
+                principal_id,
+                CURRENT_PROFILES,
+                project_id,
+                extended=self._settings.extended_formats,
+            )
             limits = self._settings.document_limits
             resumable = session.resumable_documents(
                 principal_id,
@@ -685,7 +700,9 @@ class ProjectDocumentExtraction:
         groups: dict[JobKey, list[ObservedFile]] = {}
         new: dict[JobKey, NewJob] = {}
         for file in observed:
-            extractor, unsupported = select_extractor(file.path)
+            extractor, unsupported = select_extractor(
+                file.path, extended=self._settings.extended_formats
+            )
             key = (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
             groups.setdefault(key, []).append(file)
             if key in jobs or key in new:
@@ -834,7 +851,7 @@ class ProjectDocumentExtraction:
             report.counts["deferred_scratch_headroom"] += 1
             finish(JobStatus.DEFERRED, SCRATCH_HEADROOM, next_attempt_at=started + SOURCE_RETRY)
             return
-        if candidate.extractor_id == "image" and not self._extractors.ocr_available:
+        if candidate.extractor_id in IMAGE_EXTRACTORS and not self._extractors.ocr_available:
             finish(
                 JobStatus.DEFERRED,
                 "ocr_engine_unavailable",
@@ -2033,7 +2050,7 @@ def _count_ocr(report: ExtractionReport, result: ExtractionResult) -> None:
 def _out_of_pages(candidate: Candidate, allowance: PassAllowance) -> bool:
     if candidate.extractor_id == "pdf":
         return allowance.pages_left == 0
-    if candidate.extractor_id == "image":
+    if candidate.extractor_id in IMAGE_EXTRACTORS:
         return allowance.ocr_pages_left == 0
     return False
 

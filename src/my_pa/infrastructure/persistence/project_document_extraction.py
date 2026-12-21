@@ -601,7 +601,12 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     # --- coverage -----------------------------------------------------------------
 
     def library_counts(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        *,
+        extended: bool = False,
     ) -> list[dict[str, object]]:
         """Per enabled library: files observed, awaiting a stable hash, and by job status.
 
@@ -651,7 +656,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         for file in self.stable_observations(principal_id):
             if project_id is not None and file.project_id != project_id:
                 continue
-            extractor, _ = select_extractor(file.path)
+            extractor, _ = select_extractor(file.path, extended=extended)
             job = queue.get(
                 (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
             )

@@ -108,6 +108,7 @@ def classification_settings(settings: Settings) -> ClassificationSettings:
             max_chars=settings.pdi_classification_model_max_chars,
         ),
         judge_model=settings.local_model_judge_model,
+        extended_formats=settings.pdi_extraction_extended_formats_enabled,
     )
 
 

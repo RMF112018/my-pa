@@ -63,6 +63,90 @@ PY
 RUN chmod 0755 /usr/local/bin/rmapi \
  && chmod 0644 /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
       /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+# WP-PDI-25: the `.mpp` reader runs MPXJ (LGPL-2.1-or-later) on a pinned headless
+# Temurin JRE (GPL-2.0 with Classpath Exception), both admitted only by SHA-256
+# (`sha256sum --check --strict`), as rmapi is. The JRE tarball is unpacked whole
+# to /opt/my-pa/tools/jre; of the MPXJ wheel only its runtime jars and licence
+# texts are kept (no test, GUI or native SQLite jars), in /opt/my-pa/tools/mpxj.
+# The extraction child runs `java` with a capped heap (`mpp.JVM_OPTIONS`).
+ARG TEMURIN_JRE_URL=https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz
+ARG TEMURIN_JRE_SHA256=18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
+ARG MPXJ_VERSION=16.12.2
+ARG MPXJ_URL=https://files.pythonhosted.org/packages/py3/m/mpxj/mpxj-16.12.2-py3-none-any.whl
+ARG MPXJ_SHA256=f413e697c8c14a9ee4f568f6922acbb9fb70863e1570ee40067dc6b0f689fe2a
+# The two downloads resume (HTTP Range) after a dropped connection, up to eight
+# attempts; only the SHA-256 check admits what they fetched.
+RUN set -eu; work="$(mktemp -d)"; cd "$work"; \
+    printf '%s\n' \
+      'import shutil, sys, urllib.request' \
+      'url, target = sys.argv[1], sys.argv[2]' \
+      'open(target, "wb").close()' \
+      'for attempt in range(8):' \
+      '    have = len(open(target, "rb").read())' \
+      '    headers = {"Range": f"bytes={have}-"} if have else {}' \
+      '    try:' \
+      '        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:' \
+      '            mode = "ab" if have and response.status == 206 else "wb"' \
+      '            with open(target, mode) as handle:' \
+      '                shutil.copyfileobj(response, handle)' \
+      '        break' \
+      '    except Exception as error:' \
+      '        print(f"retrying after {type(error).__name__}", file=sys.stderr)' \
+      > fetch.py; \
+    python fetch.py "${TEMURIN_JRE_URL}" jre.tar.gz; \
+    printf '%s  %s\n' "${TEMURIN_JRE_SHA256}" jre.tar.gz | sha256sum --check --strict -; \
+    python fetch.py "${MPXJ_URL}" mpxj.whl; \
+    printf '%s  %s\n' "${MPXJ_SHA256}" mpxj.whl | sha256sum --check --strict -; \
+    MPXJ_VERSION="${MPXJ_VERSION}" python - <<'PY' && cd / && rm -rf "$work"
+import os
+import tarfile
+import zipfile
+from pathlib import Path
+
+tools = Path("/opt/my-pa/tools")
+jre = tools / "jre"
+jre.mkdir(parents=True)
+with tarfile.open("jre.tar.gz") as archive:
+    members = archive.getmembers()
+    for member in members:
+        name = member.name.split("/", 1)[1] if "/" in member.name else ""
+        if not name:
+            continue
+        member.name = name
+        archive.extract(member, jre, filter="data")
+lib = tools / "mpxj" / "lib"
+legal = tools / "mpxj" / "legal"
+lib.mkdir(parents=True)
+legal.mkdir(parents=True)
+skipped = ("junit-", "opentest4j-", "apiguardian-", "jgoodies-", "sqlite-jdbc-")
+with zipfile.ZipFile("mpxj.whl") as wheel:
+    for name in wheel.namelist():
+        base = name.rsplit("/", 1)[-1]
+        if name.startswith("mpxj/lib/") and base.endswith(".jar") and not base.startswith(skipped):
+            (lib / base).write_bytes(wheel.read(name))
+        elif name.startswith("legal/") and base:
+            (legal / base).write_bytes(wheel.read(name))
+(tools / "mpxj" / "lib" / "VERSION").write_text(os.environ["MPXJ_VERSION"] + "\n")
+PY
+RUN /opt/my-pa/tools/jre/bin/java -Xmx512m -XX:+UseSerialGC -version \
+ && test -f /opt/my-pa/tools/mpxj/lib/mpxj.jar \
+ && test -f /opt/my-pa/tools/mpxj/lib/poi-5.5.1.jar
+# WP-PDI-25 part B: legacy binary Office (.doc/.xls/.ppt) is converted to OOXML by
+# headless LibreOffice (MPL-2.0): the Writer, Calc and Impress cores without a
+# GUI, pinned to the Debian bookworm versions; no recommends, so no Java and no
+# desktop integration. The version is recorded for `engine_version`.
+ARG LIBREOFFICE_VERSION=4:7.4.7-1+deb12u14
+RUN set -eu; apt-get update; \
+    apt-get install -y --no-install-recommends \
+      "libreoffice-writer-nogui=${LIBREOFFICE_VERSION}" \
+      "libreoffice-calc-nogui=${LIBREOFFICE_VERSION}" \
+      "libreoffice-impress-nogui=${LIBREOFFICE_VERSION}" \
+      "libreoffice-core-nogui=${LIBREOFFICE_VERSION}"; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    if dpkg -l | grep -qE '^ii +(default-jre|openjdk-|libreoffice-java|libreoffice-gnome|libreoffice-gtk)'; then \
+      echo 'libreoffice pulled in java or a desktop' >&2; exit 1; fi; \
+    printf '%s\n' "${LIBREOFFICE_VERSION}" > /opt/my-pa/tools/libreoffice.version; \
+    soffice --headless --version
 COPY pyproject.toml README.md ./
 COPY ops/docker/python-runtime.lock ./ops/docker/python-runtime.lock
 RUN printf '%s  %s\n' "${PYTHON_RUNTIME_LOCK_SHA256}" ops/docker/python-runtime.lock \

@@ -572,7 +572,46 @@ the position is counted.
 | EML (subject + first plain body) | `pdi-eml-v1` | `rfc5322_plain_body` | `subject`, `body lines A-B` |
 | PNG/JPEG/TIFF | `pdi-image-v1` | `ocr_tesseract` | `image`, `image page N` |
 
-A split passage carries `#n` (`page 3 #2`). Unsupported, never read:
+**Extended formats (WP-PDI-25, `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`,
+default off).** With the switch on, these are read too, each by a new profile
+(a new job key), so only files whose route changed are extracted again; every
+job the switch-off routing made stays exactly as it was. Off, routing and
+results are byte-identical to before. Every reader runs in the extraction child
+under the same limits, pacing and windows as the others.
+
+| Extractor | Profile | Method | Locators |
+|---|---|---|---|
+| Macro-enabled OOXML `.docm .dotm .xlsm .xltm .pptm .potm .ppsm` (the OOXML readers; the VBA project is never run) | `pdi-docm-v1`, `pdi-xlsm-v1`, `pdi-pptm-v1` | as DOCX/XLSX/PPTX | as DOCX/XLSX/PPTX; gap `macros: macros_not_executed` |
+| Outlook `.msg` (olefile): headers, then the plain body, else HTML (stripped), else RTF (decompressed); attachments read in place by their own readers; attached messages to depth 3 | `pdi-msg-v1` | `outlook_message` (attachments: their reader's) | `header`, `body lines A-B`, `attachment:N:name#<its locator>` |
+| Binary workbook `.xlsb` (pyxlsb records; cached values) | `pdi-xlsb-v1` | `xlsb_cached_values` | `'Sheet'!A1:F40` |
+| `.zip` members, read in place by their own readers, to depth 3 | `pdi-zip-v1` | per member | `zip:path/in/archive#<its locator>` |
+| P6 `.xer` (read only, never imported to the schedule plane) | `pdi-xer-v1` | `p6_xer_tables` | `TABLE rows A-B` (PROJECT, PROJWBS, TASK, TASKPRED, ...) |
+| MS Project `.mpp` (MPXJ on the image's pinned JRE, heap capped at 512 MiB) | `pdi-mpp-v1` | `mpxj_project` | `project`, `tasks rows A-B` (dates, WBS, predecessors, resources), `resources rows A-B` |
+| `.json .xml .url` | `pdi-markup-v1` | `text_decode` | `lines A-B` |
+| `.html .htm` (scripts and styles dropped) | `pdi-html-v1` | `html_text` | `lines A-B` |
+| `.gif` (first frame, OCR) | `pdi-gif-v1` | `ocr_tesseract` | `image` |
+| Legacy `.doc .dot .xls .xlt .ppt .pot` (headless LibreOffice to OOXML, then the OOXML readers) | `pdi-doc-v1`, `pdi-xls-v1`, `pdi-ppt-v1` | `ooxml_*_converted` | as DOCX/XLSX/PPTX |
+| Any other suffix not named unsupported: content-sniffed | `pdi-sniff-v1` | `text_decode` | `lines A-B` |
+
+A member or attachment that is unsupported, encrypted (`encrypted_member`),
+over a bound or deeper than 3 (`nesting_depth_exceeded`) is a gap on its
+container (`partial`), never a failure. An archive over its per-pass member
+count or inflated bytes is `partial` and its remaining members are read by
+later passes (never dropped); a single member over the part size or ratio is
+an `archive_limits_exceeded` gap. A protected (S/MIME, IRM) message is a gap
+`message: unsupported_encryption`. New reasons: `binary_unrecognised`
+(sniffed binary, `unsupported`), `converter_unavailable` (no JRE/MPXJ or no
+LibreOffice in the image: `deferred`, retried), `conversion_failed` (MPXJ or
+LibreOffice refused the file: `deferred`, retried with backoff, never final).
+Converted legacy files are converted in a private per-job LibreOffice profile in
+the scratch with macros disabled (security level "very high", execution off),
+no network configuration, and killed with their process group at the child's
+deadline; an encrypted one is decrypted with the owner's passwords first
+(`password_required` otherwise). Still unsupported with the switch on: add-ins
+(`.xlam .ppam`), `.7z`/`.rar`, drawings (`drawing_format`). The engine versions
+(`olefile`, `pyxlsb`, `mpxj X; java Y`, `libreoffice V`) are recorded per job.
+
+A split passage carries `#n` (`page 3 #2`). With the extended-formats switch off, unsupported, never read:
 legacy `.doc/.xls/.ppt` (`legacy_binary_format`), macro formats
 (`macro_enabled_format`), `.xlsb`, drawings (`drawing_format`: dwg, dxf, rvt,
 …), archives, `.msg`, anything else (`unknown_format`). Encrypted (WP-PDI-22):
@@ -618,6 +657,10 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
+| `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED` | `false` | WP-PDI-25: route files to the extended readers above (new profiles: only the changed routes are extracted again) |
+| `MY_PA_PDI_EXTRACTION_JAVA` | `/opt/my-pa/tools/jre/bin/java` | WP-PDI-25: the pinned JRE that runs MPXJ for `.mpp` (absent: `converter_unavailable`) |
+| `MY_PA_PDI_EXTRACTION_MPXJ_LIB` | `/opt/my-pa/tools/mpxj/lib` | WP-PDI-25: the pinned MPXJ jars |
+| `MY_PA_PDI_EXTRACTION_SOFFICE` | `soffice` | WP-PDI-25: headless LibreOffice for legacy `.doc/.xls/.ppt` (absent: `converter_unavailable`) |
 | `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22 (empty or blank: unset): the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
 
 **Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page

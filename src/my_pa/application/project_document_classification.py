@@ -150,6 +150,9 @@ class ClassificationSettings:
     model_limits: ModelLimits = field(default_factory=ModelLimits)
     #: The configured judge model's name (recorded on every model value).
     judge_model: str = ""
+    #: WP-PDI-25: the extraction step's routing (`MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`),
+    #: so a file keys to the extraction job its bytes were read under.
+    extended_formats: bool = False
 
     @property
     def model_reserve_seconds(self) -> float:
@@ -203,7 +206,7 @@ class ClassificationStore(Protocol):
     ) -> int: ...
 
     def library_counts(
-        self, principal_id: str, project_id: str | None
+        self, principal_id: str, project_id: str | None, *, extended: bool = False
     ) -> list[dict[str, object]]: ...
 
 
@@ -276,7 +279,9 @@ class ProjectDocumentClassification:
     def status(self, principal_id: str, project_id: str | None = None) -> dict[str, object]:
         """Counts by job status, classification state and model stage per library."""
         with self._sessions() as session:
-            libraries = session.library_counts(principal_id, project_id)
+            libraries = session.library_counts(
+                principal_id, project_id, extended=self._settings.extended_formats
+            )
         totals: dict[str, Counter[str]] = {
             "by_status": Counter(),
             "by_classification": Counter(),
@@ -322,7 +327,7 @@ class ProjectDocumentClassification:
             queue = session.jobs(principal_id)
         groups: dict[JobKey, list[ObservedFile]] = {}
         for file in observed:
-            extractor, _ = select_extractor(file.path)
+            extractor, _ = select_extractor(file.path, extended=settings.extended_formats)
             key = (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
             groups.setdefault(key, []).append(file)
         new, changed = self._enqueue(extraction, groups, queue, report)

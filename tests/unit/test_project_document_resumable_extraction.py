@@ -644,7 +644,12 @@ class MemoryStore:
         return released
 
     def library_counts(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        *,
+        extended: bool = False,
     ) -> list[dict[str, object]]:
         return []
 

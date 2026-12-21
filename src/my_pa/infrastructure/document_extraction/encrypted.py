@@ -39,6 +39,7 @@ at import, in every process that can decrypt (`_silence_library`).
 
 from __future__ import annotations
 
+import io
 import logging
 from collections.abc import Iterable
 from enum import StrEnum
@@ -50,7 +51,7 @@ from msoffcrypto.format.ooxml import OOXMLFile  # type: ignore[import-untyped]
 
 from my_pa.infrastructure.document_extraction import heartbeat
 
-__all__ = ["MAX_SPIN_COUNT", "Refusal", "decrypt_ooxml"]
+__all__ = ["MAX_SPIN_COUNT", "Refusal", "decrypt_legacy", "decrypt_ooxml"]
 
 #: The encryption types a password opens (msoffcrypto's `OOXMLFile.type`).
 _PASSWORD_TYPES = frozenset({"agile", "standard"})
@@ -202,3 +203,70 @@ def _try(office: OOXMLFile, password: str) -> bytes | None:
     if not isinstance(kept.data, bytes):
         raise _VerifiedButUndecryptableError
     return kept.data
+
+
+# --- legacy binary Office (WP-PDI-25 part B) -------------------------------------------
+
+
+def _legacy_class(kind: str) -> type:
+    from msoffcrypto.format.doc97 import Doc97File  # type: ignore[import-untyped]
+    from msoffcrypto.format.ppt97 import Ppt97File  # type: ignore[import-untyped]
+    from msoffcrypto.format.xls97 import Xls97File  # type: ignore[import-untyped]
+
+    classes: dict[str, type] = {"doc": Doc97File, "xls": Xls97File, "ppt": Ppt97File}
+    return classes[kind]
+
+
+def decrypt_legacy(path: Path, kind: str, passwords: Iterable[str]) -> bytes | Refusal | None:
+    """A password-protected `.doc`/`.xls`/`.ppt` decrypted in memory; `None` if not encrypted.
+
+    The same rules as `decrypt_ooxml`: each candidate is verified before use, a
+    wrong one is the next one's turn, no password is kept, logged or raised;
+    `Refusal.NO_PASSWORD` when none opens it, `UNSUPPORTED` for an encryption
+    the library does not implement, `MALFORMED` for unreadable records.
+    """
+    _silence_library()
+    with path.open("rb") as handle:
+        try:
+            office = _legacy_class(kind)(handle)
+            encrypted = bool(office.is_encrypted())
+        except (MemoryError, RecursionError):
+            raise
+        except Exception:
+            # Not a document the library can parse: left to the converter, which
+            # decides (a refusal there is `conversion_failed`).
+            return None
+        if not encrypted:
+            return None
+        for password in passwords:
+            heartbeat.beat()
+            try:
+                plain = _try_legacy(office, password)
+            except _VerifiedButUndecryptableError:
+                return Refusal.MALFORMED
+            except _UnusableKeyRecordsError as error:
+                return error.refusal
+            if plain is not None:
+                return plain
+    return Refusal.NO_PASSWORD
+
+
+def _try_legacy(office: object, password: str) -> bytes | None:
+    try:
+        office.load_key(password=password)  # type: ignore[attr-defined]
+    except (MemoryError, RecursionError):
+        raise
+    except office_errors.InvalidKeyError:
+        return None
+    except _UNUSABLE_RECORDS:
+        raise _UnusableKeyRecordsError(Refusal.UNSUPPORTED) from None
+    except Exception:
+        raise _UnusableKeyRecordsError(Refusal.MALFORMED) from None
+    buffer = io.BytesIO()
+    try:
+        office.decrypt(buffer)  # type: ignore[attr-defined]
+    except (MemoryError, RecursionError):
+        raise
+    except Exception:
+        raise _VerifiedButUndecryptableError from None
+    return buffer.getvalue()

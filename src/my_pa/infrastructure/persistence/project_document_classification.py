@@ -787,7 +787,9 @@ class SqlProjectDocumentClassificationStore(SqlProjectDocumentStore):
 
     # --- status -------------------------------------------------------------------
 
-    def library_counts(self, principal_id: str, project_id: str | None) -> list[dict[str, object]]:
+    def library_counts(
+        self, principal_id: str, project_id: str | None, *, extended: bool = False
+    ) -> list[dict[str, object]]:
         """Per library: files by classification job status and model stage.
 
         A file counts under the job its bytes and current extractor profile key to,
@@ -803,7 +805,7 @@ class SqlProjectDocumentClassificationStore(SqlProjectDocumentStore):
                 (file.project_id, file.drive_id),
                 {"by_status": Counter(), "by_state": Counter(), "by_model": Counter()},
             )
-            extractor, _ = select_extractor(file.path)
+            extractor, _ = select_extractor(file.path, extended=extended)
             job = queue.get(
                 (
                     file.project_id,

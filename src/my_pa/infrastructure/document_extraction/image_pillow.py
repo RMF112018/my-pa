@@ -47,7 +47,15 @@ from typing import Final, Literal
 
 from PIL import Image
 
-__all__ = ["PillowRefusal", "bomb_limit", "decode_buffer", "pillow_cost", "pillow_gray"]
+__all__ = [
+    "GIF_MAX_PIXELS",
+    "PillowRefusal",
+    "bomb_limit",
+    "decode_buffer",
+    "gif_to_png",
+    "pillow_cost",
+    "pillow_gray",
+]
 
 #: Bytes a pixel of each Pillow mode holds once decoded (Pillow keeps 3-band
 #: images in 4 bytes and a bilevel `1` image in one byte a pixel).
@@ -263,3 +271,40 @@ def _stored_order(image: Image.Image, expected: tuple[int, int]) -> Mapping[int,
     if orientation in _SWAPPED and image.size == (expected[1], expected[0]):
         image._size = expected  # see the docstring
     return tags
+
+
+#: WP-PDI-25: the largest GIF frame converted for OCR (pixels).
+GIF_MAX_PIXELS: Final = 100_000_000
+
+
+def gif_to_png(source: Path, target: Path, max_pixels: int = GIF_MAX_PIXELS) -> bool:
+    """WP-PDI-25: a GIF's first frame written to `target` as an 8-bit gray PNG.
+
+    `False` when `source` is not a GIF, its frame is over `max_pixels` (checked
+    from the header before any decode, and by Pillow's bomb limit) or it does not
+    decode. Only the first frame of an animation is read.
+    """
+    with source.open("rb") as handle:
+        head = handle.read(10)
+    if head[:6] not in (b"GIF87a", b"GIF89a") or len(head) < 10:
+        return False
+    width, height = int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
+    if width < 1 or height < 1 or width * height > max_pixels:
+        return False
+    previous = Image.MAX_IMAGE_PIXELS
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            Image.MAX_IMAGE_PIXELS = max_pixels
+            with Image.open(source) as image:
+                if image.format != "GIF":
+                    return False
+                image.seek(0)
+                frame = image.convert("RGBA")
+                gray = _gray(frame, white_is_zero=False)
+                gray.save(target, format="PNG")
+                return True
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Warning):
+        return False
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous

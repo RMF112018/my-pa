@@ -55,6 +55,7 @@ from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_
 __all__ = [
     "ARCHIVE_ELEVATION",
     "ARCHIVE_LIMITS_EXCEEDED",
+    "BINARY_UNRECOGNISED",
     "CHAIN_CHANGED",
     "CHILD_MARGIN_SECONDS",
     "COUNTED_FAILURES",
@@ -69,6 +70,7 @@ __all__ = [
     "HELD_MEMORY",
     "HELD_PLAN",
     "HOLD_REASONS",
+    "IMAGE_EXTRACTORS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
     "LEASE_SUSPECTED",
@@ -78,10 +80,13 @@ __all__ = [
     "LEGACY_RESUMABLE",
     "LIMIT_CUT_CODES",
     "LIMIT_DEFERRALS",
+    "MACROS_NOT_EXECUTED",
     "MAX_FAILURES",
+    "MAX_NESTING_DEPTH",
     "MAX_TILES",
     "MAX_UNIT_CHARS",
     "MEMORY_FILESYSTEMS",
+    "NESTING_DEPTH_EXCEEDED",
     "NO_EXTRACTOR",
     "OCR_FAILED",
     "OCR_IN_PROGRESS",
@@ -331,6 +336,25 @@ EXTRACTORS: Final[Mapping[str, Extractor]] = {
     "eml": Extractor("eml", "pdi-eml-v1", "rfc5322_plain_body"),
     "image": Extractor("image", "pdi-image-v1", "ocr_tesseract"),
     "none": Extractor("none", "pdi-none-v1", "none"),
+    # WP-PDI-25 (extended formats, `select_extractor(..., extended=True)` only):
+    # each route a file newly takes is its own id and version, so switching the
+    # extended formats on re-queues exactly the files whose route changed.
+    "docm": Extractor("docm", "pdi-docm-v1", "ooxml_wordprocessing"),
+    "xlsm": Extractor("xlsm", "pdi-xlsm-v1", "ooxml_spreadsheet_cached_values"),
+    "pptm": Extractor("pptm", "pdi-pptm-v1", "ooxml_presentation"),
+    "msg": Extractor("msg", "pdi-msg-v1", "outlook_message"),
+    "xlsb": Extractor("xlsb", "pdi-xlsb-v1", "xlsb_cached_values"),
+    "zip": Extractor("zip", "pdi-zip-v1", "zip_members"),
+    "xer": Extractor("xer", "pdi-xer-v1", "p6_xer_tables"),
+    "mpp": Extractor("mpp", "pdi-mpp-v1", "mpxj_project"),
+    "markup": Extractor("markup", "pdi-markup-v1", "text_decode"),
+    "html": Extractor("html", "pdi-html-v1", "html_text"),
+    "sniff": Extractor("sniff", "pdi-sniff-v1", "text_decode"),
+    "gif": Extractor("gif", "pdi-gif-v1", "ocr_tesseract"),
+    # Part B: legacy binary Office converted to OOXML by headless LibreOffice.
+    "doc": Extractor("doc", "pdi-doc-v1", "ooxml_wordprocessing_converted"),
+    "xls": Extractor("xls", "pdi-xls-v1", "ooxml_spreadsheet_cached_values_converted"),
+    "ppt": Extractor("ppt", "pdi-ppt-v1", "ooxml_presentation_converted"),
 }
 #: The extractor of every file no real parser here reads.
 NO_EXTRACTOR: Final = EXTRACTORS["none"]
@@ -383,14 +407,59 @@ _UNSUPPORTED_SUFFIX: Final[Mapping[str, str]] = {
 }
 
 
-def select_extractor(path: str) -> tuple[Extractor, str | None]:
-    """The extractor for `path` by its suffix, and the unsupported reason (or `None`)."""
+#: WP-PDI-25: the routes the extended formats add (`select_extractor(..., extended=True)`).
+#: Add-ins (`.xlam`, `.ppam`), drawings and `.7z`/`.rar` stay unsupported.
+_EXTENDED_BY_SUFFIX: Final[Mapping[str, str]] = {
+    **dict.fromkeys((".docm", ".dotm"), "docm"),
+    **dict.fromkeys((".xlsm", ".xltm"), "xlsm"),
+    **dict.fromkeys((".pptm", ".potm", ".ppsm"), "pptm"),
+    ".msg": "msg",
+    ".xlsb": "xlsb",
+    ".zip": "zip",
+    ".xer": "xer",
+    ".mpp": "mpp",
+    **dict.fromkeys((".json", ".xml", ".url"), "markup"),
+    **dict.fromkeys((".html", ".htm"), "html"),
+    ".gif": "gif",
+    **dict.fromkeys((".doc", ".dot"), "doc"),
+    **dict.fromkeys((".xls", ".xlt"), "xls"),
+    **dict.fromkeys((".ppt", ".pot"), "ppt"),
+}
+#: WP-PDI-25: an unknown suffix whose bytes are not decodable text (`sniff`).
+BINARY_UNRECOGNISED: Final = "binary_unrecognised"
+#: WP-PDI-25: how deep containers (`.msg` attachments, `.zip` members) nest.
+MAX_NESTING_DEPTH: Final = 3
+#: WP-PDI-25: a container member nested deeper than `MAX_NESTING_DEPTH` (a gap).
+NESTING_DEPTH_EXCEEDED: Final = "nesting_depth_exceeded"
+#: WP-PDI-25: a macro-enabled package's VBA project, never executed (a gap).
+MACROS_NOT_EXECUTED: Final = "macros_not_executed"
+
+
+def _suffix(path: str) -> str:
     name = path.rsplit("/", 1)[-1]
     dot = name.rfind(".")
-    suffix = name[dot:].lower() if dot > 0 else ""
+    return name[dot:].lower() if dot > 0 else ""
+
+
+def select_extractor(path: str, *, extended: bool = False) -> tuple[Extractor, str | None]:
+    """The extractor for `path` by its suffix, and the unsupported reason (or `None`).
+
+    WP-PDI-25: `extended` (`MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`) adds
+    the extended routes (`_EXTENDED_BY_SUFFIX`) and sends every suffix that was
+    `unknown_format` to `sniff` (its bytes decide: text, or `binary_unrecognised`).
+    Off, the routing is exactly the routing before WP-PDI-25. Never a folder or
+    path rule: only the file name's suffix.
+    """
+    suffix = _suffix(path)
     chosen = _BY_SUFFIX.get(suffix)
     if chosen is not None:
         return EXTRACTORS[chosen], None
+    if extended:
+        routed = _EXTENDED_BY_SUFFIX.get(suffix)
+        if routed is not None:
+            return EXTRACTORS[routed], None
+        if suffix not in _UNSUPPORTED_SUFFIX:
+            return EXTRACTORS["sniff"], None
     return NO_EXTRACTOR, _UNSUPPORTED_SUFFIX.get(suffix, "unknown_format")
 
 
@@ -1366,7 +1435,9 @@ def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
 # --- resumable page-range extraction (WP-PDI-20) -----------------------------------
 
 #: The paged extractors: resumed from page-range checkpoints.
-PAGED_EXTRACTORS: Final = frozenset({"pdf", "image"})
+PAGED_EXTRACTORS: Final = frozenset({"pdf", "image", "gif"})
+#: The extractors that OCR an image file (WP-PDI-25: `gif` is an image too).
+IMAGE_EXTRACTORS: Final = frozenset({"image", "gif"})
 #: The gap code of pages a later pass will extract (`pages N-M: pending`).
 PENDING: Final = "pending"
 #: The reason of a `partial` job with pages still pending (replaces `pass_deadline`).
@@ -1424,7 +1495,33 @@ _PROFILE_FIELDS: Final = (
 #: order parts are read, `MAX_UNIT_CHARS`) -- bump it -- invalidates every unit
 #: checkpoint stored under the old segmentation rather than resuming at an
 #: ordinal that now names another unit.
-UNIT_SEGMENTATION: Final = {"docx": 1, "xlsx": 1, "pptx": 1, "text": 1, "eml": 1}
+UNIT_SEGMENTATION: Final = {
+    "docx": 1,
+    "xlsx": 1,
+    "pptx": 1,
+    "text": 1,
+    "eml": 1,
+    # WP-PDI-25.
+    **dict.fromkeys(
+        (
+            "docm",
+            "xlsm",
+            "pptm",
+            "msg",
+            "xlsb",
+            "zip",
+            "xer",
+            "mpp",
+            "markup",
+            "html",
+            "sniff",
+            "doc",
+            "xls",
+            "ppt",
+        ),
+        1,
+    ),
+}
 _UNIT_PROFILE_FIELDS: Final = (
     "target_passage_chars",
     "max_block_units",

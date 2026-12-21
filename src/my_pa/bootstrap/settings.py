@@ -1414,6 +1414,25 @@ class Settings(StrictModel):
     pdi_extraction_password_file: str | None = Field(
         default=None, min_length=1, max_length=4096, repr=False
     )
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`, default off. On,
+    #: files are routed to the extended readers (macro-enabled OOXML, `.msg`,
+    #: `.xlsb`, `.zip`, `.xer`, `.mpp`, `.json`/`.xml`/`.url`, `.html`, `.gif`,
+    #: legacy `.doc`/`.xls`/`.ppt`, and content sniffing of unknown suffixes);
+    #: each changed route is a new extractor profile, so exactly those files are
+    #: re-extracted. Off, routing and results are those before WP-PDI-25.
+    pdi_extraction_extended_formats_enabled: bool = False
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_JAVA`, the pinned headless JRE's `java`
+    #: that runs MPXJ for `.mpp` (absent: those documents wait, `converter_unavailable`).
+    pdi_extraction_java: str = Field(
+        default="/opt/my-pa/tools/jre/bin/java", min_length=1, max_length=4096
+    )
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_MPXJ_LIB`, the directory of the pinned MPXJ jars.
+    pdi_extraction_mpxj_lib: str = Field(
+        default="/opt/my-pa/tools/mpxj/lib", min_length=1, max_length=4096
+    )
+    #: WP-PDI-25 part B: `MY_PA_PDI_EXTRACTION_SOFFICE`, the headless LibreOffice
+    #: converting legacy `.doc`/`.xls`/`.ppt` (absent: they wait, `converter_unavailable`).
+    pdi_extraction_soffice: str = Field(default="soffice", min_length=1, max_length=4096)
     #: WP-PDI-11: the native classification step, env `MY_PA_PDI_CLASSIFICATION_ENABLED`.
     #: Default off. On, the `cycles` plane classifies WP-PDI-10's staged documents
     #: (path and lexical rules, needing no model) into native version-bound records

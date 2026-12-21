@@ -77,6 +77,7 @@ import my_pa
 from my_pa.domain.project_documents.extraction import (
     CHILD_MARGIN_SECONDS,
     HELD_MEMORY,
+    IMAGE_EXTRACTORS,
     MAX_UNIT_CHARS,
     PAGE_CRASHED,
     BudgetWaitError,
@@ -88,11 +89,15 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
 )
 from my_pa.infrastructure.document_extraction import heartbeat, pdf
+from my_pa.infrastructure.document_extraction.extractors import extended_engine_version
+from my_pa.infrastructure.document_extraction.legacy import LibreOffice
+from my_pa.infrastructure.document_extraction.mpp import MpxjTool
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     create_private_file,
 )
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
+from my_pa.infrastructure.document_extraction.tools import SubprocessRunner
 
 __all__ = [
     "CHILD_STALL_MARGIN_SECONDS",
@@ -273,8 +278,15 @@ class IsolatedExtractors:
         child: ChildLimits,
         python: str | None = None,
         password_file: Path | None = None,
+        java: str | None = None,
+        mpxj_lib: str | None = None,
+        soffice: str | None = None,
     ) -> None:
         self._ocr = ocr
+        #: WP-PDI-25: the converters the child runs (paths only; versions read here).
+        self._java, self._mpxj_lib, self._soffice = java, mpxj_lib, soffice
+        self._mpxj = MpxjTool(java, mpxj_lib, SubprocessRunner())
+        self._office = LibreOffice(soffice, SubprocessRunner())
         #: WP-PDI-22: the child reads the owner's passwords from here itself.
         self._password_file = password_file
         self._tesseract = tesseract
@@ -302,9 +314,9 @@ class IsolatedExtractors:
         if extractor_id == "pdf":
             ocr = self._ocr.version
             return pdf.ENGINE_VERSION + (f"; {ocr}" if ocr else "")
-        if extractor_id == "image":
+        if extractor_id in IMAGE_EXTRACTORS:
             return self._ocr.version
-        return None
+        return extended_engine_version(extractor_id, self._mpxj, self._office)
 
     def extract(
         self,
@@ -402,6 +414,9 @@ class IsolatedExtractors:
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
             "password_file": None if self._password_file is None else str(self._password_file),
+            "java": self._java,
+            "mpxj_lib": self._mpxj_lib,
+            "soffice": self._soffice,
         }
         self._exit = None
         outcome = self._spawn(json.dumps(request).encode("utf-8"))

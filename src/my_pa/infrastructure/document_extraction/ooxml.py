@@ -79,6 +79,7 @@ from xml.parsers import expat
 from my_pa.domain.project_documents.extraction import (
     ARCHIVE_LIMITS_EXCEEDED,
     EXTRACTORS,
+    MACROS_NOT_EXECUTED,
     PASSWORD_REQUIRED,
     UNSUPPORTED_ENCRYPTION,
     ExtractionLimits,
@@ -91,7 +92,7 @@ from my_pa.domain.project_documents.extraction import (
 )
 from my_pa.infrastructure.document_extraction import encrypted, heartbeat
 
-__all__ = ["extract_docx", "extract_pptx", "extract_xlsx"]
+__all__ = ["extract_docx", "extract_macro_enabled", "extract_pptx", "extract_xlsx"]
 
 _OLE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP: Final = b"PK\x03\x04"
@@ -237,6 +238,10 @@ class _Package:
 
     def has(self, name: str) -> bool:
         return name in self._infos
+
+    def names(self) -> list[str]:
+        """Every member name, in the archive's order."""
+        return list(self._infos)
 
     def chunks(self, name: str) -> Iterator[bytes]:
         """A part's bytes, counted against the archive-wide bound (module docstring)."""
@@ -1172,3 +1177,30 @@ def _pptx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
         if notes:
             _add(collector, f"slide {number} notes", _slide_text(package, notes[0]), method)
     return len(order)
+
+
+# --- macro-enabled packages (WP-PDI-25) -----------------------------------------------
+
+_MACRO_BODIES: Final = {"docm": "docx", "xlsm": "xlsx", "pptm": "pptx"}
+
+
+def extract_macro_enabled(
+    path: Path,
+    kind: str,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None = None,
+    passwords: Passwords = _no_passwords,
+) -> ExtractionResult:
+    """A macro-enabled package (`docm`, `xlsm`, `pptm`) read by its OOXML reader.
+
+    The macros are never run, parsed or decompressed: a VBA project part
+    (`vbaProject.bin`) is only named, as the gap `macros: macros_not_executed`.
+    """
+    body = {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}[_MACRO_BODIES[kind]]
+
+    def macro_body(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
+        if any(name.lower().endswith("vbaproject.bin") for name in package.names()):
+            gaps.add("macros", MACROS_NOT_EXECUTED)
+        return body(package, collector, gaps)
+
+    return _run(path, limits, macro_body, window, passwords)

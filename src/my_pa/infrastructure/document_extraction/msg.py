@@ -310,7 +310,7 @@ class MessageContainer:
 
     def _names(self) -> list[str]:
         """The gaps of attachments whose names could not be decoded (`member` names them)."""
-        found = []
+        found: list[str] = []
         for number, storage in enumerate(self._attachments, start=1):
             try:
                 attachment = _Message(self._ole, storage, 8, self._message)

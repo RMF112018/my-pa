@@ -117,13 +117,15 @@ def test_nothing_calls_the_acceptance_gate_and_the_relationship_plane_cannot() -
         for path in _python_sources()
         if re.search(r"\.accept\(", path.read_text(encoding="utf-8"))
     )
-    # The three live `.accept(` call sites are an enrollment admission, a
+    # Three of the four live `.accept(` call sites are an enrollment admission, a
     # migration key guard, and — since `WP-RI-B-05` — the Review plane calling
     # `EntityGovernanceService.accept` to carry out a proposal a reviewer
     # accepted. None of them is the continuity gate. Named, so the claim
     # "nothing calls it" is a measurement rather than a grep that found nothing,
     # and named *per file* so a fourth call site in any of them still has to be
-    # confirmed by whoever adds it.
+    # confirmed by whoever adds it. The fourth, `convert_server.py` (WP-PDI-25), is
+    # `socket.socket.accept` on the conversion service's UNIX socket: that module
+    # imports no repository and has no database.
     #
     # `entity_governance.py` is the one that has to be checked rather than
     # assumed, because it *is* the relationship plane. What it calls is its own
@@ -135,6 +137,7 @@ def test_nothing_calls_the_acceptance_gate_and_the_relationship_plane_cannot() -
     assert callers == [
         "src/my_pa/application/entity_governance.py",
         "src/my_pa/application/service.py",
+        "src/my_pa/infrastructure/document_extraction/convert_server.py",
         "src/my_pa/infrastructure/migration/loader.py",
     ], f"a new `.accept(` call site appeared in {callers}; confirm it is not the continuity gate"
 

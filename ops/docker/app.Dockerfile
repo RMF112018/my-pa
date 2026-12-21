@@ -135,14 +135,29 @@ RUN /opt/my-pa/tools/jre/bin/java -Xmx512m -XX:+UseSerialGC -version \
 # headless LibreOffice (MPL-2.0): the Writer, Calc and Impress cores without a
 # GUI, pinned to the Debian bookworm versions; no recommends, so no Java and no
 # desktop integration. The version is recorded for `engine_version`.
+# Debian drops a version from its mirrors once a newer one replaces it, so the
+# packages come from a dated snapshot.debian.org archive (signed by the same
+# Debian keys apt already trusts; a snapshot's Valid-Until has passed by design).
+# A security update of LibreOffice means moving both arguments together.
 ARG LIBREOFFICE_VERSION=4:7.4.7-1+deb12u14
-RUN set -eu; apt-get update; \
+ARG DEBIAN_SNAPSHOT=20261220T000000Z
+RUN set -eu; \
+    signed='check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg'; \
+    archive='http://snapshot.debian.org/archive'; \
+    printf '%s\n' \
+      "deb [${signed}] ${archive}/debian/${DEBIAN_SNAPSHOT} bookworm main" \
+      "deb [${signed}] ${archive}/debian-security/${DEBIAN_SNAPSHOT} bookworm-security main" \
+      > /tmp/snapshot.list; \
+    printf '%s\n' 'Dir::Etc::SourceList "/tmp/snapshot.list";' 'Dir::Etc::SourceParts "/dev/null";' \
+      'Acquire::Retries "8";' > /tmp/snapshot.conf; \
+    export APT_CONFIG=/tmp/snapshot.conf; \
+    apt-get update; \
     apt-get install -y --no-install-recommends \
       "libreoffice-writer-nogui=${LIBREOFFICE_VERSION}" \
       "libreoffice-calc-nogui=${LIBREOFFICE_VERSION}" \
       "libreoffice-impress-nogui=${LIBREOFFICE_VERSION}" \
       "libreoffice-core-nogui=${LIBREOFFICE_VERSION}"; \
-    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    apt-get clean; rm -rf /var/lib/apt/lists/* /tmp/snapshot.list /tmp/snapshot.conf; \
     if dpkg -l | grep -qE '^ii +(default-jre|openjdk-|libreoffice-java|libreoffice-gnome|libreoffice-gtk)'; then \
       echo 'libreoffice pulled in java or a desktop' >&2; exit 1; fi; \
     printf '%s\n' "${LIBREOFFICE_VERSION}" > /opt/my-pa/tools/libreoffice.version; \

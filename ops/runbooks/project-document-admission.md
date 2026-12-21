@@ -593,23 +593,61 @@ under the same limits, pacing and windows as the others.
 | Legacy `.doc .dot .xls .xlt .ppt .pot` (headless LibreOffice to OOXML, then the OOXML readers) | `pdi-doc-v1`, `pdi-xls-v1`, `pdi-ppt-v1` | `ooxml_*_converted` | as DOCX/XLSX/PPTX |
 | Any other suffix not named unsupported: content-sniffed | `pdi-sniff-v1` | `text_decode` | `lines A-B` |
 
-A member or attachment that is unsupported, encrypted (`encrypted_member`),
-over a bound or deeper than 3 (`nesting_depth_exceeded`) is a gap on its
-container (`partial`), never a failure. An archive over its per-pass member
-count or inflated bytes is `partial` and its remaining members are read by
-later passes (never dropped); a single member over the part size or ratio is
-an `archive_limits_exceeded` gap. A protected (S/MIME, IRM) message is a gap
-`message: unsupported_encryption`. New reasons: `binary_unrecognised`
-(sniffed binary, `unsupported`), `converter_unavailable` (no JRE/MPXJ or no
-LibreOffice in the image: `deferred`, retried), `conversion_failed` (MPXJ or
-LibreOffice refused the file: `deferred`, retried with backoff, never final).
-Converted legacy files are converted in a private per-job LibreOffice profile in
-the scratch with macros disabled (security level "very high", execution off),
-no network configuration, and killed with their process group at the child's
-deadline; an encrypted one is decrypted with the owner's passwords first
-(`password_required` otherwise). Still unsupported with the switch on: add-ins
-(`.xlam .ppam`), `.7z`/`.rar`, drawings (`drawing_format`). The engine versions
-(`olefile`, `pyxlsb`, `mpxj X; java Y`, `libreoffice V`) are recorded per job.
+A container (`.msg`, `.zip`) is read member by member over as many passes as it
+needs. Its progress is kept in the same checkpoint table as a paged document's:
+settled text in member order, and one row for the rest still to read or for each
+place that waits. Settled members are never read again, and what later fills a
+waiting place moves no other passage. Only while the job is open: its rows are
+dropped when nothing is left.
+
+| What happens to a member | The container |
+|---|---|
+| The pass's units, characters, member count, inflated bytes, OCR pages or time are used | `partial` `pages_pending`; read on from there by the next pass |
+| It needs a password (`password_required`) | the place waits; read when the password file changes, never on time alone |
+| It needs OCR and there is no engine (`ocr_engine_unavailable`) | the pages wait; read when there is an engine |
+| Its converter is missing or refused to run (`converter_unavailable`), could not convert it (`conversion_failed`), or it hit a memory, disk or time limit | the place waits, retried alone with growing backoff, for ever |
+| It is over the part size or the ratio (`archive_limits_exceeded`) | tried once more at once with the elevated bounds, then retried so with backoff; it is not read while it is over those too |
+| Its reader fails (`extractor_error`) | retried; a permanent gap at the fourth failure |
+| Unsupported, malformed, encrypted inside the archive (`encrypted_member`), deeper than 3 (`nesting_depth_exceeded`) | a permanent gap; the rest is read |
+
+So a job can stay `partial` with everything else staged: its `reason` and `gaps`
+name what it waits for. What is *not* read, ever: the members of the last row,
+the rows of a `.xer` after a line past one of the reader's bounds (gap
+`line N: p6_bound_exceeded`; every row before it is staged), and frames of a
+`.gif` after the first. A protected (S/MIME, IRM) message is a gap
+`message: unsupported_encryption`. Other new reasons: `binary_unrecognised`
+(sniffed binary, `unsupported`), and for a top-level file `converter_unavailable`
+and `conversion_failed` (`deferred`, retried with backoff).
+
+Converters (MPXJ, LibreOffice) run from the extraction child through
+`document_extraction/confine.py`. They inherit its memory, CPU and file-size
+limits, are killed at its deadline, and die with it. LibreOffice gets a private
+profile per job with macros disabled (security level "very high", execution
+off), links from documents blocked and a proxy where nothing listens. **The
+network is refused by the kernel**: a seccomp filter denies the converter, and
+all it starts, every socket but a UNIX one. If the kernel does not take the
+filter the converter does not run, and every `.mpp`, `.doc`, `.xls` and `.ppt`
+waits as `converter_unavailable`: check this after the first deployment to a new
+host (below). Only the converters are filtered, not the worker. An encrypted
+legacy file is decrypted with the owner's passwords first, an `.xls` also with
+Excel's built-in default (`password_required` otherwise). Still unsupported with
+the switch on: add-ins (`.xlam .ppam`), `.7z`/`.rar`, drawings
+(`drawing_format`). The engine versions (`olefile`, `pyxlsb`, `mpxj X; java Y`,
+`libreoffice V`) are recorded per job.
+
+**Before the switch is turned on**, in this order:
+
+1. Stop the document workers, then migrate to `a5423d559790`. It replaces seven
+   CHECK constraints that list the known extractors, each under a table lock;
+   the image and the schema must both be the new ones before the switch. With
+   the switch on against the older schema every pass fails.
+2. Check the kernel takes the filter, in the worker's own container and user:
+   `python -I /opt/my-pa/src/my_pa/infrastructure/document_extraction/confine.py 1 $$ /bin/true; echo $?`
+   run from a shell must print `0`. An `x` and `97` mean the converters will not run.
+3. Turn the switch on and start the workers.
+
+Going back: turn the switch off. The jobs made with it on stay. The migration's
+downgrade refuses while any row of an extended extractor exists.
 
 A split passage carries `#n` (`page 3 #2`). With the extended-formats switch off, unsupported, never read:
 legacy `.doc/.xls/.ppt` (`legacy_binary_format`), macro formats

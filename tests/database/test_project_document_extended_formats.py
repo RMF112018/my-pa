@@ -25,6 +25,7 @@ from sqlalchemy.exc import DBAPIError
 import tests.database.test_project_document_extraction as base
 from my_pa.application.project_document_extraction import ExtractionSettings
 from my_pa.domain.project_documents.extraction import EXTRACTORS, ExtractionLimits
+from my_pa.infrastructure.document_extraction import encrypted
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.legacy import LibreOffice
 from my_pa.infrastructure.persistence.project_document_classification import (
@@ -279,6 +280,46 @@ def test_a_container_is_read_over_passes_and_its_held_member_filled_in_place(
     assert [body for _locator, body in after][2] == "third, converted"
     assert {locator: body for locator, body in after if locator in before} == before
     assert len(after) == len(before) + 1
+    assert _walk_rows(wworld) == []
+
+
+def test_a_member_without_its_password_reopens_the_job_on_a_new_password_set(
+    wworld: CWorld, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    x = wworld.x
+    secrets = tmp_path / "passwords.txt"
+    secrets.write_text("first\n")
+    secrets.chmod(0o600)
+    x.password_file = secrets
+
+    def converts(argv: Any, *, seconds: float, home: Path) -> int:  # noqa: ANN401
+        outdir = Path(argv[argv.index("--outdir") + 1])
+        (outdir / "document.docx").write_bytes(docx(para("third, decrypted")))
+        return 0
+
+    def decrypt(_path: Path, _kind: str, passwords: Any) -> Any:  # noqa: ANN401
+        return b"plain" if "second" in passwords else encrypted.Refusal.NO_PASSWORD
+
+    monkeypatch.setattr(encrypted, "decrypt_legacy", decrypt)
+    x.wrap = lambda native: NativeExtractors(
+        ocr=native._ocr,
+        scratch=native._scratch,
+        passwords=native._passwords,
+        office=LibreOffice("/bin/sh", converts),
+    )
+    x.run(extended_formats=True)
+    assert x.by_extractor()["zip"] == [("partial", "password_required")]
+    before = {locator: body for locator, _method, body in x.passages("zip")}
+    assert len(before) == 5
+    x.world.clock.now += timedelta(days=40)
+    x.run(extended_formats=True)
+    assert x.by_extractor()["zip"] == [("partial", "password_required")]  # time opens nothing
+    secrets.write_text("first\nsecond\n")
+    x.run(extended_formats=True)
+    assert x.by_extractor()["zip"] == [("staged", None)]
+    after = [(locator, body) for locator, _method, body in x.passages("zip")]
+    assert after[2][1] == "third, decrypted"
+    assert {locator: body for locator, body in after if locator in before} == before
     assert _walk_rows(wworld) == []
 
 

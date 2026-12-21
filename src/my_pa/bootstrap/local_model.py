@@ -79,6 +79,10 @@ def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocal
         judge_think=settings.local_model_judge_think,
         timeout_s=float(timeout),
         embed_num_ctx=settings.local_model_embed_num_ctx or None,
+        # Sweeps only: an interactive query keeps the runtime's default residency
+        # and is never refused for the Mac being busy.
+        keep_alive_s=None if for_queries else settings.local_model_keep_alive_seconds or None,
+        capacity_url=None if for_queries else settings.local_model_capacity_url or None,
     )
 
 

@@ -107,6 +107,8 @@ _PROBE_TIMEOUT_S: Final = 3.0
 _THINK_LEVELS: Final = ("off", "low", "medium", "high")
 #: The largest response body read.
 _MAX_RESPONSE_BYTES: Final = 64 * 1024 * 1024
+#: The capacity endpoint answers a few fields; anything larger is not its answer.
+_MAX_CAPACITY_BYTES: Final = 4096
 _ROUTED_MAX_RESPONSE_BYTES: Final = 1024 * 1024
 _ROUTED_MAX_REQUEST_BYTES: Final = 2_300_000
 _ROUTED_MAX_TEXT_BYTES: Final = 128 * 1024
@@ -206,16 +208,30 @@ class OllamaLocalModel:
         routed_outputs: Mapping[ProfileKey, RoutedOutputContract] | None = None,
         pin_model: PinOllamaModel | None = None,
         stock_transport: StockOllamaTransport | None = None,
+        keep_alive_s: int | None = None,
+        capacity_url: str | None = None,
     ) -> None:
         if (
             timeout_s <= 0
             or max_embed_chars < 1
             or probe_ttl_s < 0
             or (embed_num_ctx is not None and embed_num_ctx < 1)
+            or (keep_alive_s is not None and keep_alive_s < 1)
         ):
             raise ValueError("timeouts and bounds must be positive")
         if urlsplit(base_url).scheme not in ("http", "https"):
             raise ValueError("the runtime base URL must be http or https")
+        if capacity_url is not None and urlsplit(capacity_url).scheme not in ("http", "https"):
+            raise ValueError("the capacity URL must be http or https")
+        #: Seconds the runtime keeps a model loaded after this caller's last call
+        #: (`None`: the runtime's own default, 5 minutes). A pass's calls come
+        #: seconds apart, so a short value keeps the model warm within a pass and
+        #: frees its memory soon after, instead of holding it until the next pass.
+        self._keep_alive_s = keep_alive_s
+        #: The Mac's capacity endpoint (`None`: not consulted). When set, the
+        #: availability probe first asks it, and a busy or silent answer is
+        #: "unavailable": the pass is skipped and its work stays pending.
+        self._capacity_url = capacity_url.rstrip("/") if capacity_url else None
         self._base = base_url.rstrip("/")
         self.embed_model = embed_model
         self.judge_model = judge_model
@@ -255,6 +271,10 @@ class OllamaLocalModel:
             now = self._clock()
             if not fresh and self._probe is not None and now - self._probe[0] < self._probe_ttl:
                 return self._probe[1]
+        if not self._capacity_ok():
+            with self._lock:
+                self._probe = (self._clock(), False)
+            return False
         try:
             answer = self._call("GET", "/api/version", None, timeout=_PROBE_TIMEOUT_S)
             version = answer.get("version")
@@ -279,6 +299,8 @@ class OllamaLocalModel:
         # corrective 2); `truncate` stays the safety net, and what it may have cut
         # is counted (`token_truncated`), never silent.
         payload: dict[str, object] = {"model": self.embed_model, "input": inputs, "truncate": True}
+        if self._keep_alive_s is not None:
+            payload["keep_alive"] = self._keep_alive_s
         if self._embed_num_ctx is not None:  # `None`: the payload as before (corrective 3)
             payload["options"] = {"num_ctx": self._embed_num_ctx}
         answer = self._call("POST", "/api/embed", payload, timeout=timeout, capped=capped)
@@ -311,6 +333,8 @@ class OllamaLocalModel:
             "stream": False,
             "options": {"temperature": request.temperature, "num_ctx": request.num_ctx},
         }
+        if self._keep_alive_s is not None:
+            body["keep_alive"] = self._keep_alive_s
         started = self._clock()
         output: Mapping[str, object] | None = None
         for _attempt in range(2):
@@ -636,6 +660,31 @@ class OllamaLocalModel:
         if not isinstance(answer, dict):
             raise LocalModelBadOutput("response_not_an_object")
         return answer
+
+    def _capacity_ok(self) -> bool:
+        """Whether the Mac reports room for a model (`True` when no endpoint is set).
+
+        Fails closed: an unreachable, slow, malformed or busy answer means no
+        model work this pass. Only an object with `"ok": true` lets it go on.
+        """
+        if self._capacity_url is None:
+            return True
+        # Validated http(s) in `__init__`, so no `file:` or custom scheme reaches `open`.
+        request = Request(  # noqa: S310
+            self._capacity_url, method="GET", headers={"Accept": "application/json"}
+        )
+        try:
+            with self._opener.open(request, timeout=_PROBE_TIMEOUT_S) as response:
+                raw = response.read(_MAX_CAPACITY_BYTES + 1)
+        except (URLError, TimeoutError, ConnectionError, HTTPException, OSError):
+            return False
+        if len(raw) > _MAX_CAPACITY_BYTES:
+            return False
+        try:
+            answer = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return isinstance(answer, dict) and answer.get("ok") is True
 
     def _mark_down(self) -> None:
         with self._lock:

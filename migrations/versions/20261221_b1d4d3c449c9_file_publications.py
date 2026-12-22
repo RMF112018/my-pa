@@ -1,12 +1,11 @@
-"""File publications: the seven ledger tables (BWFP WP2). PROVISIONAL identity.
+"""File publications: the seven ledger tables (BWFP WP2).
 
 Revision ID: b1d4d3c449c9
-Revises: 36fbb2ff93b7
+Revises: a5423d559790
 Create Date: 2026-12-21
 
-**The identifier and parent are not allocated.** Both were chosen locally against
-the sole head `36fbb2ff93b7`; the designated integrator assigns the final
-revision and parent before this file may merge.
+Identifier and parent allocated by the integrator (board, 2026-12-22): this
+revision follows `a5423d559790` (WP-PDI-25).
 
 Additive only: seven new tables, one function and their triggers. No existing
 table, row, CHECK, vocabulary or grant changes. In order it:
@@ -36,7 +35,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "b1d4d3c449c9"
-down_revision: str | None = "36fbb2ff93b7"
+down_revision: str | None = "a5423d559790"
 branch_labels: str | None = None
 depends_on: str | None = None
 

@@ -39,8 +39,15 @@ SCHEMA: Final = "knowledge"
 REVISION: Final = "f7c3a9d1e2b4"
 PARENT: Final = "b6f5f28938dd"
 PURPOSE: Final = "project_documents_read"
+#: Project-document names a later revision admits, not this one: WP-NIX's
+#: register and corpus search arrive with `9d4e1b6a2c70`.
+LATER: Final = frozenset({"project_documents.register", "project_documents.corpus_search"})
 NAMES: Final = tuple(
-    sorted(c.value for c in Capability if c.value.startswith("project_documents."))
+    sorted(
+        c.value
+        for c in Capability
+        if c.value.startswith("project_documents.") and c.value not in LATER
+    )
 )
 INDEX: Final = "project_document_content_passages_search"
 

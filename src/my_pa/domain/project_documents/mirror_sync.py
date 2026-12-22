@@ -26,6 +26,13 @@ workspace store and persists; everything that decides lives here:
   and no eTag is derived from bytes, path, size or mtime. The OneDrive
   `resource_id` is not a Graph item id and is not used for identity.
 
+* **Native roots** (WP-NIX-1, `RootKind.NATIVE`, `native_drive_id`). A directory of
+  the owner's NAS corpus registered for My PA's own index with no SharePoint
+  registry, receipt or INDEX: it is listed, observed and hashed exactly like a
+  library mirror, and its hashed files feed native extraction and
+  classification, but it is never reconciled against an INDEX, so it carries no
+  binding. Its drive id is derived from the workspace and directory (`nas_`).
+
 The receipt eTag `{GUID},N` is compared with the INDEX eTag only for equality,
 and -- when they differ but name the same GUID -- by its version number, to
 tell `source_ahead` from `mirror_ahead`.
@@ -33,6 +40,7 @@ tell `source_ahead` from `mirror_ahead`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -50,6 +58,7 @@ from my_pa.domain.project_documents.quickxorhash import QUICKXOR_ALGORITHM_ID
 __all__ = [
     "BINDING_METHOD",
     "DEFAULT_EXCLUSIONS",
+    "NATIVE_SIDE",
     "POLICY_VERSION",
     "RECEIPT_LATEST",
     "RECEIPT_VERSION",
@@ -61,12 +70,14 @@ __all__ = [
     "ReceiptError",
     "ReceiptRow",
     "Reconciliation",
+    "RootKind",
     "RootRecord",
     "RootState",
     "SourceItem",
     "decide",
     "excluded",
     "library_relative",
+    "native_drive_id",
     "parse_etag",
     "parse_receipt",
     "path_key",
@@ -123,6 +134,25 @@ _ETAG: Final = re.compile(r'^"?\{?([0-9A-Fa-f-]{36})\}?,([0-9]+)"?$')
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
 
 
+class RootKind(StrEnum):
+    """What a registered root is (WP-NIX-1)."""
+
+    #: A SharePoint library mirror bound to the project's registry and INDEX.
+    SHAREPOINT = "sharepoint"
+    #: A directory of the owner's NAS corpus, indexed by My PA alone.
+    NATIVE = "native"
+
+
+#: The library side every native root carries (a SharePoint root is Team/Shared/Precon).
+NATIVE_SIDE: Final = "Native"
+
+
+def native_drive_id(workspace_id: str, library_root: str) -> str:
+    """The stable synthetic drive id of a native root (`nas_` + 32 hex of its location)."""
+    digest = hashlib.sha256(f"{workspace_id}\x00{library_root}".encode()).hexdigest()
+    return f"nas_{digest[:32]}"
+
+
 class LocalState(StrEnum):
     """What the mirror observation knows of one local file."""
 
@@ -173,9 +203,19 @@ class RootRecord:
     registered_at: datetime | None = None
     updated_at: datetime | None = None
     disabled_at: datetime | None = None
+    #: WP-NIX-1: a native root has no registry (`registry_sha256` ""), receipt
+    #: (`receipt_dir` ""), source prefix or binding; its `mirror_root` may be ""
+    #: (a top-level workspace directory).
+    kind: RootKind = RootKind.SHAREPOINT
+
+    @property
+    def native(self) -> bool:
+        return self.kind is RootKind.NATIVE
 
     @property
     def library_root(self) -> str:
+        if not self.mirror_root:
+            return self.library_subroot
         return f"{self.mirror_root}/{self.library_subroot}"
 
     @property

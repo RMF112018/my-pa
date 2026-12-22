@@ -295,6 +295,8 @@ def test_capability_names_match_the_published_contract() -> None:
         "project_documents.changes",
         "project_documents.coverage",
         "project_documents.status",
+        "project_documents.register",
+        "project_documents.corpus_search",
         # WP-CITE: record citations.
         "records.cite",
         "meetings.create",

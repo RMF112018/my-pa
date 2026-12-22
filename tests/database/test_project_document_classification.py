@@ -248,7 +248,8 @@ def test_a_held_pages_placeholder_is_never_read_as_text_to_classify(cworld: CWor
         connection.execute(
             passages.insert().values(
                 {
-                    **last._mapping,
+                    # every column but the generated `search_vector` (WP-NIX-2)
+                    **{k: v for k, v in last._mapping.items() if k != "search_vector"},
                     "ordinal": last.ordinal + 1,
                     "locator": "page 999",
                     "text": marker,

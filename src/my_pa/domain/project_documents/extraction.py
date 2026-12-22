@@ -2324,13 +2324,19 @@ class Candidate:
         )
 
 
-def schedule(candidates: Sequence[Candidate]) -> list[Candidate]:
+def schedule(candidates: Sequence[Candidate], priority: Sequence[str] = ()) -> list[Candidate]:
     """Candidates in pick order: by tier, round-robin across libraries within a tier.
 
     Deterministic. A document with no staged content at all is served before any
     resumable one (`Candidate.tier`), so one large drawing set cannot starve the
     small documents behind it.
+
+    WP-NIX-4: `priority` names roots (drive ids) in the owner's order. Within a
+    tier, each named root is drained in that order before the others are served
+    round-robin, so new and changed files (an earlier tier) still come first and
+    the backlog follows the owner's order.
     """
+    rank = {drive: index for index, drive in enumerate(priority)}
     tiers: dict[tuple[int, int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
     for candidate in sorted(
         candidates, key=lambda c: (c.tier, c.library, c.seen_at, c.path, c.sha256)
@@ -2340,7 +2346,14 @@ def schedule(candidates: Sequence[Candidate]) -> list[Candidate]:
         )
     ordered: list[Candidate] = []
     for tier in sorted(tiers):
-        queues = [list(queue) for queue in tiers[tier].values()]
+        libraries = tiers[tier]
+        named = sorted(
+            (library for library in libraries if library[1] in rank),
+            key=lambda library: (rank[library[1]], library),
+        )
+        for library in named:
+            ordered.extend(libraries[library])
+        queues = [queue for library, queue in libraries.items() if library[1] not in rank]
         index = 0
         while any(queues):
             for queue in queues:

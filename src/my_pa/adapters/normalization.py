@@ -315,6 +315,7 @@ from my_pa.application.commands import (
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
     ReadProjectDocumentFamily,
+    ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
@@ -396,6 +397,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchPrepGaps,
     SearchProjectDocumentContent,
+    SearchProjectDocumentCorpus,
     SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
@@ -3545,6 +3547,12 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
             **payload
         ),
         Capability.PROJECT_DOCUMENTS_STATUS: lambda payload: ReadProjectDocumentStatus(**payload),
+        Capability.PROJECT_DOCUMENTS_REGISTER: lambda payload: ReadProjectDocumentRegister(
+            **payload
+        ),
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: lambda payload: SearchProjectDocumentCorpus(
+            **payload
+        ),
         # WP-CITE: record citations; the ids array becomes a tuple.
         Capability.RECORDS_CITE: lambda payload: CiteRecords(**_tupled(payload, "record_ids")),
         Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),

@@ -814,6 +814,9 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "project_documents.search",
         "project_documents.read",
         "project_documents.content_search",
+        # WP-NIX-2: register model summaries and corpus passage excerpts.
+        "project_documents.register",
+        "project_documents.corpus_search",
         # WP-CITE: citations carry subjects, titles and names.
         "records.cite",
     }
@@ -850,6 +853,8 @@ _CAPABILITY_OMITTED_KEYS: Final = MappingProxyType(
         "project_documents.search": frozenset({"summary"}),
         "project_documents.read": frozenset({"excerpt", "summary"}),
         "project_documents.content_search": frozenset({"excerpt"}),
+        "project_documents.register": frozenset({"summary"}),
+        "project_documents.corpus_search": frozenset({"excerpt"}),
     }
 )
 #: What an omitted file text becomes.

@@ -5,6 +5,9 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_document_mirror register \\
     --project-id PRJ --drive-id DRIVE --side Team|Shared|Precon \\
     --mirror-root RELATIVE --library-subroot NAME --receipt-dir RELATIVE \\
     [--workspace work] [--source-prefix A/B] [--exclude PATTERN ...] --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_mirror register-native \\
+    --project-id PRJ --root RELATIVE --name LABEL \\
+    [--workspace mcp] [--exclude PATTERN ...] --expected-database NAME
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_mirror enable  \\
     --project-id PRJ --drive-id DRIVE --expected-database NAME
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_mirror disable \\
@@ -22,6 +25,11 @@ plane composes the same `ProjectDocumentMirrors` (`apps/worker.py`).
   and that the library directory exists in the workspace; it stores the root
   **disabled**. Re-running it refreshes the root and keeps its switch.
   `--exclude` replaces the default exclusions (`mirror_sync.DEFAULT_EXCLUSIONS`).
+* `register-native` (WP-NIX-1) registers a directory of the owner's NAS corpus
+  for My PA's own index: the project must be the Principal's (no PDI
+  registration, registry or receipt), the directory must exist in the
+  workspace, and the root is stored **disabled** with drive id
+  `nas_<32 hex>` (printed). It is never reconciled against an INDEX.
 * `enable` / `disable` switch one root; disabling revokes its bindings.
 * `list` prints every root with its last pass state (ids, codes, counts).
 * `reconcile --dry-run` reads receipts and listings and prints what a pass would
@@ -72,6 +80,7 @@ __all__ = [
     "mirror_sessions",
     "mirror_settings",
     "project_document_mirrors",
+    "root_priority",
 ]
 
 #: The session advisory-lock key the cycle step and `reconcile` contend for.
@@ -104,7 +113,13 @@ def mirror_settings(settings: Settings) -> MirrorSettings:
         max_seconds=float(settings.pdi_mirror_max_seconds),
         max_file_bytes=settings.pdi_mirror_max_file_bytes,
         settle_seconds=settings.pdi_mirror_settle_seconds,
+        root_priority=root_priority(settings),
     )
+
+
+def root_priority(settings: Settings) -> tuple[str, ...]:
+    """WP-NIX-4: `MY_PA_PDI_ROOT_PRIORITY`, the drive ids in the owner's order."""
+    return tuple(part.strip() for part in settings.pdi_root_priority.split(",") if part.strip())
 
 
 def project_document_mirrors(
@@ -144,6 +159,13 @@ def _parser() -> argparse.ArgumentParser:
     register.add_argument("--source-prefix", default="")
     register.add_argument("--exclude", action="append", default=None)
     register.add_argument("--expected-database", required=True)
+    native = commands.add_parser("register-native", help="register one native corpus root")
+    native.add_argument("--project-id", required=True)
+    native.add_argument("--root", required=True)
+    native.add_argument("--name", required=True)
+    native.add_argument("--workspace", default="mcp")
+    native.add_argument("--exclude", action="append", default=None)
+    native.add_argument("--expected-database", required=True)
     for name in ("enable", "disable"):
         command = commands.add_parser(name, help=f"{name} one root")
         command.add_argument("--project-id", required=True)
@@ -205,6 +227,25 @@ def _command(args: argparse.Namespace, settings: Settings, engine: Engine, princ
             }
         )
         return 0
+    if args.command == "register-native":
+        record = service.register_native(
+            principal,
+            args.project_id,
+            workspace_id=args.workspace,
+            root_path=args.root,
+            name=args.name,
+            exclusions=tuple(args.exclude) if args.exclude else DEFAULT_EXCLUSIONS,
+        )
+        _print(
+            {
+                "registered": record.project_id,
+                "drive_id": record.drive_id,
+                "root_kind": record.kind.value,
+                "enabled": record.enabled,
+                "policy_version": record.policy_version,
+            }
+        )
+        return 0
     if args.command in ("enable", "disable"):
         service.set_enabled(
             principal, args.project_id, args.drive_id, enabled=args.command == "enable"
@@ -219,6 +260,7 @@ def _command(args: argparse.Namespace, settings: Settings, engine: Engine, princ
                     "project_id": root.project_id,
                     "drive_id": root.drive_id,
                     "library_side": root.library_side,
+                    "root_kind": root.kind.value,
                     "enabled": root.enabled,
                     "policy_version": root.policy_version,
                     "receipt_state": state.receipt_state,

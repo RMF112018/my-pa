@@ -50,11 +50,12 @@ def _run(
             "--receipt-dir",
             "C",
         ],
+        ["register-native", "--project-id", PROJECT, "--root", "Corpus", "--name", "Corpus"],
         ["enable", "--project-id", PROJECT, "--drive-id", "b!d"],
         ["disable", "--project-id", PROJECT, "--drive-id", "b!d"],
         ["reconcile"],
     ],
-    ids=["register", "enable", "disable", "reconcile"],
+    ids=["register", "register_native", "enable", "disable", "reconcile"],
 )
 def test_every_write_refuses_another_database(
     cloned_database_url: str,
@@ -75,6 +76,30 @@ def test_a_refusal_is_one_closed_code(
     assert database is not None
     code, line = _run(
         ["enable", "--project-id", PROJECT, "--drive-id", "b!d", "--expected-database", database],
+        cloned_database_url,
+        monkeypatch,
+        capsys,
+    )
+    assert (code, line) == (1, {"refused": "not_found"})
+
+
+def test_a_native_registration_of_an_unowned_project_is_one_closed_code(
+    cloned_database_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = make_url(cloned_database_url).database
+    assert database is not None
+    code, line = _run(
+        [
+            "register-native",
+            "--project-id",
+            PROJECT,
+            "--root",
+            "Corpus",
+            "--name",
+            "Corpus",
+            "--expected-database",
+            database,
+        ],
         cloned_database_url,
         monkeypatch,
         capsys,

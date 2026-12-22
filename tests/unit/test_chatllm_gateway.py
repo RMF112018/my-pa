@@ -258,6 +258,8 @@ _PROJECT_DOCUMENT_READS = frozenset(
     capability.value
     for capability in Capability
     if capability.value.startswith("project_documents.")
+    # WP-NIX-2's two reads join the family under v37 (their own test below).
+    and capability.value not in ("project_documents.register", "project_documents.corpus_search")
 )
 
 
@@ -297,3 +299,28 @@ def test_the_eight_project_document_reads_are_discoverable_reads_under_v35() -> 
             {"capability": "project_documents.search", "arguments": {}},
             allowed_canonical=ungranted,
         )
+
+
+def test_the_native_register_reads_are_discoverable_reads_under_v37() -> None:
+    """WP-NIX-2: `project_documents.register` and `.corpus_search` are `read` kind,
+    listed under the same `project_documents` family for a client granted them
+    (chatllm-data-v37, identical for all four clients) and routed by `my_pa_read`."""
+    native = frozenset({"project_documents.register", "project_documents.corpus_search"})
+    granted = frozenset({Capability.CAPABILITIES_GET.value}) | native
+    for name in native:
+        assert facade_kind(Capability(name)) == "read"
+    listed = json.loads(
+        render_describe({"feature": "project_documents", "limit": 50}, allowed_canonical=granted)
+    )
+    assert {item["capability"] for item in listed["items"]} == native
+    arguments_for = {
+        "project_documents.register": {"project_id": "prj_" + "d0c5" * 8},
+        "project_documents.corpus_search": {"project_id": "prj_" + "d0c5" * 8, "query": "slump"},
+    }
+    for name in sorted(native):
+        canonical, arguments = prepare_compact_call(
+            READ_TOOL,
+            {"capability": name, "arguments": arguments_for[name]},
+            allowed_canonical=granted,
+        )
+        assert canonical == name and arguments is not None

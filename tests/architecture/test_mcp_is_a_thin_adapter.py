@@ -573,6 +573,16 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
         # evidence ref on the prep run submit, checked by equality against the
         # caller's own project's current version and never resolved or fetched.
         ("prep.run.submit", "drive_id"),
+        # WP-NIX-2: the register's and corpus search's root filter (`drive_id`, a
+        # root's opaque id from the first register page: a Graph `b!...` or a
+        # native `nas_...`) and `path_prefix`, a string prefix compared against
+        # the caller's own stored observation paths. Neither is resolved, opened
+        # or fetched; an unknown one matches nothing.
+        *(
+            (name, field)
+            for name in ("project_documents.register", "project_documents.corpus_search")
+            for field in ("drive_id", "path_prefix")
+        ),
     }
 )
 
@@ -900,7 +910,8 @@ def test_the_location_scan_would_catch_one() -> None:
     # on a gap report's finds. Plus WP-PDI-3's opaque Graph `drive_id` on 6
     # `project_documents.*` reads and the relation `direction` on the related read.
     # Plus WP-PDI-6's same `drive_id` in the prep run submit's document evidence.
-    assert len(EXEMPT_PROPERTIES) == 111
+    # Plus WP-NIX-2's `drive_id` and `path_prefix` filters on its 2 reads.
+    assert len(EXEMPT_PROPERTIES) == 115
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

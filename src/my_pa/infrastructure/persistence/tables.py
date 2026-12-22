@@ -28605,6 +28605,16 @@ project_document_mirror_roots = Table(
     Column("registered_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("disabled_at", DateTime(timezone=True)),
+    #: WP-NIX-1: `sharepoint` (a registry-bound library mirror) or `native` (a
+    #: directory of the owner's NAS corpus indexed by My PA alone).
+    Column("root_kind", Text, nullable=False, server_default=text("'sharepoint'")),
+    #: The project a SharePoint root's registration foreign key names; NULL for a
+    #: native root, which needs no WP-PDI-1 registration.
+    Column(
+        "registered_project_id",
+        Text,
+        Computed("CASE WHEN root_kind = 'sharepoint' THEN project_id END", persisted=True),
+    ),
     PrimaryKeyConstraint(
         "principal_id", "project_id", "drive_id", name="project_document_mirror_roots_pkey"
     ),
@@ -28832,6 +28842,17 @@ project_document_extraction_passages = Table(
     Column("coverage", Text, nullable=False),
     Column("truncated", Boolean, nullable=False),
     Column("ocr_confidence", Numeric(5, 2)),
+    # WP-NIX-2 (revision 9d4e1b6a2c70): the stored lexical vector of the staged
+    # passage, GIN indexed, by exactly the CONTENT passages' expression; the
+    # native search filters and ranks this column (no writer sets it).
+    Column(
+        "search_vector",
+        TSVECTOR,
+        Computed(
+            "to_tsvector('simple'::regconfig, translate(text, './_-', '    '))",
+            persisted=True,
+        ),
+    ),
     PrimaryKeyConstraint(
         *_EXTRACTION_JOB_KEY, "ordinal", name="project_document_extraction_passages_pkey"
     ),

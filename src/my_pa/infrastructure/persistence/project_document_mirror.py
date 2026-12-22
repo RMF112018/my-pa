@@ -43,6 +43,7 @@ from my_pa.domain.project_documents.mirror_sync import (
     LocalState,
     Receipt,
     ReceiptRow,
+    RootKind,
     RootRecord,
     RootState,
     SourceItem,
@@ -99,6 +100,7 @@ _DECIDED: Final = (
 #: The WP-PDI-3 summary: which statuses each legacy count covers.
 #: The registration fields that change what a root means (review M2).
 _DECISIVE: Final = (
+    "root_kind",
     "library_side",
     "library_name",
     "workspace_id",
@@ -142,6 +144,7 @@ def _root(row: Row[Any]) -> RootRecord:
         registered_at=row.registered_at,
         updated_at=row.updated_at,
         disabled_at=row.disabled_at,
+        kind=RootKind(row.root_kind),
     )
 
 
@@ -233,6 +236,7 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
             "policy_version": record.policy_version,
             "enabled": False,
             "registry_sha256": record.registry_sha256,
+            "root_kind": record.kind.value,
             "registered_at": now,
             "updated_at": now,
             "disabled_at": None,

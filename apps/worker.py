@@ -355,8 +355,8 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import date, time
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time
 from types import FrameType, MappingProxyType
 from typing import Final
 from zoneinfo import ZoneInfo
@@ -477,6 +477,7 @@ from my_pa.bootstrap.standup_signals import standup_signal_pass
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY, standup_snapshot_ingest
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.project_documents.quiet_windows import QuietWindows
 from my_pa.domain.search.entity_proposals import parse_proposal_kinds
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.capture_pipeline import (
@@ -1554,6 +1555,52 @@ def pdi_admission_step(
     )
 
 
+#: WP-NIX-4: the steps that read the PDI corpus or call the Mac for it.
+PDI_QUIET_STEPS: Final = frozenset(
+    {
+        "pdi_mirror",
+        "pdi_extraction",
+        "pdi_classification",
+        "pdi_content_writer",
+        "pdi_semantic",
+        "pdi_relations",
+    }
+)
+
+
+def quiet_pdi_steps[S](
+    steps: list[S],
+    quiet: QuietWindows,
+    clock: Callable[[], datetime] = utc_now,
+) -> list[S]:
+    """WP-NIX-4: every PDI step skips a run that would start in a quiet window.
+
+    The skip is one counts-only line (`<step>.run` with `quiet_window`) and
+    counts as a run, so the step is due again at its next interval; every other
+    step is returned unchanged.
+    """
+    if not quiet.windows:
+        return steps
+
+    def guarded(step: IntervalStep) -> IntervalStep:
+        inner = step.run_once
+
+        def run_once() -> bool:
+            if quiet.active(clock()):
+                _log_line({"event": f"{step.event}.run", "counts": {"quiet_window": 1}})
+                return True
+            return inner()
+
+        return replace(step, run_once=run_once)
+
+    return [
+        guarded(step)  # type: ignore[misc]
+        if isinstance(step, IntervalStep) and step.name in PDI_QUIET_STEPS
+        else step
+        for step in steps
+    ]
+
+
 def pdi_mirror_step(
     service: ProjectDocumentMirrors, principal_id: str, seconds: int
 ) -> IntervalStep:
@@ -2064,6 +2111,10 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     settings.pdi_relations_seconds,
                 )
             )
+        steps = quiet_pdi_steps(
+            steps,
+            QuietWindows.parse(settings.pdi_quiet_windows, settings.pdi_quiet_timezone),
+        )
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

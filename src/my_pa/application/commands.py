@@ -183,6 +183,22 @@ from my_pa.application.project_document_reads import ReadRequest as PdiReadReque
 from my_pa.application.project_document_reads import RelatedRequest as PdiRelatedRequest
 from my_pa.application.project_document_reads import SearchRequest as PdiSearchRequest
 from my_pa.application.project_document_reads import StatusRequest as PdiStatusRequest
+from my_pa.application.project_document_register import (
+    DEFAULT_SEARCH_LIMIT as NIX_DEFAULT_SEARCH_LIMIT,
+)
+from my_pa.application.project_document_register import (
+    MAX_CURSOR_CHARS as NIX_MAX_CURSOR_CHARS,
+)
+from my_pa.application.project_document_register import (
+    MAX_QUERY_CHARS as NIX_MAX_QUERY_CHARS,
+)
+from my_pa.application.project_document_register import (
+    MAX_SEARCH_LIMIT as NIX_MAX_SEARCH_LIMIT,
+)
+from my_pa.application.project_document_register import (
+    CorpusSearchRequest as NixCorpusSearchRequest,
+)
+from my_pa.application.project_document_register import RegisterRequest as NixRegisterRequest
 from my_pa.application.project_reports_reads import (
     DEFAULT_COMPARE_LIMIT as PROJECT_REPORTS_DEFAULT_COMPARE_LIMIT,
 )
@@ -523,6 +539,9 @@ from my_pa.domain.project_documents.reads import MAX_READ_LOCATORS as PDI_MAX_RE
 from my_pa.domain.project_documents.reads import MAX_SEARCH_LIMIT as PDI_MAX_SEARCH_LIMIT
 from my_pa.domain.project_documents.reads import MIN_EXCERPT_CHARS as PDI_MIN_EXCERPT_CHARS
 from my_pa.domain.project_documents.reads import SearchMode as PdiSearchMode
+from my_pa.domain.project_documents.register import DEFAULT_LIMIT as NIX_DEFAULT_LIMIT
+from my_pa.domain.project_documents.register import MAX_LIMIT as NIX_MAX_LIMIT
+from my_pa.domain.project_documents.register import MAX_PREFIX_CHARS as NIX_MAX_PREFIX_CHARS
 from my_pa.domain.project_reports.catalogue import MEASURES as PROJECT_REPORT_MEASURES
 from my_pa.domain.project_reports.model import RecordFamily as ProjectReportFamily
 from my_pa.domain.project_reports.model import StatusClass as ProjectReportStatusClass
@@ -852,6 +871,7 @@ __all__ = [
     "ReadProjectDocumentChanges",
     "ReadProjectDocumentCoverage",
     "ReadProjectDocumentFamily",
+    "ReadProjectDocumentRegister",
     "ReadProjectDocumentStatus",
     "ReadRelatedProjectDocuments",
     "ReadTask",
@@ -887,6 +907,7 @@ __all__ = [
     "SearchKnowledge",
     "SearchPrepGaps",
     "SearchProjectDocumentContent",
+    "SearchProjectDocumentCorpus",
     "SearchProjectDocuments",
     "SearchTasks",
     "SemanticSearch",
@@ -16371,6 +16392,130 @@ class ReadProjectDocumentStatus:
         return PdiStatusRequest.build(project_id=self.project_id)
 
 
+_NIX_PROJECT: Final[Mapping[str, object]] = MappingProxyType(
+    _meeting_id_schema(
+        IdKind.PROJECT,
+        "Your Project (`prj_`) with observed document roots; any other is not_found.",
+    )
+)
+_NIX_DRIVE: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "Only this root (its `drive_id` in `roots`).",
+    }
+)
+_NIX_PREFIX: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": NIX_MAX_PREFIX_CHARS,
+        "description": "Only files whose workspace path (as `path` shows it) starts with this.",
+    }
+)
+_NIX_CURSOR: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": NIX_MAX_CURSOR_CHARS,
+        "description": "The previous page's `next_cursor`, with the identical request.",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentRegister:
+    """My PA's own register of a project's observed files and how each was enriched.
+
+    Every observed file of every enabled root (SharePoint libraries and native
+    NAS folders), with its enrichment method (`content_model`, `content_rules`,
+    `content_unresolved`, `path_only`, `unsupported`, `failed`, `pending`),
+    extraction coverage and gaps, document type, CSI division and advisory
+    summary; the first page also lists each root with its per-method counts.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_REGISTER
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _NIX_PROJECT,
+            "drive_id": _NIX_DRIVE,
+            "path_prefix": _NIX_PREFIX,
+            "limit": _pdi_page(NIX_DEFAULT_LIMIT, NIX_MAX_LIMIT),
+            "cursor": _NIX_CURSOR,
+        }
+    )
+
+    project_id: str
+    drive_id: str | None = None
+    path_prefix: str | None = None
+    limit: int = NIX_DEFAULT_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> NixRegisterRequest:
+        """The validated request this command states."""
+        return NixRegisterRequest.build(
+            project_id=self.project_id,
+            drive_id=self.drive_id,
+            path_prefix=self.path_prefix,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SearchProjectDocumentCorpus:
+    """Search the captured text of every observed file of a project's roots.
+
+    Covers native NAS folders and SharePoint libraries alike, whether or not a
+    producer INDEX lists the file. Words are matched lexically (web-search
+    syntax: quoted phrases, `or`, `-word`); excerpts are captured source text.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _NIX_PROJECT,
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": NIX_MAX_QUERY_CHARS,
+                "description": "Words, codes or quoted phrases to find in captured text.",
+            },
+            "drive_id": _NIX_DRIVE,
+            "path_prefix": _NIX_PREFIX,
+            "limit": _pdi_page(NIX_DEFAULT_SEARCH_LIMIT, NIX_MAX_SEARCH_LIMIT),
+            "cursor": _NIX_CURSOR,
+        }
+    )
+
+    project_id: str
+    query: str
+    drive_id: str | None = None
+    path_prefix: str | None = None
+    limit: int = NIX_DEFAULT_SEARCH_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> NixCorpusSearchRequest:
+        """The validated request this command states."""
+        return NixCorpusSearchRequest.build(
+            project_id=self.project_id,
+            query=self.query,
+            drive_id=self.drive_id,
+            path_prefix=self.path_prefix,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
 # --- standup update signals (WP-SUS-2) ----------------------------------------------
 
 _STANDUP_MEETING_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
@@ -23576,6 +23721,8 @@ type Command = (
     | ReadProjectDocumentStatus
     | ReadRelatedProjectDocuments
     | SearchProjectDocumentContent
+    | SearchProjectDocumentCorpus
+    | ReadProjectDocumentRegister
     | SearchProjectDocuments
     | PackStandupSignals
     | ListStandupSignals

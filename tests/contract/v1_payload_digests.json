@@ -527,9 +527,18 @@
       "reason": "Register views rfi_register and observation_register on the existing rfis and observations families. project_reports.query measures gain observation_register.record_count, rfi_register.record_count and rfi_register.row_count. meetings.context.read names the two views in the versions vocabulary only; meeting context still reads RFI-family counts only.",
       "section": "tools",
       "to": "3ebc99f3b423d29ba423a2db40071bafdeb3efdb874b35bdddde33f930b5588f"
+    },
+    {
+      "date": "2026-12-22",
+      "kind": "added",
+      "names": [
+        "project_documents.corpus_search",
+        "project_documents.register"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "b8142ecb8b747b6344d7647502d08826b8d95481ded815ba68886a288b3b9ba8",
+  "seal": "f7d3e662084cfbe360ee7c26dc5bd7ed8c23f0a9bc68bc0abb1284dfeeb915a4",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -771,9 +780,11 @@
     "project_controls.status": "bf7f9192978f1785b0939d890a89c3b562db9125d34cb44f988d990e2bbc509c",
     "project_documents.changes": "04c139b4d02d5850dbfccd9ee351c1e8616c4999af9e5034c907d881268758d9",
     "project_documents.content_search": "520da2b0a30ba96e188117ab3b884ea4cffc2a2cd4fcb39f9a7b686f6f30a9dc",
+    "project_documents.corpus_search": "9125e1c2569e5f85b570fe942107d465255c7b0d5edb0a76c2e918dc5ee674bb",
     "project_documents.coverage": "a8dd2787fd0a72169e9db294612b7376c4a0d3a7fd88aa5f6c023301de0a0394",
     "project_documents.family": "859b57b3d60f7f9bf02ba52e8faa6a3d15e00de9bbe2b547c2593565f2cb0613",
     "project_documents.read": "7ba42b5eb8646db4e18b81ef38e6e1c78c70cbd5451b29f6120eb62cdde913bf",
+    "project_documents.register": "1e027ae399624d53520eb141b9333a8c339c566c394b01dc69bbf621340b3036",
     "project_documents.related": "4d83e1dfc4d191a127cbe498d9bdb6a524792ab04c5b184b0d26d35bfd717acf",
     "project_documents.search": "edb9f87119ec9853fe7c084f03833e1db52efffa8b087fb0bc68c3e8fccf18d7",
     "project_documents.status": "fd792afed276ea9f2228d74ca4b9188aef5574f859e4ff2a4924ead4378c685b",

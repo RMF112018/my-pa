@@ -292,6 +292,7 @@ from my_pa.application.commands import (
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
     ReadProjectDocumentFamily,
+    ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
@@ -372,6 +373,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchPrepGaps,
     SearchProjectDocumentContent,
+    SearchProjectDocumentCorpus,
     SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
@@ -938,6 +940,10 @@ def _requested_scope(
             | ReadProjectDocumentChanges()
             | ReadProjectDocumentCoverage()
             | ReadProjectDocumentStatus()
+            # WP-NIX-2: the register and corpus search over the caller's own
+            # observed roots, never a configured source.
+            | ReadProjectDocumentRegister()
+            | SearchProjectDocumentCorpus()
             # WP-CITE: a citation names the caller's own records.
             | CiteRecords()
             # WP-MS3: the override writes name the caller's own message or

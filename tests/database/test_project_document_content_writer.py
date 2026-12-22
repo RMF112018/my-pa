@@ -1210,8 +1210,10 @@ class Restager:
             #: Every item bound to the same bytes is re-staged with it.
             self.shared = len({r.item_id for r in found if r.sha256 == self.sha})
             passages = project_document_extraction_passages
+            # The stored `search_vector` is generated (WP-NIX-2): a re-insert
+            # copies every other column and lets the database compute it.
             self.rows = [
-                dict(r._mapping)
+                {k: v for k, v in r._mapping.items() if k != "search_vector"}
                 for r in connection.execute(
                     select(passages).where(*self._key(passages)).order_by(passages.c.ordinal)
                 )

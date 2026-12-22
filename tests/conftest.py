@@ -179,6 +179,7 @@ from my_pa.contracts.ports import (
     ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
+    ProjectDocumentRegisterRepository,
     ProjectReportBindingRecord,
     ProjectReportBindingRevisionRecord,
     ProjectReportCrossCheckRecord,
@@ -13480,6 +13481,31 @@ class _GeneralReports(GeneralReportRepository):
         return frozenset(self._managed())
 
 
+class _NoProjectDocumentRegister(ProjectDocumentRegisterRepository):
+    """WP-NIX-2 register and corpus search over a `World` (FAST tier only).
+
+    A FAST world owns no project, so both reads are `not_found`. The SQL
+    repository is proved in `tests/database/test_project_document_register.py`.
+    """
+
+    def owns_project(self, principal_id: str, project_id: str) -> bool:
+        return False
+
+    def project_roots(self, principal_id: str, project_id: str) -> list[Any]:
+        return []
+
+    def method_inputs(
+        self, principal_id: str, project_id: str
+    ) -> list[tuple[str, str, str | None, str | None, str | None, str | None]]:
+        return []
+
+    def register_rows(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+    def native_search(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+
 class _ProjectDocuments(ProjectDocumentReadRepository):
     """WP-PDI-3 project-document reads over a `World` (FAST tier only).
 
@@ -13785,6 +13811,11 @@ class FakeUnitOfWork(UnitOfWork):
     def project_documents(self) -> ProjectDocumentReadRepository:
         """WP-PDI-3 project-document reads over this `World` (no registration)."""
         return _ProjectDocuments()
+
+    @property
+    def project_document_register(self) -> ProjectDocumentRegisterRepository:
+        """WP-NIX-2 register and corpus search: no project is owned in a FAST world."""
+        return _NoProjectDocumentRegister()
 
     @property
     def project_document_mirror(self) -> ProjectDocumentMirrorRepository:

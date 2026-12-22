@@ -23,8 +23,9 @@ from my_pa.domain.identity.operation import Capability
 #: WP-ELR-2a's `knowledge.entity_links.read` (it ships after v33 is live, so it
 #: takes the next number rather than reserved v31); v35 is v34 plus WP-PDI-3's
 #: eight `project_documents.*` reads (agreed with the v35 reservation); v36 is
-#: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager).
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v36"
+#: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager); v37 is
+#: v36 plus WP-NIX-2's `project_documents.register` and `.corpus_search`.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v37"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -215,6 +216,10 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # chatllm-data-v36 (WP-CITE): record citations -- identical for all four
         # clients (grant parity); no switch.
         Capability.RECORDS_CITE,
+        # chatllm-data-v37 (WP-NIX-2): My PA's own register and corpus search --
+        # identical for all four clients (grant parity); no switch.
+        Capability.PROJECT_DOCUMENTS_REGISTER,
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

@@ -366,6 +366,10 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.PROJECT_DOCUMENTS_CHANGES,
         Capability.PROJECT_DOCUMENTS_COVERAGE,
         Capability.PROJECT_DOCUMENTS_STATUS,
+        # WP-NIX-2: the register and corpus search name the caller's own
+        # project and its observed files, never a configured source.
+        Capability.PROJECT_DOCUMENTS_REGISTER,
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH,
         # WP-CITE: a citation names the caller's own records, never a source.
         Capability.RECORDS_CITE,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.

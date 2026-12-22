@@ -34,12 +34,20 @@ the registry, never from a directory name. A root is registered disabled.
    changed rows are written. A pass therefore reconciles whenever the INDEX
    head, the receipt or an observation moved.
 
+**Native roots** (WP-NIX-1, `register_native`). A directory of the owner's NAS
+corpus registered for a project the Principal owns, with no WP-PDI-1
+registration, registry, receipt or INDEX. A pass lists, observes and hashes it
+exactly as above (steps 2 and 3) and records its counts; it reads no receipt and
+never reconciles (step 1 and 4), so a native root holds no binding. Its hashed
+files are WP-PDI-10's input like any other observation.
+
 `run(dry_run=True)` reads and decides but writes nothing and hashes nothing.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
@@ -62,6 +70,7 @@ from my_pa.domain.project_documents.catalog import Registration
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import (
     DEFAULT_EXCLUSIONS,
+    NATIVE_SIDE,
     POLICY_VERSION,
     Decision,
     LocalFile,
@@ -70,10 +79,12 @@ from my_pa.domain.project_documents.mirror_sync import (
     ReceiptError,
     ReceiptRow,
     Reconciliation,
+    RootKind,
     RootRecord,
     RootState,
     SourceItem,
     excluded,
+    native_drive_id,
     parse_receipt,
     reconcile,
     safe_relative,
@@ -107,11 +118,18 @@ class MirrorSettings:
     max_files_hashed: int = 200
     max_bytes_hashed: int = 2 * 1024**3
     max_seconds: float = 120.0
-    max_file_bytes: int = 4 * 1024**3
+    #: WP-NIX-3 (owner decision 2026-12-22, full capture): only a file over this
+    #: is refused (`too_large`); the default is the settings ceiling, so no NAS
+    #: file is refused by size. A file over the pass byte budget is hashed alone
+    #: (`_hash_due`), never refused.
+    max_file_bytes: int = 1024**4
     max_receipt_bytes: int = 64 * 1024**2
     max_entries: int = 200_000
     max_depth: int = 64
     settle_seconds: int = 300
+    #: WP-NIX-4: roots (drive ids) a pass visits first, in this order
+    #: (`MY_PA_PDI_ROOT_PRIORITY`); the others follow in their stored order.
+    root_priority: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -341,6 +359,72 @@ class ProjectDocumentMirrors:
             raise MirrorRefusedError("drive_not_in_registry")
         return scope
 
+    def register_native(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        workspace_id: str,
+        root_path: str,
+        name: str,
+        exclusions: Sequence[str] = DEFAULT_EXCLUSIONS,
+    ) -> RootRecord:
+        """Register (or refresh) one native corpus root, disabled until `set_enabled`.
+
+        The project must be the Principal's; no PDI registration is needed. The
+        directory must exist in the workspace and must not be another root's
+        directory. Its drive id is `native_drive_id(workspace, root_path)`.
+        """
+        root_path = root_path.strip("/")
+        if not safe_relative(root_path):
+            raise MirrorRefusedError("invalid_path")
+        label = name.strip()
+        if not label or len(label) > 256:
+            raise MirrorRefusedError("invalid_name")
+        if not exclusions or len(exclusions) > 64 or any(not p for p in exclusions):
+            raise MirrorRefusedError("invalid_exclusions")
+        parent, _, leaf = root_path.rpartition("/")
+        drive_id = native_drive_id(workspace_id, root_path)
+        with self._sessions() as session:
+            if not session.owns_project(principal_id, project_id):
+                raise MirrorRefusedError("not_found")
+            taken = [
+                root
+                for root in session.roots(principal_id)
+                if root.workspace_id == workspace_id
+                and root.library_root == root_path
+                and (root.project_id, root.drive_id) != (project_id, drive_id)
+            ]
+        if taken:
+            raise MirrorRefusedError("library_root_taken")
+        try:
+            entry = self._stores(workspace_id).stat(root_path)
+        except LookupError:
+            raise MirrorRefusedError("workspace_unavailable") from None
+        except (FilesDomainError, FileWorkspaceUnavailableError):
+            raise MirrorRefusedError("library_root_missing") from None
+        if entry.kind is not EntryKind.DIRECTORY:
+            raise MirrorRefusedError("library_root_missing")
+        candidate = RootRecord(
+            project_id=project_id,
+            drive_id=drive_id,
+            library_side=NATIVE_SIDE,
+            library_name=label,
+            workspace_id=workspace_id,
+            mirror_root=parent,
+            library_subroot=leaf,
+            receipt_dir="",
+            source_prefix="",
+            exclusions=tuple(exclusions),
+            policy_version=POLICY_VERSION,
+            enabled=False,
+            registry_sha256="",
+            kind=RootKind.NATIVE,
+        )
+        with self._exclusive(), self._sessions() as session:
+            enabled = session.upsert_root(principal_id, candidate, self._clock())
+        return replace(candidate, enabled=enabled)
+
     def set_enabled(
         self, principal_id: str, project_id: str, drive_id: str, *, enabled: bool
     ) -> None:
@@ -376,7 +460,12 @@ class ProjectDocumentMirrors:
         )
         with self._sessions() as session:
             every = session.roots(principal_id)
-        for record in (root for root in every if root.enabled):
+        rank = {drive: index for index, drive in enumerate(self._settings.root_priority)}
+        enabled = sorted(
+            (root for root in every if root.enabled),
+            key=lambda root: rank.get(root.drive_id, len(rank)),
+        )
+        for record in enabled:
             report.counts["roots"] += 1
             nested = tuple(
                 other.library_root
@@ -426,7 +515,9 @@ class ProjectDocumentMirrors:
             state = (
                 session.root_state(principal_id, record.project_id, record.drive_id) or RootState()
             )
-        state, fresh = self._receipt(principal_id, record, store, state, dry_run, report)
+        fresh: Receipt | None = None
+        if not record.native:
+            state, fresh = self._receipt(principal_id, record, store, state, dry_run, report)
         listing, complete = self._enumerate(store, record, nested, budget)
         report.counts["files_listed"] += len(listing)
         if not complete:
@@ -463,6 +554,8 @@ class ProjectDocumentMirrors:
                         failure_code=None,
                     )
             return summary
+        if record.native:
+            return self._native_summary(principal_id, record, merged, summary, dry_run)
         with self._sessions() as session:
             sources = session.current_sources(principal_id, record.project_id, record.drive_id)
             head = session.index_head(principal_id, record.project_id)
@@ -492,6 +585,39 @@ class ProjectDocumentMirrors:
         )
         if not dry_run:
             self._commit(principal_id, record, state, outcome, counts, head, report)
+        return summary
+
+    def _native_summary(
+        self,
+        principal_id: str,
+        record: RootRecord,
+        merged: dict[str, tuple[LocalFile, int, datetime]],
+        summary: dict[str, object],
+        dry_run: bool,
+    ) -> dict[str, object]:
+        """A native root after a complete listing: its observation counts, no binding."""
+        states = Counter(local.state.value for local, _mtime, _seen in merged.values())
+        counts = {state.value: states.get(state.value, 0) for state in LocalState}
+        pending = counts[LocalState.SEEN.value] + counts[LocalState.UNSTABLE.value]
+        summary.update(
+            {"by_state": dict(sorted(counts.items())), "local_files": len(merged), "native": True}
+        )
+        if not dry_run:
+            now = self._clock()
+            with self._sessions() as session:
+                session.save_state(
+                    principal_id,
+                    record.project_id,
+                    record.drive_id,
+                    now,
+                    enumeration_complete=True,
+                    local_files=len(merged),
+                    local_unmapped=0,
+                    local_pending_hash=pending,
+                    counts=counts,
+                    last_pass_at=now,
+                    failure_code=None,
+                )
         return summary
 
     def _commit(
@@ -721,7 +847,11 @@ class ProjectDocumentMirrors:
         merged: dict[str, tuple[LocalFile, int, datetime]] = {}
         for path, entry in listing.items():
             old = stored.get(path)
-            if old is not None and old[0].version == entry.version:
+            if (
+                old is not None
+                and old[0].version == entry.version
+                and not self._size_refusal_lifted(old[0])
+            ):
                 merged[path] = old
                 continue
             size = entry.size or 0
@@ -730,9 +860,6 @@ class ProjectDocumentMirrors:
                 state, reason = LocalState.UNSUPPORTED, "not_a_regular_file"
             elif size > self._settings.max_file_bytes:
                 state, reason = LocalState.UNSUPPORTED, "too_large"
-            elif size > self._settings.max_bytes_hashed:
-                # No pass could ever read it: never left waiting at the head of the queue.
-                state, reason = LocalState.UNSUPPORTED, "exceeds_pass_byte_budget"
             seen.append((path, entry.version, size, entry.mtime_ns, state, reason))
             merged[path] = (
                 LocalFile(path=path, version=entry.version, size=size, state=state, reason=reason),
@@ -764,9 +891,24 @@ class ProjectDocumentMirrors:
             if now - modified < settle and now - seen_at < settle:
                 report.counts["hash_unsettled"] += 1
                 continue
-            if budget.files <= 0 or local.size > budget.bytes or budget.expired():
+            if budget.files <= 0 or budget.expired():
                 report.counts["hash_deferred_budget"] += 1
                 continue
+            if local.size > budget.bytes:
+                if not self._alone(budget, local.size):
+                    report.counts["hash_deferred_budget"] += 1
+                    continue
+                # WP-NIX-3: a file over the whole byte budget is hashed alone, by a
+                # pass that has hashed nothing else, with time in proportion.
+                report.counts["hash_oversize_alone"] += 1
+                budget.deadline = max(
+                    budget.deadline,
+                    time.monotonic()
+                    + self._settings.max_seconds
+                    * math.ceil(local.size / self._settings.max_bytes_hashed),
+                )
+                budget.files = 1
+                budget.bytes = local.size
             budget.files -= 1
             budget.bytes -= local.size
             try:
@@ -806,6 +948,22 @@ class ProjectDocumentMirrors:
                     seen_at,
                 )
         return merged
+
+    def _alone(self, budget: _Budget, size: int) -> bool:
+        """Whether an over-budget file may be hashed now: nothing hashed yet this pass."""
+        return (
+            size > self._settings.max_bytes_hashed
+            and budget.files == self._settings.max_files_hashed
+            and budget.bytes == self._settings.max_bytes_hashed
+        )
+
+    def _size_refusal_lifted(self, local: LocalFile) -> bool:
+        """An unchanged file refused by size under an earlier, lower bound (WP-NIX-3)."""
+        if local.state is not LocalState.UNSUPPORTED:
+            return False
+        if local.reason == "exceeds_pass_byte_budget":
+            return True
+        return local.reason == "too_large" and local.size <= self._settings.max_file_bytes
 
     def _hash_order(
         self,

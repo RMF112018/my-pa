@@ -216,6 +216,7 @@ from my_pa.domain.project_documents.reads import ObservedItem as ProjectDocument
 from my_pa.domain.project_documents.reads import ParsedQuery as ProjectDocumentQuery
 from my_pa.domain.project_documents.reads import PassageHit as ProjectDocumentPassageHit
 from my_pa.domain.project_documents.reads import VariantRow as ProjectDocumentVariantRow
+from my_pa.domain.project_documents.register import NativeHit, RegisterRow
 from my_pa.domain.project_documents.relations import (
     CurrentDocument as ProjectDocumentCurrentVersion,
 )
@@ -736,6 +737,7 @@ __all__ = [
     "ProjectDocumentClassificationRepository",
     "ProjectDocumentMirrorRepository",
     "ProjectDocumentReadRepository",
+    "ProjectDocumentRegisterRepository",
     "ProjectDocumentRelationRepository",
     "ProjectLinkEventRecord",
     "ProjectRepository",
@@ -6855,6 +6857,51 @@ class ProjectDocumentClassificationRepository(ABC):
         """Legacy, native and overlapping coverage of the current files (`None`: not built)."""
 
 
+class ProjectDocumentRegisterRepository(ABC):
+    """My PA's own document register and corpus search (WP-NIX-2), read only.
+
+    Over the observed files of an owned project's enabled roots, SharePoint and
+    native alike, with the newest extraction and classification of each
+    observed version. Nothing here writes.
+    """
+
+    @abstractmethod
+    def owns_project(self, principal_id: str, project_id: str) -> bool: ...
+
+    @abstractmethod
+    def project_roots(self, principal_id: str, project_id: str) -> Sequence[Any]: ...
+
+    @abstractmethod
+    def method_inputs(
+        self, principal_id: str, project_id: str
+    ) -> Sequence[tuple[str, str, str | None, str | None, str | None, str | None]]: ...
+
+    @abstractmethod
+    def register_rows(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None,
+        path_prefix: str | None,
+        after: tuple[str, str] | None,
+        limit: int,
+    ) -> Sequence[RegisterRow]: ...
+
+    @abstractmethod
+    def native_search(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        query: str,
+        drive_id: str | None,
+        path_prefix: str | None,
+        offset: int,
+        limit: int,
+    ) -> Sequence[NativeHit]: ...
+
+
 class ProjectDocumentRelationRepository(ABC):
     """Document families and typed relations for project-document reads (WP-PDI-5).
 
@@ -7669,6 +7716,15 @@ class UnitOfWork(ABC):
         """Native document classification lookup (WP-PDI-11), read only.
 
         A refusing default, on the `project_document_mirror` precedent; every
+        unit of work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def project_document_register(self) -> ProjectDocumentRegisterRepository:
+        """My PA's own register and corpus search (WP-NIX-2), read only.
+
+        A refusing default, on the `project_document_mirror` precedent; the SQL
         unit of work overrides it.
         """
         raise NotImplementedError

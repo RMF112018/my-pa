@@ -263,8 +263,8 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8, CITE +1
-    assert len(desired) == 218
+    # PDI-3 +8, CITE +1, NIX-2 +2
+    assert len(desired) == 220
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -288,8 +288,8 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8, CITE +1
-    assert len(desired) == 152
+    # PDI-3 +8, CITE +1, NIX-2 +2
+    assert len(desired) == 154
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1601,9 +1601,11 @@ NOTEBOOK_PROFILE = "chatllm-data-v33"
 ENTITY_LINKS_PROFILE = "chatllm-data-v34"
 #: WP-PDI-3: v34 + the eight `project_documents.*` reads.
 PROJECT_DOCUMENTS_PROFILE = "chatllm-data-v35"
-#: WP-CITE: the current profile, v35 + `records.cite`.
+#: WP-CITE: v35 + `records.cite`.
 RECORDS_CITE_PROFILE = "chatllm-data-v36"
-CURRENT_PROFILE = RECORDS_CITE_PROFILE
+#: WP-NIX-2: the current profile, v36 + the native register and corpus search.
+NATIVE_REGISTER_PROFILE = "chatllm-data-v37"
+CURRENT_PROFILE = NATIVE_REGISTER_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2258,7 +2260,7 @@ def test_v36_adds_exactly_records_cite_on_every_composition() -> None:
     serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here,
     applied by the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == RECORDS_CITE_PROFILE
+    assert RECORDS_CITE_PROFILE == "chatllm-data-v36"
     policy = CHATLLM_CAPABILITY_POLICY[Capability.RECORDS_CITE]
     assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
     assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
@@ -2297,7 +2299,7 @@ def test_a_v35_converged_client_plans_exactly_the_records_cite_add() -> None:
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
     assert desired >= _RECORDS_CITE
-    grants = tuple(_grant(capability) for capability in desired - _RECORDS_CITE)
+    grants = tuple(_grant(capability) for capability in desired - _RECORDS_CITE - _NATIVE_REGISTER)
     diff = diff_chatllm_data_profile(
         implemented=IMPLEMENTED,
         composed=composed,
@@ -2307,12 +2309,71 @@ def test_a_v35_converged_client_plans_exactly_the_records_cite_add() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == RECORDS_CITE_PROFILE
-    assert diff.add == _RECORDS_CITE
+    assert diff.profile_version == CURRENT_PROFILE
+    assert diff.add == _RECORDS_CITE | _NATIVE_REGISTER
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
     added = {action.capability: action for action in actions if action.kind != "noop"}
     assert {
         capability: (action.kind, action.purpose, action.is_write)
         for capability, action in added.items()
-    } == {Capability.RECORDS_CITE: ("add", Purpose.RECORD_LINEAGE_READ, False)}
+    } == {
+        Capability.RECORDS_CITE: ("add", Purpose.RECORD_LINEAGE_READ, False),
+        **dict.fromkeys(_NATIVE_REGISTER, ("add", Purpose.PROJECT_DOCUMENTS_READ, False)),
+    }
+
+
+# ---- WP-NIX-2 (chatllm-data-v37 = v36 + the native register and corpus search) ----
+
+_NATIVE_REGISTER = frozenset(
+    {Capability.PROJECT_DOCUMENTS_REGISTER, Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH}
+)
+
+
+def test_v37_adds_exactly_the_two_native_register_reads_on_every_composition() -> None:
+    """chatllm-data-v37 = v36 + `project_documents.register` and `.corpus_search`.
+
+    `DATA_REQUIRED`, no switch, reads under `project_documents_read`. One profile
+    serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here,
+    applied by the operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == NATIVE_REGISTER_PROFILE == CURRENT_PROFILE
+    for capability in _NATIVE_REGISTER:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is Purpose.PROJECT_DOCUMENTS_READ
+        assert resolve_remote_purpose(capability, None) is Purpose.PROJECT_DOCUMENTS_READ
+        assert not is_write_capability(capability)
+    for planes in (_DEFAULT_PLANES, _FULL_PLANES):
+        v37 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v36 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _NATIVE_REGISTER, planes)
+        )
+        assert v37 - v36 == _NATIVE_REGISTER, planes
+
+
+def test_a_v36_converged_client_plans_exactly_the_two_native_register_adds() -> None:
+    """A client converged on v36 needs exactly the two new read grants, nothing else."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _NATIVE_REGISTER
+    grants = tuple(_grant(capability) for capability in desired - _NATIVE_REGISTER)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == NATIVE_REGISTER_PROFILE
+    assert diff.add == _NATIVE_REGISTER
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == dict.fromkeys(_NATIVE_REGISTER, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))

@@ -2343,6 +2343,9 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "project_documents.search",
                 "project_documents.read",
                 "project_documents.content_search",
+                # WP-NIX-2: register model summaries and corpus passage excerpts.
+                "project_documents.register",
+                "project_documents.corpus_search",
                 # WP-CITE: each citation carries a subject, title or name.
                 "records.cite",
             }
@@ -2382,6 +2385,9 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
         "project_documents.search": frozenset({"summary"}),
         "project_documents.read": frozenset({"excerpt", "summary"}),
         "project_documents.content_search": frozenset({"excerpt"}),
+        # WP-NIX-2: the register's model summaries and the corpus search excerpts.
+        "project_documents.register": frozenset({"summary"}),
+        "project_documents.corpus_search": frozenset({"excerpt"}),
     }
     assert set(capture._CAPABILITY_OMITTED_KEYS) <= capture._TEXT_OMITTED_RESPONSES
 

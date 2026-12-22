@@ -195,6 +195,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # select, chunks joined through `matching_partition_criterion`).
         "infrastructure/persistence/project_document_semantic.py",
         "infrastructure/persistence/project_document_reads.py",
+        # WP-NIX-2's register and corpus search, read only: every statement composes
+        # `partition_criterion` per table (or the inherited `_mine`), and joins
+        # roots to observations through `matching_partition_criterion`.
+        "infrastructure/persistence/project_document_register.py",
         # WP-PDI-5's relation, membership and state store and its read facts, in the
         # same shape: `_mine` or `partition_criterion`, joins through
         # `matching_partition_criterion`, inserts through `principal_bound_values`.
@@ -723,6 +727,14 @@ PER_MODULE_ONLY: Final = {
         "is stamped through `principal_bound_values`. The job insert's `ON CONFLICT` target "
         "is a key that includes `principal_id`. Per module because the predicate is composed "
         "by local helpers."
+    ),
+    "infrastructure/persistence/project_document_register.py": (
+        "WP-NIX-2, read only: every SELECT composes `partition_criterion` per table it "
+        "names (observations, roots, extraction jobs, classification jobs and values, "
+        "staged passages), through the module's `_current` helper or the LATERAL and CTE "
+        "builders, or the inherited `_mine` for the root listing; roots join observations "
+        "through `matching_partition_criterion`. It writes nothing. Per module because the "
+        "predicate is composed by local helpers."
     ),
     "infrastructure/persistence/project_document_mirror.py": (
         "WP-PDI-9: every SELECT, UPDATE and DELETE over a mirror or catalog table composes "

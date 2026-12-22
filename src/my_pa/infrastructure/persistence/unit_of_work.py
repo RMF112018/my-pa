@@ -98,6 +98,7 @@ from my_pa.contracts.ports import (
     ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
+    ProjectDocumentRegisterRepository,
     ProjectDocumentRelationRepository,
     ProjectReportReadsRepository,
     ProjectReportsRepository,
@@ -257,6 +258,9 @@ from my_pa.infrastructure.persistence.project_document_mirror import (
     SqlProjectDocumentMirror,
 )
 from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
+from my_pa.infrastructure.persistence.project_document_register import (
+    SqlProjectDocumentRegister,
+)
 from my_pa.infrastructure.persistence.project_document_relations import (
     SqlProjectDocumentRelations,
 )
@@ -1612,6 +1616,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def project_document_classifications(self) -> ProjectDocumentClassificationRepository:
         """Native document classification lookup (WP-PDI-11), read only."""
         return SqlProjectDocumentClassificationReads(self._open)
+
+    @property
+    def project_document_register(self) -> ProjectDocumentRegisterRepository:
+        """My PA's own register and corpus search (WP-NIX-2), read only."""
+        return SqlProjectDocumentRegister(self._open)
 
     @property
     def project_document_relations(self) -> ProjectDocumentRelationRepository:

@@ -1475,6 +1475,16 @@ class Capability(StrEnum):
     PROJECT_DOCUMENTS_COVERAGE = "project_documents.coverage"
     #: Per-kind publication, admission and downstream readiness.
     PROJECT_DOCUMENTS_STATUS = "project_documents.status"
+    #: WP-NIX-2 (owner decision 2026-12-22): My PA's own register and corpus
+    #: search over every observed file of an owned project's enabled roots,
+    #: SharePoint and native alike, with or without a PDI registration or
+    #: producer INDEX. Reads under `Purpose.PROJECT_DOCUMENTS_READ`; scopeless;
+    #: not operator-only; no switch (an unowned project is `not_found`).
+    #: One page of register records (method, extraction, classification) plus
+    #: per-root method counts.
+    PROJECT_DOCUMENTS_REGISTER = "project_documents.register"
+    #: Lexical search of the privately staged passages of current observed files.
+    PROJECT_DOCUMENTS_CORPUS_SEARCH = "project_documents.corpus_search"
     #: WP-CITE (operator ruling 2026-12-11): the human-readable citation of 1 to
     #: 50 named records, each `[{id} | {human-readable}]` or `unavailable`. A read
     #: under `Purpose.RECORD_LINEAGE_READ` (no new purpose: the narrowest read
@@ -2311,6 +2321,8 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PROJECT_DOCUMENTS_CHANGES: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_COVERAGE: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_STATUS: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_REGISTER: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         # WP-CITE: record citations, under the record read purpose `records.*`
         # reads already use.
         Capability.RECORDS_CITE: frozenset({Purpose.RECORD_LINEAGE_READ}),

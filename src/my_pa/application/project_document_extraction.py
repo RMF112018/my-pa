@@ -235,8 +235,12 @@ class ExtractionSettings:
     #: reads only its window of pages, so the file size never sizes the work). A
     #: larger one waits (`exceeds_file_byte_limit`); one over the pass byte budget
     #: is read alone, by a pass that has read nothing else yet.
-    paged_max_file_bytes: int = 4 * 1024**3
+    #: WP-NIX-3 (owner decision 2026-12-22, full capture): 64 GiB.
+    paged_max_file_bytes: int = 64 * 1024**3
     max_enqueue: int = 20_000
+    #: WP-NIX-4: roots (drive ids) whose backlog is served first, in this order
+    #: (`MY_PA_PDI_ROOT_PRIORITY`); new and changed files still come first.
+    root_priority: tuple[str, ...] = ()
     limits: ExtractionLimits = field(default_factory=ExtractionLimits)
     #: Pages per checkpoint window of a paged document (WP-PDI-20).
     checkpoint_pages: int = 25
@@ -797,7 +801,7 @@ class ProjectDocumentExtraction:
             )
             if job.lease_expiries >= LEASE_SUSPECTED:
                 report.counts["scheduled_last_lease_suspected"] += 1
-        return schedule(found)
+        return schedule(found, self._settings.root_priority)
 
     # --- one job ------------------------------------------------------------------
 

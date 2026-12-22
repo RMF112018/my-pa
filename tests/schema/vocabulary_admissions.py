@@ -198,6 +198,12 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
         # WP-CITE: the record citation read revision. The domain declares the
         # name in the same change.
         "records_cite": ("8775d17c3ec0", frozenset({"records.cite"})),
+        # WP-NIX-2: the native register and corpus search revision. The domain
+        # declares both names in the same change.
+        "native_register": (
+            "9d4e1b6a2c70",
+            frozenset({"project_documents.register", "project_documents.corpus_search"}),
+        ),
     }
 )
 

@@ -381,6 +381,7 @@ from my_pa.application.commands import (
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
     ReadProjectDocumentFamily,
+    ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
@@ -461,6 +462,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchPrepGaps,
     SearchProjectDocumentContent,
+    SearchProjectDocumentCorpus,
     SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
@@ -794,6 +796,7 @@ from my_pa.application.project_document_context import (
     semantic_passage_answer,
 )
 from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
+from my_pa.application.project_document_register import ProjectDocumentRegisterReads
 from my_pa.application.project_document_relation_reads import NativeAccess
 from my_pa.application.project_document_relation_reads import native_kinds as pdi_native_kinds
 from my_pa.application.project_reports_reads import (
@@ -19173,6 +19176,42 @@ class ApplicationService:
             ),
         )
 
+    def _project_document_register(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+    ) -> _Result:
+        """WP-NIX-2: My PA's own register and corpus search, one owned project.
+
+        The grant re-check first, then one read in the caller's own partition.
+        A native corpus has no PDI registration, so only ownership is required
+        (an unowned project is `not_found`). Excerpts and summaries are
+        `private_local`, never cloud eligible.
+        """
+        require_read_grant(authorization.capability_grants, command.capability)
+        reads = ProjectDocumentRegisterReads(
+            unit_of_work.project_document_register,
+            principal_id=authorization.principal.principal_id,
+        )
+        if isinstance(command, ReadProjectDocumentRegister):
+            payload = reads.register(command.read_request())
+        elif isinstance(command, SearchProjectDocumentCorpus):
+            payload = reads.corpus_search(command.read_request())
+        else:  # pragma: no cover - bound to exactly the 2 names below
+            raise UnsupportedError()
+        next_cursor = payload.get("next_cursor")
+        cursor = next_cursor if isinstance(next_cursor, str) else None
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(
+                authorization.at,
+                trust_basis=_PROJECT_DOCUMENTS_TRUST_BASIS,
+                truncation=Truncation(
+                    is_truncated=cursor is not None,
+                    reason="page_size_reached" if cursor is not None else None,
+                    next_cursor=cursor,
+                ),
+            ),
+        )
+
     def _pdi_reads(
         self,
         unit_of_work: UnitOfWork,
@@ -22181,6 +22220,8 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.PROJECT_DOCUMENTS_CHANGES: ApplicationService._project_documents,
         Capability.PROJECT_DOCUMENTS_COVERAGE: ApplicationService._project_documents,
         Capability.PROJECT_DOCUMENTS_STATUS: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_REGISTER: ApplicationService._project_document_register,
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: ApplicationService._project_document_register,
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,

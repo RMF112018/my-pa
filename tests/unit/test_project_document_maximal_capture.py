@@ -616,7 +616,7 @@ def test_an_ooxml_document_lists_a_thousand_gaps() -> None:
 
 def test_a_paged_file_has_its_own_size_limit() -> None:
     settings = ExtractionSettings()
-    assert settings.file_limit_for("pdf") == settings.file_limit_for("image") == 4 * 1024**3
+    assert settings.file_limit_for("pdf") == settings.file_limit_for("image") == 64 * 1024**3
     assert settings.file_limit_for("text") == settings.file_byte_limit == 256 * 1024**2
     with pytest.raises(ValueError, match="paged_max_file_bytes"):
         ExtractionSettings(paged_max_file_bytes=0)

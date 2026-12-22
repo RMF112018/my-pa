@@ -47,6 +47,7 @@ files are WP-PDI-10's input like any other observation.
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
@@ -117,11 +118,18 @@ class MirrorSettings:
     max_files_hashed: int = 200
     max_bytes_hashed: int = 2 * 1024**3
     max_seconds: float = 120.0
-    max_file_bytes: int = 4 * 1024**3
+    #: WP-NIX-3 (owner decision 2026-12-22, full capture): only a file over this
+    #: is refused (`too_large`); the default is the settings ceiling, so no NAS
+    #: file is refused by size. A file over the pass byte budget is hashed alone
+    #: (`_hash_due`), never refused.
+    max_file_bytes: int = 1024**4
     max_receipt_bytes: int = 64 * 1024**2
     max_entries: int = 200_000
     max_depth: int = 64
     settle_seconds: int = 300
+    #: WP-NIX-4: roots (drive ids) a pass visits first, in this order
+    #: (`MY_PA_PDI_ROOT_PRIORITY`); the others follow in their stored order.
+    root_priority: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -452,7 +460,12 @@ class ProjectDocumentMirrors:
         )
         with self._sessions() as session:
             every = session.roots(principal_id)
-        for record in (root for root in every if root.enabled):
+        rank = {drive: index for index, drive in enumerate(self._settings.root_priority)}
+        enabled = sorted(
+            (root for root in every if root.enabled),
+            key=lambda root: rank.get(root.drive_id, len(rank)),
+        )
+        for record in enabled:
             report.counts["roots"] += 1
             nested = tuple(
                 other.library_root
@@ -834,7 +847,11 @@ class ProjectDocumentMirrors:
         merged: dict[str, tuple[LocalFile, int, datetime]] = {}
         for path, entry in listing.items():
             old = stored.get(path)
-            if old is not None and old[0].version == entry.version:
+            if (
+                old is not None
+                and old[0].version == entry.version
+                and not self._size_refusal_lifted(old[0])
+            ):
                 merged[path] = old
                 continue
             size = entry.size or 0
@@ -843,9 +860,6 @@ class ProjectDocumentMirrors:
                 state, reason = LocalState.UNSUPPORTED, "not_a_regular_file"
             elif size > self._settings.max_file_bytes:
                 state, reason = LocalState.UNSUPPORTED, "too_large"
-            elif size > self._settings.max_bytes_hashed:
-                # No pass could ever read it: never left waiting at the head of the queue.
-                state, reason = LocalState.UNSUPPORTED, "exceeds_pass_byte_budget"
             seen.append((path, entry.version, size, entry.mtime_ns, state, reason))
             merged[path] = (
                 LocalFile(path=path, version=entry.version, size=size, state=state, reason=reason),
@@ -877,9 +891,24 @@ class ProjectDocumentMirrors:
             if now - modified < settle and now - seen_at < settle:
                 report.counts["hash_unsettled"] += 1
                 continue
-            if budget.files <= 0 or local.size > budget.bytes or budget.expired():
+            if budget.files <= 0 or budget.expired():
                 report.counts["hash_deferred_budget"] += 1
                 continue
+            if local.size > budget.bytes:
+                if not self._alone(budget, local.size):
+                    report.counts["hash_deferred_budget"] += 1
+                    continue
+                # WP-NIX-3: a file over the whole byte budget is hashed alone, by a
+                # pass that has hashed nothing else, with time in proportion.
+                report.counts["hash_oversize_alone"] += 1
+                budget.deadline = max(
+                    budget.deadline,
+                    time.monotonic()
+                    + self._settings.max_seconds
+                    * math.ceil(local.size / self._settings.max_bytes_hashed),
+                )
+                budget.files = 1
+                budget.bytes = local.size
             budget.files -= 1
             budget.bytes -= local.size
             try:
@@ -919,6 +948,22 @@ class ProjectDocumentMirrors:
                     seen_at,
                 )
         return merged
+
+    def _alone(self, budget: _Budget, size: int) -> bool:
+        """Whether an over-budget file may be hashed now: nothing hashed yet this pass."""
+        return (
+            size > self._settings.max_bytes_hashed
+            and budget.files == self._settings.max_files_hashed
+            and budget.bytes == self._settings.max_bytes_hashed
+        )
+
+    def _size_refusal_lifted(self, local: LocalFile) -> bool:
+        """An unchanged file refused by size under an earlier, lower bound (WP-NIX-3)."""
+        if local.state is not LocalState.UNSUPPORTED:
+            return False
+        if local.reason == "exceeds_pass_byte_budget":
+            return True
+        return local.reason == "too_large" and local.size <= self._settings.max_file_bytes
 
     def _hash_order(
         self,

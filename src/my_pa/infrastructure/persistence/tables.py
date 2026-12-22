@@ -28842,6 +28842,17 @@ project_document_extraction_passages = Table(
     Column("coverage", Text, nullable=False),
     Column("truncated", Boolean, nullable=False),
     Column("ocr_confidence", Numeric(5, 2)),
+    # WP-NIX-2 (revision 9d4e1b6a2c70): the stored lexical vector of the staged
+    # passage, GIN indexed, by exactly the CONTENT passages' expression; the
+    # native search filters and ranks this column (no writer sets it).
+    Column(
+        "search_vector",
+        TSVECTOR,
+        Computed(
+            "to_tsvector('simple'::regconfig, translate(text, './_-', '    '))",
+            persisted=True,
+        ),
+    ),
     PrimaryKeyConstraint(
         *_EXTRACTION_JOB_KEY, "ordinal", name="project_document_extraction_passages_pkey"
     ),

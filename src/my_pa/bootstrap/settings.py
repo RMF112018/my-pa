@@ -100,6 +100,11 @@ from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS, parse_self_review_platforms
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
+from my_pa.domain.project_documents.quiet_windows import (
+    DEFAULT_QUIET_TIMEZONE,
+    DEFAULT_QUIET_WINDOWS,
+    QuietWindows,
+)
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -1288,6 +1293,15 @@ class Settings(StrictModel):
     #: files within the budgets below and records source-to-mirror bindings. It
     #: never writes the workspace and never copies an original.
     pdi_mirror_reconcile_enabled: bool = False
+    #: WP-NIX-4: `MY_PA_PDI_QUIET_WINDOWS`, the daily local-time windows every PDI
+    #: step skips (`HH:MM-HH:MM`, comma separated; empty: never quiet). Default:
+    #: around the owner's library sync at 08, 12, 15 and 23 ET.
+    pdi_quiet_windows: str = DEFAULT_QUIET_WINDOWS
+    #: `MY_PA_PDI_QUIET_TIMEZONE`: the zone those windows are in.
+    pdi_quiet_timezone: str = DEFAULT_QUIET_TIMEZONE
+    #: WP-NIX-4: `MY_PA_PDI_ROOT_PRIORITY`, mirror root drive ids (comma separated)
+    #: whose backlog the mirror and extraction passes serve first, in this order.
+    pdi_root_priority: str = ""
     #: `MY_PA_PDI_MIRROR_RECONCILE_SECONDS`: how often the step runs (and at once on start).
     pdi_mirror_reconcile_seconds: int = Field(default=900, ge=60, le=86_400)
     #: `MY_PA_PDI_MIRROR_MAX_FILES_HASHED`: the most files one pass hashes.
@@ -1298,7 +1312,9 @@ class Settings(StrictModel):
     #: and hashing stop there; a file being hashed is abandoned, not recorded).
     pdi_mirror_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_PDI_MIRROR_MAX_FILE_BYTES`: a larger file is `unsupported` (never hashed).
-    pdi_mirror_max_file_bytes: int = Field(default=4 * 1024**3, ge=1024 * 1024, le=1024**4)
+    #: WP-NIX-3 (full capture): the ceiling, so no NAS file is refused by size; a
+    #: file over the pass byte budget is hashed alone by a pass that hashed nothing.
+    pdi_mirror_max_file_bytes: int = Field(default=1024**4, ge=1024 * 1024, le=1024**4)
     #: `MY_PA_PDI_MIRROR_SETTLE_SECONDS`: a file is hashed only once its mtime, or
     #: its first sighting at its current version, is at least this old.
     pdi_mirror_settle_seconds: int = Field(default=300, ge=0, le=86_400)
@@ -1326,8 +1342,9 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_PAGED_MAX_FILE_BYTES`: the largest PDF or image read
     #: (WP-PDI-20e corrective 1; a pass reads a window of its pages, so the file
     #: size never sizes the work); a larger one waits (`exceeds_file_byte_limit`).
+    #: WP-NIX-3 (full capture): 64 GiB, read alone and paced by page windows.
     pdi_extraction_paged_max_file_bytes: int = Field(
-        default=4 * 1024**3, ge=1024 * 1024, le=1024**4
+        default=64 * 1024**3, ge=1024 * 1024, le=1024**4
     )
     #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages of one paged document read in
     #: one pass (WP-PDI-20e: pacing; the rest are `pending`, read by later passes).
@@ -2097,6 +2114,13 @@ class Settings(StrictModel):
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
         if self.standup_signals_enabled and not self.local_model_enabled:
             raise SettingsError("MY_PA_STANDUP_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
+        try:
+            QuietWindows.parse(self.pdi_quiet_windows, self.pdi_quiet_timezone)
+        except ValueError:
+            raise SettingsError(
+                "MY_PA_PDI_QUIET_WINDOWS must be HH:MM-HH:MM windows, comma separated, in a "
+                "known MY_PA_PDI_QUIET_TIMEZONE"
+            ) from None
         if self.pdi_semantic_enabled and not self.local_model_enabled:
             raise SettingsError("MY_PA_PDI_SEMANTIC_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
         if self.pdi_classification_model_enabled and not self.local_model_enabled:

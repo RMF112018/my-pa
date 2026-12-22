@@ -880,11 +880,29 @@ def test_new_files_are_hashed_before_unstable_retries_which_back_off(world: Worl
     assert store.opened == []
 
 
-def test_a_file_no_pass_could_read_is_unsupported_not_queued(world: World) -> None:
-    """Review L3: larger than the per-pass byte budget, so never left waiting."""
+def test_a_file_over_the_pass_budget_is_hashed_alone_never_refused(world: World) -> None:
+    """WP-NIX-3 (full capture; was review L3's refusal): one oversized file per pass."""
     _ready(world)
-    world.run(max_bytes_hashed=9)
-    assert world.bindings(TEAM)["V-1"] == ("unsupported", "exceeds_pass_byte_budget")
+    first = world.run(max_bytes_hashed=9)
+    assert first["hash_oversize_alone"] == 1
+    assert first["hash_hashed"] == 1
+    for _ in range(40):
+        counts = world.run(max_bytes_hashed=9)
+        assert counts.get("hash_hashed", 0) <= 1
+        if not counts.get("hash_deferred_budget"):
+            break
+    assert world.bindings(TEAM)["V-1"] == EXPECTED["V-1"]
+
+
+def test_a_size_refusal_under_a_lower_bound_is_lifted_when_the_bound_rises(
+    world: World,
+) -> None:
+    """WP-NIX-3: an unchanged file refused by size is observed again, not left refused."""
+    _ready(world)
+    world.run(max_file_bytes=1)
+    assert world.bindings(TEAM)["V-1"] == ("unsupported", "too_large")
+    world.run()
+    assert world.bindings(TEAM)["V-1"] == EXPECTED["V-1"]
 
 
 class _ReadOnly:

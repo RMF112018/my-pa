@@ -27,14 +27,21 @@ this revision:
    only a native root has it), the mirror root and receipt directory may be
    empty, and the registry digest may be empty; adds
    `a_pdi_mirror_native_root_is_bare` (a native root has no source prefix and
-   a `nas_` drive id of 32 hex digits).
+   a `nas_` drive id of 32 hex digits);
+5. moves `project_document_extraction_jobs`' foreign key from the WP-PDI-1
+   registration (`a_pdi_extraction_job_belongs_to_a_registration`) to the
+   owned project (`a_pdi_extraction_job_belongs_to_a_project`, onto
+   `projects (project_id, principal_id)`, the `5d3a9c7e1b42` precedent): a
+   native corpus's bytes are extracted with no registration, while every job
+   still names a project its Principal owns.
 
 No index, no backfill, no `GRANT`, no `REVOKE`. It imports nothing from the
 live domain.
 
-`downgrade` locks the table and refuses with `restrict_violation`, deleting
-nothing, while any native root exists; otherwise it restores the five CHECKs
-and the foreign key of `2f7152aa90da` and drops both columns.
+`downgrade` locks both tables and refuses with `restrict_violation`, deleting
+nothing, while any native root exists or any extraction job names a project
+with no registration; otherwise it restores the five CHECKs, the foreign keys
+of `2f7152aa90da` and `6a1d0c3e9b47`, and drops both columns.
 
 Applying this revision to a persistent, shared or production database requires
 separate operator authority; nothing here grants it.
@@ -98,6 +105,10 @@ _FK_TARGET: Final = (
     "ON DELETE RESTRICT"
 )
 
+_JOBS: Final = "knowledge.project_document_extraction_jobs"
+_JOB_FK_BEFORE: Final = "a_pdi_extraction_job_belongs_to_a_registration"
+_JOB_FK_AT: Final = "a_pdi_extraction_job_belongs_to_a_project"
+
 _REFUSE_DOWNGRADE: Final = """
     DO $$
     BEGIN
@@ -105,6 +116,14 @@ _REFUSE_DOWNGRADE: Final = """
                  WHERE root_kind <> 'sharepoint') THEN
         RAISE EXCEPTION
           'native project document mirror roots exist; refusing to downgrade 7c1698fa0d84'
+          USING ERRCODE = 'restrict_violation';
+      END IF;
+      IF EXISTS (SELECT 1 FROM knowledge.project_document_extraction_jobs j
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM knowledge.project_document_registrations r
+                    WHERE r.principal_id = j.principal_id AND r.project_id = j.project_id)) THEN
+        RAISE EXCEPTION
+          'unregistered extraction jobs exist; refusing to downgrade 7c1698fa0d84'
           USING ERRCODE = 'restrict_violation';
       END IF;
     END $$
@@ -133,12 +152,23 @@ def upgrade() -> None:
         f"(root_kind = 'sharepoint' OR (source_prefix = '' AND "
         "drive_id ~ '^nas_[0-9a-f]{32}$'))"
     )
+    op.execute(f"ALTER TABLE {_JOBS} DROP CONSTRAINT {_JOB_FK_BEFORE}")
+    op.execute(
+        f"ALTER TABLE {_JOBS} ADD CONSTRAINT {_JOB_FK_AT} FOREIGN KEY (project_id, principal_id) "
+        "REFERENCES knowledge.projects (project_id, principal_id) ON DELETE RESTRICT"
+    )
 
 
 def downgrade() -> None:
     op.execute(_LOCK_TIMEOUT)
-    op.execute(f"LOCK TABLE {_TABLE} IN ACCESS EXCLUSIVE MODE")
+    op.execute(f"LOCK TABLE {_TABLE}, {_JOBS} IN ACCESS EXCLUSIVE MODE")
     op.execute(_REFUSE_DOWNGRADE)
+    op.execute(f"ALTER TABLE {_JOBS} DROP CONSTRAINT {_JOB_FK_AT}")
+    op.execute(
+        f"ALTER TABLE {_JOBS} ADD CONSTRAINT {_JOB_FK_BEFORE} FOREIGN KEY (principal_id, "
+        "project_id) REFERENCES knowledge.project_document_registrations (principal_id, "
+        "project_id) ON DELETE RESTRICT"
+    )
     op.execute(f"ALTER TABLE {_TABLE} DROP CONSTRAINT a_pdi_mirror_native_root_is_bare")
     for name, _at, before in _CHECKS:
         op.execute(f"ALTER TABLE {_TABLE} DROP CONSTRAINT {name}")

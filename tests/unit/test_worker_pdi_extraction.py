@@ -88,7 +88,7 @@ def test_the_settings_default_off_and_bounded() -> None:
     assert fields["pdi_extraction_max_ocr_pages"].default == 100
     assert fields["pdi_extraction_max_seconds"].default == 120
     assert fields["pdi_extraction_max_file_bytes"].default == 256 * 1024**2
-    assert fields["pdi_extraction_paged_max_file_bytes"].default == 4 * 1024**3
+    assert fields["pdi_extraction_paged_max_file_bytes"].default == 64 * 1024**3
     with pytest.raises(ValidationError):
         Settings(database_url=DATABASE, pdi_extraction_paged_max_file_bytes=1024)
     assert fields["pdi_extraction_max_passage_chars"].default == 20_000

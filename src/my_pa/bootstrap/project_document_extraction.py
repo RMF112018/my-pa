@@ -49,6 +49,7 @@ from my_pa.application.project_document_extraction import (
 )
 from my_pa.bootstrap.communications_ingest import ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.project_document_mirror import root_priority
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.extraction import ExtractionLimits
@@ -113,6 +114,7 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
         child_ceiling_seconds=child_limits(settings).ceiling,
         resumable_ocr_share=settings.pdi_extraction_resumable_ocr_share,
         extended_formats=settings.pdi_extraction_extended_formats_enabled,
+        root_priority=root_priority(settings),
         limits=ExtractionLimits(
             max_document_pages=settings.pdi_extraction_max_document_pages,
             max_document_ocr_pages=settings.pdi_extraction_max_document_ocr_pages,

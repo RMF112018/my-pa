@@ -10,7 +10,8 @@ could name, so it answers `not_found` (`ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD`).
 WP-PDI-3's eight `project_documents.*` reads ride along too: a synthetic world
 registers no project-document catalog, so each answers `not_found`
 (`PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD`). WP-CITE's `records.cite` too: it
-answers its one synthetic id `unavailable`.
+answers its one synthetic id `unavailable`. WP-NIX-2's register and corpus
+search too: a synthetic world owns no project, so each answers `not_found`.
 """
 
 from __future__ import annotations
@@ -24,9 +25,11 @@ from my_pa.application.commands import (
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
     ReadProjectDocumentFamily,
+    ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
     ReadRelatedProjectDocuments,
     SearchProjectDocumentContent,
+    SearchProjectDocumentCorpus,
     SearchProjectDocuments,
     SemanticSearch,
 )
@@ -61,6 +64,9 @@ PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = froze
         Capability.PROJECT_DOCUMENTS_CHANGES,
         Capability.PROJECT_DOCUMENTS_COVERAGE,
         Capability.PROJECT_DOCUMENTS_STATUS,
+        # WP-NIX-2: a synthetic world owns no project either.
+        Capability.PROJECT_DOCUMENTS_REGISTER,
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH,
     }
 )
 
@@ -108,6 +114,12 @@ def _project_document_payloads() -> dict[Capability, dict[str, Any]]:
         Capability.PROJECT_DOCUMENTS_CHANGES: {"project_id": _PROJECT, "limit": 5},
         Capability.PROJECT_DOCUMENTS_COVERAGE: {"project_id": _PROJECT},
         Capability.PROJECT_DOCUMENTS_STATUS: {"project_id": _PROJECT},
+        Capability.PROJECT_DOCUMENTS_REGISTER: {"project_id": _PROJECT, "limit": 5},
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: {
+            "project_id": _PROJECT,
+            "query": "synthetic slump test",
+            "limit": 5,
+        },
     }
 
 
@@ -139,5 +151,11 @@ def semantic_search_commands(tag: str) -> dict[Capability, Any]:
         ),
         Capability.PROJECT_DOCUMENTS_COVERAGE: ReadProjectDocumentCoverage(project_id=_PROJECT),
         Capability.PROJECT_DOCUMENTS_STATUS: ReadProjectDocumentStatus(project_id=_PROJECT),
+        Capability.PROJECT_DOCUMENTS_REGISTER: ReadProjectDocumentRegister(
+            project_id=_PROJECT, limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: SearchProjectDocumentCorpus(
+            project_id=_PROJECT, query="synthetic slump test", limit=5
+        ),
         Capability.RECORDS_CITE: CiteRecords(record_ids=(_CITED,)),
     }

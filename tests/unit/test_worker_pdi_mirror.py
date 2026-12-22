@@ -76,7 +76,7 @@ def test_the_settings_default_off_and_bounded() -> None:
     assert fields["pdi_mirror_max_files_hashed"].default == 200
     assert fields["pdi_mirror_max_bytes_hashed"].default == 2 * 1024**3
     assert fields["pdi_mirror_max_seconds"].default == 120
-    assert fields["pdi_mirror_max_file_bytes"].default == 4 * 1024**3
+    assert fields["pdi_mirror_max_file_bytes"].default == 1024**4
     assert fields["pdi_mirror_settle_seconds"].default == 300
     with pytest.raises(ValidationError):
         Settings(database_url=DATABASE, pdi_mirror_max_seconds=0)

@@ -80,6 +80,7 @@ __all__ = [
     "mirror_sessions",
     "mirror_settings",
     "project_document_mirrors",
+    "root_priority",
 ]
 
 #: The session advisory-lock key the cycle step and `reconcile` contend for.
@@ -112,7 +113,13 @@ def mirror_settings(settings: Settings) -> MirrorSettings:
         max_seconds=float(settings.pdi_mirror_max_seconds),
         max_file_bytes=settings.pdi_mirror_max_file_bytes,
         settle_seconds=settings.pdi_mirror_settle_seconds,
+        root_priority=root_priority(settings),
     )
+
+
+def root_priority(settings: Settings) -> tuple[str, ...]:
+    """WP-NIX-4: `MY_PA_PDI_ROOT_PRIORITY`, the drive ids in the owner's order."""
+    return tuple(part.strip() for part in settings.pdi_root_priority.split(",") if part.strip())
 
 
 def project_document_mirrors(

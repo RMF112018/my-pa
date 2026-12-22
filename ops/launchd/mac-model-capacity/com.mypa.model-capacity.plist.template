@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Owner-installed. Replace __SCRIPT__ with this folder's absolute path to
      mac_model_capacity.py and __TAILNET_IP__ with the Mac's tailnet address
-     (the host in MY_PA_LOCAL_MODEL_URL). -->
+     (the host in MY_PA_LOCAL_MODEL_URL), and __NAS_TAILNET_IP__ with the NAS's
+     tailnet address (the only client allowed to ask). -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.mypa.model-capacity</string>
@@ -11,6 +12,7 @@
     <string>/usr/bin/python3</string><string>-I</string><string>__SCRIPT__</string>
     <string>--host</string><string>__TAILNET_IP__</string>
     <string>--port</string><string>11435</string>
+    <string>--allow</string><string>__NAS_TAILNET_IP__</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

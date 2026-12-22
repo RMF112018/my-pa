@@ -811,6 +811,15 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # from `identity.remote_clients`, to refuse a pending change whose owner is no
     # longer the Principal that client is bound to.
     "application/file_workspace_approval.py": (("standing", "principal_id"),),
+    # BWFP WP2's ledger, which nothing composes yet. `PublicationCreator` and
+    # `PublicationLease` are constructed values, never parsed from a request:
+    # the creator is the authenticated scope a transport must resolve (WP3), the
+    # lease is what `claim` returned for the Principal a worker runs as. Every
+    # read goes to the repository, which composes `partition_criterion`.
+    "application/file_publication.py": (
+        *((("creator", "principal_id"),) * 21),
+        *((("lease", "principal_id"),) * 12),
+    ),
     "application/goodnotes.py": (
         ("page", "principal_id"),
         ("page", "principal_id"),

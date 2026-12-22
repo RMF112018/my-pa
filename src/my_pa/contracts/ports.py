@@ -52,6 +52,7 @@ from hashlib import sha256
 from types import TracebackType
 from typing import Any, ClassVar, Final, Protocol
 
+from my_pa.contracts.file_publications import FilePublicationRepository
 from my_pa.contracts.v1.disclosure import Disclosure
 from my_pa.contracts.v1.meetings import (
     MeetingAttendeeView,
@@ -110,6 +111,8 @@ from my_pa.domain.documents.managed import (
 from my_pa.domain.extraction.corpus import CorpusCoverage
 from my_pa.domain.extraction.coverage import AggregateLimitation, CoverageCounts
 from my_pa.domain.extraction.text import ExtractionStatus
+from my_pa.domain.files.publication import PublicationBinding, PublicationSupport
+from my_pa.domain.files.publication_ledger import StorageObservation
 from my_pa.domain.files.versions import EntryKind as FileEntryKind
 from my_pa.domain.goodnotes.models import (
     GoodNotesPageRaster,
@@ -7883,6 +7886,14 @@ class UnitOfWork(ABC):
         raise NotImplementedError
 
     @property
+    def file_publications(self) -> FilePublicationRepository:
+        """The bulk publication ledger, inside this transaction (BWFP WP2; unregistered).
+
+        Not abstract, for the reason `file_workspace` is not.
+        """
+        raise NotImplementedError
+
+    @property
     def meeting_notebooks(self) -> MeetingNotebookRepository:
         """The meeting notebook reads and ledger, inside this transaction (WP-RMNB).
 
@@ -15632,8 +15643,24 @@ class FileWorkspaceStore(ABC):
         """
 
     @abstractmethod
-    def begin_upload(self, upload_id: str) -> None:
-        """Create the empty staging file of an upload."""
+    def begin_upload(self, upload_id: str, *, publication: bool = False) -> None:
+        """Create the empty staging file of an upload.
+
+        `publication` makes it a bulk publication's, for as long as it is staged:
+        `publish_upload` then refuses it without a binding.
+        """
+
+    def upload_is_publication(self, upload_id: str) -> bool:
+        """The origin `begin_upload` gave a staged upload, read from the staged object."""
+        raise NotImplementedError
+
+    def publication_support(self) -> PublicationSupport:
+        """What a bulk publication can do on this mount now; touches private files only."""
+        raise NotImplementedError
+
+    def storage_observation(self) -> StorageObservation:
+        """The device, block size and free space under this root now."""
+        raise NotImplementedError
 
     @abstractmethod
     def upload_offset(self, upload_id: str) -> int:
@@ -15677,8 +15704,15 @@ class FileWorkspaceStore(ABC):
         expected_version: str | None = None,
         preimage_version_id: str | None = None,
         staged_version: str | None = None,
+        publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
         """Publish verified staged bytes: create, or replace with a preserved preimage.
+
+        `publication` is a bulk-publication item's binding, required exactly
+        when the upload was begun as one. It only creates: a replacement is
+        refused (`StrategyRefusal`) before the target is named, as is a create on
+        a volume without an exclusive one, and an installed object that could
+        not be observed raises `UncertainInstall`. `None` is every standalone caller, unchanged.
 
         As with `write_text`, a `preimage_version_id` given with a create is not used.
         Without `staged_version` the staged bytes are hashed and must match

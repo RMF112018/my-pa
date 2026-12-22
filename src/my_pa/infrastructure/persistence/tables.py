@@ -27460,6 +27460,430 @@ file_workspace_receipts = Table(
 )
 
 
+# ---- file publications (BWFP WP2; no capability, route or grant names them) ----
+#
+# Seven tables, partitioned by `owner_principal_id`. An item's presence here is
+# its origin: a staged upload or pending change no row names is a standalone
+# one. No row holds a body, a ticket token or its digest, or a host path. The
+# trigger `a_file_publication_row_moves_forward` keeps every intent column and
+# every settled row as written; no row is deleted.
+
+FILE_PUBLICATION_STATES: Final = frozenset(
+    {
+        "OPEN", "SEALED", "APPLYING", "AWAITING_APPROVAL",
+        "VERIFIED", "PARTIAL", "FAILED", "CANCELLED", "EXPIRED",
+    }
+)  # fmt: skip
+FILE_PUBLICATION_ITEM_STATES: Final = frozenset(
+    {
+        "declared", "receiving", "staged", "waiting_parent", "pending_approval", "applying",
+        "applied_unverified", "verified", "retryable_error", "conflict", "denied", "cancelled",
+        "expired", "indeterminate", "refused",
+    }
+)  # fmt: skip
+FILE_PUBLICATION_PARENT_OUTCOMES: Final = frozenset(
+    {
+        "waiting_parent", "pending", "reused", "created", "denied", "externally_changed",
+        "indeterminate", "cancelled",
+    }
+)  # fmt: skip
+_FILE_PUBLICATION_TERMINAL: Final = "'CANCELLED', 'EXPIRED', 'FAILED', 'PARTIAL', 'VERIFIED'"
+
+
+def _file_publication_parent_fk(name: str) -> ForeignKeyConstraint:
+    return _plane_fk(
+        ["publication_id", "owner_principal_id"],
+        "file_publications",
+        ["publication_id", "owner_principal_id"],
+        name=name,
+    )
+
+
+#: One publication: its creator scope, its request identity, its sealed intent
+#: digest, and the lease and fence of whoever applies it.
+file_publications = Table(
+    "file_publications",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("client_ref", Text, nullable=False),
+    Column("workspace_id", Text, nullable=False),
+    Column("destination_root", Text, nullable=False),
+    Column("request_key", Text, nullable=False),
+    Column("schema_version", Integer, nullable=False),
+    Column("manifest_sha256", Text, nullable=False),
+    Column("files", Integer, nullable=False),
+    Column("total_bytes", BigInteger, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("state", Text, nullable=False),
+    Column("fence", Text),
+    Column("revision", Integer, nullable=False),
+    Column("touched_at", DateTime(timezone=True), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    Column("lease_owner", Text),
+    Column("lease_fence", BigInteger, nullable=False),
+    Column("lease_expires_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("publication_id", name="file_publications_pkey"),
+    _file_id("publication_id", "fwpub"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        f"client_ref ~ '{_REPORT_TRANSFER_CLIENT_REF_PATTERN}'",
+        name="a_file_publication_is_bound_to_a_client",
+    ),
+    _file_alias(name="a_file_publication_workspace_is_an_alias"),
+    CheckConstraint(
+        "destination_root = '' OR (" + _FILE_PATH_SHAPE.format(column="destination_root") + ")",
+        name="a_file_publication_root_is_bounded",
+    ),
+    CheckConstraint(
+        "request_key ~ '^fpk1_[0-9]{10}_[0-9a-f]{32}$'", name="a_file_publication_key_is_stamped"
+    ),
+    CheckConstraint("schema_version = 1", name="a_file_publication_schema_is_known"),
+    _report_sha("manifest_sha256", name="a_file_publication_manifest_is_a_digest"),
+    CheckConstraint(
+        "files BETWEEN 1 AND 256 AND total_bytes BETWEEN 0 AND 10737418240",
+        name="a_file_publication_is_bounded",
+    ),
+    _one_of("state", FILE_PUBLICATION_STATES, name="a_file_publication_state_is_known"),
+    CheckConstraint(
+        "fence IS NULL OR fence IN ('cancelled', 'expired')",
+        name="a_file_publication_fence_is_known",
+    ),
+    CheckConstraint(
+        f"(settled_at IS NOT NULL) = (state IN ({_FILE_PUBLICATION_TERMINAL}))",
+        name="a_file_publication_settles_when_terminal",
+    ),
+    CheckConstraint("revision >= 1 AND lease_fence >= 0", name="a_file_publication_counts_forward"),
+    CheckConstraint(
+        "(lease_owner IS NULL) = (lease_expires_at IS NULL) AND (lease_owner IS NULL OR "
+        "lease_owner ~ '^[A-Za-z0-9._-]{1,64}$')",
+        name="a_file_publication_lease_is_whole",
+    ),
+    UniqueConstraint(
+        "owner_principal_id",
+        "client_ref",
+        "workspace_id",
+        "request_key",
+        name="one_file_publication_per_request_key",
+    ),
+    UniqueConstraint(
+        "publication_id", "owner_principal_id", name="a_file_publication_has_one_owner"
+    ),
+    Index(
+        "file_publications_live",
+        "owner_principal_id",
+        "touched_at",
+        postgresql_where=text("settled_at IS NULL"),
+    ),
+)
+
+#: One implicit parent directory, once per distinct path. `parent_path` names the
+#: directory above it, so a denial can be followed down.
+file_publication_parents = Table(
+    "file_publication_parents",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("path", Text, nullable=False),
+    Column("parent_path", Text),
+    Column("outcome", Text, nullable=False),
+    Column("pending_change_id", Text),
+    Column("settled_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("publication_id", "path", name="file_publication_parents_pkey"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    _file_id("pending_change_id", "fwpnd"),
+    _file_path("path", name="a_file_publication_parent_path_is_bounded"),
+    _one_of(
+        "outcome",
+        FILE_PUBLICATION_PARENT_OUTCOMES,
+        name="a_file_publication_parent_outcome_is_known",
+    ),
+    CheckConstraint(
+        "(settled_at IS NULL) = (outcome IN ('pending', 'waiting_parent'))",
+        name="a_file_publication_parent_settles_once",
+    ),
+    _file_publication_parent_fk("a_file_publication_parent_belongs_to_it"),
+    _plane_fk(
+        ["publication_id", "parent_path"],
+        "file_publication_parents",
+        ["publication_id", "path"],
+        name="a_file_publication_parent_has_its_own_parent",
+    ),
+    UniqueConstraint("pending_change_id", name="one_file_publication_parent_per_pending_change"),
+)
+
+#: One file: its immutable intent, then where it got to. `staged_upload_id` is
+#: given at begin, so bytes staged under it always lead back to this row.
+file_publication_items = Table(
+    "file_publication_items",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("relative_path", Text, nullable=False),
+    Column("parent_path", Text),
+    Column("byte_length", BigInteger, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("intent", Text, nullable=False),
+    Column("expected_version", Text),
+    Column("replacement_strategy", Text, nullable=False),
+    Column("staged_upload_id", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("reason", Text),
+    Column("prior_stage", Text),
+    Column("generation", Integer, nullable=False),
+    Column("ticket_expires_at", DateTime(timezone=True)),
+    Column("received_bytes", BigInteger, nullable=False),
+    Column("staged_version", Text),
+    Column("pending_change_id", Text),
+    Column("installed_version", Text),
+    Column("observed_at", DateTime(timezone=True)),
+    Column("settled_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("publication_id", "item_id", name="file_publication_items_pkey"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    _file_id("staged_upload_id", FILE_UPLOAD_ID_PREFIX),
+    _file_id("pending_change_id", "fwpnd"),
+    CheckConstraint(
+        "item_id ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'",
+        name="a_file_publication_item_id_is_bounded",
+    ),
+    _file_path("relative_path", name="a_file_publication_item_path_is_bounded"),
+    CheckConstraint(
+        "byte_length BETWEEN 0 AND 10737418240 AND received_bytes BETWEEN 0 AND byte_length",
+        name="a_file_publication_item_receives_at_most_its_length",
+    ),
+    _report_sha("sha256", name="a_file_publication_item_content_is_a_digest"),
+    CheckConstraint(
+        "(intent = 'create' AND expected_version IS NULL AND replacement_strategy = "
+        "'create_exclusive_v1') OR (intent = 'replace' AND expected_version IS NOT NULL AND "
+        "replacement_strategy = 'preserve_by_link_v1')",
+        name="a_file_publication_item_strategy_is_its_intents",
+    ),
+    _file_version(
+        "expected_version", name="a_file_publication_item_expects_a_token", nullable=True
+    ),
+    _file_version("staged_version", name="a_file_publication_stage_is_a_token", nullable=True),
+    _file_version("installed_version", name="a_file_publication_install_is_a_token", nullable=True),
+    _one_of("state", FILE_PUBLICATION_ITEM_STATES, name="a_file_publication_item_state_is_known"),
+    CheckConstraint(
+        "reason IS NULL OR reason ~ '^[A-Za-z_]{1,64}$'",
+        name="a_file_publication_item_reason_is_a_code",
+    ),
+    CheckConstraint(
+        "state <> 'refused' OR (reason IS NOT NULL AND reason NOT IN "
+        "('INDETERMINATE', 'INSTALLED_VERSION_UNVERIFIED', 'UNVERIFIED'))",
+        name="a_refused_file_publication_item_says_why",
+    ),
+    CheckConstraint(
+        "(state = 'verified') = (installed_version IS NOT NULL) AND "
+        "(installed_version IS NULL) = (observed_at IS NULL)",
+        name="only_a_verified_file_publication_item_has_a_version",
+    ),
+    CheckConstraint(
+        "(settled_at IS NOT NULL) = (state IN ('cancelled', 'conflict', 'denied', 'expired', "
+        "'indeterminate', 'refused', 'verified') OR (state = 'applied_unverified' AND reason IS "
+        "NOT DISTINCT FROM 'INSTALLED_VERSION_UNVERIFIED'))",
+        name="a_file_publication_item_settles_once",
+    ),
+    CheckConstraint(
+        "generation BETWEEN 0 AND 64 AND (generation = 0) = (ticket_expires_at IS NULL)",
+        name="a_file_publication_item_generation_is_bounded",
+    ),
+    _file_publication_parent_fk("a_file_publication_item_belongs_to_it"),
+    _plane_fk(
+        ["publication_id", "parent_path"],
+        "file_publication_parents",
+        ["publication_id", "path"],
+        name="a_file_publication_item_depends_on_its_parent",
+    ),
+    UniqueConstraint("publication_id", "relative_path", name="one_file_publication_item_per_path"),
+    UniqueConstraint("staged_upload_id", name="one_file_publication_item_per_staged_upload"),
+    UniqueConstraint("pending_change_id", name="one_file_publication_item_per_pending_change"),
+)
+
+#: One accepted stage command, append-only: what a repeated issuance id already
+#: got. It says that a ticket was issued, never the ticket or its digest.
+file_publication_issuances = Table(
+    "file_publication_issuances",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("issuance_id", Text, nullable=False),
+    Column("fingerprint", Text, nullable=False),
+    Column("supplied_generation", Integer, nullable=False),
+    Column("issued_generation", Integer, nullable=False),
+    Column("disposition", Text, nullable=False),
+    Column("issued_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "publication_id", "item_id", "issuance_id", name="file_publication_issuances_pkey"
+    ),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "issuance_id ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'",
+        name="a_file_publication_issuance_id_is_bounded",
+    ),
+    _report_sha("fingerprint", name="a_file_publication_issuance_command_is_a_digest"),
+    CheckConstraint(
+        "(disposition = 'ISSUED' AND issued_generation = supplied_generation + 1) OR "
+        "(disposition = 'STAGED' AND issued_generation = supplied_generation)",
+        name="a_file_publication_issuance_advances_by_one",
+    ),
+    _file_publication_parent_fk("a_file_publication_issuance_has_its_owner"),
+    _plane_fk(
+        ["publication_id", "item_id"],
+        "file_publication_items",
+        ["publication_id", "item_id"],
+        name="a_file_publication_issuance_belongs_to_its_item",
+    ),
+    Index(
+        "one_file_publication_ticket_per_generation",
+        "publication_id",
+        "item_id",
+        "issued_generation",
+        unique=True,
+        postgresql_where=text("disposition = 'ISSUED'"),
+    ),
+)
+
+#: One apply attempt, written before the target is touched. `outcome` stays null
+#: until it is known; a null one from an older fence must be reconciled first.
+#: `installed` is what the system call reported and `observed_*` what was then
+#: read at the path: two facts, and neither implies the other.
+file_publication_attempts = Table(
+    "file_publication_attempts",
+    METADATA,
+    Column("attempt_id", Text, nullable=False),
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("lease_fence", BigInteger, nullable=False),
+    Column("replacement_strategy", Text, nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("outcome", Text),
+    Column("reason", Text),
+    Column("installed", Boolean),
+    Column("observed_version", Text),
+    Column("observed_length", BigInteger),
+    Column("observed_sha256", Text),
+    Column("observed_at", DateTime(timezone=True)),
+    Column("settled_fence", BigInteger),
+    Column("settled_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("attempt_id", name="file_publication_attempts_pkey"),
+    _file_id("attempt_id", "fwatt"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "outcome IS NULL OR outcome IN "
+        "('indeterminate', 'refused', 'retryable', 'unverified', 'verified')",
+        name="a_file_publication_attempt_outcome_is_known",
+    ),
+    CheckConstraint(
+        "(outcome IS NULL) = (settled_at IS NULL) AND (outcome IS NULL) = (settled_fence IS NULL)",
+        name="a_file_publication_attempt_settles_once",
+    ),
+    CheckConstraint(
+        "outcome IS NULL OR (outcome IN ('unverified', 'verified') AND installed IS TRUE) OR "
+        "(outcome IN ('refused', 'retryable') AND installed IS FALSE) OR "
+        "(outcome = 'indeterminate' AND installed IS NULL)",
+        name="a_file_publication_attempt_says_what_was_installed",
+    ),
+    CheckConstraint(
+        "(outcome IS NOT DISTINCT FROM 'verified') = (observed_version IS NOT NULL) AND "
+        "num_nonnulls(observed_version, observed_length, observed_sha256, observed_at) IN (0, 4)",
+        name="a_file_publication_observation_is_whole",
+    ),
+    _file_version("observed_version", name="a_file_publication_observes_a_token", nullable=True),
+    _report_sha("observed_sha256", name="a_file_publication_observes_a_digest", nullable=True),
+    _file_publication_parent_fk("a_file_publication_attempt_has_its_owner"),
+    _plane_fk(
+        ["publication_id", "item_id"],
+        "file_publication_items",
+        ["publication_id", "item_id"],
+        name="a_file_publication_attempt_belongs_to_its_item",
+    ),
+    Index(
+        "one_open_file_publication_attempt_per_item",
+        "publication_id",
+        "item_id",
+        unique=True,
+        postgresql_where=text("outcome IS NULL"),
+    ),
+)
+
+#: What a later worker must be told, written in the transaction that made it true.
+file_publication_outbox = Table(
+    "file_publication_outbox",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("topic", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("delivered_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("publication_id", "topic", name="file_publication_outbox_pkey"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "topic IN ('sealed', 'settled')", name="a_file_publication_outbox_topic_is_known"
+    ),
+    _file_publication_parent_fk("a_file_publication_outbox_row_belongs_to_it"),
+)
+
+#: Space one item or parent may use in one storage pool, held from begin.
+#: `held` and `retained` count against the pool. `transferred` is space the
+#: installed file or its history now owns; `released` was given back after the
+#: bytes were seen to be gone. `retained` keeps the evidence of an unknown outcome.
+file_publication_reservations = Table(
+    "file_publication_reservations",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("pool_id", Text, nullable=False),
+    Column("client_ref", Text, nullable=False),
+    Column("reserved_bytes", BigInteger, nullable=False),
+    Column("reserved_inodes", Integer, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("closed_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(
+        "publication_id", "subject", "kind", name="file_publication_reservations_pkey"
+    ),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "subject ~ '^(item|parent):.' AND octet_length(subject) <= 4103",
+        name="a_file_publication_reservation_names_its_subject",
+    ),
+    CheckConstraint(
+        "kind IN ('install', 'parent', 'pending', 'preimage', 'stage')",
+        name="a_file_publication_reservation_kind_is_known",
+    ),
+    CheckConstraint(
+        "pool_id ~ '^[a-z][a-z0-9_-]{0,63}$'", name="a_file_publication_pool_is_an_alias"
+    ),
+    CheckConstraint(
+        f"client_ref ~ '{_REPORT_TRANSFER_CLIENT_REF_PATTERN}'",
+        name="a_file_publication_reservation_is_bound_to_a_client",
+    ),
+    CheckConstraint(
+        "reserved_bytes >= 0 AND reserved_inodes >= 0",
+        name="a_file_publication_reservation_is_not_negative",
+    ),
+    CheckConstraint(
+        "state IN ('held', 'released', 'retained', 'transferred')",
+        name="a_file_publication_reservation_state_is_known",
+    ),
+    CheckConstraint(
+        "(closed_at IS NOT NULL) = (state IN ('released', 'transferred'))",
+        name="a_file_publication_reservation_closes_once",
+    ),
+    _file_publication_parent_fk("a_file_publication_reservation_belongs_to_it"),
+    Index(
+        "file_publication_reservations_open",
+        "pool_id",
+        postgresql_where=text("closed_at IS NULL"),
+    ),
+)
+
+
 smoke_fixture_retirements = Table(
     "smoke_fixture_retirements",
     METADATA,

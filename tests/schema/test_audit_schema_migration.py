@@ -425,6 +425,14 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "file_workspace_versions",
         "file_workspace_trash",
         "file_workspace_receipts",
+        # BWFP WP2 stacks the file publication ledger.
+        "file_publications",
+        "file_publication_parents",
+        "file_publication_items",
+        "file_publication_issuances",
+        "file_publication_attempts",
+        "file_publication_outbox",
+        "file_publication_reservations",
         # ADR-020 stacks the Meeting prep brief version chain.
         "meeting_prep_versions",
         # Communications intelligence WP2 stacks the Meeting provider bindings.

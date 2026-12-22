@@ -1,0 +1,1331 @@
+"""The bulk publication ledger's operations (BWFP WP2). Nothing composes this service.
+
+No capability, route, setting or worker reaches it, and its limits admit nothing
+by default. It keeps what a later transport (WP3) and worker (WP4, WP5) need to
+be right about after a lost reply, a second worker or a crash:
+
+* **begin** checks everything first and reserves last, in one transaction. A
+  refusal leaves no row and no reservation. A replace is refused here, again at
+  every attempt, by the operator and by the store (`PublicationBinding.require`).
+* **stage** answers each item from the ledger. A ticket's token is never here:
+  `ISSUED` says one is due, once, and a replay says only that it was issued.
+* **finalize** re-reads the staged bytes, then seals and writes the outbox row
+  in one transaction.
+* **a lease** is a worker name, an expiry and a fence that only counts up. Every
+  write a worker makes names its fence, so one that was replaced cannot settle
+  anything. An attempt is written before the target is touched; one left open by
+  an earlier fence must be reconciled, never repeated.
+* **space** is held from begin until the bytes are known to be the installed
+  file's, or seen to be gone. An unknown outcome keeps its space and evidence.
+  Disks and holds are read under the admission lock, never before a wait for it.
+* **an end** settles every undecided file and directory with the header and its
+  outbox row, so a terminal publication never has one waiting.
+
+Files are written only through `FileWorkspaceStore`, under a staging id given at
+begin, so a crash cannot leave staged bytes no row accounts for.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+
+from my_pa.application.file_workspace import ComposedFileWorkspace
+from my_pa.contracts.file_publications import (
+    FilePublicationAttemptRecord,
+    FilePublicationItemRecord,
+    FilePublicationParentRecord,
+    FilePublicationRecord,
+    FilePublicationRepository,
+)
+from my_pa.contracts.ports import FileWorkspaceStore, FileWorkspaceUnavailableError, UnitOfWork
+from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.paths import WorkspacePath, parse_path
+from my_pa.domain.files.publication import (
+    MAX_STAGE_ITEMS,
+    MAX_STAGE_TEXT_BYTES,
+    RECEIPT_RETENTION_SECONDS,
+    SCHEMA_VERSION,
+    KeyDecision,
+    PublicationBinding,
+    PublicationRefusal,
+    ReplacementStrategy,
+    StrategyRefusal,
+    UncertainInstall,
+    decide_request_key,
+    parse_inventory,
+    settle,
+)
+from my_pa.domain.files.publication_ledger import (
+    ATTEMPT_ID_PREFIX,
+    PUBLICATION_ID_PREFIX,
+    TERMINAL_STATES,
+    AttemptOutcome,
+    Need,
+    PoolBudget,
+    PublicationLimits,
+    ReservationKind,
+    StageSubject,
+    StorageObservation,
+    decide_stage,
+    fenced_stage,
+    fits,
+    issuance_fingerprint,
+    item_needs,
+    parent_needs,
+)
+from my_pa.domain.files.versions import EntryKind
+from my_pa.domain.files.vocabulary import (
+    TICKET_TTL_DEFAULT_SECONDS,
+    TICKET_TTL_MAX_SECONDS,
+    TICKET_TTL_MIN_SECONDS,
+    FilesReason,
+)
+from my_pa.domain.files.workspaces import WriteMode
+from my_pa.domain.source.registry import issue_identifier
+
+__all__ = [
+    "AttemptStart",
+    "FilePublicationLedger",
+    "ObservedInstall",
+    "PublicationCreator",
+    "PublicationLease",
+    "StalePublicationLease",
+]
+
+_ISSUANCE_ID: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_STAGE_FIELDS: Final = frozenset({"item_id", "issuance_id", "expected_generation"})
+_UNDECIDED: Final = frozenset({"declared", "receiving", "staged", "waiting_parent"})
+#: What a cancel after the claim also ends: nothing of it is installed.
+_CANCELLABLE: Final = _UNDECIDED | {"pending_approval", "retryable_error"}
+_STARTABLE: Final = frozenset({"staged", "waiting_parent", "pending_approval", "retryable_error"})
+_SATISFIED_PARENTS: Final = frozenset({"created", "reused"})
+_OPEN_PARENTS: Final = frozenset({"waiting_parent", "pending"})
+#: A refusal that says the target was not as expected; the rest are `refused`.
+_CONFLICTS: Final = frozenset(
+    {"exists", "external_change_detected", "not_found", "version_conflict"}
+)
+
+
+class StalePublicationLease(Exception):  # noqa: N818 - a worker's signal to stop
+    """The fence moved on, or the lease ran out before a new mutation."""
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationCreator:
+    """The authenticated scope a publication belongs to; never read from a request."""
+
+    principal_id: str
+    client_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationLease:
+    principal_id: str
+    publication_id: str
+    worker: str
+    fence: int
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedInstall:
+    """What was read at the path from the attempt's own object, after the install."""
+
+    version: str
+    length: int
+    sha256: str
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptStart:
+    """A journalled attempt and the binding its store call carries, or why there is none."""
+
+    attempt_id: str | None
+    binding: PublicationBinding | None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Storage:
+    """One workspace's target and state, and every area whose space they may share."""
+
+    approval: bool
+    own: tuple[StorageObservation, StorageObservation]
+    every: tuple[StorageObservation, ...]
+
+    def item(self, item_id: str, length: int, replaced: int | None = None) -> tuple[Need, ...]:
+        return item_needs(
+            item_id,
+            length,
+            replaced_length=replaced,
+            approval=self.approval,
+            storage=self.own,
+        )
+
+    def parent(self, path: str) -> tuple[Need, ...]:
+        return parent_needs(path, approval=self.approval, storage=self.own)
+
+
+def _mint(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(16)}"
+
+
+def _not_found() -> FilesRefusal:
+    return FilesRefusal("publication_id", FilesReason.NOT_FOUND)
+
+
+def _above(path: str) -> str | None:
+    head, _, _ = path.rpartition("/")
+    return head or None
+
+
+class FilePublicationLedger:
+    """See the module docstring. `now` is always the injected clock's."""
+
+    def __init__(
+        self,
+        *,
+        workspaces: Sequence[ComposedFileWorkspace],
+        unit_of_work: Callable[[], UnitOfWork],
+        budgets: Sequence[PoolBudget],
+        limits: PublicationLimits | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._spaces: Final = {space.workspace_id: space for space in workspaces}
+        self._unit_of_work = unit_of_work
+        self._budgets: Final = tuple(budgets)
+        self._limits: Final = limits or PublicationLimits()
+        self._clock = clock
+
+    # ---- begin ----------------------------------------------------------------------
+
+    def begin(self, creator: PublicationCreator, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Admit one inventory whole, or refuse it whole; the same key and digest replays."""
+        inventory = parse_inventory(request)
+        workspace_id = str(request["workspace_id"])
+        space = self._spaces.get(workspace_id)
+        if space is None:
+            raise PublicationRefusal("workspace_id", "not_found")
+        if space.write_mode not in (WriteMode.DIRECT, WriteMode.APPROVAL):
+            raise PublicationRefusal("workspace_id", "workspace_read_only")
+        now = self._clock()
+
+        def retained(rows: FilePublicationRepository) -> dict[str, Any] | None:
+            held = rows.by_key(
+                creator.principal_id, creator.client_ref, workspace_id, inventory.request_key
+            )
+            decision = decide_request_key(
+                inventory.request_key,
+                inventory.manifest_sha256,
+                now=int(now.timestamp()),
+                retained_manifest_sha256=None if held is None else held.manifest_sha256,
+                settled_at=None
+                if held is None or held.settled_at is None
+                else int(held.settled_at.timestamp()),
+            )
+            if held is not None and decision is KeyDecision.REPLAY:
+                return self._begun(held, replayed=True)
+            if decision is not KeyDecision.ADMIT:
+                raise PublicationRefusal("request_key", decision.value)
+            return None
+
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            replayed = retained(rows)
+            if replayed is not None:
+                return replayed
+            if not self._limits.admitting:
+                raise PublicationRefusal("request", "admissions_paused")
+            entries: list[Mapping[str, Any]] = request["entries"]
+            self._preflight(space, str(request["destination_root"]), entries, inventory.parents)
+            self._expire_idle(rows, creator.principal_id, now, limit=self._limits.live_global)
+            rows.lock_admission()
+            # The same request may have been admitted while this one waited.
+            replayed = retained(rows)
+            if replayed is not None:
+                return replayed
+            storage = self._storage(space)
+            needs = [need for path in inventory.parents for need in storage.parent(path)]
+            for entry in entries:
+                needs.extend(storage.item(entry["item_id"], entry["byte_length"]))
+            self._admit(rows, creator, workspace_id, needs, storage)
+            publication = FilePublicationRecord(
+                publication_id=_mint(PUBLICATION_ID_PREFIX),
+                owner_principal_id=creator.principal_id,
+                client_ref=creator.client_ref,
+                workspace_id=workspace_id,
+                destination_root=str(request["destination_root"]),
+                request_key=inventory.request_key,
+                schema_version=SCHEMA_VERSION,
+                manifest_sha256=inventory.manifest_sha256,
+                files=inventory.files,
+                total_bytes=inventory.total_bytes,
+                created_at=now,
+                touched_at=now,
+            )
+            rows.insert(
+                publication,
+                parents=[
+                    FilePublicationParentRecord(path, _above(path)) for path in inventory.parents
+                ],
+                items=[self._item(entry) for entry in entries],
+                needs=needs,
+            )
+        return self._begun(publication, replayed=False)
+
+    @staticmethod
+    def _begun(publication: FilePublicationRecord, *, replayed: bool) -> dict[str, Any]:
+        return {
+            "publication_id": publication.publication_id,
+            "manifest_sha256": publication.manifest_sha256,
+            "state": publication.state,
+            "replayed": replayed,
+            "files": publication.files,
+            "total_bytes": publication.total_bytes,
+        }
+
+    @staticmethod
+    def _item(entry: Mapping[str, Any]) -> FilePublicationItemRecord:
+        create = entry["intent"] == "create"
+        strategy = (
+            ReplacementStrategy.CREATE_EXCLUSIVE if create else ReplacementStrategy.PRESERVE_BY_LINK
+        )
+        return FilePublicationItemRecord(
+            item_id=entry["item_id"],
+            relative_path=entry["relative_path"],
+            parent_path=_above(entry["relative_path"]),
+            byte_length=entry["byte_length"],
+            sha256=entry["sha256"],
+            intent=entry["intent"],
+            expected_version=entry.get("expected_version"),
+            replacement_strategy=strategy.value,
+            staged_upload_id=issue_identifier(IdKind.FILE_UPLOAD),
+        )
+
+    @staticmethod
+    def _preflight(
+        space: ComposedFileWorkspace,
+        root: str,
+        entries: Sequence[Mapping[str, Any]],
+        parents: Sequence[str],
+    ) -> None:
+        """What can be known before anything is reserved; reads the target, never writes it."""
+        for index, entry in enumerate(entries):
+            replaces = entry["intent"] == "replace"
+            strategy = FilePublicationLedger._item(entry).replacement_strategy
+            try:
+                PublicationBinding("", "", "", strategy).require(replace=replaces)
+            except StrategyRefusal as refusal:
+                raise PublicationRefusal("entries", refusal.code.lower(), index) from None
+            if entry["byte_length"] > space.max_upload_bytes:
+                raise PublicationRefusal("byte_length", "too_large", index)
+        store = space.store
+        # An approval workspace's mount is read-only here; its apply mount answers.
+        direct = space.write_mode is WriteMode.DIRECT
+        if direct and store.publication_support().create_exclusive is False:
+            raise PublicationRefusal("entries", StrategyRefusal.CODE.lower())
+
+        def kind(path: str) -> EntryKind | None:
+            try:
+                return store.stat(path).kind
+            except FilesRefusal as refusal:
+                if refusal.code == FilesReason.NOT_FOUND:
+                    return None
+                raise
+
+        base = parse_path(root, "destination_root", allow_root=True)
+        if base.components and kind(base.text) is not EntryKind.DIRECTORY:
+            raise PublicationRefusal("destination_root", "not_found")
+
+        def full(path: str) -> str:
+            return WorkspacePath((*base.components, *path.split("/"))).text
+
+        absent: set[str] = set()
+        for parent in parents:  # shallowest first: nothing is below an absent one
+            if _above(parent) in absent:
+                absent.add(parent)
+                continue
+            found = kind(full(parent))
+            if found is None:
+                absent.add(parent)
+            elif found is not EntryKind.DIRECTORY:
+                raise PublicationRefusal("relative_path", "exists")
+        for index, entry in enumerate(entries):
+            path = entry["relative_path"]
+            if _above(path) not in absent and kind(full(path)) is not None:
+                raise PublicationRefusal("relative_path", "exists", index)
+
+    def _storage(self, space: ComposedFileWorkspace) -> _Storage:
+        """The disks as they are now; call it under the admission lock.
+
+        Every workspace is read, not only this one: any of them may share its
+        disk and be the one that shows how little is left. One that cannot be
+        read stops the admission.
+        """
+        seen = {
+            each.workspace_id: (
+                each.store.storage_observation(),
+                each.staging_store.storage_observation(),
+            )
+            for each in self._spaces.values()
+        }
+        return _Storage(
+            approval=space.write_mode is WriteMode.APPROVAL,
+            own=seen[space.workspace_id],
+            every=tuple(area for pair in seen.values() for area in pair),
+        )
+
+    def _admit(
+        self,
+        rows: FilePublicationRepository,
+        creator: PublicationCreator,
+        workspace_id: str,
+        needs: Sequence[Need],
+        storage: _Storage,
+    ) -> None:
+        """Every limit at once, under the admission lock."""
+        limits = self._limits
+        own, everyone = rows.live_counts(creator.principal_id, creator.client_ref, workspace_id)
+        if own >= limits.live_per_client or everyone >= limits.live_global:
+            raise PublicationRefusal("entries", "quota")
+        decisions = sum(need.kind is ReservationKind.PENDING for need in needs)
+        own, everyone = rows.pending_decisions(creator.principal_id, creator.client_ref)
+        if (
+            own + decisions > limits.decisions_per_client
+            or everyone + decisions > limits.decisions_global
+        ):
+            raise PublicationRefusal("entries", "quota")
+        self._fits(rows, needs, storage)
+
+    def _fits(
+        self, rows: FilePublicationRepository, needs: Sequence[Need], storage: _Storage
+    ) -> None:
+        if not fits(needs, held=rows.held(), budgets=self._budgets, observed=storage.every):
+            raise PublicationRefusal("entries", "quota")
+
+    # ---- the creator's own publication ----------------------------------------------------
+
+    def _owned(
+        self,
+        rows: FilePublicationRepository,
+        creator: PublicationCreator,
+        publication_id: str,
+        now: datetime,
+        *,
+        for_update: bool = True,
+    ) -> FilePublicationRecord:
+        """This creator's publication, expired first if it sat idle too long."""
+        found = rows.get(creator.principal_id, publication_id, for_update=for_update)
+        if found is None or found.client_ref != creator.client_ref:
+            raise _not_found()
+        idle = timedelta(seconds=self._limits.idle_expiry_seconds)
+        if for_update and found.state == "OPEN" and now - found.touched_at > idle:
+            self._expire(rows, found, now)
+            found = rows.get(creator.principal_id, publication_id)
+            assert found is not None  # noqa: S101 - its row is locked
+        return found
+
+    def _expire(
+        self, rows: FilePublicationRepository, publication: FilePublicationRecord, now: datetime
+    ) -> None:
+        self._end_items(rows, publication, _UNDECIDED, "expired", now)
+        self._end_parents(rows, publication, now)
+        self._aggregate(rows, publication, now, fence="expired")
+
+    def _expire_idle(
+        self, rows: FilePublicationRepository, principal_id: str, now: datetime, *, limit: int
+    ) -> int:
+        before = now - timedelta(seconds=self._limits.idle_expiry_seconds)
+        due = rows.lock_idle(principal_id, before, limit)
+        for publication in due:
+            self._expire(rows, publication, now)
+        return len(due)
+
+    @staticmethod
+    def _end_items(
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        states: frozenset[str],
+        ended: str,
+        now: datetime,
+    ) -> dict[str, str]:
+        """Settle every item still in `states`; each keeps the stage it had reached."""
+        owner, name = publication.owner_principal_id, publication.publication_id
+        prior: dict[str, str] = {}
+        for item in rows.items(owner, name):
+            if item.state in states:
+                prior[item.item_id] = item.state.upper()
+                rows.update_item(
+                    owner,
+                    name,
+                    item.item_id,
+                    state=ended,
+                    prior_stage=prior[item.item_id],
+                    settled_at=now,
+                )
+        return prior
+
+    @staticmethod
+    def _close(
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        state: str,
+        now: datetime,
+        *,
+        fence: str | None,
+    ) -> None:
+        """A terminal state, its lease dropped and its outbox row, in one transaction."""
+        owner, name = publication.owner_principal_id, publication.publication_id
+        rows.update(
+            owner,
+            name,
+            state=state,
+            fence=fence,
+            settled_at=now,
+            lease_owner=None,
+            lease_expires_at=None,
+        )
+        rows.write_outbox(owner, name, "settled", now)
+
+    def _space_of(self, publication: FilePublicationRecord) -> ComposedFileWorkspace:
+        space = self._spaces.get(publication.workspace_id)
+        if space is None:
+            raise FileWorkspaceUnavailableError
+        return space
+
+    # ---- stage -----------------------------------------------------------------------
+
+    def stage(
+        self,
+        creator: PublicationCreator,
+        publication_id: str,
+        manifest_sha256: str,
+        items: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """One answer per item, in order. A text that is `STAGED` is on disk and synced."""
+        self._check_stage(items)
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._owned(rows, creator, publication_id, now)
+            if manifest_sha256 != publication.manifest_sha256:
+                raise PublicationRefusal("manifest_sha256", "intent_conflict")
+            held = {item.item_id: item for item in rows.items(creator.principal_id, publication_id)}
+            answers = [
+                {
+                    "index": index,
+                    "item_id": entry["item_id"],
+                    **self._stage_one(rows, publication, held.get(entry["item_id"]), entry, now),
+                }
+                for index, entry in enumerate(items)
+            ]
+        return answers
+
+    @staticmethod
+    def _check_stage(items: Sequence[Mapping[str, Any]]) -> None:
+        if not 1 <= len(items) <= MAX_STAGE_ITEMS:
+            raise PublicationRefusal("items", "too_large" if items else "invalid_value")
+        texts = 0
+        for index, entry in enumerate(items):
+            if any(not entry.get(name) and entry.get(name) != 0 for name in _STAGE_FIELDS):
+                raise PublicationRefusal("items", "missing_field", index)
+            source = set(entry) - _STAGE_FIELDS
+            if source not in ({"text"}, {"request_ticket"}, {"request_ticket", "ttl_seconds"}):
+                raise PublicationRefusal("items", "unknown_field", index)
+            if _ISSUANCE_ID.match(str(entry["issuance_id"])) is None:
+                raise PublicationRefusal("issuance_id", "invalid_value", index)
+            if type(entry["expected_generation"]) is not int or entry["expected_generation"] < 0:
+                raise PublicationRefusal("expected_generation", "invalid_value", index)
+            if "text" in entry:
+                if type(entry["text"]) is not str:
+                    raise PublicationRefusal("text", "type", index)
+                try:
+                    texts += len(entry["text"].encode("utf-8"))
+                except UnicodeEncodeError:
+                    raise PublicationRefusal("text", "invalid_value", index) from None
+            else:
+                ttl = entry.get("ttl_seconds", TICKET_TTL_DEFAULT_SECONDS)
+                if entry["request_ticket"] is not True or type(ttl) is not int:
+                    raise PublicationRefusal("items", "invalid_value", index)
+                if not TICKET_TTL_MIN_SECONDS <= ttl <= TICKET_TTL_MAX_SECONDS:
+                    raise PublicationRefusal("ttl_seconds", "invalid_value", index)
+        names = [entry["item_id"] for entry in items]
+        if len(set(names)) != len(names):
+            raise PublicationRefusal("item_id", "duplicate_item_id")
+        if texts > MAX_STAGE_TEXT_BYTES:
+            raise PublicationRefusal("text", "too_large")
+
+    @staticmethod
+    def _subject(
+        publication: FilePublicationRecord, item: FilePublicationItemRecord
+    ) -> StageSubject:
+        expires = item.ticket_expires_at
+        return StageSubject(
+            publication_state=publication.state,
+            fence=publication.fence,
+            item_state=item.state,
+            prior_stage=item.prior_stage,
+            generation=item.generation,
+            offset=item.received_bytes,
+            ticket_expires_at=0 if expires is None else int(expires.timestamp()),
+        )
+
+    def _stage_one(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        item: FilePublicationItemRecord | None,
+        entry: Mapping[str, Any],
+        now: datetime,
+    ) -> dict[str, Any]:
+        if item is None:
+            return {"disposition": "UNKNOWN_ITEM"}
+        owner, name = publication.owner_principal_id, publication.publication_id
+        text = entry["text"].encode("utf-8") if "text" in entry else None
+        matches = None
+        if text is not None:
+            matches = (len(text), hashlib.sha256(text).hexdigest()) == (
+                item.byte_length,
+                item.sha256,
+            )
+        fingerprint = issuance_fingerprint(entry)
+        decision = decide_stage(
+            self._subject(publication, item),
+            known=rows.issuance(owner, name, item.item_id, entry["issuance_id"]),
+            fingerprint=fingerprint,
+            expected_generation=entry["expected_generation"],
+            text_matches=matches,
+            now=int(now.timestamp()),
+        )
+        answer = {"disposition": decision.disposition, **decision.facts}
+        if not decision.record:
+            return answer
+        if text is None:
+            issued = item.generation + 1
+            ttl = entry.get("ttl_seconds", TICKET_TTL_DEFAULT_SECONDS)
+            changes: dict[str, object] = {
+                "state": "receiving",
+                "generation": issued,
+                "ticket_expires_at": now + timedelta(seconds=ttl),
+            }
+        else:
+            issued = item.generation
+            store = self._space_of(publication).staging_store
+            changes = {"state": "staged", "staged_version": self._write(store, item, text)}
+            # The whole content is durable, whatever a ticket had sent before.
+            changes["received_bytes"] = item.byte_length
+        # First: a second session with this id fails here, before the item moves.
+        rows.record_issuance(
+            owner,
+            name,
+            item.item_id,
+            entry["issuance_id"],
+            fingerprint=fingerprint,
+            supplied_generation=entry["expected_generation"],
+            issued_generation=issued,
+            disposition=decision.disposition,
+            now=now,
+        )
+        rows.update_item(owner, name, item.item_id, **changes)
+        rows.update(owner, name, touched_at=now)
+        return answer
+
+    @staticmethod
+    def _write(store: FileWorkspaceStore, item: FilePublicationItemRecord, text: bytes) -> str:
+        """Private bytes under the item's own staging id, replacing a crashed attempt's."""
+        store.discard_upload(item.staged_upload_id)
+        store.begin_upload(item.staged_upload_id, publication=True)
+        store.append_upload(item.staged_upload_id, 0, [text], limit=item.byte_length)
+        length, sha256, version = store.upload_digest(item.staged_upload_id)
+        if (length, sha256) != (item.byte_length, item.sha256):
+            raise FileWorkspaceUnavailableError
+        return version
+
+    def _ticketed(
+        self,
+        rows: FilePublicationRepository,
+        creator: PublicationCreator,
+        publication_id: str,
+        item_id: str,
+        now: datetime,
+    ) -> tuple[FilePublicationItemRecord, dict[str, Any] | None]:
+        """The item a ticket holder writes to, and the fence that answers instead."""
+        publication = self._owned(rows, creator, publication_id, now)
+        for item in rows.items(creator.principal_id, publication_id):
+            if item.item_id == item_id:
+                fenced = fenced_stage(self._subject(publication, item))
+                answer = (
+                    None
+                    if fenced is None
+                    else {
+                        "disposition": fenced.disposition,
+                        **fenced.facts,
+                    }
+                )
+                return item, answer
+        raise _not_found()
+
+    @staticmethod
+    def _superseded(
+        item: FilePublicationItemRecord, generation: int, now: datetime
+    ) -> dict[str, Any] | None:
+        if generation != item.generation:
+            return {"disposition": "SUPERSEDED", "generation": item.generation}
+        if item.ticket_expires_at is None or now >= item.ticket_expires_at:
+            return {"disposition": "TICKET_EXPIRED", "generation": item.generation}
+        return None
+
+    def record_progress(
+        self,
+        creator: PublicationCreator,
+        publication_id: str,
+        item_id: str,
+        *,
+        generation: int,
+        received_bytes: int,
+    ) -> dict[str, Any]:
+        """Bytes a ticket's holder made durable; only the current generation may say so."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            item, answer = self._ticketed(rows, creator, publication_id, item_id, now)
+            if answer is None:
+                answer = self._superseded(item, generation, now)
+            if answer is None:
+                rows.update_item(
+                    creator.principal_id, publication_id, item_id, received_bytes=received_bytes
+                )
+                rows.update(creator.principal_id, publication_id, touched_at=now)
+                answer = {"disposition": "RECEIVING", "offset": received_bytes}
+        return answer
+
+    def complete_stage(
+        self, creator: PublicationCreator, publication_id: str, item_id: str, *, generation: int
+    ) -> dict[str, Any]:
+        """Check the staged bytes and record them; never installs or asks for approval."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            item, answer = self._ticketed(rows, creator, publication_id, item_id, now)
+            if answer is None and item.state == "staged":
+                answer = {"disposition": "STAGED"}
+            if answer is None:
+                answer = self._superseded(item, generation, now)
+            if answer is None:
+                publication = rows.get(creator.principal_id, publication_id)
+                assert publication is not None  # noqa: S101 - its row is locked
+                version = self._staged_version(self._space_of(publication).staging_store, item)
+                if version is None:
+                    return {"disposition": "DIGEST_MISMATCH"}
+                rows.update_item(
+                    creator.principal_id,
+                    publication_id,
+                    item_id,
+                    state="staged",
+                    staged_version=version,
+                    received_bytes=item.byte_length,
+                )
+                rows.update(creator.principal_id, publication_id, touched_at=now)
+                answer = {"disposition": "STAGED"}
+        return answer
+
+    @staticmethod
+    def _staged_version(store: FileWorkspaceStore, item: FilePublicationItemRecord) -> str | None:
+        """The staged object's token if it holds exactly the declared bytes."""
+        try:
+            length, sha256, version = store.upload_digest(item.staged_upload_id)
+        except FilesRefusal:
+            return None
+        return version if (length, sha256) == (item.byte_length, item.sha256) else None
+
+    # ---- finalize and cancel ---------------------------------------------------------
+
+    def finalize(
+        self, creator: PublicationCreator, publication_id: str, manifest_sha256: str
+    ) -> dict[str, Any]:
+        """Seal once every item's bytes were read again; a repeat joins the same work."""
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._owned(rows, creator, publication_id, self._clock())
+            items = rows.items(creator.principal_id, publication_id)
+        joined = self._sealable(publication, items, manifest_sha256)
+        if joined is not None:
+            return joined
+        # Outside any transaction: this can be gigabytes, and a cancel must not wait.
+        store = self._space_of(publication).staging_store
+        versions = {item.item_id: self._staged_version(store, item) for item in items}
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            now = self._clock()
+            publication = self._owned(rows, creator, publication_id, now)
+            items = rows.items(creator.principal_id, publication_id)
+            joined = self._sealable(publication, items, manifest_sha256)
+            if joined is None:
+                if any(versions[item.item_id] != item.staged_version for item in items):
+                    raise PublicationRefusal("entries", "digest_mismatch")
+                rows.update(creator.principal_id, publication_id, state="SEALED", touched_at=now)
+                rows.write_outbox(creator.principal_id, publication_id, "sealed", now)
+                joined = {"state": "SEALED", "joined": False}
+        return joined
+
+    @staticmethod
+    def _sealable(
+        publication: FilePublicationRecord,
+        items: Sequence[FilePublicationItemRecord],
+        manifest_sha256: str,
+    ) -> dict[str, Any] | None:
+        if manifest_sha256 != publication.manifest_sha256:
+            raise PublicationRefusal("manifest_sha256", "intent_conflict")
+        if publication.state != "OPEN":
+            return {"state": publication.state, "joined": True}
+        if any(item.state != "staged" for item in items):
+            raise PublicationRefusal("entries", "stages_incomplete")
+        return None
+
+    def cancel(self, creator: PublicationCreator, publication_id: str) -> dict[str, Any]:
+        """Stop what is undecided; work a lease already claimed settles as itself."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._owned(rows, creator, publication_id, now)
+            if publication.state in TERMINAL_STATES:
+                return {"disposition": publication.state, "changed": False}
+            if publication.state in {"OPEN", "SEALED"}:
+                prior = self._end_items(rows, publication, _UNDECIDED, "cancelled", now)
+                self._end_parents(rows, publication, now)
+                state = self._aggregate(rows, publication, now, fence="cancelled")
+                return {"disposition": state, "changed": True, "prior_stages": prior}
+            changed = publication.fence is None
+            if changed:
+                rows.update(creator.principal_id, publication_id, fence="cancelled")
+                self._end_items(rows, publication, _CANCELLABLE, "cancelled", now)
+                self._end_parents(rows, publication, now)
+        return {
+            "disposition": "CANCEL_REQUESTED",
+            "reason": "APPLY_IN_FLIGHT",
+            "changed": changed,
+        }
+
+    def status(self, creator: PublicationCreator, publication_id: str) -> dict[str, Any]:
+        """The creator's current view, unpaged. Pages, cursors and filters are WP3's."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._owned(rows, creator, publication_id, now, for_update=False)
+            settled = publication.settled_at
+            if settled is not None and now - settled > timedelta(seconds=RECEIPT_RETENTION_SECONDS):
+                raise PublicationRefusal("publication_id", "expired_intent")
+            parents = rows.parents(creator.principal_id, publication_id)
+            items = rows.items(creator.principal_id, publication_id)
+        return {
+            "state": publication.state,
+            "revision": publication.revision,
+            "parents": [{"path": each.path, "outcome": each.outcome} for each in parents],
+            "items": [
+                {
+                    "item_id": each.item_id,
+                    "state": each.state,
+                    "reason": each.reason,
+                    "version": each.installed_version,
+                }
+                for each in items
+            ],
+        }
+
+    # ---- the worker's side: leases and fences -------------------------------------------------
+
+    def claim(self, principal_id: str, worker: str) -> PublicationLease | None:
+        """Take the oldest sealed publication, or one whose worker let its lease run out."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = rows.lock_claimable(principal_id, now)
+            if publication is None:
+                return None
+            fence = publication.lease_fence + 1
+            expires = now + timedelta(seconds=self._limits.lease_seconds)
+            values: dict[str, object] = {
+                "lease_owner": worker,
+                "lease_fence": fence,
+                "lease_expires_at": expires,
+            }
+            if publication.state == "SEALED":
+                values["state"] = "APPLYING"
+                rows.deliver_outbox(principal_id, publication.publication_id, "sealed", now)
+            rows.update(principal_id, publication.publication_id, **values)
+        return PublicationLease(principal_id, publication.publication_id, worker, fence, expires)
+
+    def renew(self, lease: PublicationLease) -> PublicationLease:
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            self._leased(rows, lease, now)
+            expires = now + timedelta(seconds=self._limits.lease_seconds)
+            rows.update(lease.principal_id, lease.publication_id, lease_expires_at=expires)
+        return replace(lease, expires_at=expires)
+
+    @staticmethod
+    def _leased(
+        rows: FilePublicationRepository,
+        lease: PublicationLease,
+        now: datetime,
+        *,
+        settling: bool = False,
+    ) -> FilePublicationRecord:
+        """The locked publication, if this fence still holds it.
+
+        A lease that ran out but was not taken over may still settle what it
+        did; it may not start anything.
+        """
+        publication = rows.get(lease.principal_id, lease.publication_id, for_update=True)
+        if (
+            publication is None
+            or publication.lease_owner != lease.worker
+            or publication.lease_fence != lease.fence
+            or publication.lease_expires_at is None
+            or (not settling and publication.lease_expires_at <= now)
+        ):
+            raise StalePublicationLease
+        return publication
+
+    def _aggregate(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        now: datetime,
+        *,
+        fence: str | None = None,
+    ) -> str:
+        """The publication's state from its rows; terminal exactly when nothing is pending.
+
+        `fence` is one being set now; without it, the fence the row has.
+        """
+        owner, name = publication.owner_principal_id, publication.publication_id
+        current = rows.get(owner, name)
+        assert current is not None  # noqa: S101 - its row is locked
+        fence = fence or current.fence
+        found = settle(
+            [(item.state, item.reason) for item in rows.items(owner, name)],
+            [parent.outcome for parent in rows.parents(owner, name)],
+            fence=fence,
+        )
+        if found.terminal:
+            self._close(rows, current, found.state, now, fence=fence)
+        else:
+            rows.update(owner, name, state=found.state, fence=fence)
+        return found.state
+
+    def refresh(self, lease: PublicationLease) -> str:
+        """Settle the aggregate when a cancel ended the last open work."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            return self._aggregate(rows, self._leased(rows, lease, now, settling=True), now)
+
+    # ---- parents and pending changes ----------------------------------------------------
+
+    def settle_parent(self, lease: PublicationLease, path: str, outcome: str) -> str:
+        """Record one directory's outcome; an unsatisfied one ends what is below it."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now, settling=True)
+            self._end_parent(rows, publication, path, outcome, now)
+            if outcome not in _SATISFIED_PARENTS:
+                self._end_below(rows, publication, path, now)
+            return self._aggregate(rows, publication, now)
+
+    @staticmethod
+    def _end_parent(
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        path: str,
+        outcome: str,
+        now: datetime,
+    ) -> None:
+        owner, name = publication.owner_principal_id, publication.publication_id
+        rows.update_parent(owner, name, path, outcome=outcome, settled_at=now)
+        subject = f"parent:{path}"
+        if outcome == "indeterminate":
+            rows.close_reservations(owner, name, "retained", now, subject=subject)
+            return
+        if outcome == "created":
+            made = [ReservationKind.PARENT.value]
+            rows.close_reservations(owner, name, "transferred", now, subject=subject, kinds=made)
+        rows.close_reservations(owner, name, "released", now, subject=subject)
+
+    def _end_parents(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        now: datetime,
+        *,
+        inside: str = "",
+    ) -> None:
+        """End every undecided directory. Nothing was made, so its space is free again.
+
+        A directory has no `expired` outcome: the header says why it ended.
+        """
+        for parent in rows.parents(publication.owner_principal_id, publication.publication_id):
+            if parent.path.startswith(inside) and parent.outcome in _OPEN_PARENTS:
+                self._end_parent(rows, publication, parent.path, "cancelled", now)
+
+    def _end_below(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        path: str,
+        now: datetime,
+    ) -> None:
+        owner, name = publication.owner_principal_id, publication.publication_id
+        inside = path + "/"
+        self._end_parents(rows, publication, now, inside=inside)
+        for item in rows.items(owner, name):
+            if item.relative_path.startswith(inside) and item.state in _STARTABLE:
+                rows.update_item(
+                    owner,
+                    name,
+                    item.item_id,
+                    state="denied",
+                    reason="parent_unsatisfied",
+                    settled_at=now,
+                )
+
+    def link_pending(
+        self,
+        lease: PublicationLease,
+        pending_change_id: str,
+        *,
+        item_id: str | None = None,
+        parent: str | None = None,
+    ) -> str:
+        """Tie one approval request to its item or directory, before anyone can decide it."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now)
+            owner, name = lease.principal_id, lease.publication_id
+            if publication.fence is not None:
+                raise StalePublicationLease
+            if item_id is not None:
+                item = self._startable(
+                    rows, lease, item_id, frozenset({"staged", "waiting_parent"})
+                )
+                rows.update_item(
+                    owner,
+                    name,
+                    item.item_id,
+                    state="pending_approval",
+                    pending_change_id=pending_change_id,
+                )
+            elif parent is not None:
+                rows.update_parent(
+                    owner, name, parent, outcome="pending", pending_change_id=pending_change_id
+                )
+            return self._aggregate(rows, publication, now)
+
+    def decline(self, lease: PublicationLease, item_id: str, reason: str) -> str:
+        """An approval that was denied or ran out; nothing was attempted."""
+        ended = {"approval_denied": "denied", "approval_expired": "expired"}[reason]
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now, settling=True)
+            item = self._startable(rows, lease, item_id, frozenset({"pending_approval"}))
+            rows.update_item(
+                lease.principal_id,
+                lease.publication_id,
+                item.item_id,
+                state=ended,
+                reason=reason,
+                settled_at=now,
+            )
+            return self._aggregate(rows, publication, now)
+
+    # ---- attempts --------------------------------------------------------------------
+
+    @staticmethod
+    def _startable(
+        rows: FilePublicationRepository,
+        lease: PublicationLease,
+        item_id: str,
+        states: frozenset[str],
+    ) -> FilePublicationItemRecord:
+        """The item, if it is in one of `states` and every directory above it is there."""
+        owner, name = lease.principal_id, lease.publication_id
+        item = next((each for each in rows.items(owner, name) if each.item_id == item_id), None)
+        if item is None:
+            raise _not_found()
+        outcomes = {parent.path: parent.outcome for parent in rows.parents(owner, name)}
+        ready = item.parent_path is None or outcomes[item.parent_path] in _SATISFIED_PARENTS
+        if item.state not in states or not ready:
+            raise FilesRefusal("item_id", FilesReason.UNSUPPORTED_ENTRY)
+        return item
+
+    def start_attempt(self, lease: PublicationLease, item_id: str) -> AttemptStart:
+        """Journal an attempt before the store is called, or settle its refusal.
+
+        The strategy is judged now, not as it was at begin. Nothing stored says
+        a target is qualified, so nothing stored can be stale about it.
+        """
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now)
+            owner, name = lease.principal_id, lease.publication_id
+            if publication.fence is not None:
+                raise StalePublicationLease
+            item = self._startable(rows, lease, item_id, _STARTABLE)
+            attempt = FilePublicationAttemptRecord(
+                attempt_id=_mint(ATTEMPT_ID_PREFIX),
+                publication_id=name,
+                item_id=item_id,
+                lease_fence=lease.fence,
+                replacement_strategy=item.replacement_strategy,
+                started_at=now,
+            )
+            rows.insert_attempt(owner, attempt)
+            binding = PublicationBinding(
+                name, item_id, attempt.attempt_id, item.replacement_strategy
+            )
+            try:
+                binding.require(replace=item.intent == "replace")
+            except StrategyRefusal as refusal:
+                self._settle(
+                    rows, publication, attempt, item, lease, AttemptOutcome.REFUSED, refusal.code,
+                    None, now,
+                )  # fmt: skip
+                return AttemptStart(None, None, refusal.code)
+            rows.update_item(owner, name, item_id, state="applying")
+            rows.update(owner, name, state="APPLYING")
+        return AttemptStart(attempt.attempt_id, binding)
+
+    def settle_attempt(
+        self,
+        lease: PublicationLease,
+        attempt_id: str,
+        outcome: AttemptOutcome,
+        *,
+        reason: str | None = None,
+        observed: ObservedInstall | None = None,
+    ) -> str:
+        """Record what one attempt did, once; answers the publication's state."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now, settling=True)
+            attempt, item = self._open_attempt(rows, lease, attempt_id)
+            if attempt.lease_fence != lease.fence and outcome is not AttemptOutcome.INDETERMINATE:
+                raise StalePublicationLease  # an inherited attempt is reconciled instead
+            return self._settle(
+                rows, publication, attempt, item, lease, outcome, reason, observed, now
+            )
+
+    @staticmethod
+    def _open_attempt(
+        rows: FilePublicationRepository, lease: PublicationLease, attempt_id: str
+    ) -> tuple[FilePublicationAttemptRecord, FilePublicationItemRecord]:
+        owner, name = lease.principal_id, lease.publication_id
+        for attempt in rows.attempts(owner, name):
+            if attempt.attempt_id == attempt_id and attempt.outcome is None:
+                items = {item.item_id: item for item in rows.items(owner, name)}
+                return attempt, items[attempt.item_id]
+        raise _not_found()
+
+    def _settle(
+        self,
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        attempt: FilePublicationAttemptRecord,
+        item: FilePublicationItemRecord,
+        lease: PublicationLease,
+        outcome: AttemptOutcome,
+        reason: str | None,
+        observed: ObservedInstall | None,
+        now: datetime,
+    ) -> str:
+        owner, name = lease.principal_id, lease.publication_id
+        verified = outcome is AttemptOutcome.VERIFIED
+        if verified is (observed is None):
+            raise ValueError("a verified attempt, and only one, has an observation")
+        if observed is not None and (observed.length, observed.sha256) != (
+            item.byte_length,
+            item.sha256,
+        ):
+            raise ValueError("the observed file is not the declared one")
+        values: dict[str, object] = {
+            "outcome": outcome.value,
+            "reason": reason,
+            "installed": {
+                AttemptOutcome.VERIFIED: True,
+                AttemptOutcome.UNVERIFIED: True,
+                AttemptOutcome.INDETERMINATE: None,
+            }.get(outcome, False),
+            "settled_fence": lease.fence,
+            "settled_at": now,
+        }
+        changes: dict[str, object] = {"reason": reason, "settled_at": now}
+        if observed is not None:
+            values.update(
+                observed_version=observed.version,
+                observed_length=observed.length,
+                observed_sha256=observed.sha256,
+                observed_at=observed.observed_at,
+            )
+            changes.update(
+                state="verified",
+                installed_version=observed.version,
+                observed_at=observed.observed_at,
+            )
+        elif outcome is AttemptOutcome.UNVERIFIED:
+            reason = UncertainInstall.UNVERIFIED
+            changes.update(state="applied_unverified", reason=reason)
+        elif outcome is AttemptOutcome.INDETERMINATE:
+            changes.update(state="indeterminate", reason=UncertainInstall.INDETERMINATE)
+        elif outcome is AttemptOutcome.REFUSED:
+            if reason is None:
+                raise ValueError("a refusal states its reason")
+            changes["state"] = (
+                "conflict"
+                if reason in _CONFLICTS
+                else "denied"
+                if reason == "denied"
+                else "refused"
+            )
+        else:
+            ended = publication.fence is not None
+            changes.update(
+                state="cancelled" if ended else "retryable_error",
+                settled_at=now if ended else None,
+            )
+        if not rows.settle_attempt(owner, attempt.attempt_id, **values):
+            raise StalePublicationLease  # pragma: no cover - read open under the row lock
+        rows.update_item(owner, name, item.item_id, **changes)
+        self._settle_space(rows, publication, item, outcome, now)
+        return self._aggregate(rows, publication, now)
+
+    @staticmethod
+    def _settle_space(
+        rows: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        item: FilePublicationItemRecord,
+        outcome: AttemptOutcome,
+        now: datetime,
+    ) -> None:
+        """Hand over what is installed, keep evidence; `sweep` releases the rest when gone."""
+        owner, name, subject = (
+            publication.owner_principal_id,
+            publication.publication_id,
+            f"item:{item.item_id}",
+        )
+        if outcome in (AttemptOutcome.VERIFIED, AttemptOutcome.UNVERIFIED):
+            kept = [ReservationKind.INSTALL.value, ReservationKind.PREIMAGE.value]
+            rows.close_reservations(owner, name, "transferred", now, subject=subject, kinds=kept)
+        if outcome in (AttemptOutcome.UNVERIFIED, AttemptOutcome.INDETERMINATE):
+            rows.close_reservations(owner, name, "retained", now, subject=subject)
+
+    def unresolved(self, lease: PublicationLease) -> tuple[str, ...]:
+        """Attempts an earlier fence left open; nothing else may be tried for those items."""
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            self._leased(rows, lease, self._clock())
+            return tuple(
+                attempt.attempt_id
+                for attempt in rows.attempts(lease.principal_id, lease.publication_id)
+                if attempt.outcome is None and attempt.lease_fence < lease.fence
+            )
+
+    def reconcile(self, lease: PublicationLease, attempt_id: str) -> str:
+        """Settle an inherited attempt from evidence: retry only if it provably did nothing.
+
+        In a direct workspace the staged object is the one that would have been
+        installed. If it still has the token it was sealed with, no link, rename
+        or mode change ever reached it. Everything else is `INDETERMINATE`:
+        equal bytes at the path do not say who wrote them, and an approval
+        apply's own copy is not recorded here.
+        """
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now)
+            attempt, item = self._open_attempt(rows, lease, attempt_id)
+            if attempt.lease_fence >= lease.fence:
+                raise StalePublicationLease
+            space = self._space_of(publication)
+            untouched = (
+                space.write_mode is WriteMode.DIRECT
+                and item.staged_version is not None
+                and self._staged_version(space.staging_store, item) == item.staged_version
+            )
+            outcome = AttemptOutcome.RETRYABLE if untouched else AttemptOutcome.INDETERMINATE
+            reason = "unavailable" if untouched else None
+            return self._settle(rows, publication, attempt, item, lease, outcome, reason, None, now)
+
+    # ---- space ------------------------------------------------------------------------
+
+    def resize(self, lease: PublicationLease, item_id: str, *, replaced_length: int | None) -> None:
+        """Hold what an apply needs now; the whole increase is taken, or none is."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, now)
+            items = {
+                item.item_id: item for item in rows.items(lease.principal_id, lease.publication_id)
+            }
+            rows.lock_admission()
+            storage = self._storage(self._space_of(publication))
+            needs = storage.item(item_id, items[item_id].byte_length, replaced_length)
+            held = {
+                (each.subject, each.kind): each
+                for each in rows.reservations(lease.principal_id, lease.publication_id)
+            }
+            grown = []
+            for need in needs:
+                have = held.get((need.subject, need.kind.value))
+                size = need.bytes - (0 if have is None else have.reserved_bytes)
+                inodes = need.inodes - (0 if have is None else have.reserved_inodes)
+                if size > 0 or inodes > 0:
+                    grown.append(replace(need, bytes=max(size, 0), inodes=max(inodes, 0)))
+            self._fits(rows, grown, storage)
+            for need in needs:
+                rows.grow_reservation(lease.principal_id, lease.publication_id, need)
+
+    def sweep(self, principal_id: str, *, limit: int = 32) -> dict[str, int]:
+        """Expire idle publications, remove settled items' staged bytes, release their space.
+
+        The bytes go first and the rows after, so a crash between them is
+        finished by the next sweep, and a second sweep finds nothing to release.
+        """
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            expired = self._expire_idle(rows, principal_id, now, limit=limit)
+        released = 0
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            for publication in rows.lock_unreleased(principal_id, limit):
+                name, ended = publication.publication_id, publication.settled_at is not None
+                store = self._space_of(publication).staging_store
+                held = {
+                    each.subject
+                    for each in rows.reservations(principal_id, name)
+                    if each.state == "held"
+                }
+                for item in rows.items(principal_id, name):
+                    subject = f"item:{item.item_id}"
+                    if subject in held and (ended or item.settled_at is not None):
+                        store.discard_upload(item.staged_upload_id)
+                        released += rows.close_reservations(
+                            principal_id, name, "released", now, subject=subject
+                        )
+                if ended:
+                    released += rows.close_reservations(principal_id, name, "released", now)
+        return {"expired": expired, "released": released}

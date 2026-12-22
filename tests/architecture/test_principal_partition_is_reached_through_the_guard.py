@@ -337,6 +337,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `principal_bound_values`. The byte routes' bearer-ticket read is
         # unpartitioned on purpose (see `PER_MODULE_ONLY`).
         "infrastructure/persistence/file_workspace.py",
+        # BWFP WP2's publication ledger. Every SELECT, lock and UPDATE composes
+        # `_mine` over `partition_criterion`, every INSERT
+        # `principal_bound_values`, and the sweep's joins
+        # `matching_partition_criterion`. Three admission totals are
+        # unpartitioned on purpose (see `PER_MODULE_ONLY`).
+        "infrastructure/persistence/file_publications.py",
         # Record lineage S2's handoff ledger. Every SELECT composes `_mine`
         # over `partition_criterion`, the one INSERT `_bound` over
         # `principal_bound_values`, and the anchor join
@@ -883,6 +889,16 @@ PER_MODULE_ONLY: Final = {
         "it returns the row only when the presented token digest matches (constant "
         "time) and the ticket is open, unexpired and of the route's kind. It has not "
         "joined a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/file_publications.py": (
+        "BWFP WP2: every row read, lock and UPDATE composes `_mine` over "
+        "`partition_criterion`, every INSERT `principal_bound_values`, and the sweep's "
+        "correlated reads `matching_partition_criterion`. Three deliberately "
+        "unpartitioned statements go through `_everyone`: the live publication count, "
+        "the held bytes and inodes, and the pending decision count. Storage "
+        "is shared by every owner, so admission must add them all up; each returns "
+        "counts and sums only, never a row or an identifier. It has not joined a "
+        "dedicated statement-level scanner."
     ),
     "infrastructure/persistence/record_lineage.py": (
         "record lineage S1: the read-only head rebuild scopes `record_links` through "

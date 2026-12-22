@@ -110,6 +110,7 @@ Running the local candidate on one machine. A procedure under `ops/runbooks/` is
 - [`migrations/versions/README.md`](../migrations/versions/README.md) — the revision files themselves, and the naming they follow.
 - [`src/my_pa/infrastructure/database/README.md`](../src/my_pa/infrastructure/database/README.md) — the engine, its pool, and the health check the runtime probe calls.
 - [`fixtures/mcv/README.md`](../fixtures/mcv/README.md) — the synthetic corpus the read-only vertical slice is proven over. Synthetic throughout; `P00-OD-009` is open and no live root is configured.
+- [`tests/contract/files_publication/README.md`](../tests/contract/files_publication/README.md) — the WP1 contract package for native file publications: schemas, golden vectors, and the Python and TypeScript runners. Specified, not served; no capability is registered.
 - [`fixtures/remote-capture/README.md`](../fixtures/remote-capture/README.md) — the synthetic, principal-free iOS Shortcut request contract for Remote Capture; it contains no credential or live endpoint.
 - [`evidence/README.md`](../evidence/README.md) — owning index for acceptance and completion evidence.
 - [`evidence/completion/README.md`](../evidence/completion/README.md) — the completion records themselves, with their Drive provenance.

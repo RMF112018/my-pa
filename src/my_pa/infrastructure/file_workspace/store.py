@@ -82,6 +82,17 @@ rename fails after the preimage link was made, the preimage stays under
 the preimage was renamed there instead (no hard links), it is renamed back to
 the path, best effort, so the path is not left absent.
 
+**Bulk publications (`publication=`) create only.** Another writer's bytes put
+back after an exchange are not preserved (the version token moved), and POSIX
+has no compare-and-rename, so no mount is qualified to replace an existing path
+while a writer outside the product may hold it. A publication's replacement is
+therefore refused before any call that names the target, on every mount and
+every attempt, and no replacing or exchanging call exists on that path. A
+create without a link or an exclusive rename is refused likewise. The version
+returned is read from the descriptor held since staging, never from the name
+alone. Which kind an upload is, is part of its staging name
+(`_PUBLICATION_SUFFIX`), not an argument a caller may omit.
+
 **Hard links.** A regular file with `st_nlink > 1` may be a host hard link to a
 file outside the root, so its bytes are never read out: preview, download,
 `include_sha256`, copy and a directory copy containing one are refused
@@ -113,11 +124,13 @@ host path: every `OSError` is translated `from None` into a section 7
 from __future__ import annotations
 
 import codecs
+import ctypes
 import errno
 import hashlib
 import os
 import secrets
 import shutil
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -142,6 +155,13 @@ from my_pa.domain.files.paths import (
     parse_path,
     validate_name,
 )
+from my_pa.domain.files.publication import (
+    PublicationBinding,
+    PublicationSupport,
+    StrategyRefusal,
+    UncertainInstall,
+)
+from my_pa.domain.files.publication_ledger import StorageObservation
 from my_pa.domain.files.sdcc_placement import PlacementDeniedError, SDCRPlacementGate
 from my_pa.domain.files.transfer import (
     TRASH_ITEM_ID_PREFIX,
@@ -208,6 +228,15 @@ _NOT_A_DIRECTORY_OR_LINK: Final = frozenset({errno.ELOOP, errno.ENOTDIR, errno.E
 #: (a non-empty directory, or a kind it cannot replace): `exists`, not `unavailable`.
 _RENAME_TARGET_TAKEN: Final = frozenset(
     {errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR}
+)
+#: A staged upload of a bulk publication carries its origin in its own name.
+_PUBLICATION_SUFFIX: Final = ".publication"
+#: The `renameatx_np` (macOS) or `renameat2` (Linux) flag that never replaces.
+_EXCLUSIVE: Final = 0x4 if sys.platform == "darwin" else 0x1
+#: A mount or directory this process may not write.
+_READ_ONLY: Final = frozenset({errno.EROFS, errno.EACCES, errno.EPERM})
+_RENAME_UNSUPPORTED: Final = frozenset(
+    {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
 )
 _ASCII_FOLD: Final = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
@@ -292,6 +321,22 @@ def _translated() -> Iterator[None]:
         if error.errno in _NO_SPACE:
             raise _refuse("workspace", FilesReason.QUOTA) from None
         raise _unavailable() from None
+
+
+def _rename_exclusive(source: int, name: str, target: int, target_name: str) -> None:
+    """A rename that fails on an existing name; `ENOSYS` where libc has none."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        call = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from None
+    call.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint
+    )  # fmt: skip
+    call.restype = ctypes.c_int
+    if call(source, os.fsencode(name), target, os.fsencode(target_name), _EXCLUSIVE) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 def _kind(mode: int) -> EntryKind:
@@ -1482,6 +1527,121 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             entry=self._observed(parent, path), preimage_version_id=preimage
         )
 
+    # ---- publishing for a bulk publication (R03, R04) ---------------------------------
+
+    def _publish_bound(
+        self,
+        staging: int,
+        temporary: str,
+        held: int,
+        sha256: str,
+        path: WorkspacePath,
+        parent: int,
+    ) -> FileWorkspacePublication:
+        """Give the held staged object its first name, or refuse.
+
+        `held` stays open throughout, so its inode number cannot be reused.
+        """
+        self._checkpoint("publish")
+        staged = os.fstat(held)
+        source = self._lstat(staging, temporary)
+        if source is None or _token(source) != _token(staged):
+            raise _refuse("upload_id", FilesReason.EXTERNAL_CHANGE_DETECTED)
+        self._create_bound(staging, temporary, staged, parent, path.name)
+        entry = self._observed_install(held, staged, sha256, path)
+        if entry is None:
+            raise UncertainInstall(UncertainInstall.UNVERIFIED)
+        return FileWorkspacePublication(entry=entry)
+
+    def _create_bound(
+        self, staging: int, temporary: str, staged: os.stat_result, target: int, name: str
+    ) -> None:
+        """A first name by exclusive link, or by exclusive rename; never check-then-rename."""
+        try:
+            self._create_exclusively(staging, temporary, target, name)
+        except OSError:
+            # An error is not proof that nothing happened.
+            placed = self._lstat(target, name)
+            if placed is not None and _same_inode(placed, staged):
+                raise UncertainInstall(UncertainInstall.UNVERIFIED) from None
+            raise
+
+    def _create_exclusively(self, staging: int, temporary: str, target: int, name: str) -> None:
+        renamed = False
+        try:
+            os.link(temporary, name, src_dir_fd=staging, dst_dir_fd=target, follow_symlinks=False)
+        except FileExistsError:
+            raise _refuse("path", FilesReason.EXISTS) from None
+        except OSError as error:
+            if error.errno not in _LINK_UNSUPPORTED:
+                raise
+            renamed = True
+        if renamed:
+            try:
+                _rename_exclusive(staging, temporary, target, name)
+            except FileExistsError:
+                raise _refuse("path", FilesReason.EXISTS) from None
+            except OSError as error:
+                if error.errno in _RENAME_UNSUPPORTED:
+                    raise StrategyRefusal("exclusive_create_unsupported") from None
+                raise
+        try:
+            if not renamed:
+                os.unlink(temporary, dir_fd=staging)
+            os.fsync(target)
+            os.fsync(staging)
+        except OSError:
+            raise UncertainInstall(UncertainInstall.UNVERIFIED) from None
+
+    def publication_support(self) -> PublicationSupport:
+        with ExitStack() as stack, _translated():
+            try:
+                staging = self._control(stack, STAGING, create=True)
+                if staging is None:  # pragma: no cover - created above
+                    raise _unavailable()
+                source, target = (f".probe-{secrets.token_hex(12)}" for _ in range(2))
+                _close(os.open(source, _CREATE_FLAGS, _STAGED_MODE, dir_fd=staging))
+            except OSError as error:
+                if error.errno in _READ_ONLY:
+                    return PublicationSupport(create_exclusive=None)
+                raise
+            try:
+                self._create_exclusively(staging, source, staging, target)
+            except StrategyRefusal:
+                return PublicationSupport(create_exclusive=False)
+            except UncertainInstall:
+                raise _unavailable() from None
+            finally:
+                for name in (source, target):
+                    with suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=staging)
+            return PublicationSupport(create_exclusive=True)
+
+    def _observed_install(
+        self, held: int, staged: os.stat_result, sha256: str, path: WorkspacePath
+    ) -> FileWorkspaceEntry | None:
+        """This attempt's object, observed at `path` walked again from the root.
+
+        `None` when the name holds anything else or the object was edited.
+        Everything reported comes from `held`.
+        """
+        try:
+            with ExitStack() as stack:
+                named = self._lstat(self._directory(stack, path.parent, "path"), path.name)
+                before = os.fstat(held)
+                if named is None or not _same_file(before, staged) or _hard_linked(before):
+                    return None
+                if _token(named) != _token(before) or _hash_descriptor(held)[1] != sha256:
+                    return None
+                named = self._lstat(self._directory(stack, path.parent, "path"), path.name)
+                if named is None or _token(named) != _token(before):
+                    return None
+                if _token(os.fstat(held)) != _token(before):
+                    return None
+        except (OSError, FilesRefusal, FileWorkspaceUnavailableError):
+            return None
+        return _entry(path.text, path.name, before)
+
     def write_text(
         self,
         path: str,
@@ -1528,12 +1688,17 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
     # ---- upload staging ------------------------------------------------------------
 
-    def begin_upload(self, upload_id: str) -> None:
+    def begin_upload(self, upload_id: str, *, publication: bool = False) -> None:
         name = _file_id(upload_id, UPLOAD_ID_PREFIX, "upload_id")
+        other = name + _PUBLICATION_SUFFIX
+        if publication:
+            name, other = other, name
         with ExitStack() as stack, _translated():
             staging = self._control(stack, STAGING, create=True)
             if staging is None:  # pragma: no cover - created above
                 raise _unavailable()
+            if self._lstat(staging, other) is not None:
+                raise _refuse("upload_id", FilesReason.EXISTS)
             try:
                 descriptor = os.open(name, _CREATE_FLAGS, _STAGED_MODE, dir_fd=staging)
             except FileExistsError:
@@ -1548,11 +1713,20 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         name = _file_id(upload_id, UPLOAD_ID_PREFIX, "upload_id")
         staging = self._required_control(stack, STAGING, "upload_id")
         status = self._lstat(staging, name)
+        marked = self._lstat(staging, name + _PUBLICATION_SUFFIX)
+        if status is not None and marked is not None:
+            raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)  # two origins
+        if status is None:
+            name, status = name + _PUBLICATION_SUFFIX, marked
         if status is None:
             raise _refuse("upload_id", FilesReason.NOT_FOUND)
         if not S_ISREG(status.st_mode):
             raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
         return staging, name, status
+
+    def upload_is_publication(self, upload_id: str) -> bool:
+        with ExitStack() as stack, _translated():
+            return self._staged(stack, upload_id)[1].endswith(_PUBLICATION_SUFFIX)
 
     def upload_offset(self, upload_id: str) -> int:
         with ExitStack() as stack, _translated():
@@ -1622,6 +1796,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 return False
             status = self._lstat(staging, name)
             if status is None:
+                name += _PUBLICATION_SUFFIX
+                status = self._lstat(staging, name)
+            if status is None:
                 return False
             if not S_ISREG(status.st_mode):
                 raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
@@ -1645,7 +1822,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         expected_version: str | None = None,
         preimage_version_id: str | None = None,
         staged_version: str | None = None,
+        publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
+        if publication is not None:
+            # First, so a refused replacement never resolves or names the target.
+            publication.require(replace=expected_version is not None)
         file_path = parse_path(path)
         self._sdcr_create(file_path.text, directory=False, expected_version=expected_version)
         claimed_length = _bounded_int(length, "length", 0)
@@ -1656,6 +1837,8 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             validate_version_token(staged_version, "staged_version")
         with ExitStack() as stack, _translated():
             staging, name, status = self._staged(stack, upload_id)
+            if name.endswith(_PUBLICATION_SUFFIX) is (publication is None):
+                raise StrategyRefusal("origin_mismatch")
             descriptor = self._open_file(stack, staging, name, status, "upload_id")
             if staged_version is None:
                 staged_length, staged_sha256 = _hash_descriptor(descriptor)
@@ -1681,6 +1864,10 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             _publishable(descriptor, self._published_mode)
             staged = os.fstat(descriptor)
             try:
+                if publication is not None:
+                    return self._publish_bound(
+                        staging, name, descriptor, claimed_sha256, file_path, parent
+                    )
                 return self._publish(
                     stack, staging, name, staged, file_path, parent, current, preimage
                 )
@@ -1751,6 +1938,17 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             usage = os.statvfs(self._open_root(stack))
         if usage.f_bavail * usage.f_frsize - required < self._reserve:
             raise _refuse("workspace", FilesReason.QUOTA)
+
+    def storage_observation(self) -> StorageObservation:
+        with ExitStack() as stack, _translated():
+            root = self._open_root(stack)
+            usage = os.statvfs(root)
+        return StorageObservation(
+            block_size=usage.f_frsize,
+            free_bytes=usage.f_bavail * usage.f_frsize,
+            # btrfs answers zero total inodes: it has no fixed table to run out of.
+            free_inodes=usage.f_favail if usage.f_files else None,
+        )
 
     # ---- cleanup -------------------------------------------------------------------
 

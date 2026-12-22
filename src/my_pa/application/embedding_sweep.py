@@ -265,6 +265,8 @@ class IndexSweep:
         plans: list[tuple[SemanticSourceKind, list[tuple[str, str]]]],
         counts: Counter[str],
     ) -> None:
+        if not any(todo for _, todo in plans):
+            return  # nothing to embed: never touch the model (not even its probe)
         if not self._model.available():
             counts["skipped_unavailable"] += 1
             return

@@ -72,8 +72,11 @@ class FakeModel:
     def __init__(self) -> None:
         self.texts: list[str] = []
         self.up = True
+        #: Every availability probe: a pass with nothing to do must make none.
+        self.probes = 0
 
     def available(self, *, fresh: bool = False) -> bool:
+        self.probes += 1
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
@@ -461,7 +464,7 @@ def test_with_the_gate_off_gated_rows_go_even_while_the_model_is_asleep(
     asleep = FakeModel()
     asleep.up = False
     off = sweeper(migrated_engine, asleep).sweep(PRINCIPAL_A)
-    assert off.counts == {"gated_chunks_removed": 2, "skipped_unavailable": 1}
+    assert off.counts == {"gated_chunks_removed": 2}  # nothing pending: no probe
     assert rows(migrated_engine, PRINCIPAL_A) == []
 
 

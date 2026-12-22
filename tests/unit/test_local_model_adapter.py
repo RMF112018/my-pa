@@ -282,3 +282,70 @@ def test_a_fresh_probe_bypasses_the_cached_answer(runtime: tuple[_Runtime, str])
     assert model.available() is False  # still the cached answer
     assert model.available(fresh=True) is True
     assert model.available() is True  # and the fresh answer is what is cached now
+
+
+# --- owner 2026-12-21: short residency and the Mac capacity gate ---------------------
+
+
+def test_keep_alive_is_sent_on_judge_and_embed_only_when_set(
+    runtime: tuple[_Runtime, str],
+) -> None:
+    state, base = runtime
+    state.routes["/api/version"] = _version
+    state.routes["/api/embed"] = _embeddings
+    state.routes["/api/chat"] = lambda body: (200, {"message": {"content": '{"ok": true}'}})
+    short = _model(base, keep_alive_s=60)
+    short.embed(EmbedRequest(texts=("alpha",), purpose="index"))
+    short.judge(_judge_request())
+    _model(base).judge(_judge_request())
+    bodies = [body for path, body in state.requests if path in ("/api/embed", "/api/chat")]
+    assert [body.get("keep_alive") for body in bodies] == [60, 60, None]
+    assert "keep_alive" not in bodies[2]
+
+
+def test_a_non_positive_keep_alive_is_refused() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        _model("http://127.0.0.1:9", keep_alive_s=0)
+
+
+@pytest.mark.parametrize(
+    ("reply", "up"),
+    [
+        ((200, {"ok": True, "reasons": []}), True),
+        ((200, {"ok": False, "reasons": ["memory_pressure"]}), False),
+        ((200, {"ok": "yes"}), False),  # only a literal true lets the model run
+        ((200, b"not json"), False),
+        ((503, {"ok": True}), False),
+    ],
+)
+def test_the_capacity_answer_gates_the_probe(
+    runtime: tuple[_Runtime, str], reply: Reply, up: bool
+) -> None:
+    state, base = runtime
+    state.routes["/api/version"] = _version
+    state.routes["/capacity"] = lambda body: reply
+    model = _model(base, capacity_url=f"{base}/capacity")
+    assert model.available(fresh=True) is up
+    paths = [path for path, _ in state.requests]
+    # Busy: the runtime itself is never touched, not even its version probe.
+    assert paths == (["/capacity", "/api/version"] if up else ["/capacity"])
+
+
+def test_an_unreachable_capacity_endpoint_fails_closed(runtime: tuple[_Runtime, str]) -> None:
+    state, base = runtime
+    state.routes["/api/version"] = _version
+    model = _model(base, capacity_url="http://127.0.0.1:9/capacity")
+    assert model.available(fresh=True) is False
+    assert state.requests == []
+
+
+def test_without_a_capacity_url_the_probe_is_as_before(runtime: tuple[_Runtime, str]) -> None:
+    state, base = runtime
+    state.routes["/api/version"] = _version
+    assert _model(base).available(fresh=True) is True
+    assert [path for path, _ in state.requests] == ["/api/version"]
+
+
+def test_a_non_http_capacity_url_is_refused() -> None:
+    with pytest.raises(ValueError, match="capacity URL"):
+        _model("http://127.0.0.1:9", capacity_url="file:///etc/passwd")

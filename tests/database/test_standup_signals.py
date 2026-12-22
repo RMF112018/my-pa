@@ -121,6 +121,7 @@ class FakeJudge(FakeEmbedder):
         self.fresh = True
 
     def available(self, *, fresh: bool = False) -> bool:
+        self.probes += 1
         return self.fresh if fresh else self.up
 
     def judge(self, request: JudgeRequest) -> JudgeResult:
@@ -373,6 +374,17 @@ def test_a_second_pass_over_the_same_inputs_does_nothing(world: World) -> None:
     assert "runs_opened" not in report.counts
     assert sum(world.model.tasks.values()) == calls
     assert _signals(world) == before
+
+
+def test_a_pass_whose_standups_are_all_current_never_touches_the_model(world: World) -> None:
+    """Idle passes make no model call and no probe (owner, 2026-12-21: no useless loads)."""
+    world.standup_pass().sweep(PRINCIPAL_A)
+    world.model.probes = 0
+    world.model.up = False  # an asleep model is not even noticed when nothing needs it
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts.get("standups_current") == 1
+    assert "skipped_unavailable" not in report.counts
+    assert world.model.probes == 0
 
 
 def test_an_interrupted_pass_resumes_where_it_stopped(world: World) -> None:

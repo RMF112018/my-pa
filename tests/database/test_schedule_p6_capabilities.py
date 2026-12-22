@@ -122,7 +122,7 @@ class World:
     services: dict[tuple[bool, P6AdmissionLimits], ApplicationService] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.store = FilesystemFileWorkspaceStore(self.root)
+        self.store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         self.audit = SqlAlchemyAuditSink(self.engine)
 
     def service(self) -> ApplicationService:

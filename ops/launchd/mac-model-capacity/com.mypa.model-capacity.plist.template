@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Owner-installed. Replace __SCRIPT__ with this folder's absolute path to
+     mac_model_capacity.py and __TAILNET_IP__ with the Mac's tailnet address
+     (the host in MY_PA_LOCAL_MODEL_URL). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mypa.model-capacity</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string><string>-I</string><string>__SCRIPT__</string>
+    <string>--host</string><string>__TAILNET_IP__</string>
+    <string>--port</string><string>11435</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/com.mypa.model-capacity.err</string>
+</dict>
+</plist>

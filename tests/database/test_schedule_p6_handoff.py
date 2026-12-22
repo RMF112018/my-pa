@@ -134,7 +134,7 @@ class World:
     def __init__(self, engine: Engine, root: Path) -> None:
         self.engine = engine
         self.root = root
-        self.store = FilesystemFileWorkspaceStore(root)
+        self.store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
         audit = SqlAlchemyAuditSink(engine)
 
         def unit_of_work() -> UnitOfWork:

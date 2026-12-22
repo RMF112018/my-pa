@@ -352,11 +352,14 @@ class PrepGradingSweep:
         if state.allowed < 1:
             report.add("skipped_no_budget")
             return report
+        self._reopen_over_budget(principal_id, report)
+        work = self._pending(principal_id, now, report)
+        if not work:
+            # Nothing to grade: never touch the model (not even its probe).
+            return report
         if not self._model.available(fresh=True):
             report.add("skipped_unavailable")
             return report
-        self._reopen_over_budget(principal_id, report)
-        work = self._pending(principal_id, now, report)
         try:
             for item in work[:MAX_RUNS_PER_PASS]:
                 if report.counts["judge_calls"] >= state.allowed:

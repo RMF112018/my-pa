@@ -169,7 +169,7 @@ class World:
 
     def service(self, *, composed: bool = True) -> ApplicationService:
         audit = SqlAlchemyAuditSink(self.audit_engine)
-        store = FilesystemFileWorkspaceStore(self.root)
+        store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         return ApplicationService(
             unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
             limits=DEFAULT_LIMITS,
@@ -856,6 +856,15 @@ def test_the_budget_and_the_daytime_rule_bound_a_pass(world: World) -> None:
     assert world.sweep(window=(time(1), time(2)), daytime_max_calls=0)["skipped_no_budget"] == 1
     world.model.up = False
     assert world.sweep()["skipped_unavailable"] == 1
+
+
+def test_a_pass_with_nothing_pending_never_touches_the_model(world: World) -> None:
+    """No pending record: no judge call and no probe (owner, 2026-12-21: no useless loads)."""
+    world.model.up = False
+    counts = world.sweep()
+    assert counts.get("records_pending", 0) == 0
+    assert "skipped_unavailable" not in counts
+    assert (world.model.probes, world.model.judgements) == (0, [])
 
 
 def test_meetings_context_read_is_byte_identical_around_planning(world: World) -> None:

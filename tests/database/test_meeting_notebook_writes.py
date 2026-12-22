@@ -126,7 +126,7 @@ class Bench:
     logs: list[Mapping[str, object]] = field(default_factory=list)
 
     def pull(self) -> NotebookReadsPull:
-        store = FilesystemFileWorkspaceStore(self.world.root)
+        store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         return NotebookReadsPull(
             sessions=notebook_read_sessions(self.world.engine),
             unit_of_work=ingest_unit_of_work(self.world.engine),
@@ -139,7 +139,7 @@ class Bench:
         )
 
     def writer(self, settings: NotebookWriteSettings | None = None) -> NotebookWriter:
-        store = FilesystemFileWorkspaceStore(self.world.root)
+        store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         counter = iter(range(1, 10_000))
         return NotebookWriter(
             sessions=notebook_read_sessions(self.world.engine),

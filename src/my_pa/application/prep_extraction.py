@@ -240,12 +240,15 @@ class PrepExtractionSweep:
         if allowed < 1:
             report.add("skipped_no_budget")
             return report
-        if not self._model.available(fresh=True):
-            report.add("skipped_unavailable")
-            return report
         horizon = timedelta(days=budget.horizon_days) if off_hours else _DAYTIME_HORIZON
         self._expire_gave_up(principal_id, now, report)
         work = self._pending(principal_id, now, now + horizon, report)
+        if not work:
+            # Nothing to judge: never touch the model (not even its probe).
+            return report
+        if not self._model.available(fresh=True):
+            report.add("skipped_unavailable")
+            return report
         state = _Pass(started=started, allowed=allowed)
         try:
             for item in work[:MAX_RECORDS_PER_PASS]:

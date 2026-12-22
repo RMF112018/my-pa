@@ -179,7 +179,7 @@ class GradeWorld(World):
 
     def service(self, *, composed: bool = True) -> ApplicationService:
         audit = SqlAlchemyAuditSink(self.audit_engine)
-        store = FilesystemFileWorkspaceStore(self.root)
+        store = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
         return ApplicationService(
             unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
             limits=DEFAULT_LIMITS,
@@ -463,6 +463,15 @@ def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: Grad
     assert grade["useful"] == 4
     # The ledger key holds: the same pass again makes no call.
     assert world.grade().get("judge_calls", 0) == 0
+
+
+def test_a_pass_with_nothing_to_grade_never_touches_the_model(world: GradeWorld) -> None:
+    """No ready run: no judge call and no probe (owner, 2026-12-21: no useless loads)."""
+    world.model.up = False
+    counts = world.grade()
+    assert counts["judge_calls"] == 0
+    assert "skipped_unavailable" not in counts
+    assert (world.model.probes, world.model.judgements) == (0, [])
 
 
 def test_a_stored_grade_refuses_update_and_delete(world: GradeWorld) -> None:

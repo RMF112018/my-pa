@@ -310,6 +310,24 @@ def _is_https_origin(value: str) -> bool:
     )
 
 
+def _is_http_url(value: str) -> bool:
+    """True when `value` is an http(s) URL with a host, any path, no query or userinfo."""
+    try:
+        parsed = urlsplit(value)
+        port_ok = parsed.port is None or parsed.port > 0
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and port_ok
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
 def _is_runtime_base_url(value: str) -> bool:
     """True when `value` is an http(s) base URL: a host, no path, query or userinfo."""
     try:
@@ -820,6 +838,19 @@ class Settings(StrictModel):
     local_model_embed_num_ctx: Annotated[int, AfterValidator(_runtime_context)] = Field(
         default=8192, ge=0, le=131_072
     )
+    #: How long the runtime keeps a model loaded after a sweep's last call, env
+    #: `MY_PA_LOCAL_MODEL_KEEP_ALIVE_SECONDS`, 0..3600, default 60 (owner,
+    #: 2026-12-21: free the Mac's memory soon after a pass instead of holding a
+    #: ~12 GB judge model for the runtime's 5-minute default). Sent on every sweep
+    #: embed and judge call; interactive queries keep the runtime default. 0 sends
+    #: none, the payload as it was before.
+    local_model_keep_alive_seconds: int = Field(default=60, ge=0, le=3600)
+    #: The Mac's model-capacity endpoint, env `MY_PA_LOCAL_MODEL_CAPACITY_URL`
+    #: (owner, 2026-12-21), e.g. `http://<mac-tailnet-address>:11435/capacity`.
+    #: Empty (default): not consulted. Set: every sweep's availability probe asks
+    #: it first, and only `{"ok": true}` lets the pass call the model; busy,
+    #: unreachable or malformed means the pass is skipped with its work kept.
+    local_model_capacity_url: str = Field(default="", repr=False)
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
     #: the new name, and every pass deletes the rows of any other name (`nearest`
@@ -2042,6 +2073,11 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_LOCAL_MODEL_URL must be an http(s) base URL with a host and no "
                 "path, query or credentials"
+            )
+        if self.local_model_capacity_url and not _is_http_url(self.local_model_capacity_url):
+            raise SettingsError(
+                "MY_PA_LOCAL_MODEL_CAPACITY_URL must be an http(s) URL with a host and no "
+                "query or credentials"
             )
         if self.local_model_enabled and not self.local_model_url:
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")

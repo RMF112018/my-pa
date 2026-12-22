@@ -341,6 +341,7 @@ def _insert_root(engine: Engine, *, native: bool, **overrides: object) -> None:
     _execute(engine, statement, **values)
 
 
+@pytest.mark.migration_edge
 def test_a_native_root_row_needs_no_registration_and_a_sharepoint_one_still_does(
     empty_engine: Engine,
 ) -> None:
@@ -359,6 +360,7 @@ def test_a_native_root_row_needs_no_registration_and_a_sharepoint_one_still_does
         _insert_root(empty_engine, native=False)
 
 
+@pytest.mark.migration_edge
 @pytest.mark.parametrize(
     ("overrides", "constraint"),
     [
@@ -379,6 +381,7 @@ def test_the_native_checks_refuse_what_the_store_never_writes(
         _insert_root(empty_engine, native=True, **overrides)
 
 
+@pytest.mark.migration_edge
 def test_a_sharepoint_root_may_not_claim_the_native_side(empty_engine: Engine) -> None:
     command.upgrade(_config(), REVISION)
     _owned_project(empty_engine)
@@ -399,6 +402,7 @@ def test_a_sharepoint_root_may_not_claim_the_native_side(empty_engine: Engine) -
         _insert_root(empty_engine, native=False, d="b!other-drive", side=NATIVE_SIDE)
 
 
+@pytest.mark.migration_edge
 def test_a_downgrade_refuses_while_a_native_root_exists_and_restores_otherwise(
     empty_engine: Engine,
 ) -> None:

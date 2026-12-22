@@ -311,6 +311,7 @@ _VECTOR: Final = (
 )
 
 
+@pytest.mark.migration_edge
 def test_the_revision_admits_both_reads_stores_the_vector_and_restores_on_downgrade(
     empty_engine: Engine,
 ) -> None:
@@ -331,6 +332,7 @@ def test_the_revision_admits_both_reads_stores_the_vector_and_restores_on_downgr
     assert _scalar(empty_engine, _VECTOR) == 0
 
 
+@pytest.mark.migration_edge
 def test_both_reads_are_audited_and_the_downgrade_refuses_while_one_is(
     empty_engine: Engine,
 ) -> None:

@@ -1,7 +1,7 @@
 """Project Document Intelligence: native corpus roots (WP-NIX-1).
 
 Revision ID: 7c1698fa0d84
-Revises: 36fbb2ff93b7
+Revises: b1d4d3c449c9
 Create Date: 2026-12-22
 
 My PA's own index covers the owner's NAS corpus, not only the SharePoint
@@ -14,7 +14,7 @@ this revision:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `36fbb2ff93b7`;
+   `55P03` and leaves the database at `b1d4d3c449c9`;
 2. adds `knowledge.project_document_mirror_roots.root_kind`, `TEXT NOT NULL
    DEFAULT 'sharepoint'` (every existing root is a SharePoint mirror), with its
    CHECK `a_pdi_mirror_root_kind_is_known`;
@@ -54,7 +54,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "7c1698fa0d84"
-down_revision: str | None = "36fbb2ff93b7"
+down_revision: str | None = "b1d4d3c449c9"
 branch_labels: str | None = None
 depends_on: str | None = None
 

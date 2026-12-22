@@ -279,7 +279,7 @@ def test_reregistering_keeps_the_switch_and_a_renamed_label_is_decisive(world: W
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 REVISION: Final = "7c1698fa0d84"
-PARENT: Final = "36fbb2ff93b7"
+PARENT: Final = "b1d4d3c449c9"
 M_PRINCIPAL: Final = "prn_pdinativemig0001"
 M_PROJECT: Final = "prj_pdinativemig0001"
 M_DRIVE: Final = "nas_" + "0123456789abcdef" * 2

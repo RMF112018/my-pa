@@ -163,6 +163,7 @@ def test_the_switch_on_extracts_and_classifies_under_every_constraint(eworld: CW
     assert written & {extractor for _p, _d, extractor in NEW.values()}
 
 
+@pytest.mark.migration_edge
 def test_the_downgrade_refuses_while_a_row_of_an_extended_format_exists(
     empty_engine: Engine,
 ) -> None:

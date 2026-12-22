@@ -611,6 +611,11 @@ class ExtractionLimits:
     #: at most this many paragraphs, rows or lines (so empty units still flush).
     target_passage_chars: int = 4000
     max_block_units: int = 500
+    #: WP-PDI-26: `1` adds a PDF's ruled vector schedules as one unit per row
+    #: (`schedules`), `0` (the default) leaves PDF units as before. An int, as
+    #: every limit crosses to the extraction child as one. Part of a PDF's
+    #: `checkpoint_profile` only when on, so off changes no stored checkpoint.
+    schedule_tables: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1622,6 +1627,9 @@ def checkpoint_profile(limits: ExtractionLimits, extractor_id: str) -> str:
         paged = ",".join(f"{name}={getattr(limits, name)}" for name in _PROFILE_FIELDS)
         members = sorted({**UNIT_SEGMENTATION, **_PROFILE_REVISIONS}.items())
         values += f",{paged},members={members}"
+    if extractor_id == "pdf" and limits.schedule_tables:
+        # WP-PDI-26: schedule rows are units of their page; off, the digest is unchanged.
+        values += ",schedule_tables=1"
     digest = hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     return f"cp{_PROFILE_REVISIONS.get(extractor_id, 1)}-{digest}"
 

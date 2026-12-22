@@ -42,6 +42,12 @@ carries `..._decrypted` as its method (`decrypted_method`). With no candidate
 that opens it the document is `deferred` (`password_required`), never final; a
 security handler pdfium does not implement is `unsupported`
 (`unsupported_encryption`). No password is logged or kept beyond the open.
+
+WP-PDI-26. With `limits.schedule_tables` on, a text-layer page's ruled vector
+schedules (`schedules`) follow its page unit, one unit per schedule row
+(`schedule K row R page N`, method `SCHEDULE_METHOD`); the page unit is
+unchanged. A page the schedule reader cannot assess keeps its text
+(`schedule_page_failed` in `ocr_events`). OCR'd pages get no schedule units.
 """
 
 from __future__ import annotations
@@ -83,8 +89,9 @@ from my_pa.domain.project_documents.extraction import (
     partial_reason,
     pending_pages,
     reduced_ocr_method,
+    unit_page,
 )
-from my_pa.infrastructure.document_extraction import heartbeat
+from my_pa.infrastructure.document_extraction import heartbeat, schedules
 from my_pa.infrastructure.document_extraction.raster import (
     PageRecovery,
     PageUnfinishedError,
@@ -134,6 +141,27 @@ def _prime_last_error() -> None:
     except pdfium.PdfiumError:
         return
     primer.close()
+
+
+def _schedule_units(
+    document: Any,  # noqa: ANN401 - a pdfium document
+    index: int,
+    events: Counter[str],
+) -> list[tuple[str, str]]:
+    """Page `index`'s schedule rows as `(locator, text)` (WP-PDI-26); `[]` if unreadable."""
+    page = document[index]
+    try:
+        textpage = page.get_textpage()
+        try:
+            found = schedules.page_schedules(page.raw, textpage.raw, events)
+        finally:
+            textpage.close()
+    except (ValueError, ArithmeticError, IndexError, pdfium.PdfiumError):
+        events["schedule_page_failed"] += 1
+        return []
+    finally:
+        page.close()
+    return schedules.schedule_units(index + 1, found)
 
 
 def _page_text(document: Any, index: int) -> str:  # noqa: ANN401 - a pdfium document
@@ -374,18 +402,23 @@ def _extract_whole(
     gaps: list[str] = []
     needs_ocr: list[int] = []
     inspected = 0
+    events: Counter[str] = Counter()
     for index in range(granted):
         text = _page_text(document, index)
         if _visible(text) >= limits.min_page_text_chars:
             inspected += 1
             if not collector.add(f"page {index + 1}", text, _METHOD):
                 break
+            if limits.schedule_tables and not all(
+                collector.add(locator, row, schedules.SCHEDULE_METHOD)
+                for locator, row in _schedule_units(document, index, events)
+            ):
+                break
         else:
             needs_ocr.append(index)
     if granted < total:
         gaps.append(f"pages {page_ranges(range(granted + 1, total + 1))}: {PENDING}")
     ocr_done, retry, reason = 0, False, None
-    events: Counter[str] = Counter()
     if needs_ocr and not collector.full:
         try:
             ocr_done, retry, reason = _ocr_pages(
@@ -414,7 +447,7 @@ def _extract_whole(
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
         reason=reason or partial_reason(gaps, more=collector.more),
-        units=tuple(sorted(collector.units, key=lambda unit: int(unit.locator.split()[1]))),
+        units=tuple(sorted(collector.units, key=lambda unit: unit_page(unit.locator))),
         total_units=total,
         inspected_units=inspected,
         gaps=tuple(gaps),
@@ -562,6 +595,9 @@ def _extract_window(
         heartbeat.beat()
         if _visible(text) >= limits.min_page_text_chars:
             collector.add(f"page {number}", text, _METHOD)
+            if limits.schedule_tables:
+                for locator, row in _schedule_units(document, index, events):
+                    collector.add(locator, row, schedules.SCHEDULE_METHOD)
             inspected += 1
             done = number
             continue

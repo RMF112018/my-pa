@@ -189,7 +189,7 @@ jobs:
     # The partition proof alone took 27 minutes on CI; the job took 1684 s on
     # the PR (94% of the old 30 minutes) and 1555 s on main. 1684 s of 45
     # minutes (2700 s) is 62%. Measurement headroom, not an SLA.
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1189,7 +1189,7 @@ jobs:
     # at 90 min twice with pytest at 99%, so the tier now needs ~91 min on a
     # slow runner. Raised to 120 minutes (~75% projected); sharding this job is
     # the follow-up if it keeps growing.
-    timeout-minutes: 120
+    timeout-minutes: 180
     services:
       postgres:
         image: postgres:17

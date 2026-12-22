@@ -28605,6 +28605,16 @@ project_document_mirror_roots = Table(
     Column("registered_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("disabled_at", DateTime(timezone=True)),
+    #: WP-NIX-1: `sharepoint` (a registry-bound library mirror) or `native` (a
+    #: directory of the owner's NAS corpus indexed by My PA alone).
+    Column("root_kind", Text, nullable=False, server_default=text("'sharepoint'")),
+    #: The project a SharePoint root's registration foreign key names; NULL for a
+    #: native root, which needs no WP-PDI-1 registration.
+    Column(
+        "registered_project_id",
+        Text,
+        Computed("CASE WHEN root_kind = 'sharepoint' THEN project_id END", persisted=True),
+    ),
     PrimaryKeyConstraint(
         "principal_id", "project_id", "drive_id", name="project_document_mirror_roots_pkey"
     ),

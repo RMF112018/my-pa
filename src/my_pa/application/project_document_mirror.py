@@ -34,6 +34,13 @@ the registry, never from a directory name. A root is registered disabled.
    changed rows are written. A pass therefore reconciles whenever the INDEX
    head, the receipt or an observation moved.
 
+**Native roots** (WP-NIX-1, `register_native`). A directory of the owner's NAS
+corpus registered for a project the Principal owns, with no WP-PDI-1
+registration, registry, receipt or INDEX. A pass lists, observes and hashes it
+exactly as above (steps 2 and 3) and records its counts; it reads no receipt and
+never reconciles (step 1 and 4), so a native root holds no binding. Its hashed
+files are WP-PDI-10's input like any other observation.
+
 `run(dry_run=True)` reads and decides but writes nothing and hashes nothing.
 """
 
@@ -62,6 +69,7 @@ from my_pa.domain.project_documents.catalog import Registration
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import (
     DEFAULT_EXCLUSIONS,
+    NATIVE_SIDE,
     POLICY_VERSION,
     Decision,
     LocalFile,
@@ -70,10 +78,12 @@ from my_pa.domain.project_documents.mirror_sync import (
     ReceiptError,
     ReceiptRow,
     Reconciliation,
+    RootKind,
     RootRecord,
     RootState,
     SourceItem,
     excluded,
+    native_drive_id,
     parse_receipt,
     reconcile,
     safe_relative,
@@ -341,6 +351,72 @@ class ProjectDocumentMirrors:
             raise MirrorRefusedError("drive_not_in_registry")
         return scope
 
+    def register_native(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        workspace_id: str,
+        root_path: str,
+        name: str,
+        exclusions: Sequence[str] = DEFAULT_EXCLUSIONS,
+    ) -> RootRecord:
+        """Register (or refresh) one native corpus root, disabled until `set_enabled`.
+
+        The project must be the Principal's; no PDI registration is needed. The
+        directory must exist in the workspace and must not be another root's
+        directory. Its drive id is `native_drive_id(workspace, root_path)`.
+        """
+        root_path = root_path.strip("/")
+        if not safe_relative(root_path):
+            raise MirrorRefusedError("invalid_path")
+        label = name.strip()
+        if not label or len(label) > 256:
+            raise MirrorRefusedError("invalid_name")
+        if not exclusions or len(exclusions) > 64 or any(not p for p in exclusions):
+            raise MirrorRefusedError("invalid_exclusions")
+        parent, _, leaf = root_path.rpartition("/")
+        drive_id = native_drive_id(workspace_id, root_path)
+        with self._sessions() as session:
+            if not session.owns_project(principal_id, project_id):
+                raise MirrorRefusedError("not_found")
+            taken = [
+                root
+                for root in session.roots(principal_id)
+                if root.workspace_id == workspace_id
+                and root.library_root == root_path
+                and (root.project_id, root.drive_id) != (project_id, drive_id)
+            ]
+        if taken:
+            raise MirrorRefusedError("library_root_taken")
+        try:
+            entry = self._stores(workspace_id).stat(root_path)
+        except LookupError:
+            raise MirrorRefusedError("workspace_unavailable") from None
+        except (FilesDomainError, FileWorkspaceUnavailableError):
+            raise MirrorRefusedError("library_root_missing") from None
+        if entry.kind is not EntryKind.DIRECTORY:
+            raise MirrorRefusedError("library_root_missing")
+        candidate = RootRecord(
+            project_id=project_id,
+            drive_id=drive_id,
+            library_side=NATIVE_SIDE,
+            library_name=label,
+            workspace_id=workspace_id,
+            mirror_root=parent,
+            library_subroot=leaf,
+            receipt_dir="",
+            source_prefix="",
+            exclusions=tuple(exclusions),
+            policy_version=POLICY_VERSION,
+            enabled=False,
+            registry_sha256="",
+            kind=RootKind.NATIVE,
+        )
+        with self._exclusive(), self._sessions() as session:
+            enabled = session.upsert_root(principal_id, candidate, self._clock())
+        return replace(candidate, enabled=enabled)
+
     def set_enabled(
         self, principal_id: str, project_id: str, drive_id: str, *, enabled: bool
     ) -> None:
@@ -426,7 +502,9 @@ class ProjectDocumentMirrors:
             state = (
                 session.root_state(principal_id, record.project_id, record.drive_id) or RootState()
             )
-        state, fresh = self._receipt(principal_id, record, store, state, dry_run, report)
+        fresh: Receipt | None = None
+        if not record.native:
+            state, fresh = self._receipt(principal_id, record, store, state, dry_run, report)
         listing, complete = self._enumerate(store, record, nested, budget)
         report.counts["files_listed"] += len(listing)
         if not complete:
@@ -463,6 +541,8 @@ class ProjectDocumentMirrors:
                         failure_code=None,
                     )
             return summary
+        if record.native:
+            return self._native_summary(principal_id, record, merged, summary, dry_run)
         with self._sessions() as session:
             sources = session.current_sources(principal_id, record.project_id, record.drive_id)
             head = session.index_head(principal_id, record.project_id)
@@ -492,6 +572,39 @@ class ProjectDocumentMirrors:
         )
         if not dry_run:
             self._commit(principal_id, record, state, outcome, counts, head, report)
+        return summary
+
+    def _native_summary(
+        self,
+        principal_id: str,
+        record: RootRecord,
+        merged: dict[str, tuple[LocalFile, int, datetime]],
+        summary: dict[str, object],
+        dry_run: bool,
+    ) -> dict[str, object]:
+        """A native root after a complete listing: its observation counts, no binding."""
+        states = Counter(local.state.value for local, _mtime, _seen in merged.values())
+        counts = {state.value: states.get(state.value, 0) for state in LocalState}
+        pending = counts[LocalState.SEEN.value] + counts[LocalState.UNSTABLE.value]
+        summary.update(
+            {"by_state": dict(sorted(counts.items())), "local_files": len(merged), "native": True}
+        )
+        if not dry_run:
+            now = self._clock()
+            with self._sessions() as session:
+                session.save_state(
+                    principal_id,
+                    record.project_id,
+                    record.drive_id,
+                    now,
+                    enumeration_complete=True,
+                    local_files=len(merged),
+                    local_unmapped=0,
+                    local_pending_hash=pending,
+                    counts=counts,
+                    last_pass_at=now,
+                    failure_code=None,
+                )
         return summary
 
     def _commit(

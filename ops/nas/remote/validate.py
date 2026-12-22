@@ -47,6 +47,63 @@ def _service_lines(compose: str, service: str) -> list[str]:
     ]
 
 
+#: Every line of the converter's service that keeps it apart (WP-PDI-25): each exactly once.
+_CONVERTER_LINES = (
+    "network_mode: none",
+    "read_only: true",
+    "cap_drop: [ALL]",
+    'security_opt: ["no-new-privileges:true"]',
+    "init: true",
+    'user: "${MY_PA_REMOTE_UID:?dedicated non-root uid required}:'
+    '${MY_PA_REMOTE_GID:?dedicated non-root gid required}"',
+    'cpuset: "${MY_PA_PDI_CONVERTER_CPUSET:?PDI converter CPU set required}"',
+    'mem_limit: "${MY_PA_PDI_CONVERTER_MEMORY:?PDI converter memory limit required}"',
+    "command: [python, -m, my_pa.bootstrap.project_document_converter, serve]",
+    "healthcheck:",
+    "test: [CMD, python, -m, my_pa.bootstrap.project_document_converter, health]",
+    "target: /run/my-pa/pdi-converter",
+)
+_CONVERTER_FORBIDDEN = (
+    "networks:",
+    "ports:",
+    "expose:",
+    "links:",
+    "extra_hosts:",
+    "env_file:",
+    "environment:",
+    "secrets:",
+    "configs:",
+    "privileged:",
+    "cap_add:",
+    "devices:",
+    "pid:",
+    "ipc:",
+    "volumes_from:",
+    "extends:",
+)
+
+
+def _converter_errors(root: Path, unsupported: tuple[str, ...]) -> list[str]:
+    """The converter's overlay: no network, no secret, no mount but its socket's directory."""
+    overlay = (root / "compose.pdi-converter.remote.example.yml").read_text(encoding="utf-8")
+    errors: list[str] = []
+    lines = [line.strip() for line in _service_lines(overlay, "my-pa-pdi-converter")]
+    if any(lines.count(line) != 1 for line in _CONVERTER_LINES):
+        errors.append("pdi_converter_contract")
+    if any(line.startswith(_CONVERTER_FORBIDDEN) for line in lines):
+        errors.append("pdi_converter_forbidden_authority")
+    if any(line.startswith(unsupported) for line in lines):
+        errors.append("pdi_converter_unsupported_synology_cgroup_control")
+    if sum("target:" in line or "source:" in line for line in lines) != 2:
+        errors.append("pdi_converter_mounts")
+    worker = [line.strip() for line in _service_lines(overlay, "my-pa-cycle-scheduler")]
+    if "target: /run/my-pa/pdi-converter" not in worker or "read_only: true" not in worker:
+        errors.append("pdi_converter_worker_mount")
+    if any(line.startswith("MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED") for line in worker):
+        errors.append("pdi_converter_switch_on")
+    return errors
+
+
 def validate(root: Path = ROOT) -> list[str]:
     compose = (root / "compose.yml").read_text(encoding="utf-8")
     fallback = (root / "compose.loopback.yml").read_text(encoding="utf-8")
@@ -89,6 +146,7 @@ def validate(root: Path = ROOT) -> list[str]:
             errors.append(f"{service}_unsupported_synology_cgroup_control")
         if any(active.count(line) != 1 for line in expected):
             errors.append(f"{service}_resource_contract")
+    errors.extend(_converter_errors(root, unsupported))
     environment: dict[str, list[str]] = {}
     for line in (root / "compose.env.example").read_text(encoding="utf-8").splitlines():
         if not line or line.lstrip().startswith("#") or "=" not in line:
@@ -103,6 +161,8 @@ def validate(root: Path = ROOT) -> list[str]:
         "MY_PA_REMOTE_MEMORY": ["896m"],
         "MY_PA_CLOUDFLARED_CPUSET": ["1"],
         "MY_PA_CLOUDFLARED_MEMORY": ["256m"],
+        "MY_PA_PDI_CONVERTER_CPUSET": ["1"],
+        "MY_PA_PDI_CONVERTER_MEMORY": ["1536m"],
     }
     if any(environment.get(key) != value for key, value in expected_environment.items()):
         errors.append("resource_example_contract")

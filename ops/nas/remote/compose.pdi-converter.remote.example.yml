@@ -1,0 +1,59 @@
+# The PDI file converter (WP-PDI-25): MPXJ and headless LibreOffice in a container of their own,
+# WITHOUT ANY NETWORK. Used WITH ops/nas/remote/compose.yml, the live overlays in the app
+# container's com.docker.compose.project.config_files label and
+# ops/nas/remote/compose.cycle-scheduler.remote.example.yml, project my-pa-remote-mcp.
+# Runbook: ops/runbooks/project-document-admission.md (Converter container). Not a secret.
+# UNEXECUTED / OPERATOR-GATED: nothing here has been run on the NAS.
+#
+# * my-pa-pdi-converter has `network_mode: none`, no env file, no environment, no secret, no
+#   document mount and no published port. Its one mount is the directory of its UNIX socket. It
+#   refuses to work (exit 3, or `refused` per job) unless it can show it has only loopback.
+# * my-pa-cycle-scheduler gets the same directory READ-ONLY: connecting to the socket needs no
+#   more. Documents cross the socket as bytes; nothing else is shared.
+# * Both run as MY_PA_REMOTE_UID: the socket is 0600. Create the directory first, 0700, owned by
+#   that uid, on a local volume (a UNIX socket does not work across a network file system).
+# * mem_limit covers the converter, the service and the tmpfs work area together. There is no
+#   process-count limit: validate.py refuses the control, which this Synology kernel lacks.
+# With MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED off (the default) nothing uses the service.
+# Turn it on only after the runbook's checks.
+services:
+  my-pa-pdi-converter:
+    profiles: [remote-mcp, remote-edge]
+    image: "${MY_PA_APP_IMAGE_ID:?exact my-pa image id required}"
+    platform: linux/amd64
+    user: "${MY_PA_REMOTE_UID:?dedicated non-root uid required}:${MY_PA_REMOTE_GID:?dedicated non-root gid required}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: [python, -m, my_pa.bootstrap.project_document_converter, serve]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /work:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpuset: "${MY_PA_PDI_CONVERTER_CPUSET:?PDI converter CPU set required}"
+    mem_limit: "${MY_PA_PDI_CONVERTER_MEMORY:?PDI converter memory limit required}"
+    volumes:
+      - type: bind
+        source: "${MY_PA_PDI_CONVERTER_SOCKET_DIR:?PDI converter socket directory required}"
+        target: /run/my-pa/pdi-converter
+    healthcheck:
+      test: [CMD, python, -m, my_pa.bootstrap.project_document_converter, health]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+    labels:
+      io.my-pa.runtime-role: pdi-converter
+      io.my-pa.background-worker: "true"
+  my-pa-cycle-scheduler:
+    environment:
+      MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET: /run/my-pa/pdi-converter/converter.sock
+      # MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED: "true"
+    volumes:
+      - type: bind
+        source: "${MY_PA_PDI_CONVERTER_SOCKET_DIR:?PDI converter socket directory required}"
+        target: /run/my-pa/pdi-converter
+        read_only: true

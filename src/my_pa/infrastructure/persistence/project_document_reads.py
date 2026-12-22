@@ -40,10 +40,12 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    exists,
     false,
     func,
     literal,
     literal_column,
+    not_,
     or_,
     select,
     true,
@@ -59,6 +61,7 @@ from my_pa.domain.project_documents.association import AssociationRecord
 from my_pa.domain.project_documents.catalog import AdmissionRecord, PassageEvidence
 from my_pa.domain.project_documents.content import ObjectStatus
 from my_pa.domain.project_documents.contract import LIVE, PublicationKind
+from my_pa.domain.project_documents.extraction import NO_EXTRACTOR
 from my_pa.domain.project_documents.health import (
     EXTRACTION_BLOCKING_REASONS,
     ConsumerHealth,
@@ -313,6 +316,24 @@ def _phrase_within_a_field(query: ParsedQuery) -> list[ColumnElement[bool]]:
 
 def _gaps(value: object) -> tuple[str, ...]:
     return tuple(str(gap) for gap in value) if isinstance(value, list) else ()
+
+
+def _superseded(table: Any) -> Any:  # noqa: ANN401
+    """A `none` job of bytes another extractor has a job for (WP-PDI-25).
+
+    Switching the extended formats on re-queues a file under its new route and
+    leaves the old `none` row: health counts the file once, by the new job.
+    """
+    other: Any = table.alias("newer")
+    return and_(
+        table.c.extractor_id == NO_EXTRACTOR.extractor_id,
+        exists().where(
+            matching_partition_criterion(other, table),
+            other.c.project_id == table.c.project_id,
+            other.c.sha256 == table.c.sha256,
+            other.c.extractor_id != NO_EXTRACTOR.extractor_id,
+        ),
+    )
 
 
 class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadRepository):
@@ -1317,8 +1338,11 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         success: Any,  # noqa: ANN401
         retry: Sequence[Any],
         unsettled: Sequence[str],
+        superseded: Any = None,  # noqa: ANN401
     ) -> tuple[dict[str, int], dict[str, int], Row[Any]]:
         mine = self._mine(table, principal_id, project_id)
+        if superseded is not None:
+            mine = and_(mine, not_(superseded))
         by_status = self._counted(
             select(table.c.status, func.count()).where(mine).group_by(table.c.status)
         )
@@ -1350,8 +1374,9 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             success=jobs.c.staged_at,
             retry=(jobs.c.next_attempt_at,),
             unsettled=("deferred", "failed", "partial", "unsupported"),
+            superseded=_superseded(jobs),
         )
-        mine = self._mine(jobs, principal_id, project_id)
+        mine = and_(self._mine(jobs, principal_id, project_id), not_(_superseded(jobs)))
         blocked_reason = func.coalesce(jobs.c.reason, literal("no_retry_time")).label("reason")
         extraction = JobQueueHealth(
             by_status=by_status,
@@ -1383,8 +1408,9 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             success=jobs.c.classified_at,
             retry=(jobs.c.next_attempt_at, jobs.c.model_next_attempt_at),
             unsettled=("failed",),
+            superseded=_superseded(jobs),
         )
-        mine = self._mine(jobs, principal_id, project_id)
+        mine = and_(self._mine(jobs, principal_id, project_id), not_(_superseded(jobs)))
         classification = JobQueueHealth(
             by_status=by_status,
             reasons=reasons,

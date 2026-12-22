@@ -40,8 +40,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
 
+from my_pa.domain.project_documents.containers import ITEM_LOCATOR, SPAN_LOCATOR
 from my_pa.domain.project_documents.extraction import (
     ARCHIVE_LIMITS_EXCEEDED,
+    CONTAINER_EXTRACTORS,
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
     HELD_MEMORY,
@@ -52,6 +54,7 @@ from my_pa.domain.project_documents.extraction import (
     MAX_FAILURES,
     PAGE_PENDING_METHOD,
     PAGES_PENDING,
+    PENDING,
     PROGRESS_LOCATOR,
     Candidate,
     CheckpointSource,
@@ -601,7 +604,12 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     # --- coverage -----------------------------------------------------------------
 
     def library_counts(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        *,
+        extended: bool = False,
     ) -> list[dict[str, object]]:
         """Per enabled library: files observed, awaiting a stable hash, and by job status.
 
@@ -651,7 +659,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         for file in self.stable_observations(principal_id):
             if project_id is not None and file.project_id != project_id:
                 continue
-            extractor, _ = select_extractor(file.path)
+            extractor, _ = select_extractor(file.path, extended=extended)
             job = queue.get(
                 (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
             )
@@ -717,7 +725,14 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         `PROGRESS_LOCATOR` unit: its read regions, never text) keeps its unit,
         so a paged document resumes its held pages from the light read too.
         """
+        first = checkpoints.c.units.op("->")(0)
         progress_only = case(
+            (
+                # WP-PDI-25: a container's row keeps its state (`containers`), its
+                # first unit, and none of the content units after it.
+                first.op("->>")(0).in_([SPAN_LOCATOR, ITEM_LOCATOR]),
+                func.jsonb_build_array(first),
+            ),
             (
                 and_(
                     func.jsonb_array_length(checkpoints.c.units) == 1,
@@ -988,12 +1003,26 @@ def resumable_documents(
                 ),
                 else_=None,
             ).label("held_why"),
+            # WP-PDI-25: a container's rows are positions, never pages (`containers`).
+            case(
+                (
+                    func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == ITEM_LOCATOR,
+                    cast(func.jsonb_extract_path_text(checkpoints.c.units, "0", "1"), JSONB).op(
+                        "->>"
+                    )("cause"),
+                ),
+                else_=None,
+            ).label("walk_cause"),
         )
         .select_from(checkpoints.join(jobs, current))
         .where(job_scope)
         .order_by(checkpoints.c.first_page)
     ):
         key = _key_of(row)
+        if row.extractor_id in CONTAINER_EXTRACTORS:
+            if row.walk_cause not in (None, PENDING):
+                held[key].append(row.first_page)
+            continue
         totals[key] = row.total_pages
         if not row.in_part and not row.legacy:
             ranges[key].append((row.first_page, row.last_page))

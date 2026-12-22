@@ -65,7 +65,11 @@ from my_pa.domain.project_documents.content_writer import (
     WriterState,
 )
 from my_pa.domain.project_documents.contract import PublicationKind
-from my_pa.domain.project_documents.extraction import PAGE_PENDING_METHOD, ResumableDocument
+from my_pa.domain.project_documents.extraction import (
+    PAGE_PENDING_METHOD,
+    ResumableDocument,
+    route_rank,
+)
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
 from my_pa.infrastructure.persistence.file_workspace import SqlFileWorkspaceRepository
@@ -157,6 +161,10 @@ def _ref(raw: object) -> tuple[str, str | None, int | None, int | None] | None:
         start if type(start) is int else None,
         end if type(end) is int else None,
     )
+
+
+def _rank(row: Row[Any]) -> int:
+    return route_rank(row.mirror_path, row.extractor_id)
 
 
 class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
@@ -557,6 +565,7 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                 current.c.item_id,
                 current.c.source_etag,
                 current.c.web_url,
+                bindings.c.mirror_path,
                 bindings.c.sha256,
                 bindings.c.status.label("binding_status"),
                 bindings.c.source_etag.label("binding_etag"),
@@ -583,8 +592,16 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                 extraction.c.extractor_version,
             )
         ).all()
-        found: list[Candidate] = []
+        # WP-PDI-25: one candidate per file, from the extractor its own name selects
+        # (`route_rank`) when the same bytes hold staged text of several.
+        best: dict[tuple[str, str], Any] = {}
         for row in rows:
+            file = (row.drive_id, row.item_id)
+            held = best.get(file)
+            if held is None or _rank(row) < _rank(held):
+                best[file] = row
+        found: list[Candidate] = []
+        for row in best.values():
             gaps = row.gaps if isinstance(row.gaps, list) else []
             found.append(
                 Candidate(

@@ -572,7 +572,141 @@ the position is counted.
 | EML (subject + first plain body) | `pdi-eml-v1` | `rfc5322_plain_body` | `subject`, `body lines A-B` |
 | PNG/JPEG/TIFF | `pdi-image-v1` | `ocr_tesseract` | `image`, `image page N` |
 
-A split passage carries `#n` (`page 3 #2`). Unsupported, never read:
+**Extended formats (WP-PDI-25, `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`,
+default off).** With the switch on, these are read too, each by a new profile
+(a new job key), so only files whose route changed are extracted again; every
+job the switch-off routing made stays exactly as it was. Every reader runs in the
+extraction child under the same limits, pacing and windows as the others.
+
+Off, every file goes to the reader it went to before. These things differ all the
+same, from the moment the new image runs:
+
+- a lone UTF-16 surrogate in a text becomes U+FFFD (a unit that held one could not
+  be stored);
+- a disk or a file size that has run out (`ENOSPC`, `EDQUOT`, `EFBIG`, `ENOMEM`)
+  defers a document as `resource_limit`, which is never counted, where it was a
+  counted `extractor_error`;
+- health leaves out a `none` job when another extractor has a job for the same bytes;
+- the content writer takes one candidate per file, and the classification reads
+  one job per file, by the file's own name, when the same bytes hold several;
+- whatever an extraction child started is killed when the child ends normally too,
+  not only when it is stopped.
+
+| Extractor | Profile | Method | Locators |
+|---|---|---|---|
+| Macro-enabled OOXML `.docm .dotm .xlsm .xltm .pptm .potm .ppsm` (the OOXML readers; the VBA project is never run) | `pdi-docm-v1`, `pdi-xlsm-v1`, `pdi-pptm-v1` | as DOCX/XLSX/PPTX | as DOCX/XLSX/PPTX; gap `macros: macros_not_executed` |
+| Outlook `.msg` (olefile): headers, then the plain body, else HTML (stripped), else RTF (decompressed); attachments read in place by their own readers; attached messages to depth 3 | `pdi-msg-v1` | `outlook_message` (attachments: their reader's) | `header`, `body lines A-B`, `attachment:N:name#<its locator>` |
+| Binary workbook `.xlsb` (pyxlsb records; cached values) | `pdi-xlsb-v1` | `xlsb_cached_values` | `'Sheet'!A1:F40`, `'Sheet' comments` |
+| `.zip` members, read in place by their own readers, to depth 3 | `pdi-zip-v1` | per member | `zip:path/in/archive#<its locator>` |
+| P6 `.xer` (read only, never imported to the schedule plane) | `pdi-xer-v1` | `p6_xer_tables` | `TABLE rows A-B` (PROJECT, CALENDAR with its week and exceptions, PROJWBS, TASK, TASKPRED, ...) |
+| MS Project `.mpp` (MPXJ on the image's pinned JRE, heap capped at 512 MiB) | `pdi-mpp-v1` | `mpxj_project` | `project`, `tasks rows A-B` (dates, WBS, predecessors, resources), `resources rows A-B`, `assignments rows A-B` (units, work, cost), `calendars rows A-B` (days, hours, exceptions) |
+| `.json .xml .url` | `pdi-markup-v1` | `text_decode` | `lines A-B` |
+| `.html .htm` (scripts and styles dropped; decoded by the charset it declares) | `pdi-html-v1` | `html_text` | `lines A-B` |
+| `.gif` (first frame, OCR) | `pdi-gif-v1` | `ocr_tesseract` | `image` |
+| Legacy `.doc .dot .xls .xlt .ppt .pot` (headless LibreOffice to OOXML, then the OOXML readers) | `pdi-doc-v1`, `pdi-xls-v1`, `pdi-ppt-v1` | `ooxml_*_converted` | as DOCX/XLSX/PPTX |
+| Any other suffix not named unsupported: content-sniffed | `pdi-sniff-v1` | `text_decode` | `lines A-B` |
+
+A container (`.msg`, `.zip`) is read member by member over as many passes as it
+needs. Its progress is kept in the same checkpoint table as a paged document's:
+settled text in member order, and one row for the rest still to read or for each
+place that waits. Settled members are never read again, and what later fills a
+waiting place moves no other passage. Only while the job is open: its rows are
+dropped when nothing is left.
+
+| What happens to a member | The container |
+|---|---|
+| The pass's units, characters, member count, inflated bytes, OCR pages or time are used | `partial` `pages_pending`; read on from there by the next pass |
+| It needs a password (`password_required`) | the place waits; read when the password file changes, never on time alone |
+| It needs OCR and there is no engine (`ocr_engine_unavailable`) | the pages wait; read when there is an engine |
+| Its converter is missing or refused to run (`converter_unavailable`), could not convert it (`conversion_failed`), or it hit a memory, disk or time limit | the place waits, retried alone with growing backoff, for ever |
+| It is over the part size or the ratio (`archive_limits_exceeded`) | tried once more at once with the elevated bounds, then retried so with backoff; it is not read while it is over those too |
+| Its reader fails (`extractor_error`) | retried; a permanent gap at the fourth failure |
+| Unsupported, malformed, encrypted inside the archive (`encrypted_member`), deeper than 3 (`nesting_depth_exceeded`) | a permanent gap; the rest is read |
+
+What a reader of these formats sees and does not read is a gap:
+
+| Gap | Where |
+|---|---|
+| `formulas_not_extracted` | an `.xlsb` sheet with formulas; their cached values are read |
+| `sheet_missing`, `sheet_truncated`, `cells_not_extracted`, `comments_not_extracted` | an `.xlsb` sheet listed without its part; one that ends inside its cells; a cell of an unknown kind or a string that is not there; notes that cannot be read |
+| `threaded_comments_not_extracted`, `drawing_text_not_extracted`, `chart_not_extracted`, `smartart_not_extracted`, `embedded_object_not_extracted`, `macros_not_executed` | `.xlsb`, as in `.xlsx` and `.xlsm` |
+| `charset_unknown`, `charset_undecodable` | `.html` (`document:`) and `.msg` (`message:`, its HTML, RTF or narrow text): the declared character set is not known, or does not decode the bytes; the text is read as well as it can be |
+| `calendar_data_not_extracted` | a `.xer` calendar whose data the schedule parser cannot read |
+
+So a job can stay `partial` with everything else staged: its `reason` and `gaps`
+name what it waits for. What is *not* read, ever: the members of the last row,
+the rows of a `.xer` after a line past one of the reader's bounds (gap
+`line N: p6_bound_exceeded`; every row before it is staged), and frames of a
+`.gif` after the first. A protected (S/MIME, IRM) message is a gap
+`message: unsupported_encryption`. Other new reasons: `binary_unrecognised`
+(sniffed binary, `unsupported`), and for a top-level file `converter_unavailable`
+and `conversion_failed` (`deferred`, retried with backoff).
+
+Converters (MPXJ, LibreOffice) never run in the worker. They run in a container
+of their own, `my-pa-pdi-converter`, which has **no network** (`network_mode:
+none`), no secret, no environment and no document mount. The extraction child
+sends it the bytes of one file over a UNIX socket and gets the converted copy
+back; it names an operation (`doc-docx`, `xls-xlsx`, `ppt-pptx`, `mpp-json`) and
+nothing else. The service works on one file at a time, in a private directory on
+a tmpfs that is removed after each, under its own memory limit. It kills the
+converter, and all it started, at the child's deadline or when the child goes
+away for any reason. A process that leaves the converter's group, session and
+parent does not escape: the service is a child subreaper, so it stays below the
+service, which kills and reaps all of its descendants after every job, before it
+answers. What this cannot do is outrun a program that starts processes faster than
+they are found, or end one the kernel holds. If anything is left after ten
+seconds the service stops (exit 4, `outcome: survivors` in its log) and the
+container with it, which ends every process in it; Docker restarts it empty, and
+the file waits as `converter_unavailable`. A process that kills the service
+itself (they have the same user) ends the container in the same way. LibreOffice gets a new profile per job with macros disabled
+(security level "very high", execution off), links from documents blocked and a
+proxy where nothing listens.
+
+The service proves its isolation itself, at start-up and before every job, from
+its own network namespace, and refuses to work otherwise: only `lo`, besides it
+only a kernel fallback tunnel device (`sit0`, `tunl0`, ...; the kernel puts one in
+every container) that is down and has no address, no address or route but
+loopback's, and no way to a documentation address. A refusal, a missing socket or
+a restart leaves every `.mpp`, `.doc`, `.xls` and `.ppt` waiting as
+`converter_unavailable`; nothing is ever converted in the worker instead. An
+encrypted legacy file is decrypted by the extraction child with the owner's
+passwords first, an `.xls` also with Excel's built-in default
+(`password_required` otherwise); the service gets the decrypted bytes, never a
+password. Its log has one line per job: the operation, the outcome, the seconds.
+Still unsupported with the switch on: add-ins (`.xlam .ppam`), `.7z`/`.rar`,
+drawings (`drawing_format`). The engine versions (`olefile`, `pyxlsb`, `mpxj X;
+java Y`, `libreoffice V`; the last two as the service reports them) are recorded
+per job.
+
+**Before the switch is turned on**, in this order:
+
+1. Stop the document workers, then migrate to `a5423d559790`. It replaces seven
+   CHECK constraints that list the known extractors, each under a table lock;
+   the image and the schema must both be the new ones before the switch. With
+   the switch on against the older schema every pass fails.
+2. Converter container. Create the socket's directory on a local volume, owned
+   by `MY_PA_REMOTE_UID`, mode `0700`; set `MY_PA_PDI_CONVERTER_SOCKET_DIR`,
+   `MY_PA_PDI_CONVERTER_CPUSET` and `MY_PA_PDI_CONVERTER_MEMORY` (`1536m`), and
+   add `ops/nas/remote/compose.pdi-converter.remote.example.yml` after the
+   cycle-scheduler overlay, with the switch still commented out. Start
+   `my-pa-pdi-converter`, then recreate `my-pa-cycle-scheduler`, which now mounts
+   the same directory read-only. The example gives the converter CPU 1, which it
+   shares with `cloudflared`: during a conversion the tunnel can answer more
+   slowly.
+3. Prove it has only loopback, in the live container:
+   `docker exec my-pa-remote-mcp-my-pa-pdi-converter-1 python -m my_pa.bootstrap.project_document_converter check; echo $?`
+   must print `"refusal": null` and `0`. Anything else names what it found: leave
+   the switch off. `docker inspect -f '{{.HostConfig.NetworkMode}}'` on it must
+   say `none`.
+4. Prove the worker reaches it, in the cycle-scheduler container:
+   `python -m my_pa.bootstrap.project_document_converter health; echo $?` must
+   print `"state": "ready"` and `0`.
+5. Turn the switch on and start the workers.
+
+Going back: turn the switch off. The jobs made with it on stay. The migration's
+downgrade refuses while any row of an extended extractor exists.
+
+A split passage carries `#n` (`page 3 #2`). With the extended-formats switch off, unsupported, never read:
 legacy `.doc/.xls/.ppt` (`legacy_binary_format`), macro formats
 (`macro_enabled_format`), `.xlsb`, drawings (`drawing_format`: dwg, dxf, rvt,
 …), archives, `.msg`, anything else (`unknown_format`). Encrypted (WP-PDI-22):
@@ -618,6 +752,8 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
+| `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED` | `false` | WP-PDI-25: route files to the extended readers above (new profiles: only the changed routes are extracted again) |
+| `MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET` | `/run/my-pa/pdi-converter/converter.sock` | WP-PDI-25: the UNIX socket of the `pdi-converter` container, which converts `.mpp` and legacy `.doc/.xls/.ppt` (nothing answers: `converter_unavailable`) |
 | `MY_PA_PDI_EXTRACTION_PASSWORD_FILE` | unset | WP-PDI-22 (empty or blank: unset): the owner's document passwords, UTF-8, one per line (blank and `#` lines skipped, trailing CR removed, nothing else trimmed). Used only if a regular file (no symlink) owned by the service uid with no group/other bits (`0600`/`0400`), at most 64 KiB; otherwise ignored with one WARNING `pdi_password_file_refused: <code>`. Read afresh by each extraction child; never logged or stored |
 
 **Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page

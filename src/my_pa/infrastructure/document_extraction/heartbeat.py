@@ -59,6 +59,7 @@ __all__ = [
     "after",
     "beat",
     "before",
+    "clear",
     "done",
     "install",
     "measure",
@@ -155,6 +156,13 @@ class Heartbeat:
         self._journal({"kind": "done", "total": self.total})
         self.beat(force=True)
 
+    def clear(self) -> None:
+        """Between two members of a container (WP-PDI-25): no page is being read."""
+        self._page = None
+        self._mode = WORK
+        (self._directory / JOURNAL_NAME).unlink(missing_ok=True)
+        self.beat(force=True)
+
     def before(self, progress: PageProgress) -> None:
         self._page = progress.page
         self._mode = RECOGNITION
@@ -193,6 +201,11 @@ def total(pages: int | None, allowance: PassAllowance | None = None) -> None:
 def done() -> None:
     if _current is not None:
         _current.done()
+
+
+def clear() -> None:
+    if _current is not None:
+        _current.clear()
 
 
 def release(close: Callable[[], object]) -> None:

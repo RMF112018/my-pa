@@ -20,7 +20,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -175,9 +175,14 @@ def main() -> int:
         raise
 
 
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _extract(request: dict[str, object]) -> int:
     from pathlib import Path
 
+    from my_pa.domain.project_documents.containers import WalkItem
     from my_pa.domain.project_documents.extraction import (
         BudgetWaitError,
         ExtractionLimits,
@@ -185,9 +190,11 @@ def _extract(request: dict[str, object]) -> int:
         PassAllowance,
     )
     from my_pa.infrastructure.document_extraction import heartbeat
+    from my_pa.infrastructure.document_extraction.convert_client import SocketConverter
     from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
     from my_pa.infrastructure.document_extraction.passwords import PasswordFile
     from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+    from my_pa.infrastructure.document_extraction.walk import STEPS_NAME, Journal
 
     limits_fields = request["limits"]
     allowance_fields = request["allowance"]
@@ -215,14 +222,20 @@ def _extract(request: dict[str, object]) -> int:
         window = (int(pages[0]), int(pages[1]))
     stored = request.get("progress")
     progress = None if stored is None else PageProgress.from_json(stored)
+    # WP-PDI-25: a container's open items; its settled steps go to their journal.
+    walked = request.get("walk")
+    walk = [WalkItem.from_json(item) for item in walked] if isinstance(walked, list) else None
     # WP-PDI-22: the password file's path only; the child reads (and checks) it
     # itself, so no password ever crosses the request pipe.
     password_file = request.get("password_file")
+    # WP-PDI-25: the conversion service's socket. No converter ever runs in this child.
+    converter_socket = _text(request.get("converter_socket"))
     native = NativeExtractors(
         ocr=ocr,
         scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False),
         elevated_render_bytes=int(str(request.get("elevated_render_bytes", 0))),
         passwords=PasswordFile(Path(password_file)) if isinstance(password_file, str) else None,
+        converter=None if converter_socket is None else SocketConverter(converter_socket),
     )
     try:
         result = native.extract(
@@ -235,12 +248,17 @@ def _extract(request: dict[str, object]) -> int:
             hard_deadline,
             progress=progress,
             elevated=request.get("elevated") is True,
+            walk=walk,
+            journal=(None if walk is None else Journal(Path(str(request["scratch"])) / STEPS_NAME)),
         )
+        if result.walk is not None:
+            # The journal holds every unit already: the result only says it is whole.
+            result = replace(result, units=(), gaps=(), walk=None)
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}
     else:
         document = {
-            **{key: value for key, value in asdict(result).items() if key != "units"},
+            **{key: value for key, value in asdict(result).items() if key not in ("units", "walk")},
             "status": result.status.value,
             "units": [
                 [unit.locator, unit.text, unit.method, unit.confidence] for unit in result.units

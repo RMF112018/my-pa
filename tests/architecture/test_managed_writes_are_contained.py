@@ -249,6 +249,28 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "deletes it when the recognition returns; beats on the parent's pipe. No "
         "workspace, managed or source bytes."
     ),
+    "src/my_pa/infrastructure/document_extraction/walk.py": (
+        "WP-PDI-25 container walk, in the extraction child: writes one member's bytes at a "
+        "time to a work file the private extraction scratch names (deleted after it is "
+        "read), and appends each settled step (JSON) to the child's journal in the same "
+        "private directory (0600, O_NOFOLLOW). No workspace, managed or source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/convert_client.py": (
+        "WP-PDI-25 conversion client, in the extraction child: writes the converted copy the "
+        "conversion service sends back (size-bounded) into a private work file the extraction "
+        "scratch made (0600, O_EXCL) and deletes. No workspace, managed or source bytes: the "
+        "source file is only read."
+    ),
+    "src/my_pa/infrastructure/document_extraction/convert_server.py": (
+        "WP-PDI-25 conversion service, in a container of its own with no document mount: "
+        "writes one job's document, received over its UNIX socket, into a new private "
+        "directory (0700, random name; file 0600, O_EXCL, O_NOFOLLOW) on its tmpfs work area "
+        "and removes the directory when the job ends. No workspace, managed or source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/launch.py": (
+        "WP-PDI-25 converter launcher, in the conversion service's container: writes this "
+        "process's own /proc/self/oom_score_adj. No other file is opened."
+    ),
     "src/my_pa/infrastructure/document_extraction/raster.py": (
         "WP-PDI-20 page raster OCR: writes one rendered page image, or one tile of a "
         "page over the OCR pixel limit (a grayscale PGM), to a scratch work file the "
@@ -260,6 +282,11 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "the document limits) into the private result file the parent created in the "
         "extraction scratch (0600, O_EXCL; opened O_NOFOLLOW). No workspace, managed or "
         "source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/engines.py": (
+        "WP-PDI-25 converters, in the conversion service's container: writes the job's "
+        "LibreOffice profile into the job's private directory (0700) on the tmpfs work area, "
+        "which the service removes when the job ends. No workspace, managed or source bytes."
     ),
     "src/my_pa/infrastructure/document_extraction/tesseract.py": (
         "WP-PDI-10 OCR adapter: the engine's TSV goes to a new private file beside the "

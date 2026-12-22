@@ -68,6 +68,57 @@ def test_remote_memory_template_is_896m_and_other_values_are_refused(tmp_path: P
     assert "resource_example_contract" in gate.validate(remote)
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("    network_mode: none\n", "", "pdi_converter_contract"),
+        ("    network_mode: none\n", "    networks: [data-plane]\n", "pdi_converter_contract"),
+        ("network_mode: none\n", "network_mode: host\n", "pdi_converter_contract"),
+        ("    read_only: true\n    tmpfs:", "    tmpfs:", "pdi_converter_contract"),
+        ("    cap_drop: [ALL]\n", "", "pdi_converter_contract"),
+        ("mem_limit: ", "# mem_limit: ", "pdi_converter_contract"),
+        (
+            "    init: true\n",
+            "    init: true\n    env_file: [x]\n",
+            "pdi_converter_forbidden_authority",
+        ),
+        (
+            "    init: true\n",
+            "    init: true\n    environment:\n      A: b\n",
+            "pdi_converter_forbidden_authority",
+        ),
+        (
+            "    init: true\n",
+            "    init: true\n    pids_limit: 64\n",
+            "pdi_converter_unsupported_synology_cgroup_control",
+        ),
+        (
+            "    healthcheck:\n",
+            "      - source: /volume1\n        target: /docs\n    healthcheck:\n",
+            "pdi_converter_mounts",
+        ),
+        (
+            "        read_only: true\n",
+            "        read_only: false\n",
+            "pdi_converter_worker_mount",
+        ),
+        ("# MY_PA_PDI_EXTRACTION", "MY_PA_PDI_EXTRACTION", "pdi_converter_switch_on"),
+    ],
+)
+def test_the_pdi_converter_overlay_has_no_network_secret_or_document(
+    tmp_path: Path, old: str, new: str, error: str
+) -> None:
+    gate = _module(ROOT / "ops/nas/remote/validate.py")
+    remote = tmp_path / "remote"
+    shutil.copytree(ROOT / "ops/nas/remote", remote)
+    overlay = remote / "compose.pdi-converter.remote.example.yml"
+    text = overlay.read_text()
+    assert text.count(old) == 1, old
+    assert gate.validate(remote) == []
+    overlay.write_text(text.replace(old, new))
+    assert error in gate.validate(remote)
+
+
 def test_production_remote_contract_is_local_operator_and_has_no_entra_dependency() -> None:
     environment = (ROOT / "ops/nas/remote/remote.env.example").read_text()
     compose = (ROOT / "ops/nas/remote/compose.yml").read_text()

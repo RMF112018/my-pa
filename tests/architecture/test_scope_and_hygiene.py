@@ -276,6 +276,10 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
     # WP-PDI-22: msoffcrypto decrypts password-protected OOXML packages, in this
     # one module; the OOXML reader consumes the plain bytes.
     "msoffcrypto": "infrastructure/document_extraction/encrypted.py",
+    # WP-PDI-25: olefile reads Outlook `.msg` files and pyxlsb binary workbooks,
+    # each in its one reader module.
+    "olefile": "infrastructure/document_extraction/msg.py",
+    "pyxlsb": "infrastructure/document_extraction/xlsb.py",
     "webauthn": "infrastructure/security",
 }
 
@@ -376,9 +380,11 @@ def test_the_derivation_prohibits_nothing_the_package_legitimately_uses() -> Non
         "jwt",
         "mcp",
         "msoffcrypto",
+        "olefile",
         "psycopg",
         "pydantic",
         "pypdfium2",
+        "pyxlsb",
         "reportlab",
         "sqlalchemy",
         "starlette",
@@ -455,6 +461,8 @@ def test_declared_runtime_dependencies_are_the_agreed_set() -> None:
         "reportlab",
         "pillow",
         "msoffcrypto-tool",
+        "olefile",
+        "pyxlsb",
         "webauthn",
     }
 

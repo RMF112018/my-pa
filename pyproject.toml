@@ -287,6 +287,31 @@ classifiers = [
 #                     import (tested in-process and in a fresh process).
 #                     Removal path: encrypted packages wait `deferred`
 #                     (`password_required`) again.
+#                     WP-PDI-25 also uses its legacy `Doc97File`/`Xls97File`/
+#                     `Ppt97File` decryptors (`encrypted.decrypt_legacy`) before
+#                     LibreOffice converts a password-protected `.doc`/`.xls`/`.ppt`.
+#   olefile           WP-PDI-25: reads Outlook `.msg` files (OLE compound files:
+#                     MS-OXMSG property streams, attachments, attached
+#                     messages) in `infrastructure/document_extraction/msg.py`
+#                     only (architecture tests). BSD-2-Clause, pure Python, no
+#                     dependencies; already installed through msoffcrypto-tool,
+#                     now declared because it is imported directly. Floor 0.47
+#                     (the locked, measured version); ceiling at 1. It parses
+#                     admitted files in the extraction child only, under its
+#                     memory and CPU limits; no socket, no file written.
+#                     Removal path: `.msg` returns to `unsupported`.
+#   pyxlsb            WP-PDI-25: reads binary Excel workbooks (`.xlsb`, BIFF12
+#                     records in an OPC package) in
+#                     `infrastructure/document_extraction/xlsb.py` only
+#                     (architecture tests): only its record reader
+#                     (`BIFF12Reader`, `biff12` ids) over parts the standard-
+#                     library package reader already bounded, never its
+#                     `Workbook` (which spools to a temporary file).
+#                     LGPL-3.0-or-later, pure Python, no dependencies, untyped
+#                     (`type: ignore[import-untyped]`). Floor 1.0.10 (the
+#                     measured and latest release); ceiling at 2. No socket, no
+#                     file written. Removal path: `.xlsb` returns to
+#                     `unsupported`.
 dependencies = [
   "pydantic>=2.12,<3",
   "PyJWT[crypto]>=2.10.1,<3",
@@ -310,6 +335,9 @@ dependencies = [
   "pillow>=11.0,<14",
   # WP-PDI-22: decrypts password-protected OOXML packages. See the note above.
   "msoffcrypto-tool>=6.1.1,<7",
+  # WP-PDI-25: Outlook `.msg` and binary `.xlsb`. See the notes above.
+  "olefile>=0.47,<1",
+  "pyxlsb>=1.0.10,<2",
   "webauthn>=2.8,<3",
 ]
 

@@ -28421,7 +28421,8 @@ project_document_extraction_passages = Table(
 #: WP-PDI-20e (revision 7e3c5a91d2f4): also one settled unit window of a document of
 #: units (`docx`, `xlsx`, `pptx`, `text`, `eml`), its unit ordinals as the range;
 #: the migration's CHECK `a_pdi_extraction_checkpoint_is_paged` admits exactly
-#: those and `pdf`, `image` (kept in the migrations, like its other CHECKs).
+#: those and `pdf`, `image`; WP-PDI-25 (revision a5423d559790) adds the extended
+#: formats (kept in the migrations, like its other CHECKs).
 project_document_extraction_checkpoints = Table(
     "project_document_extraction_checkpoints",
     METADATA,

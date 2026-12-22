@@ -301,10 +301,12 @@ PROVIDER_AND_PARSER_ROOTS = frozenset(
         "boto3",
         "fitz",
         "msoffcrypto",
+        "olefile",
         "paramiko",
         "pdfminer",
         "pypdf",
         "pypdfium2",
+        "pyxlsb",
         "reportlab",
         "smbclient",
     }

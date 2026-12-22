@@ -112,6 +112,7 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
         checkpoint_pages=settings.pdi_extraction_checkpoint_pages,
         child_ceiling_seconds=child_limits(settings).ceiling,
         resumable_ocr_share=settings.pdi_extraction_resumable_ocr_share,
+        extended_formats=settings.pdi_extraction_extended_formats_enabled,
         limits=ExtractionLimits(
             max_document_pages=settings.pdi_extraction_max_document_pages,
             max_document_ocr_pages=settings.pdi_extraction_max_document_ocr_pages,
@@ -146,6 +147,7 @@ def native_extractors(settings: Settings, scratch: ProtectedScratch) -> Isolated
         scratch=scratch,
         child=child_limits(settings),
         password_file=_password_file(settings),
+        converter_socket=settings.pdi_extraction_converter_socket,
     )
 
 

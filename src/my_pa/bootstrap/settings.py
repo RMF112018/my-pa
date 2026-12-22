@@ -1414,6 +1414,20 @@ class Settings(StrictModel):
     pdi_extraction_password_file: str | None = Field(
         default=None, min_length=1, max_length=4096, repr=False
     )
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_EXTENDED_FORMATS_ENABLED`, default off. On,
+    #: files are routed to the extended readers (macro-enabled OOXML, `.msg`,
+    #: `.xlsb`, `.zip`, `.xer`, `.mpp`, `.json`/`.xml`/`.url`, `.html`, `.gif`,
+    #: legacy `.doc`/`.xls`/`.ppt`, and content sniffing of unknown suffixes);
+    #: each changed route is a new extractor profile, so exactly those files are
+    #: re-extracted. Off, routing and results are those before WP-PDI-25.
+    pdi_extraction_extended_formats_enabled: bool = False
+    #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET`, the UNIX socket of the
+    #: `pdi-converter` container, which converts `.mpp` and legacy `.doc`/`.xls`/`.ppt`
+    #: without a network. Nothing answering there: those documents wait,
+    #: `converter_unavailable`. A socket's path is at most 107 bytes on Linux.
+    pdi_extraction_converter_socket: str = Field(
+        default="/run/my-pa/pdi-converter/converter.sock", min_length=1, max_length=100
+    )
     #: WP-PDI-11: the native classification step, env `MY_PA_PDI_CLASSIFICATION_ENABLED`.
     #: Default off. On, the `cycles` plane classifies WP-PDI-10's staged documents
     #: (path and lexical rules, needing no model) into native version-bound records

@@ -40,7 +40,12 @@ from my_pa.application.file_workspace_approval import FileApprovalOperator
 from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
-from my_pa.domain.files.publication import PublicationRefusal, StrategyRefusal, UncertainInstall
+from my_pa.domain.files.publication import (
+    ExternalChangeDisplaced,
+    PublicationRefusal,
+    StrategyRefusal,
+    UncertainInstall,
+)
 from my_pa.domain.files.publication_ledger import (
     AttemptOutcome,
     PoolBudget,
@@ -258,12 +263,19 @@ class Bench:
                 length=length,
                 sha256=sha256,
                 expected_version=item["expected_version"],
+                preimage_version_id=None
+                if item["expected_version"] is None
+                else issue_identifier(IdKind.FILE_VERSION),
                 staged_version=staged,
                 publication=start.binding,
             )
         except (FilesRefusal, StrategyRefusal) as refusal:
             return self.ledger.settle_attempt(
                 lease, start.attempt_id, AttemptOutcome.REFUSED, reason=refusal.code
+            )
+        except ExternalChangeDisplaced as displaced:
+            return self.ledger.settle_attempt(
+                lease, start.attempt_id, AttemptOutcome.UNVERIFIED, reason=displaced.code
             )
         except UncertainInstall:
             return self.ledger.settle_attempt(lease, start.attempt_id, AttemptOutcome.UNVERIFIED)
@@ -343,6 +355,10 @@ class Bench:
                 start.attempt_id,
                 AttemptOutcome.VERIFIED,
                 observed=ObservedInstall(seen["version"], seen["size"], item["sha256"], self.now()),
+            )
+        elif answer["reason"] == ExternalChangeDisplaced.CODE:
+            self.ledger.settle_attempt(
+                lease, start.attempt_id, AttemptOutcome.UNVERIFIED, reason=answer["reason"]
             )
         else:
             self.ledger.settle_attempt(

@@ -20,7 +20,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Final
 
 from my_pa.domain.files.errors import FilesArgumentError, FilesDomainError, FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
@@ -43,6 +43,7 @@ __all__ = [
     "RECEIPT_RETENTION_SECONDS",
     "SCHEMA_VERSION",
     "Aggregate",
+    "ExternalChangeDisplaced",
     "Inventory",
     "KeyDecision",
     "PublicationBinding",
@@ -107,8 +108,9 @@ class ReplacementStrategy(StrEnum):
     cannot be asked for, stored or defaulted to.
     """
 
-    #: Replace only: keep the observed inode, never displace. Declared and stored,
-    #: but qualified nowhere (`PublicationBinding.require`).
+    #: Replace only: hard-link the observed inode into `versions`, exchange the
+    #: staged object into the name in one call, then examine what came out. Only
+    #: on a mount whose store can exchange names (`PublicationSupport`).
     PRESERVE_BY_LINK = "preserve_by_link_v1"
     #: Create only: a first name, never over an existing entry.
     CREATE_EXCLUSIVE = "create_exclusive_v1"
@@ -126,6 +128,38 @@ class StrategyRefusal(FilesDomainError):  # noqa: N818 - contract vocabulary
     def __init__(self, cause: str) -> None:
         super().__init__("replacement_strategy", self.CODE)
         self.cause = cause
+
+
+class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabulary
+    """A replacement installed, but what it took out of the name was another writer's.
+
+    Owner decision 2026-12-22 (replacing coordinator decision 1 of WP1 R02): a
+    writer outside the product that changes the name between the store's last
+    re-check and its exchange is not put back. Its object is kept, unedited and
+    single-named, as the history version `displaced_version_id` (its token
+    `displaced_version`); the observed
+    object is kept as `preimage_version_id`; the publication's object holds the
+    name, as `installed_version`. Nothing is lost and nothing is credited as
+    applied: the item settles `conflict` with code `EXTERNAL_CHANGE_DISPLACED`.
+    """
+
+    CODE: Final = "EXTERNAL_CHANGE_DISPLACED"
+
+    def __init__(
+        self,
+        *,
+        preimage_version_id: str,
+        displaced_version_id: str,
+        displaced_version: str,
+        displaced_size: int,
+        installed_version: str | None,
+    ) -> None:
+        super().__init__("path", self.CODE)
+        self.preimage_version_id = preimage_version_id
+        self.displaced_version_id = displaced_version_id
+        self.displaced_version = displaced_version
+        self.displaced_size = displaced_size
+        self.installed_version = installed_version
 
 
 class UncertainInstall(FilesDomainError):  # noqa: N818 - contract vocabulary
@@ -149,12 +183,14 @@ class UncertainInstall(FilesDomainError):  # noqa: N818 - contract vocabulary
 class PublicationSupport:
     """What one mounted root can enforce now, asked with private files; never stored.
 
-    `create_exclusive` is `None` where the caller's mount is read-only and only
-    the apply mount can answer. A passing probe says nothing about replacement.
+    `create_exclusive` and `conditional_replace` are `None` where the caller's
+    mount is read-only and only the apply mount can answer. `conditional_replace`
+    is whether names can be exchanged atomically and hard links made, which the
+    exchange-then-examine replacement needs (owner decision 2026-12-22).
     """
 
     create_exclusive: bool | None
-    conditional_replace: Literal[False] = False
+    conditional_replace: bool | None = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,13 +207,12 @@ class PublicationBinding:
     replacement_strategy: object
 
     def require(self, *, replace: bool) -> None:
-        """Refuse a missing, unknown or mismatched strategy, then every replacement.
+        """Refuse a missing, unknown or intent-mismatched strategy.
 
         Asked at begin, at each attempt, by the operator before it copies and by
-        the store before it resolves the target. No mount excludes the writers
-        outside the product, so a replacement has no qualified mechanism; there
-        is no setting, argument or stored value that says otherwise. Qualifying
-        one means changing this rule together with the store that enforces it.
+        the store before it resolves the target. Whether the mount can carry out
+        a replacement is the store's to answer, before it touches the target
+        (`StrategyRefusal("exchange_unsupported")`, `"link_unsupported"`).
         """
         value = self.replacement_strategy
         if value is None:
@@ -191,8 +226,6 @@ class PublicationBinding:
         )
         if value != wanted.value:
             raise StrategyRefusal("strategy_mismatch")
-        if replace:
-            raise StrategyRefusal("replacement_unqualified")
 
     def as_arguments(self) -> dict[str, object]:
         """The record form, inside a pending change's digest-bound `arguments`."""
@@ -501,6 +534,8 @@ def settle(
             raise ValueError("unknown item state")
         elif state == "refused" and reason in _NOT_A_REFUSAL:
             raise ValueError("a refusal states its definitive reason")
+        elif state == "conflict" and reason == ExternalChangeDisplaced.CODE:
+            installed += 1  # the name changed; both kept versions are history
     for outcome in folders:
         if outcome in _PENDING_PARENTS:
             pending += 1

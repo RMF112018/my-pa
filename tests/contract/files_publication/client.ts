@@ -193,10 +193,12 @@ export function settlement(input: SettleCase): { state: string; terminal: boolea
     input.parents.includes("indeterminate") || input.items.some(([, why]) => why === lost) ||
     input.items.some(([state]) => state === "indeterminate");
   const good = input.items.filter(([state]) => state === "verified").length;
+  // Installed over another writer's change, which is kept: visible, never credited.
+  const displaced = input.items.some(([state, why]) => state === "conflict" && why === "EXTERNAL_CHANGE_DISPLACED");
   let state = "FAILED";
   if (unsure) state = "PARTIAL";
   else if (good === input.items.length) state = "VERIFIED";
-  else if (good > 0 || input.parents.includes("created")) state = "PARTIAL";
+  else if (good > 0 || displaced || input.parents.includes("created")) state = "PARTIAL";
   else if (input.fence !== null) state = input.fence.toUpperCase();
   return { state, terminal: true };
 }

@@ -25,6 +25,7 @@ from my_pa.domain.files.publication import MAX_GENERATIONS
 
 __all__ = [
     "ATTEMPT_ID_PREFIX",
+    "LIBERAL_BUDGET",
     "PUBLICATION_ID_PREFIX",
     "TERMINAL_STATES",
     "AttemptOutcome",
@@ -50,18 +51,21 @@ TERMINAL_STATES: Final = frozenset({"VERIFIED", "PARTIAL", "FAILED", "CANCELLED"
 
 @dataclass(frozen=True, slots=True)
 class PublicationLimits:
-    """Proposed starting limits (R01, R02.6); configuration inputs, not measurements.
+    """Activation limits: extremely liberal by owner decision (2026-12-22, dependency 21).
 
-    `admitting` is off by default: a composition that does not decide otherwise
-    admits nothing. Replays, settlement and cleanup go on while it is off.
+    They are ceilings against runaway use, not pacing: free space is still
+    enforced on every admission (`fits`). `admitting` is off by default: a
+    composition that does not decide otherwise admits nothing. Replays,
+    settlement and cleanup go on while it is off. `lease_seconds` is a
+    correctness interval (how long a worker's claim fences others), not a limit.
     """
 
     admitting: bool = False
-    live_per_client: int = 2
-    live_global: int = 8
-    decisions_per_client: int = 512
-    decisions_global: int = 2048
-    idle_expiry_seconds: int = 24 * 3600
+    live_per_client: int = 1024
+    live_global: int = 8192
+    decisions_per_client: int = 1_000_000
+    decisions_global: int = 8_000_000
+    idle_expiry_seconds: int = 24 * 3600  # the contract's own (tr-idle-expiry), kept
     lease_seconds: int = 60
 
 
@@ -210,6 +214,13 @@ class PoolBudget:
     inodes: int
     headroom_bytes: int
     headroom_inodes: int
+
+
+#: Owner decision 2026-12-22 (dependency 21): one shared pool with no publication
+#: cap of its own, bounded only by the volume's free space less a small headroom.
+LIBERAL_BUDGET: Final = PoolBudget(
+    bytes=2**62, inodes=2**62, headroom_bytes=1024**3, headroom_inodes=1024
+)
 
 
 @dataclass(frozen=True, slots=True)

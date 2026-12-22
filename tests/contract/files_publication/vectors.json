@@ -3902,6 +3902,70 @@
    }
   },
   {
+   "id": "settle-displaced-conflict-alone",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "conflict",
+      "EXTERNAL_CHANGE_DISPLACED"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-displaced-conflict-with-verified-sibling",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "PARTIAL",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "verified",
+      null
+     ],
+     [
+      "conflict",
+      "EXTERNAL_CHANGE_DISPLACED"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
+   "id": "settle-version-conflict-alone",
+   "ac": [
+    "AC-11"
+   ],
+   "expect": {
+    "state": "FAILED",
+    "terminal": true
+   },
+   "input": {
+    "items": [
+     [
+      "conflict",
+      "version_conflict"
+     ]
+    ],
+    "parents": [],
+    "fence": null
+   }
+  },
+  {
    "id": "settle-strategy-refused-with-verified-sibling",
    "ac": [
     "AC-11"

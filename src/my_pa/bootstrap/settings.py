@@ -1438,6 +1438,13 @@ class Settings(StrictModel):
     #: each changed route is a new extractor profile, so exactly those files are
     #: re-extracted. Off, routing and results are those before WP-PDI-25.
     pdi_extraction_extended_formats_enabled: bool = False
+    #: WP-PDI-26: `MY_PA_PDI_EXTRACTION_SCHEDULE_TABLES_ENABLED`, default off. On,
+    #: each text-layer PDF page's ruled vector schedules are also kept as one unit
+    #: per schedule row (`header: value` facts bound to the row's tag); the page
+    #: unit is unchanged. Applies to PDF windows extracted from then on (a PDF
+    #: mid-resume restarts, its checkpoint profile changes); nothing is re-queued.
+    #: Off, PDF units and checkpoints are exactly those before WP-PDI-26.
+    pdi_extraction_schedule_tables_enabled: bool = False
     #: WP-PDI-25: `MY_PA_PDI_EXTRACTION_CONVERTER_SOCKET`, the UNIX socket of the
     #: `pdi-converter` container, which converts `.mpp` and legacy `.doc`/`.xls`/`.ppt`
     #: without a network. Nothing answering there: those documents wait,

@@ -27,7 +27,7 @@ import json
 import os
 import re
 import subprocess
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 SLOT_DIR = Path.home() / ".mac-load-slots"
@@ -62,9 +62,26 @@ def available_mb() -> int:
     return pages * page // (1024 * 1024)
 
 
+#: Reported when macOS has no swap file yet (total 0, as after a reboot): no swap
+#: has been needed, so swap is not a constraint.
+NO_SWAP_FILE_MB = 1 << 20
+
+
+def parse_swap_free_mb(usage: str) -> int:
+    """Free swap in MiB from `vm.swapusage`; `NO_SWAP_FILE_MB` when no swap file exists.
+
+    macOS grows swap files on demand, so `total = 0.00M` means nothing has been
+    swapped out, not that swap is exhausted. Unparseable text counts as 0 (busy).
+    """
+    total = re.search(r"total = ([0-9.]+)M", usage)
+    free = re.search(r"free = ([0-9.]+)M", usage)
+    if total is not None and float(total.group(1)) == 0.0:
+        return NO_SWAP_FILE_MB
+    return int(float(free.group(1))) if free else 0
+
+
 def swap_free_mb() -> int:
-    match = re.search(r"free = ([0-9.]+)M", _sysctl("vm.swapusage"))
-    return int(float(match.group(1))) if match else 0
+    return parse_swap_free_mb(_sysctl("vm.swapusage"))
 
 
 def load1() -> float:
@@ -120,9 +137,20 @@ def decide(min_available_mb: int) -> dict[str, object]:
     return {"ok": not reasons, "reasons": reasons, **facts}
 
 
-def handler(min_available_mb: int) -> type[BaseHTTPRequestHandler]:
+def handler(
+    min_available_mb: int, allowed: frozenset[str] = frozenset()
+) -> type[BaseHTTPRequestHandler]:
+    """The `/capacity` handler; with `allowed` set, any other client address gets 403."""
+
     class Capacity(BaseHTTPRequestHandler):
+        # A client that stalls mid-request is dropped rather than holding the
+        # single-threaded server.
+        timeout = 5
+
         def do_GET(self) -> None:
+            if allowed and self.client_address[0] not in allowed:
+                self.send_error(403)
+                return
             if self.path.split("?", 1)[0] != "/capacity":
                 self.send_error(404)
                 return
@@ -144,12 +172,23 @@ def main() -> None:
     parser.add_argument("--host", required=True, help="bind address, e.g. the Mac's tailnet IP")
     parser.add_argument("--port", type=int, default=11435)
     parser.add_argument("--min-available-mb", type=int, default=3072)
+    parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        help="client address allowed to ask (repeatable), e.g. the NAS's tailnet IP; "
+        "none given = any client that can reach the bind address",
+    )
     parser.add_argument("--once", action="store_true", help="print one decision and exit")
     args = parser.parse_args()
     if args.once:
         print(json.dumps(decide(args.min_available_mb)))
         return
-    ThreadingHTTPServer((args.host, args.port), handler(args.min_available_mb)).serve_forever()
+    # One request at a time: the scheduler asks once per sweep, and a burst of
+    # requests must not become a burst of threads and `sysctl` children on the Mac.
+    HTTPServer(
+        (args.host, args.port), handler(args.min_available_mb, frozenset(args.allow))
+    ).serve_forever()
 
 
 if __name__ == "__main__":

@@ -380,7 +380,7 @@ because a request "failed": it may be the only copy.
 | `reason` | `status` | What happened | What to do |
 |---|---|---|---|
 | `EXTERNAL_CHANGE_DISPLACED` | `failed` | The new content **is** at the path. Someone else changed the file in the last instant, and their object was kept. | Compare the path with `displaced_version_id`, and decide with the file's owner which content stands. A new request needs the file's new version. |
-| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path may hold the old content, the new content, or something a third writer put there since. | Fix the volume first, then follow "After `INDETERMINATE`" below. It is never applied again. |
+| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path may hold the old content, the new content, or something a third writer put there since. | Fix the volume first, then follow the recovery steps below. It is never applied again. |
 
 An `applied` change whose result has `observation:
 INSTALLED_VERSION_UNVERIFIED` was installed; its new version could not be read
@@ -406,65 +406,107 @@ Fields of `result`:
 - `cleanup_complete: false`: a sync, an unlink or a check failed afterwards.
   Look for a leftover slot.
 
-**Before touching a kept object.** Work as an administrator on the NAS, with no
-approval running. `ID` is the `preimage_version_id`, or for a leftover slot the
-part after `.install-`:
+**A change left `applying` with no `reason` and no `result`.** The process that
+applied it died. Nothing was recorded, no history row was written for anything it
+kept, and it is never applied again. Follow every step below; `ID` comes from the
+name of the slot it left.
+
+**The recovery steps.** Follow them in order after an `INDETERMINATE`, after a
+crash, for any leftover slot, and whenever the product answers
+`unsupported_entry` for a file nobody linked. Each command checks again, at the
+moment it acts, that it only removes a second name; one that does not apply does
+nothing. Work as an administrator on the NAS, with no approval running.
+
+*Step 1, look.* `ID` is the `preimage_version_id` of the result. After a crash it
+is the part after `.install-` in a slot's name (`ls -la` in `versions/`). With no
+slot and no result, leave `ID=none`: only step 2's second command can apply. The
+paths go on their own lines, so any character in them is safe:
 
 ```sh
-ID=fwver_…                             # from files-show, or from the slot's name
-FILE='<work root>/<path of the change>'
-cd '<work root>/.my-pa/versions'
+IFS= read -r ROOT <<'END'
+<work root>
+END
+IFS= read -r FILE <<'END'
+<path of the change>
+END
+ID=<version id>
+SHA=<sha256 of the change>
+FILE="$ROOT/$FILE"
+cd "$ROOT/.my-pa/versions" || exit
 ls -lid "$FILE" "$ID" ".install-$ID"   # inode, mode, link count, ...
+find .. -samefile "$FILE"              # every other name the live file has here
 ```
 
-Go on only for lines that start, after the inode, with `-` (a regular file).
-`sha256sum` follows a symlink and hangs on a FIFO; a directory, a symlink or a
-special file is someone else's object, to be kept and copied out by hand.
+- Go on only if each line `ls` prints has, after the inode, a mode that starts
+  with `-` (a regular file). `sha256sum` follows a symlink and hangs on a FIFO. A
+  directory, a symlink or a special file is someone else's object: keep it, and
+  copy it out by hand.
+- **`$FILE` does not exist:** someone removed or moved it since. Do not put
+  anything back by yourself. Go to step 3, keep `$ID`, and ask the file's owner.
+  `$ID` is the content before the change.
 
-**After `INDETERMINATE`.** Decide in this order:
+*Step 2, give the live file its own object.* While it has a second name here, the
+product refuses to read or write it, and an in-place edit changes both.
 
-1. **`$FILE` and `$ID` have the same inode: nothing was replaced.** The live file
-   and its history copy are one object. The product refuses to read or write the
-   file (`unsupported_entry`), and an in-place edit would change the history copy
-   too. Give the history its own copy, which leaves the live file untouched:
+If `$FILE` and `$ID` have the same inode, **nothing was replaced**. This gives the
+history its own copy and leaves the live file untouched:
 
-   ```sh
-   cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID"
-   ls -lid "$FILE" "$ID"               # now different inodes, link count 1 each
-   ```
+```sh
+[ "$FILE" -ef "$ID" ] && cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID"
+```
 
-   With no room for a copy, `rm "$ID"` also frees the live file, but the history
-   row then points at nothing. If the count of `$FILE` is still above 1, the slot
-   or a name outside `versions/` shares it: see leftover slots. Then the change
-   can be asked for again.
-2. **Otherwise compare hashes:** `sha256sum "$FILE" "$ID"`, and the change's
-   `sha256`.
-   - `$FILE` has the change's `sha256`: the new content is in place.
-   - `$FILE` has the hash of `$ID`: the old content is there, as another object.
-   - Neither: **a third writer's work is at the path.** Do not repeat the change
-     over it; decide with the file's owner.
-3. Look at every name in `kept_names` as below. One that is neither the preimage
-   nor the change's content is another writer's object, perhaps the only copy.
+With no room for a copy, `[ "$FILE" -ef "$ID" ] && rm "$ID"` also frees the live
+file, but a history row for it then points at nothing. Never run `rm "$ID"`
+without that check: once the inodes differ, `$ID` may be the only copy.
 
-**Leftover slots.** Nothing removes `versions/.install-<version id>` yet. A
-process that died, or an unlink that failed twice, can leave one. While it
-exists, the preimage of the same id may have two names and be unreadable. Take
-the first line that applies:
+If `find` printed a name in `../staging/`, **the new content is in place**, and
+that name is only what the upload was called before:
 
-- `$ID` does not exist: keep the slot. It may be the only copy of someone's work.
-  Copy it out, and decide with the file's owner. The exception is a slot whose
-  `sha256sum` is the change's `sha256`, which is content never installed.
-- Same inode as `$ID`: the slot is only a second name. `rm ".install-$ID"`
-  removes the name, not the bytes.
-- Different inode, and `sha256sum ".install-$ID"` is the change's `sha256`: it is
-  the new content, never installed. It can be removed.
-- Anything else: keep it, as in the first line.
+```sh
+find ../staging -samefile "$FILE" -exec rm {} \;
+```
 
-`.install-$ID.probe` is an empty test file or a second name of content that was
-never installed. It can be removed.
+*Step 3, remove the slot if it is only a second name.* The first command applies
+when it is another name of `$ID`, the second when it is the change's own content,
+never installed:
+
+```sh
+[ ".install-$ID" -ef "$ID" ] && rm ".install-$ID"
+[ -f ".install-$ID" ] && echo "$SHA  .install-$ID" | sha256sum -c - && rm ".install-$ID"
+```
+
+A slot that is still there is another writer's object, or the only copy of the
+old content if `$ID` does not exist. Keep it, copy it out, and decide with the
+file's owner. `.install-$ID.probe` is an empty test file or a second name of
+content that was never installed. It can be removed.
+
+*Step 4, see what the path holds.* Look again; `$FILE` and `$ID` now have
+different inodes, and a link count of 1 each:
+
+```sh
+ls -lid "$FILE" "$ID" ".install-$ID"
+[ -f "$FILE" ] && sha256sum "$FILE"
+[ -f "$ID" ] && sha256sum "$ID"
+```
+
+- A link count still above 1: another name outside `.my-pa/` shares the file.
+- `$FILE` has the change's `sha256`: the new content is in place.
+- `$FILE` has the hash of `$ID`: the old content is in place. The change can be
+  asked for again.
+- Neither: **a third writer's work is at the path.** Do not repeat the change
+  over it; decide with the file's owner.
+- **`$ID` may hold more than the old content.** Someone who edited the file in
+  place in the last instant wrote into that same object, and if the path now holds
+  the new content, their edit is only in `$ID`. Compare its size with its history
+  row, or read it, before treating it as the old file.
+- Then look at every other name in `kept_names`. One that is neither the preimage
+  nor the change's content is another writer's object, perhaps the only copy.
+  After a crash there is no such list: look for a `versions/fwver_…` as new as the
+  change that `files.history` does not list.
 
 These steps have not been rehearsed on the NAS. Rehearse them on a scratch folder
-of the same volume before bulk publication is switched on.
+of the same volume before bulk publication is switched on, and check there that
+`cp -p` keeps the folder's ACLs on the history copy.
 
 ### 9.5 Rollback
 

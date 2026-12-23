@@ -15,6 +15,7 @@ over disposable mounts with `BWFP_LINK_VOLUMES` and `BWFP_NOLINK_VOLUMES`.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import random
@@ -46,11 +47,14 @@ from tests.security.files_publication_guard_harness import (
 
 from my_pa.application.file_workspace import pending_binding
 from my_pa.application.file_workspace_approval import ApprovalRefused
+from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import PublicationBinding, UncertainInstall, settle
+from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace import store as store_module
 from my_pa.infrastructure.file_workspace.pending import _decode
 
+ROOT = Path(__file__).resolve().parents[2]
 REFUSED = "UNSUPPORTED_REPLACEMENT_STRATEGY"
 DISPLACED_CODE = "EXTERNAL_CHANGE_DISPLACED"
 DISPLACED = "rename<original"
@@ -767,40 +771,175 @@ def test_a_slot_holding_another_object_is_refused_and_never_unlinked(
     evidence(world, "injected", mode=mode, fault="slot-replaced", outcome=outcome["reason"])
 
 
+def _runbook_blocks() -> list[str]:
+    """The shell blocks of the recovery steps, as an operator would paste them."""
+    text = (ROOT / "ops" / "runbooks" / "files-workspace.md").read_text(encoding="utf-8")
+    steps = text.split("**The recovery steps.**")[1].split("### 9.5")[0]
+    blocks = [part.split("```")[0] for part in steps.split("```sh\n")[1:]]
+    assert len(blocks) == 5
+    return blocks
+
+
+def _recover(world: World, preimage: str, *, path: str = "f", blocks: int = 5) -> str:
+    """Run the runbook's own blocks in order, with only its placeholders filled in."""
+    script = "".join(_runbook_blocks()[:blocks])
+    for placeholder, value in {
+        "<work root>": str(world.root),
+        "<path of the change>": path,
+        "<version id>": preimage,
+        "<sha256 of the change>": hashlib.sha256(REPLACEMENT).hexdigest(),
+    }.items():
+        assert script.count(placeholder) == 1
+        script = script.replace(placeholder, value)
+    return subprocess.run(
+        ["/bin/sh"], input=script, capture_output=True, text=True, check=False, timeout=60
+    ).stdout
+
+
+def _assert_recovered(world: World, preimage: str, live: bytes, history: bytes) -> None:
+    """Each object has one name, history is safe from the live file, and both are usable."""
+    kept = world.root / ".my-pa" / "versions" / preimage
+    assert (world.target.read_bytes(), kept.read_bytes()) == (live, history)
+    assert identity(world.target)["nlink"] == identity(kept)["nlink"] == 1
+    assert _slots(world) == [] and world.preserved == [preimage]
+    with world.target.open("ab") as stream:
+        stream.write(INTRUSION)
+    assert kept.read_bytes() == history
+    world.store.open_preserved_version(preimage).close()
+    applied = world.direct(world.store.stat("f").version, binding(attempt="attempt-2"))
+    assert applied["status"] == "applied"
+
+
 @pytest.mark.parametrize("mode", MODES)
-def test_the_runbook_separates_a_live_file_from_its_preimage(
+def test_the_runbook_recovers_an_indeterminate_change_that_replaced_nothing(
     world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """Runbook 9.4.1, no exchange happened: the live file and its preimage are one object,
-    which the product refuses until the runbook's own commands give each its own."""
+    """The live file and its preimage are one object, which the product refuses."""
     if not world.exchanges:
         pytest.skip("this volume cannot exchange names")
-    version = world.original()
-    dispatch = world.apply(mode, version, binding())
+    dispatch = world.apply(mode, world.original(), binding())
     with monkeypatch.context() as patched:
         hit = _break_after_the_exchange(world, patched, "no-exchange+slot-lstat")
         outcome = dispatch()
     assert hit[0] and outcome["reason"] == "INDETERMINATE"
-    result = outcome["result"]
-    preimage = result["preimage_version_id"]
-    versions = world.root / ".my-pa" / "versions"
-    slot = versions / f".install-{preimage}"
-    assert result["preimage_readable"] is False and slot.read_bytes() == REPLACEMENT
-    assert identity(world.target)["ino"] == identity(versions / preimage)["ino"]
+    preimage = outcome["result"]["preimage_version_id"]
+    assert outcome["result"]["preimage_readable"] is False
     refused = world.direct(world.store.stat("f").version, binding())
     assert refused["reason"] == "unsupported_entry"
-    commands = 'cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID" && rm ".install-$ID"'
-    subprocess.run(  # noqa: S603 - the runbook's fixed commands, in this test's own directory
-        ["/bin/sh", "-c", commands], cwd=versions, env={**os.environ, "ID": preimage}, check=True
-    )
-    assert identity(world.target)["nlink"] == identity(versions / preimage)["nlink"] == 1
-    with world.target.open("ab") as stream:
-        stream.write(INTRUSION)
-    assert _kept_bytes(world) == [ORIGINAL]  # an edit no longer reaches the history copy
-    world.store.open_preserved_version(preimage).close()
-    applied = world.direct(world.store.stat("f").version, binding(attempt="attempt-2"))
-    assert applied["status"] == "applied"
+    _recover(world, preimage)
+    _assert_recovered(world, preimage, ORIGINAL, ORIGINAL)
     evidence(world, "injected", errno="EIO", mode=mode, fault="no-exchange+slot-lstat")
+
+
+@pytest.mark.parametrize("point", ["after-preimage-link", "after-exchange"])
+def test_the_runbook_recovers_a_change_whose_process_died(
+    world: World, evidence: Callable[..., None], point: str
+) -> None:
+    """A real death: no reason, no result, no row, and a live file with a second name."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    change_id = world.pend(world.original(), binding())
+    assert _die(world, change_id, point) == 9
+    again = World(world.root.parent, world.state.parent)
+    shown = again.operator.show("work", change_id)
+    assert shown["status"] == "applying" and not {"reason", "result"} & set(shown)
+    refused = again.direct(again.store.stat("f").version, binding())
+    assert refused["reason"] == "unsupported_entry"
+    (slot,) = _slots(again)
+    preimage = slot.removeprefix(".install-")
+    _recover(again, preimage)
+    live = REPLACEMENT if point == "after-exchange" else ORIGINAL
+    _assert_recovered(again, preimage, live, ORIGINAL)
+    evidence(world, "injected+killed", mode="approval", point=point)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_runbook_recovers_a_refusal_that_could_not_clean_up(
+    world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    flagged = store_module._rename_at
+
+    def refused(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if target_name == "f":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        flagged(flag, source, name, target, target_name)
+
+    def private(name: str) -> bool:
+        return _slot(name) or name.startswith("fwver_")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store_module, "_rename_at", refused)
+        with recorded(world.root, "f", fail_unlink=private):
+            outcome = dispatch()
+    assert (outcome["status"], outcome["reason"]) == ("failed", "unavailable")
+    (preimage,) = world.preserved
+    assert identity(world.target)["nlink"] == 2 and _slots(world) == [f".install-{preimage}"]
+    _recover(world, preimage)
+    _assert_recovered(world, preimage, ORIGINAL, ORIGINAL)
+    evidence(world, "injected", errno="EIO", mode=mode, fault="cleanup-unlinks")
+
+
+@pytest.mark.parametrize("state", ["other-writer-in-slot", "no-preimage", "no-live-file"])
+def test_the_runbook_removes_nothing_that_may_be_an_only_copy(world: World, state: str) -> None:
+    world.original()
+    versions = world.root / ".my-pa" / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    (world.root / ".my-pa" / "staging").mkdir(exist_ok=True)
+    preimage = issue_identifier(IdKind.FILE_VERSION)
+    kept, slot = versions / preimage, versions / f".install-{preimage}"
+    if state != "no-preimage":
+        kept.write_bytes(b"synthetic edited preimage\n")
+    slot.write_bytes(INTRUSION)
+    if state == "no-live-file":
+        world.target.unlink()
+    held = {path: path.read_bytes() for path in (kept, slot, world.target) if path.exists()}
+    _recover(world, preimage)
+    assert {path: path.read_bytes() for path in held} == held
+    assert not list(versions.glob("*.copy"))
+
+
+def test_the_runbook_accepts_any_character_in_a_path(world: World) -> None:
+    world.original()
+    (world.root / ".my-pa" / "versions").mkdir(parents=True, exist_ok=True)
+    name = 'o\'brien "$HOME" `x` \\ file'
+    (world.root / name).write_bytes(ORIGINAL)
+    printed = _recover(world, "none", path=name, blocks=1)
+    assert str(identity(world.root / name)["ino"]) in printed
+
+
+@pytest.mark.parametrize("name", ["slot", "preimage"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_private_name_someone_else_made_is_never_unlinked(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    name: str,
+) -> None:
+    """It appears after the store saw it absent, so only the link itself can tell."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    versions, link = world.root / ".my-pa" / "versions", os.link
+    made: list[Path] = []
+
+    def raced(source: Any, target: Any, **where: Any) -> None:  # noqa: ANN401
+        hit = _slot(str(target)) if name == "slot" else source == "f"
+        if hit and not made:
+            made.append(versions / str(target))
+            made[0].write_bytes(INTRUSION)
+        link(source, target, **where)
+
+    monkeypatch.setattr(os, "link", raced)
+    outcome = dispatch()
+    reason = "unavailable" if name == "slot" else "exists"
+    assert (outcome["status"], outcome["reason"]) == ("failed", reason)
+    assert made[0].read_bytes() == INTRUSION
+    assert world.target.read_bytes() == ORIGINAL and world.rows.versions == {}
+    evidence(world, "injected", errno="EEXIST", mode=mode, name=name, outcome=reason)
 
 
 @pytest.mark.parametrize("mode", MODES)

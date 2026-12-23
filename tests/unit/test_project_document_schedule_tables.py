@@ -151,6 +151,45 @@ def test_a_ruled_schedule_becomes_one_unit_per_row_bound_to_its_headers() -> Non
     assert events["schedule_tables"] == 1
 
 
+GridRows = tuple[tuple[str | None, ...], ...]
+
+SPANNED_ROWS: GridRows = (
+    ("TAG", "CFM", "HP", "VOLTS", "AREA"),
+    ("AHU-1", "1200", "5", "480", "EAST"),
+    ("AHU-2", "SEE NOTE 3", None, None, "WEST"),
+    ("LEVEL 2 UNITS", None, None, None, None),
+)
+
+
+def _spanned_schedule(pdf: canvas.Canvas, rows: GridRows) -> None:
+    """A ruled grid; a `None` cell has no vertical rule on its left (the cell before it spans)."""
+    xs = [60 + 80 * c for c in range(len(rows[0]) + 1)]
+    ys = [700 - 14 * r for r in range(len(rows) + 1)]
+    pdf.setLineWidth(0.6)
+    pdf.setFont("Helvetica", 7)
+    for y in ys:
+        pdf.line(xs[0], y, xs[-1], y)
+    for r, row in enumerate(rows):
+        pdf.line(xs[-1], ys[r], xs[-1], ys[r + 1])
+        for c, value in enumerate(row):
+            if value is not None:
+                pdf.line(xs[c], ys[r], xs[c], ys[r + 1])
+                pdf.drawString(xs[c] + 3, ys[r] - 10, value)
+
+
+def test_a_spanned_data_cell_never_takes_a_value_from_the_row_above() -> None:
+    found, _ = read(sheet(lambda p: _spanned_schedule(p, SPANNED_ROWS)))
+    assert len(found) == 1
+    assert found[0].grid[2] == ("AHU-2", "SEE NOTE 3", None, None, "WEST")
+    assert [text for _, text in facts(found)] == [
+        "schedule 1 | AHU-1 | CFM: 1200; HP: 5; VOLTS: 480; AREA: EAST",
+        # the note covers all three columns
+        "schedule 1 | AHU-2 | CFM: SEE NOTE 3; HP: SEE NOTE 3; VOLTS: SEE NOTE 3; AREA: WEST",
+        # a band that starts in the tag column is the row's key, not a value of every column
+        "schedule 1 | LEVEL 2 UNITS | ",
+    ]
+
+
 def test_a_plan_with_a_regular_grid_is_never_a_table() -> None:
     found, events = read(sheet(plan))
     assert found == []

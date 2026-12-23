@@ -711,17 +711,19 @@ def _is_data_row(row: tuple[str | None, ...]) -> bool:
 
 
 def _resolved(grid: tuple[tuple[str | None, ...], ...], header_rows: int) -> list[list[str]]:
-    """Spanned cells take the value of the cell they extend (left in headers, above below them)."""
+    """Spanned cells take the value of the cell to the left that they extend, never one from above.
+
+    `None` means only that the vertical rule on the left is missing. A data-row span that starts
+    in the key column stays empty: it is the row's key, not a value of every column.
+    """
     width = max(len(r) for r in grid)
     val = [[""] * width for _ in grid]
     for i, row in enumerate(grid):
         for j in range(width):
             cell = row[j] if j < len(row) else None
             if cell is None:
-                if j > 0 and i < header_rows:
+                if j > 1 or (j == 1 and i < header_rows):
                     val[i][j] = val[i][j - 1]
-                elif i > 0:
-                    val[i][j] = val[i - 1][j]
             else:
                 val[i][j] = cell
     return val

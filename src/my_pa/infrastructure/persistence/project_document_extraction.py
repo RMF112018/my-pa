@@ -124,7 +124,7 @@ def _limit_failure() -> ColumnElement[bool]:
     the rule before WP-PDI-20d (`due(..., limit_failure=True)`)."""
     other = exists(
         select(attempts.c.attempt).where(
-            attempts.c.principal_id == jobs.c.principal_id,
+            matching_partition_criterion(attempts, jobs),
             attempts.c.project_id == jobs.c.project_id,
             attempts.c.sha256 == jobs.c.sha256,
             attempts.c.extractor_id == jobs.c.extractor_id,

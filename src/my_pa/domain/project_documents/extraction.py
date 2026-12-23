@@ -1676,6 +1676,10 @@ UNIT_SEGMENTATION: Final = {
             "doc",
             "xls",
             "ppt",
+            # WP-NIX-6. A new member also changes every container's profile
+            # (`checkpoint_profile`), as it must: a zip's `.dat` and `.heic`
+            # members are now read, so its later unit ordinals can move.
+            "appdata",
         ),
         1,
     ),

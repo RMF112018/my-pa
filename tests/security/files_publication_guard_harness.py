@@ -389,6 +389,11 @@ class World:
         upload_id = upload_id or self.stage(self.store, payload, origin=origin)
         length, sha256, staged = self.store.upload_digest(upload_id)
         replaced = None if expected is None else self.store.stat(path)
+
+        def kept(facts: ExternalChangeDisplaced | UncertainInstall) -> None:
+            row = SimpleNamespace(version=facts.preimage_version, size=facts.preimage_size)
+            self._history(facts.preimage_version_id, path, row)
+
         try:
             done = self.store.publish_upload(
                 upload_id,
@@ -403,8 +408,7 @@ class World:
         except (FilesRefusal, StrategyRefusal) as refusal:
             return {"status": "failed", "reason": refusal.code, "upload_id": upload_id}
         except ExternalChangeDisplaced as displaced:
-            kept = SimpleNamespace(version=displaced.preimage_version, size=displaced.preimage_size)
-            self._history(displaced.preimage_version_id, path, kept)
+            kept(displaced)
             edited = displaced.displaced_version_id == displaced.preimage_version_id
             if not edited and displaced.displaced_readable:
                 self.rows.record_version(
@@ -424,6 +428,7 @@ class World:
                 "upload_id": upload_id,
                 "result": {
                     "preimage_version_id": displaced.preimage_version_id,
+                    "preimage_readable": displaced.preimage_readable,
                     "displaced_version_id": displaced.displaced_version_id,
                     "displaced_kind": displaced.displaced_kind.value,
                     "displaced_readable": displaced.displaced_readable,
@@ -432,14 +437,15 @@ class World:
                 },
             }
         except UncertainInstall as uncertain:
-            if replaced is not None and uncertain.preimage_version_id is not None:
-                self._history(uncertain.preimage_version_id, path, replaced)
+            if uncertain.preimage_version_id is not None:
+                kept(uncertain)
             return {
                 "status": "uncertain",
                 "reason": uncertain.code,
                 "upload_id": upload_id,
                 "result": {
                     "preimage_version_id": uncertain.preimage_version_id,
+                    "preimage_readable": uncertain.preimage_readable,
                     "kept_names": list(uncertain.kept_names),
                 },
             }

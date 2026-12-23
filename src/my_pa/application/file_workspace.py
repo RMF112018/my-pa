@@ -1808,10 +1808,15 @@ def decide_change(
         reason=reason,
     )
     pending.replace(decided)
-    if status is not FilePendingStatus.APPLYING:
-        if change.staged_upload_id is not None and space.staging is not None:
-            with suppress(FilesRefusal, FileWorkspaceUnavailableError):
-                space.staging.discard_upload(change.staged_upload_id)
+    if (
+        status is not FilePendingStatus.APPLYING
+        and change.staged_upload_id is not None
+        and space.staging is not None
+    ):
+        with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+            space.staging.discard_upload(change.staged_upload_id)
+    if status is not FilePendingStatus.APPLYING or reason is not None:
+        # An apply that could not prove its outcome stays `applying`, and is an outcome.
         pending.record_decision(
             {
                 "at": format_rfc3339(now),

@@ -420,6 +420,9 @@ def _in_the_window(world: World, kind: str) -> Callable[[str], None]:
                     stream.write(INTRUSION)
             if kind == "edit-in-place":
                 pass
+            elif kind == "link-then-rename-over":
+                os.link(world.target, world.root / "another-name")
+                _write_file(world, INTRUSION)
             elif kind == "linked-file":
                 _write_file(world, INTRUSION)
                 os.link(world.target, world.root / "another-name")
@@ -516,7 +519,7 @@ def test_a_failed_unlink_after_a_displacement_still_reports_it(
     result = outcome["result"]
     assert result["cleanup_complete"] is False
     # A preimage still sharing its object with the slot is said to be unreadable.
-    assert result["displaced_readable"] is (name == "staged")
+    assert result["displaced_readable"] is result["preimage_readable"] is (name == "staged")
     displaced = result["displaced_version_id"]
     if name == "staged":
         world.store.open_preserved_version(displaced).close()
@@ -543,6 +546,9 @@ def test_a_failed_slot_unlink_after_a_clean_exchange_is_unverified(
         assert (outcome["status"], outcome["reason"]) == ("uncertain", UNVERIFIED)
     else:
         assert (outcome["status"], outcome["result"]["entry"]) == ("applied", None)
+    assert outcome["result"]["preimage_readable"] is False
+    with pytest.raises(FilesRefusal):
+        world.store.open_preserved_version(outcome["result"]["preimage_version_id"])
     assert set(world.rows.versions) == set(world.preserved)
     assert world.target.read_bytes() == REPLACEMENT
     evidence(world, "injected", errno="EIO", mode=mode, outcome=UNVERIFIED)
@@ -552,7 +558,7 @@ def _break_after_the_exchange(
     world: World, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> list[bool]:
     """One call after the exchange fails, or the exchange works and reports an error."""
-    exchanged, hit = [False], [False]
+    exchanged, hit, preimage = [False], [False], [""]
     flagged, lstat = store_module._rename_at, world.store._lstat
 
     def failed() -> OSError:
@@ -562,16 +568,23 @@ def _break_after_the_exchange(
     def rename(flag: int, source: int, name: str, target: int, target_name: str) -> None:
         if fault == "displaced-rename" and exchanged[0]:
             raise failed()
+        if fault == "slot-gone" and flag == store_module._EXCHANGE and target_name == "f":
+            os.unlink(name, dir_fd=source)
+            raise failed()
         flagged(flag, source, name, target, target_name)
         if flag == store_module._EXCHANGE and target_name == "f":
-            exchanged[0] = True
+            exchanged[0], preimage[0] = True, name.removeprefix(".install-")
             if fault.startswith("exchange-reports-error"):
                 raise failed()
+            if fault == "exchange-interrupted":
+                hit[0] = True
+                raise RuntimeError("synthetic interruption")
 
     def status(directory: int, name: str) -> os.stat_result | None:
         if exchanged[0] and (
             (fault in {"slot-lstat", "exchange-reports-error+slot-lstat"} and _slot(name))
-            or (fault == "displaced-lstat" and name.startswith("fwver_"))
+            or (fault == "displaced-lstat" and name.startswith("fwver_") and name != preimage[0])
+            or (fault == "preimage-lstat" and name == preimage[0])
         ):
             raise failed()
         return lstat(directory, name)
@@ -583,7 +596,13 @@ def _break_after_the_exchange(
 
 @pytest.mark.parametrize(
     "fault",
-    ["slot-lstat", "displaced-rename", "displaced-lstat", "exchange-reports-error+slot-lstat"],
+    [
+        "slot-lstat",
+        "displaced-rename",
+        "displaced-lstat",
+        "exchange-reports-error+slot-lstat",
+        "exchange-interrupted",
+    ],
 )
 @pytest.mark.parametrize("mode", MODES)
 def test_an_unproven_replacement_says_where_the_displaced_object_is(
@@ -610,8 +629,221 @@ def test_an_unproven_replacement_says_where_the_displaced_object_is(
     assert (versions / preimage).read_bytes() == ORIGINAL
     assert set(world.rows.versions) == {preimage}
     assert world.rows.versions[preimage].version == version
+    assert result["preimage_readable"] is True
     assert world.target.read_bytes() == REPLACEMENT
+    if mode == "approval":
+        # Still `applying`, and yet an outcome: listed, shown and in the journal.
+        (listed,) = world.operator.list_pending("work")
+        shown = world.operator.show("work", listed["pending_change_id"])
+        assert shown["result"] == listed["result"] == result
+        assert _journal(world)[-1]["reason"] == "INDETERMINATE"
     evidence(world, "injected", errno="EIO", mode=mode, fault=fault, outcome="INDETERMINATE")
+
+
+def _journal(world: World) -> list[dict[str, Any]]:
+    lines = (world.state / ".my-pa" / "decisions.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def _slots(world: World) -> list[str]:
+    versions = world.root / ".my-pa" / "versions"
+    return [p.name for p in versions.iterdir() if p.name.startswith(".install-")]
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("recheck+slot-lstat", "unavailable"),
+        ("other-writer+slot-lstat", "external_change_detected"),
+        ("every-lstat", "unavailable"),
+        ("probe-not-put-back", "unavailable"),
+        ("exchange-fails+later-slot-lstat", "unavailable"),
+    ],
+)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_failure_with_no_exchange_is_an_ordinary_refusal(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    fault: str,
+    reason: str,
+) -> None:
+    """Never attempted, or shown not to have happened: nothing is in doubt, so there is
+    no uncertain outcome, no row, and no name left behind."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    armed, hits = [False], list[str]()
+    can_exchange, after_recheck = world.store._can_exchange, world.store._after_recheck
+    lstat, rename = world.store._lstat, os.rename
+    flagged, refused = store_module._rename_at, [False]
+
+    def failed(name: str) -> OSError:
+        hits.append(name)
+        return OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def probed(versions: int, slot: str) -> bool:
+        answer = can_exchange(versions, slot)
+        armed[0] = fault == "recheck+slot-lstat"
+        return answer
+
+    def rechecked(operation: str) -> None:
+        after_recheck(operation)
+        if fault == "other-writer+slot-lstat":
+            _write_file(world, INTRUSION)
+        armed[0] = fault != "exchange-fails+later-slot-lstat"
+
+    def exchanged(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if fault == "exchange-fails+later-slot-lstat" and target_name == "f":
+            refused[0] = True
+            raise failed(name)
+        flagged(flag, source, name, target, target_name)
+
+    def status(directory: int, name: str) -> os.stat_result | None:
+        private = _slot(name) or (fault == "every-lstat" and name.startswith("fwver_"))
+        if armed[0] and (private or (fault == "recheck+slot-lstat" and name == "f")):
+            raise failed(name)
+        # The first look after the failed exchange answers; any later one does not.
+        armed[0] = armed[0] or (refused[0] and _slot(name))
+        return lstat(directory, name)
+
+    def renamed(source: Any, target: Any, **where: Any) -> None:  # noqa: ANN401
+        if fault == "probe-not-put-back" and str(source).endswith(".probe"):
+            raise failed(str(source))
+        rename(source, target, **where)
+
+    monkeypatch.setattr(world.store, "_can_exchange", probed)
+    monkeypatch.setattr(world.store, "_after_recheck", rechecked)
+    monkeypatch.setattr(world.store, "_lstat", status)
+    monkeypatch.setattr(os, "rename", renamed)
+    monkeypatch.setattr(store_module, "_rename_at", exchanged)
+    outcome = dispatch()
+    assert (outcome["status"], outcome["reason"]) == ("failed", reason)
+    assert outcome.get("result") is None
+    # The other writer is the failure there; its slot is taken back unexamined.
+    assert hits or fault == "other-writer+slot-lstat"
+    armed[0] = False
+    assert world.rows.versions == {} and world.preserved == [] and _slots(world) == []
+    expected = INTRUSION if fault == "other-writer+slot-lstat" else ORIGINAL
+    assert world.target.read_bytes() == expected and identity(world.target)["nlink"] == 1
+    evidence(world, "injected", errno="EIO", mode=mode, fault=fault, outcome=reason)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_slot_that_vanished_proves_nothing_and_costs_no_preimage(
+    world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    hit = _break_after_the_exchange(world, monkeypatch, "slot-gone")
+    outcome = dispatch()
+    assert hit[0] and outcome["reason"] == "INDETERMINATE"
+    assert world.preserved == [outcome["result"]["preimage_version_id"]]
+    assert set(world.rows.versions) == set(world.preserved)
+    evidence(world, "injected", errno="EIO", mode=mode, fault="slot-gone")
+
+
+@pytest.mark.parametrize("kind", [None, "edit-in-place"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_slot_unlink_that_fails_once_is_tried_again(
+    world: World, evidence: Callable[..., None], mode: str, kind: str | None
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
+    refused: list[str] = []
+
+    def once(name: str) -> bool:
+        if not _slot(name) or refused:
+            return False
+        refused.append(name)
+        return True
+
+    act = None if kind is None else _in_the_window(world, kind)
+    with recorded(world.root, "f", fail_unlink=once, after=act):
+        outcome = dispatch()
+    assert refused and _slots(world) == []
+    if kind is None:
+        assert _outcome(outcome) == ("applied", None)
+        assert "observation" not in (outcome.get("result") or {})
+    else:
+        result = outcome["result"]
+        assert outcome["reason"] == DISPLACED_CODE
+        assert result["cleanup_complete"] is result["preimage_readable"] is True
+    (preimage,) = world.rows.versions
+    world.store.open_preserved_version(preimage).close()
+    _assert_rows_describe_the_kept_files(world, version)
+    evidence(world, "injected", errno="EIO", mode=mode, kind=kind)
+
+
+@pytest.mark.parametrize("fault", ["slot-lstat", "preimage-lstat"])
+@pytest.mark.parametrize("mode", MODES)
+def test_an_edited_preimage_is_described_as_kept_or_said_to_be_unexamined(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    fault: str,
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
+    hit = _break_after_the_exchange(world, monkeypatch, fault)
+    with recorded(world.root, "f", after=_in_the_window(world, "edit-in-place")):
+        outcome = dispatch()
+    assert hit[0] and outcome["reason"] == "INDETERMINATE"
+    result = outcome["result"]
+    preimage = result["preimage_version_id"]
+    slot = f".install-{preimage}"
+    # With the slot unexamined, the preimage still shares its object with it.
+    assert result["preimage_readable"] is False
+    assert result["kept_names"] == ([slot] if fault == "slot-lstat" else [preimage, slot])
+    assert _kept_bytes(world) == [ORIGINAL + INTRUSION]
+    assert set(world.rows.versions) == {preimage}
+    if fault == "slot-lstat":
+        _assert_rows_describe_the_kept_files(world, version)
+    else:
+        assert world.rows.versions[preimage].version == version
+    evidence(world, "injected", errno="EIO", mode=mode, fault=fault, outcome="INDETERMINATE")
+
+
+@pytest.mark.parametrize("cause", ["another-name", "unexamined"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_displacement_says_when_its_preimage_cannot_be_read(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    cause: str,
+) -> None:
+    """Another name needs no fault; an unexamined preimage is never called complete."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
+    kind = "link-then-rename-over"
+    if cause == "unexamined":
+        kind = "edit-then-rename-over"
+        _break_after_the_exchange(world, monkeypatch, "preimage-lstat")
+    with recorded(world.root, "f", after=_in_the_window(world, kind)):
+        outcome = dispatch()
+    assert outcome["reason"] == DISPLACED_CODE
+    result = outcome["result"]
+    assert (result["preimage_readable"], result["displaced_readable"]) == (False, True)
+    assert result["cleanup_complete"] is (cause == "another-name")
+    assert set(world.rows.versions) == {
+        result["preimage_version_id"],
+        result["displaced_version_id"],
+    }
+    if cause == "another-name":
+        _assert_rows_describe_the_kept_files(world, version)
+        with pytest.raises(FilesRefusal):
+            world.store.open_preserved_version(result["preimage_version_id"])
+    evidence(world, "injected", mode=mode, kind=cause, outcome=DISPLACED_CODE)
 
 
 @pytest.mark.parametrize("intruder", [None, "rename-over"])
@@ -719,7 +951,10 @@ def test_a_writer_inside_the_window_is_displaced_kept_and_never_put_back(
         assert identity(versions / displaced)["nlink"] == 1
     assert set(world.rows.versions) == {preimage, displaced}
     assert (result["displaced_kind"], result["displaced_readable"]) == ("file", True)
-    assert result["cleanup_complete"] is True
+    assert result["cleanup_complete"] is result["preimage_readable"] is True
+    if mode == "approval":  # decided, so no longer listed: its ids are still shown
+        assert world.operator.list_pending("work") == []
+        assert world.operator.show("work", outcome["pending_change_id"])["result"] == result
     _assert_rows_describe_the_kept_files(world, version)
     assert result["installed_version"] == world.store.stat("f").version
     assert not [p for p in versions.iterdir() if p.name.startswith(".install-")]

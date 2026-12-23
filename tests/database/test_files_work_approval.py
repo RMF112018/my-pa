@@ -205,6 +205,14 @@ def test_a_work_write_waits_for_the_operator_then_applies_once(deployment: _Depl
     assert (code, applied["status"]) == (0, "applied")
     assert (deployment.work / "memo.txt").read_text() == body
     assert deployment.cli(*approve) == (2, {"refused": "not_pending"})
+    # Decided, so no longer listed; its result stays readable to the operator.
+    assert deployment.cli("files-pending", "--workspace", "work") == (0, {"pending": []})
+    show = ("files-show", "--workspace", "work", "--pending-change-id")
+    code, shown = deployment.cli(*show, item["pending_change_id"])
+    assert code == 0 and shown["client_ref"] == item["client_ref"]
+    assert {key: shown[key] for key in applied} == applied
+    unknown = item["pending_change_id"][:-4] + "0000"
+    assert deployment.cli(*show, unknown) == (2, {"refused": "not_found"})
 
     (status,) = deployment.ok(
         GetFileHistory(workspace_id="work", pending_change_id=item["pending_change_id"])

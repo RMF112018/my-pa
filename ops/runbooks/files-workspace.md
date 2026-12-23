@@ -351,20 +351,76 @@ A client's write answers `approval_required` with a `pending_change_id`
 ```sh
 DC="docker compose -p my-pa-remote-mcp $CF --profile files-apply run --rm my-pa-files-apply"
 $DC files-pending --workspace work            # id, client, operation, paths, size, sha256, binding
+$DC files-show    --workspace work --pending-change-id fwpnd_…   # one change in any state, with its result
 $DC files-approve --workspace work --pending-change-id fwpnd_… --binding <binding from the list>
 $DC files-deny    --workspace work --pending-change-id fwpnd_…
 ```
 
 Review each listed change (operation, `path`/`to_path`, `size`, `sha256`)
 before approving; the `binding` is the SHA-256 of exactly what was listed, so
-an approval cannot apply anything else. Exit codes: 0 applied/denied/listed,
-1 the apply `failed` (the folder changed since the request, the client lost
-its grant, ...) or the change `expired`, 2 refused with nothing changed
+an approval cannot apply anything else. Exit codes: 0
+applied/denied/listed/shown, 1 the apply `failed` (the folder changed since the
+request, the client lost its grant, ...), the change `expired`, or the outcome
+could not be proved (still `applying`), 2 refused with nothing changed
 (`binding_mismatch`, `not_pending`, `not_found`, `no_apply_root`,
 `apply_root_mismatch`). An approval is single-use; a failed change is final —
-the client asks again. Every decision is a line in
-`<state>/.my-pa/decisions.jsonl` and on the apply container's log
-(`my_pa.files.approval`).
+the client asks again, **except** after `EXTERNAL_CHANGE_DISPLACED` or
+`INDETERMINATE` (§9.4.1), where the file was or may have been replaced. Every
+decision is a line in `<state>/.my-pa/decisions.jsonl` and on the apply
+container's log (`my_pa.files.approval`); both carry the reason only, so read
+the ids of kept objects with `files-show`.
+
+#### 9.4.1 A replacement that met another writer, or could not be proved
+
+These come only from a bulk-publication replacement (switched off as shipped).
+Do not ask again before reading the result: `files-show` prints `reason` and
+`result`. Kept objects are in `<work root>/.my-pa/versions/`. Never delete one
+because a request "failed": it may be the only copy.
+
+| `reason` | `status` | What happened | What to do |
+|---|---|---|---|
+| `EXTERNAL_CHANGE_DISPLACED` | `failed` | The new content **is** at the path. Someone else changed the file in the last instant, and their object was kept. | Compare the path with `displaced_version_id`, and decide with the file's owner which content stands. A new request needs the file's new version. |
+| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path holds either the old or the new content. | Fix the volume first. Compare the path's SHA-256 with the change's `sha256`, then look at every name in `kept_names`. It is never applied again. |
+
+An `applied` change whose result has `observation:
+INSTALLED_VERSION_UNVERIFIED` was installed; its new version could not be read
+back. Read the path's current version before the next write.
+
+Fields of `result`:
+
+- `preimage_version_id`: the file as it was before, always with a history row.
+  `preimage_readable: false` means the product will not open it, because it has
+  another name (see leftover slots below) or could not be examined; in the
+  second case its row may describe it as first observed.
+- `displaced_version_id`, `displaced_kind`, `displaced_readable`: the other
+  writer's object. If it is the same id as the preimage, the file was edited in
+  place. If it is not readable (a `directory`, an `other`, or a file with
+  another hard link), it has no history row: only this result names it. Copy it
+  out as an administrator.
+- `kept_names`: entries of `versions/` that may hold the other writer's object.
+  Some may not exist.
+- `cleanup_complete: false`: a sync, an unlink or a check failed afterwards.
+  Look for a leftover slot.
+
+**Leftover slots.** Nothing removes `versions/.install-<version id>` yet. A
+process that died, or an unlink that failed twice, can leave one. While it
+exists, the preimage of the same id has two names and cannot be read. As an
+administrator on the NAS, with no approval running:
+
+```sh
+cd '<work root>/.my-pa/versions'
+ls -li ".install-$ID" "$ID"       # inode is the first column
+sha256sum ".install-$ID"
+```
+
+- Same inode as `$ID`: the slot is only a second name. `rm ".install-$ID"`
+  removes the name, not the bytes, and the version becomes readable.
+- Different inode, and its SHA-256 is the change's `sha256`: it is the new
+  content, never installed. It can be removed.
+- `.install-$ID.probe` is an empty test file or a second name of content that was
+  never installed. It can be removed.
+- `$ID` does not exist, or anything else: it may be the only copy of someone's
+  work. Keep it, copy it out, and decide with the file's owner.
 
 ### 9.5 Rollback
 

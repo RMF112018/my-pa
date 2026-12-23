@@ -764,6 +764,7 @@ class ProjectDocumentExtraction:
                 gaps=job.gaps if job.staged_attempt == job.attempts else (),
                 password_set=self._passwords,
                 tried_password_set=job.password_set,
+                limit_failure=job.limit_failure,
             ):
                 if job.reason == "ocr_engine_unavailable" and not ocr:
                     report.counts["waiting_for_ocr_engine"] += 1

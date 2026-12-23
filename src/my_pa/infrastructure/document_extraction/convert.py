@@ -86,7 +86,7 @@ READY, BUSY, REFUSED = "ready", "busy", "refused"
 _STATES: Final = frozenset({READY, BUSY, REFUSED})
 ACCEPTED: Final = "accepted"
 UNKNOWN_OPERATION: Final = "unknown_operation"
-ENGINES: Final = ("mpxj", "libreoffice")
+ENGINES: Final = ("mpxj", "libreoffice", "libheif")
 _VERSION: Final = re.compile(r"[ -~]{1,160}")
 
 
@@ -122,6 +122,8 @@ OPERATIONS: Final[Mapping[str, Operation]] = {
     "xls-xlsx": Operation(".xls", "xlsx", "libreoffice", "xlsx:Calc MS Excel 2007 XML"),
     "ppt-pptx": Operation(".ppt", "pptx", "libreoffice", "pptx:Impress MS PowerPoint 2007 XML"),
     "mpp-json": Operation(".mpp", "json", "mpxj"),
+    # WP-NIX-6: an HEIC/HEIF photo's primary image as PNG (libheif `heif-convert`).
+    "heif-png": Operation(".heic", "png", "libheif"),
 }
 
 

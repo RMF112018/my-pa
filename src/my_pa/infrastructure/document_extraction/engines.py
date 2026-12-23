@@ -1,4 +1,4 @@
-"""The converters the conversion service runs (WP-PDI-25): MPXJ and headless LibreOffice.
+"""The converters the conversion service runs (WP-PDI-25): MPXJ, headless LibreOffice, libheif.
 
 Used only by `convert_server`, in the `pdi-converter` container; the extraction
 child never imports this module.
@@ -18,6 +18,11 @@ proxy where nothing listens; no restore, no first-start wizard, no lock files.
 A link to a remote image or template goes nowhere besides: the container has no
 network (`network`).
 
+libheif (WP-NIX-6): Debian's pinned `libheif-examples` (LGPL-3.0, HEVC decoded
+by libde265, LGPL-3.0) `heif-convert` writes an HEIC/HEIF photo as PNG; a file
+holding several top-level images is written one per image (`document-1.png`,
+...), of which the first is kept. No network: it reads one local file.
+
 `Engines.run` works in the job's private directory: the document is already
 there under a fixed name, and everything the converter writes stays there.
 """
@@ -35,10 +40,12 @@ from my_pa.infrastructure.document_extraction.launch import NOT_STARTED
 from my_pa.infrastructure.document_extraction.tools import ToolRunner
 
 __all__ = [
+    "HEIF_VERSION_RECORD",
     "JVM_OPTIONS",
     "PROFILE_SETTINGS",
     "VERSION_RECORD",
     "Engines",
+    "HeifTool",
     "LibreOffice",
     "MpxjTool",
 ]
@@ -62,6 +69,8 @@ JVM_OPTIONS: Final = (
 )
 #: The pinned package version the image records at build (`app.Dockerfile`).
 VERSION_RECORD: Final = Path("/opt/my-pa/tools/libreoffice.version")
+#: WP-NIX-6: the libheif package version the image records.
+HEIF_VERSION_RECORD: Final = Path("/opt/my-pa/tools/libheif.version")
 #: The profile's configuration (`registrymodifications.xcu`): macros never run.
 PROFILE_SETTINGS: Final = """<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry" \
@@ -185,6 +194,30 @@ class LibreOffice:
         return "libreoffice"
 
 
+class HeifTool:
+    """Where `heif-convert` is, and the version the image records for it (WP-NIX-6)."""
+
+    def __init__(self, program: str | None) -> None:
+        self._program = shutil.which(program) if program else None
+
+    @property
+    def available(self) -> bool:
+        return self._program is not None
+
+    def argv(self, source: Path, target: Path) -> list[str]:
+        if self._program is None:
+            raise ValueError("heif_convert_unavailable")
+        return [self._program, str(source), str(target)]
+
+    @property
+    def version(self) -> str | None:
+        if self._program is None:
+            return None
+        if HEIF_VERSION_RECORD.is_file():
+            return "libheif " + HEIF_VERSION_RECORD.read_text(encoding="utf-8").strip()[:64]
+        return "libheif"
+
+
 def _profile(directory: Path) -> Path:
     settings = directory / "user"
     settings.mkdir(mode=0o700, parents=True)
@@ -195,11 +228,23 @@ def _profile(directory: Path) -> Path:
 class Engines:
     """What this container can convert (module docstring)."""
 
-    def __init__(self, mpxj: MpxjTool, office: LibreOffice) -> None:
+    def __init__(self, mpxj: MpxjTool, office: LibreOffice, heif: HeifTool | None = None) -> None:
         self._mpxj, self._office = mpxj, office
+        self._heif = heif if heif is not None else HeifTool(None)
+
+    def _available(self, engine: str) -> bool:
+        if engine == "mpxj":
+            return self._mpxj.available
+        if engine == "libheif":
+            return self._heif.available
+        return self._office.available
 
     def versions(self) -> Mapping[str, str]:
-        found = {"mpxj": self._mpxj.version, "libreoffice": self._office.version}
+        found = {
+            "mpxj": self._mpxj.version,
+            "libreoffice": self._office.version,
+            "libheif": self._heif.version,
+        }
         return {name: version for name, version in found.items() if version is not None}
 
     def run(
@@ -211,10 +256,12 @@ class Engines:
         outdir = directory / "out"
         outdir.mkdir(mode=0o700)
         converted = outdir / f"document.{plan.target}"
-        if not (self._mpxj if plan.engine == "mpxj" else self._office).available:
+        if not self._available(plan.engine):
             return Conversion.UNAVAILABLE, converted
         if plan.engine == "mpxj":
             argv = self._mpxj.argv(source, converted)
+        elif plan.engine == "libheif":
+            argv = self._heif.argv(source, converted)
         else:
             profile = _profile(directory / "profile")
             argv = self._office.argv(source, outdir, profile, plan.export)
@@ -223,5 +270,9 @@ class Engines:
             return Conversion.TIMEOUT, converted
         if status == NOT_STARTED:
             return Conversion.UNAVAILABLE, converted
+        first = outdir / f"document-1.{plan.target}"
+        if plan.engine == "libheif" and not converted.exists() and first.is_file():
+            # Several top-level images, one file each: the first is the photo.
+            first.rename(converted)
         whole = converted.is_file() and not converted.is_symlink() and converted.stat().st_size
         return (Conversion.CONVERTED if status == 0 and whole else Conversion.FAILED), converted

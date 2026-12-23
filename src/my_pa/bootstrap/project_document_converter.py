@@ -33,7 +33,12 @@ from my_pa.infrastructure.document_extraction.convert_server import (
     NetworkPresentError,
 )
 from my_pa.infrastructure.document_extraction.descendants import Descendants, SurvivorsError
-from my_pa.infrastructure.document_extraction.engines import Engines, LibreOffice, MpxjTool
+from my_pa.infrastructure.document_extraction.engines import (
+    Engines,
+    HeifTool,
+    LibreOffice,
+    MpxjTool,
+)
 
 __all__ = ["main"]
 
@@ -57,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--java", default="/opt/my-pa/tools/jre/bin/java")
     parser.add_argument("--mpxj-lib", default="/opt/my-pa/tools/mpxj/lib")
     parser.add_argument("--soffice", default="soffice")
+    parser.add_argument("--heif-convert", default="heif-convert")
     return parser
 
 
@@ -84,7 +90,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "health":
         return _health(args.socket)
     signal.signal(signal.SIGTERM, _stop)
-    engines = Engines(MpxjTool(args.java, args.mpxj_lib), LibreOffice(args.soffice))
+    engines = Engines(
+        MpxjTool(args.java, args.mpxj_lib), LibreOffice(args.soffice), HeifTool(args.heif_convert)
+    )
     try:
         ConverterServer(
             Path(args.socket), Path(args.work), engines, log=_print, descendants=Descendants()

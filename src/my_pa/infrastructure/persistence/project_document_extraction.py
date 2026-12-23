@@ -51,11 +51,13 @@ from my_pa.domain.project_documents.extraction import (
     LEGACY_ENCRYPTED,
     LEGACY_GAP_PATTERN,
     LEGACY_RESUMABLE,
+    LIMIT_ONLY_FAILURE_REASONS,
     MAX_FAILURES,
     PAGE_PENDING_METHOD,
     PAGES_PENDING,
     PENDING,
     PROGRESS_LOCATOR,
+    RETRIES_EXHAUSTED,
     Candidate,
     CheckpointSource,
     JobKey,
@@ -114,6 +116,31 @@ _CLAIMABLE: Final = (
 
 def _batches[T](rows: Sequence[T]) -> list[Sequence[T]]:
     return [rows[start : start + _BATCH] for start in range(0, len(rows), _BATCH)]
+
+
+def _limit_failure() -> ColumnElement[bool]:
+    """WP-NIX-6: a job `failed` (`retries_exhausted`) whose every earlier attempt
+    was deferred by a limit (`LIMIT_ONLY_FAILURE_REASONS`), so it failed only under
+    the rule before WP-PDI-20d (`due(..., limit_failure=True)`)."""
+    other = exists(
+        select(attempts.c.attempt).where(
+            attempts.c.principal_id == jobs.c.principal_id,
+            attempts.c.project_id == jobs.c.project_id,
+            attempts.c.sha256 == jobs.c.sha256,
+            attempts.c.extractor_id == jobs.c.extractor_id,
+            attempts.c.extractor_version == jobs.c.extractor_version,
+            attempts.c.reason != RETRIES_EXHAUSTED,
+            or_(
+                attempts.c.reason.is_(None),
+                attempts.c.reason.not_in(sorted(LIMIT_ONLY_FAILURE_REASONS)),
+            ),
+        )
+    )
+    return and_(
+        jobs.c.status == JobStatus.FAILED.value,
+        jobs.c.reason == RETRIES_EXHAUSTED,
+        ~other,
+    )
 
 
 def _key_of(row: Row[Any]) -> JobKey:
@@ -211,7 +238,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     def jobs(self, principal_id: str, profiles: Sequence[tuple[str, str]]) -> dict[JobKey, JobRow]:
         """The Principal's jobs under the current profiles."""
         rows = self._connection.execute(
-            select(jobs).where(
+            select(jobs, _limit_failure().label("limit_failure")).where(
                 self._all(principal_id),
                 tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(list(profiles)),
             )
@@ -231,6 +258,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 gaps=tuple(str(gap) for gap in row.gaps or ()),
                 lease_expiries=row.lease_expiries,
                 password_set=row.password_set,
+                limit_failure=bool(row.limit_failure),
             )
             for row in rows
         }
@@ -296,6 +324,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 jobs.c.status == JobStatus.UNSUPPORTED.value,
                 jobs.c.reason == LEGACY_ENCRYPTED,
             ),
+            # WP-NIX-6: failed on limits alone, before a limit only deferred.
+            _limit_failure(),
         )
         for key in keys:
             row = self._connection.execute(
@@ -310,6 +340,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     ),
                     lease_until=lease_until,
                     updated_at=now,
+                    # WP-NIX-6: a limit-only failure starts its count again.
+                    failures=case((_limit_failure(), 0), else_=jobs.c.failures),
                 )
                 .returning(jobs.c.sha256)
             ).first()

@@ -8,6 +8,7 @@ for. The target and the approval queue are read from disk, not from an answer.
 # ruff: noqa: ANN401 - rows, steps and patched calls are of any type
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import json
@@ -702,6 +703,128 @@ def test_the_hold_is_between_processes_and_ends_with_its_holder(tmp_path: Path) 
                     lambda: store.restart_upload(plain)):  # fmt: skip
         with pytest.raises(FilesRefusal, match="upload_id"):
             refused()
+
+
+# ---- what a completion relies on -----------------------------------------------------------
+
+
+@contextmanager
+def _synced(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[int, int]]]:
+    """The inode and size of each file at the moment it was really synced."""
+    seen: list[tuple[int, int]] = []
+    real = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        real(descriptor)
+        status = os.fstat(descriptor)
+        seen.append((status.st_ino, status.st_size))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fsync", fsync)
+        yield seen
+
+
+def _staged_file(root: Path) -> Path:
+    (path,) = (root / ".my-pa" / "staging").glob("*.publication")
+    return path
+
+
+def test_the_bytes_are_synced_before_the_item_is_recorded_staged(
+    plane: Plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append that was cut off leaves bytes that only the completion makes durable."""
+    content = body("a", 1000)
+    name = plane.begin({"a": content})
+    access = plane.access(*plane.ticket(name, "a"))
+    staged = _staged_file(plane.root)
+    staged.write_bytes(content)  # there, and never synced
+    before: list[tuple[int, int]] = []
+    real = FilePublicationLedger.complete_stage
+    with _synced(monkeypatch) as seen:
+
+        def complete(*arguments: Any, **named: Any) -> Any:
+            before.extend(seen)
+            return real(*arguments, **named)
+
+        monkeypatch.setattr(FilePublicationLedger, "complete_stage", complete)
+        whole = UploadCompletion(sha256=hashlib.sha256(content).hexdigest(), length=1000)
+        assert plane.gate.complete_publication(access, whole)["disposition"] == "STAGED"
+    assert (staged.stat().st_ino, 1000) in before
+
+
+def test_a_cancel_during_the_final_check_wins(
+    plane: Plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bytes are read outside any transaction, so the item is asked about again after."""
+    content = body("a", 1000)
+    name = plane.begin({"a": content})
+    ticket = plane.ticket(name, "a")
+    assert plane.send(*ticket, content).status_code == 204
+    real, ended = FilesystemFileWorkspaceStore.upload_digest, []
+
+    def digest(self: Any, upload_id: str) -> Any:
+        read = real(self, upload_id)
+        ended.append(plane.ledger.cancel(WHO, name)["disposition"])
+        return read
+
+    with monkeypatch.context() as patched:
+        patched.setattr(FilesystemFileWorkspaceStore, "upload_digest", digest)
+        late = plane.send(*ticket, b"", 1000, of=content)
+    assert (late.status_code, late.json()) == (401, INVALID)
+    assert ended == ["CANCELLED"]
+    row = plane.item(name, "a")
+    assert (row["state"], row["staged_version"]) == ("cancelled", None)
+    assert "finalized" not in plane.transfers().values()
+    assert plane.visible() == {}
+
+
+def _held_publication(root: Path) -> tuple[FilesystemFileWorkspaceStore, str, Path]:
+    store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+    name = issue_identifier(IdKind.FILE_UPLOAD)
+    store.begin_upload(name, publication=True)
+    store.append_upload(name, 0, [b"wrong bytes"], limit=100)
+    return store, name, _staged_file(root)
+
+
+def test_emptying_a_staged_object_is_synced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise a power loss could bring back bytes the client was told are gone."""
+    store, name, staged = _held_publication(tmp_path)
+    with _synced(monkeypatch) as seen:
+        store.restart_upload(name)
+    assert (staged.stat().st_ino, 0) in seen
+
+
+def test_an_object_with_a_second_name_is_never_emptied(tmp_path: Path) -> None:
+    store, name, staged = _held_publication(tmp_path)
+    elsewhere = tmp_path / "somebody's"
+    os.link(staged, elsewhere)
+    with pytest.raises(FilesRefusal, match="upload_id"):
+        store.restart_upload(name)
+    assert elsewhere.read_bytes() == b"wrong bytes"
+
+
+@pytest.mark.parametrize("now", ["another-object", "nothing"])
+def test_a_hold_on_an_object_that_lost_its_name_is_no_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, now: str
+) -> None:
+    """The lock is on the object. Two holders of one name would both be the only writer."""
+    store, name, staged = _held_publication(tmp_path)
+    real = fcntl.flock
+
+    def flock(descriptor: int, operation: int) -> None:
+        if now == "nothing":
+            staged.unlink()
+        else:
+            (tmp_path / "new").write_bytes(b"")
+            (tmp_path / "new").replace(staged)
+        real(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    refused = FilesRefusal if now == "nothing" else FileWorkspaceBusyError
+    with pytest.raises(refused), store.exclusive_upload(name):
+        pytest.fail("held an object nobody else can find")
 
 
 # ---- begin: what a single-file write would have been refused --------------------------------

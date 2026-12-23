@@ -8,7 +8,7 @@ Sources, later ones controlling: CAPABILITY_SPEC R01, then R02, R03 and R04.
 |---|---|
 | `schemas.json` | JSON Schema 2020-12 for every request, response and the error |
 | `contract.json` | Limits with source and rationale, precedence, transitions, errors, strategies, mode and transport matrix |
-| `vectors.json` | 242 golden cases, each mapped to AC-01, 02, 03, 11 or 12 |
+| `vectors.json` | 245 golden cases, each mapped to AC-01, 02, 03, 11 or 12 |
 | `client.ts` | Independent TypeScript client: inventory, digest, key window, settlement, staging ledger |
 | `model.py` | In-memory reference of the state tables, for the transition vectors |
 | `build_contract.py`, `build_vectors.py` | Write the JSON; the vector digests come from `client.ts` |
@@ -55,21 +55,21 @@ The WP1 coordinator review adopted 1 to 5. `contract.json` gives each a rational
 
 R01's 64 KiB stage metadata bound is kept but cannot be reached: 32 bounded items encode to at most 6,240 bytes.
 
-## Replacement strategy (R04, and the coordinator's R02 decision)
+## Replacement strategy (R04; owner decision 2026-12-22)
 
-**No publication replaces an existing path today.** A replace carries `preserve_by_link_v1` and a create `create_exclusive_v1`, in the item intent, the pending change's digest-bound arguments, the job, the journal and the store call. A missing, unknown or mismatched value is refused as `UNSUPPORTED_REPLACEMENT_STRATEGY`, and so is every well-formed replace.
+**A publication replaces an existing path only by exchange, and never loses another writer's bytes.** A replace carries `preserve_by_link_v1` and a create `create_exclusive_v1`, in the item intent, the pending change's digest-bound arguments, the job, the journal and the store call. A missing, unknown or mismatched value is refused as `UNSUPPORTED_REPLACEMENT_STRATEGY`.
 
-Why: putting another writer's bytes back after an exchange is not preservation. Its version token has changed, and for a moment readers saw other bytes. Refusing that needs a mount where every other writer is excluded by something enforceable, not by a lock only this product takes. No mount in the evidence has that. A filesystem name, a passing link probe or an available swap call does not show it.
+How a replace installs: the store re-checks the observed file, hard-links it into history as the preimage, exchanges the staged object into the name in one call (`renameat2(RENAME_EXCHANGE)`, `renameatx_np(RENAME_SWAP)`), and examines what came out. The name is never absent and nothing renames over it.
 
-- **Where it is refused.** At begin, before anything is reserved; at each attempt; by the operator before it copies; and by the store before it resolves the target. All four use one rule (`PublicationBinding.require`), and the store has no call that exchanges names. No setting or stored value changes the answer.
-- **What is left alone.** The path, the object, its bytes and its version token. No version or history row is credited.
-- **Order.** The strategy is judged before the target's version, so a replace of a changed file is this refusal, not `version_conflict`.
-- **Support is reported separately.** `publication_support` answers for exclusive create (yes, no, or unknown on a read-only mount) and for conditional replacement (no).
+- **What came out was the observed file:** the item is applied and the preimage is history.
+- **What came out was another writer's** (a writer outside the product that got in after the last re-check; POSIX has no compare-and-exchange, so that interval cannot be closed): it is **not** put back. A put-back moves its version token, so it would not be preservation (the coordinator's R02 finding, which stands). It is kept, single-named and unedited, as its own history version beside the preimage. The publication's object keeps the name. The item settles `conflict` with `EXTERNAL_CHANGE_DISPLACED`, no version is credited, and the publication is at best `PARTIAL`. An in-place edit of the observed file makes the preimage and the displaced version one object.
+- **A volume without the exchange or hard links** (FAT32 and exFAT in the evidence, and any mount whose probe fails) refuses every replace: at begin for a direct workspace, before anything is reserved, and in the store before the target is named. `publication_support` reports exclusive create and conditional replacement (yes, no, or unknown on a read-only mount).
+- **A process that dies** between the exchange and its examination leaves the name holding the publication's object and every object it took out kept under `versions/`; the attempt stays unsettled for reconciliation (WP4).
 - **Origin.** Whether a staged object belongs to a publication is part of its name in staging. A publication object without its binding, or a binding on a single-file object, is refused. Records from before this rule carry neither and behave as they did.
 - **Create.** Exclusive link, or exclusive rename. A mount with neither is refused.
 - **Receipt.** The version is read from the attempt's own open object while the full path still leads to it. Otherwise there is no version, only `INSTALLED_VERSION_UNVERIFIED`.
 
-Single-file replacements are unchanged, including the displacing fallback on volumes without hard links.
+This supersedes the WP2 B rule that refused every replace (coordinator decision 2 of WP1 R02). Single-file replacements are unchanged, including the displacing fallback on volumes without hard links.
 
 ## The ledger (WP2)
 

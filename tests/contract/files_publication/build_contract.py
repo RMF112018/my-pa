@@ -12,8 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from my_pa.domain.files import publication as p
+from my_pa.domain.files.publication_ledger import PublicationLimits
 
 HERE = Path(__file__).parent
+#: Owner decision 2026-12-22 (dependency 21): extremely liberal activation limits.
+LIMITS = PublicationLimits()
+OWNER = "owner 2026-12-22"
+LIBERAL = "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
 END = r"(?![\s\S])"  # `$` admits a trailing newline in Python and not in JavaScript
 SHA = {"type": "string", "pattern": f"^[0-9a-f]{{64}}{END}"}
 VERSION = {"type": "string", "pattern": f"^fv1_[0-9a-f]{{64}}{END}"}
@@ -83,6 +88,7 @@ DISPOSITIONS = [
 ]
 ITEM_REASONS = [
     "UNSUPPORTED_REPLACEMENT_STRATEGY",
+    "EXTERNAL_CHANGE_DISPLACED",
     "INSTALLED_VERSION_UNVERIFIED",
     "UNVERIFIED",
     "version_conflict",
@@ -631,11 +637,11 @@ def contract() -> dict[str, Any]:
                 ),
                 ("idle_expiry_seconds", 86400, "R01", "from the last staging progress; OPEN only"),
                 ("page_size", 200, new, "the files plane's PAGE_SIZE; default and maximum"),
-                ("live_batches_per_client_workspace", 2, "R01", "proposed starting limit"),
-                ("active_streams_per_batch", 2, "R01", "proposed starting limit"),
-                ("live_batches_global", 8, "R02.6", "proposed starting limit"),
-                ("outstanding_decisions_per_client", 512, "R02.6", "proposed starting limit"),
-                ("outstanding_decisions_global", 2048, "R02.6", "proposed starting limit"),
+                ("live_batches_per_client_workspace", LIMITS.live_per_client, OWNER, LIBERAL),
+                ("active_streams_per_batch", 32, OWNER, LIBERAL),
+                ("live_batches_global", LIMITS.live_global, OWNER, LIBERAL),
+                ("outstanding_decisions_per_client", LIMITS.decisions_per_client, OWNER, LIBERAL),
+                ("outstanding_decisions_global", LIMITS.decisions_global, OWNER, LIBERAL),
             ]
         },
         "precedence": {
@@ -757,7 +763,11 @@ def contract() -> dict[str, Any]:
             ],
             "origin": "recorded in the staged object itself, apart from the strategy fields; an "
             "object and a record that disagree are refused before displacement",
-            "replace_install": "none: refused before the target is named, no mount being qualified",
+            "replace_install": "hard-link the observed file into history, exchange the staged "
+            "object into the name in one call, examine what came out; another writer's object "
+            "is kept as its own history version and the item is a conflict "
+            "(EXTERNAL_CHANGE_DISPLACED), never put back; a volume without the exchange or "
+            "hard links refuses before the target is named (owner decision 2026-12-22)",
             "create_install": "exclusive link or exclusive rename, else refused",
             "observation": "the attempt's held object at the full target path; otherwise "
             "INSTALLED_VERSION_UNVERIFIED and no version",

@@ -50,6 +50,7 @@ from my_pa.contracts.ports import (
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import (
+    ExternalChangeDisplaced,
     PublicationBinding,
     StrategyRefusal,
     UncertainInstall,
@@ -202,6 +203,18 @@ class FileApprovalOperator:
                     now=now,
                     decision="approved",
                     reason=refusal.code,
+                )
+            except ExternalChangeDisplaced as displaced:
+                # Installed over another writer's change: both kept objects are
+                # recorded history (in `_publish`), nothing is credited applied.
+                decided = decide_change(
+                    space,
+                    applying,
+                    status=FilePendingStatus.FAILED,
+                    now=now,
+                    decision="approved",
+                    result=_displaced_result(displaced),
+                    reason=displaced.code,
                 )
             except UncertainInstall as uncertain:
                 decided = decide_change(
@@ -408,6 +421,32 @@ class FileApprovalOperator:
                 )
                 entry = entry_shape(change.workspace_id, published.entry)
                 preimage = published.preimage_version_id
+            except ExternalChangeDisplaced as displaced:
+                if current is not None and version_id is not None:
+                    context.rows.record_version(
+                        version_id=version_id,
+                        principal_id=change.owner_principal_id,
+                        workspace_id=change.workspace_id,
+                        path=current.path,
+                        version=current.version,
+                        size=0 if current.size is None else current.size,
+                        sha256=None,
+                        cause=cause,
+                        captured_at=context.now,
+                    )
+                if displaced.displaced_version_id != version_id:
+                    context.rows.record_version(
+                        version_id=displaced.displaced_version_id,
+                        principal_id=change.owner_principal_id,
+                        workspace_id=change.workspace_id,
+                        path=path if current is None else current.path,
+                        version=displaced.displaced_version,
+                        size=displaced.displaced_size,
+                        sha256=None,
+                        cause=cause,
+                        captured_at=context.now,
+                    )
+                raise
             except UncertainInstall as uncertain:
                 if uncertain.code != UncertainInstall.UNVERIFIED:
                     raise
@@ -433,3 +472,13 @@ class FileApprovalOperator:
             # left belongs to a refused apply and is never needed.
             with suppress(FilesRefusal, FileWorkspaceUnavailableError):
                 apply.discard_upload(upload_id)
+
+
+def _displaced_result(displaced: ExternalChangeDisplaced) -> dict[str, Any]:
+    """What a change that installed over another writer's change reports; ids only."""
+    return {
+        "conflict": displaced.code,
+        "preimage_version_id": displaced.preimage_version_id,
+        "displaced_version_id": displaced.displaced_version_id,
+        "installed_version": displaced.installed_version,
+    }

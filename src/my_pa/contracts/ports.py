@@ -15765,10 +15765,14 @@ class FileWorkspaceStore(ABC):
         """Publish verified staged bytes: create, or replace with a preserved preimage.
 
         `publication` is a bulk-publication item's binding, required exactly
-        when the upload was begun as one. It only creates: a replacement is
-        refused (`StrategyRefusal`) before the target is named, as is a create on
-        a volume without an exclusive one, and an installed object that could
-        not be observed raises `UncertainInstall`. `None` is every standalone caller, unchanged.
+        when the upload was begun as one. A replacement exchanges names and
+        never puts back or loses another writer's object: one found displaced is
+        kept as a history version and raises `ExternalChangeDisplaced`. A volume
+        that cannot exchange names or make hard links refuses a replacement
+        (`StrategyRefusal`) before the target is named, as one without an
+        exclusive create refuses a create, and an installed object that could
+        not be observed raises `UncertainInstall`. `None` is every standalone
+        caller, unchanged.
 
         As with `write_text`, a `preimage_version_id` given with a create is not used.
         Without `staged_version` the staged bytes are hashed and must match

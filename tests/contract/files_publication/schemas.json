@@ -428,6 +428,7 @@
     "reason": {
      "enum": [
       "UNSUPPORTED_REPLACEMENT_STRATEGY",
+      "EXTERNAL_CHANGE_DISPLACED",
       "INSTALLED_VERSION_UNVERIFIED",
       "UNVERIFIED",
       "version_conflict",
@@ -781,6 +782,7 @@
         {
          "enum": [
           "UNSUPPORTED_REPLACEMENT_STRATEGY",
+          "EXTERNAL_CHANGE_DISPLACED",
           "INSTALLED_VERSION_UNVERIFIED",
           "UNVERIFIED",
           "version_conflict",

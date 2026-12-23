@@ -48,6 +48,7 @@ from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableErr
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import (
+    ExternalChangeDisplaced,
     PublicationBinding,
     StrategyRefusal,
     UncertainInstall,
@@ -144,17 +145,18 @@ def recorded(
 ) -> Iterator[Recorder]:
     """Record every call; `fail_link` injects that errno for a link of the original only.
 
-    `after(event)` runs after `link`, `link-refused`, `rename-original` and `fsync`, so
+    `after(event)` runs after `link`, `link-refused`, `rename-original`, `fsync` and an
+    `exchange` of the original's name, so
     a test can act (or die) between two system calls. `fail_after` injects an errno
     for a first link that names the original and has already taken effect. An
-    exchange is seen when it goes through `swap`; the store has no other route to
-    one than `ctypes`, which `test_the_store_has_no_call_that_exchanges` reads.
+    exchange is seen when it goes through `swap` or the store's `_rename_at`, its
+    only route to one (`test_the_store_exchanges_only_to_install_and_probe` reads it).
     """
     recorder = Recorder(root.stat().st_ino, name)
     real = {
         call: getattr(os, call) for call in ("link", "rename", "replace", "unlink", "rmdir", "open")
     }
-    real_fsync, real_exclusive = os.fsync, store_module._rename_exclusive
+    real_fsync, real_flagged = os.fsync, store_module._rename_at
     act = after or (lambda _event: None)
 
     def two_names(call: str) -> Callable[..., None]:
@@ -211,20 +213,24 @@ def recorded(
         recorder.note("fsync", False, False, None)
         act("fsync")
 
-    def exclusive(source: int, name: str, target: int, target_name: str) -> None:
+    def flagged(flag: int, source: int, name: str, target: int, target_name: str) -> None:
         code: int | None = None
         try:
-            real_exclusive(source, name, target, target_name)
+            real_flagged(flag, source, name, target, target_name)
         except OSError as error:
             code = error.errno
             raise
         finally:
+            exchanged = flag == store_module._EXCHANGE
+            named = recorder._is_target(target_name, target)
             recorder.note(
-                "rename-exclusive",
+                "exchange" if exchanged else "rename-exclusive",
                 recorder._is_target(name, source),
-                recorder._is_target(target_name, target),
+                named,
                 code,
             )
+            if exchanged and named and code is None:
+                act("exchange")
 
     def swapped(directory: int, first: str, second: str) -> None:
         real_swap(directory, first, second)
@@ -240,7 +246,7 @@ def recorded(
     os.link, os.rename, os.replace = (two_names(c) for c in ("link", "rename", "replace"))
     os.unlink, os.rmdir = (one_name(c) for c in ("unlink", "rmdir"))
     os.open, os.fsync = opened, synced
-    store_module._rename_exclusive = exclusive
+    store_module._rename_at = flagged
     module.swap = swapped  # type: ignore[attr-defined]
     try:
         yield recorder
@@ -248,7 +254,7 @@ def recorded(
         for call, function in real.items():
             setattr(os, call, function)
         os.fsync = real_fsync
-        store_module._rename_exclusive = real_exclusive
+        store_module._rename_at = real_flagged
         module.swap = real_swap  # type: ignore[attr-defined]
 
 
@@ -392,6 +398,30 @@ class World:
             )
         except (FilesRefusal, StrategyRefusal) as refusal:
             return {"status": "failed", "reason": refusal.code, "upload_id": upload_id}
+        except ExternalChangeDisplaced as displaced:
+            self._history(displaced.preimage_version_id, path, replaced)
+            if displaced.displaced_version_id != displaced.preimage_version_id:
+                self.rows.record_version(
+                    version_id=displaced.displaced_version_id,
+                    principal_id=PRINCIPAL,
+                    workspace_id="work",
+                    path=path,
+                    version=displaced.displaced_version,
+                    size=displaced.displaced_size,
+                    sha256=None,
+                    cause="files.upload.finalize",
+                    captured_at=self.at,
+                )
+            return {
+                "status": "conflict",
+                "reason": displaced.code,
+                "upload_id": upload_id,
+                "result": {
+                    "preimage_version_id": displaced.preimage_version_id,
+                    "displaced_version_id": displaced.displaced_version_id,
+                    "installed_version": displaced.installed_version,
+                },
+            }
         except UncertainInstall as uncertain:
             if replaced is not None and uncertain.code == UncertainInstall.UNVERIFIED:
                 self._history(uncertain.preimage_version_id, path, replaced)
@@ -507,7 +537,10 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
     world = World(Path(base), Path(state))
 
     def die(event: str) -> None:
-        if (point, event) == ("after-displacement", "rename-original"):
+        if (point, event) in {
+            ("after-displacement", "rename-original"),
+            ("after-exchange", "exchange"),
+        }:
             os._exit(9)
 
     replace = world.pending.replace
@@ -523,7 +556,7 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
             os._exit(9)
 
     world.pending.replace = persisted  # type: ignore[method-assign]
-    refused = None if "applied" in point else errno.EPERM
+    refused = None if "applied" in point or point == "after-exchange" else errno.EPERM
     with recorded(world.root, "f", fail_link=refused, after=die):
         world.approve(change_id)
     os._exit(0)

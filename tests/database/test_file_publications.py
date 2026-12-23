@@ -31,7 +31,11 @@ from my_pa.application.file_publication import (
     StalePublicationLease,
 )
 from my_pa.domain.files.errors import FilesRefusal
-from my_pa.domain.files.publication import PublicationRefusal, canonical_bytes
+from my_pa.domain.files.publication import (
+    PublicationRefusal,
+    PublicationSupport,
+    canonical_bytes,
+)
 from my_pa.domain.files.publication_ledger import (
     AttemptOutcome,
     Need,
@@ -41,6 +45,7 @@ from my_pa.domain.files.publication_ledger import (
     StorageObservation,
     fits,
 )
+from my_pa.infrastructure.file_workspace import store as store_module
 from tests.database.file_publication_harness import (
     CREATOR,
     GIB,
@@ -65,6 +70,7 @@ VECTORS = json.loads(
     (Path(__file__).parents[1] / "contract" / "files_publication" / "vectors.json").read_text()
 )
 REFUSED = "UNSUPPORTED_REPLACEMENT_STRATEGY"
+DISPLACED = "EXTERNAL_CHANGE_DISPLACED"
 NOTHING = dict.fromkeys(
     ("publications", "publication_items", "publication_parents", "publication_issuances",
      "publication_attempts", "publication_outbox", "publication_reservations"), 0
@@ -348,39 +354,45 @@ def test_a_refused_inventory_leaves_no_row_file_or_reservation(
     assert bench.counts() == NOTHING and bench.staged() == []
 
 
-def test_one_replace_refuses_the_whole_set_before_anything_is_reserved(bench: Bench) -> None:
-    """AC-02, R04: with creates beside it, on both kinds of workspace."""
+def test_one_replace_refuses_the_whole_set_where_names_cannot_be_exchanged(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-02, R04, S04: refused whole before anything is reserved, target never named."""
+    area = bench.roots["direct"]
+    target = area / "f"
+    target.write_bytes(b"synthetic original\n")
+    version = bench.stores["direct"].stat("f").version
+    before = identity(target)
+    monkeypatch.setattr(
+        bench.stores["direct"],
+        "publication_support",
+        lambda: PublicationSupport(create_exclusive=True, conditional_replace=False),
+    )
+    with recorded(area, "f") as calls, pytest.raises(PublicationRefusal) as caught:
+        bench.begin(
+            [entry("new"), entry("f", intent="replace", expected_version=version)],
+            workspace="direct",
+        )
+    assert (caught.value.code, caught.value.index) == (REFUSED.lower(), 1)
+    assert not any(e["original_is_source"] or e["original_is_destination"] for e in calls.events)
+    assert identity(target) == before and bench.stores["direct"].stat("f").version == version
+    assert bench.counts() == NOTHING
+
+
+def test_a_replace_is_admitted_where_names_exchange(bench: Bench) -> None:
+    """S04 (owner decision 2026-12-22): both kinds of workspace, beside a create."""
     for workspace, area in (("direct", "direct"), ("work", "work")):
         target = bench.roots[area] / "f"
         target.write_bytes(b"synthetic original\n")
         version = bench.stores[area].stat("f").version
         before = identity(target)
-        with recorded(bench.roots[area], "f") as calls, pytest.raises(PublicationRefusal) as caught:
-            bench.begin(
-                [entry("new"), entry("f", intent="replace", expected_version=version)],
-                workspace=workspace,
-            )
-        assert (caught.value.code, caught.value.index) == (REFUSED.lower(), 1)
-        assert not any(
-            e["original_is_source"] or e["original_is_destination"] for e in calls.events
+        publication_id = bench.begin(
+            [entry("new"), entry("f", intent="replace", expected_version=version)],
+            workspace=workspace,
         )
-        assert identity(target) == before and bench.stores[area].stat("f").version == version
-    assert bench.counts() == NOTHING
-
-
-def test_the_default_limits_admit_nothing_and_a_pause_keeps_replays(
-    migrated_engine: Engine, tmp_path: Path
-) -> None:
-    """AC-14: off by default; pausing stops new keys only, and admitted work drains."""
-    paused = Bench(migrated_engine, tmp_path, limits=PublicationLimits())
-    assert _refused(paused, [entry("a")]) == "admissions_paused"
-    assert paused.counts() == NOTHING
-    running = Bench(migrated_engine, tmp_path)
-    publication_id = running.sealed(["a"])
-    assert paused.begin([entry("a")]) == publication_id
-    assert _refused(paused, [entry("b")], request_key=key(1)) == "admissions_paused"
-    lease = paused.claim()
-    assert paused.apply_direct(lease, "a") == "VERIFIED"
+        row = bench.item(publication_id, "f")
+        assert (row["intent"], row["replacement_strategy"]) == ("replace", "preserve_by_link_v1")
+        assert identity(target) == before
 
 
 def test_a_key_outlives_its_receipt_only_as_a_refusal(bench: Bench) -> None:
@@ -737,14 +749,26 @@ def _forged_replace(bench: Bench, workspace: str, area: str) -> tuple[str, Path]
     return publication_id, target
 
 
+def _replace_set(bench: Bench, workspace: str, area: str) -> tuple[str, Path]:
+    """A sealed set holding a replace of `f` and a create of `d/new`."""
+    target = bench.roots[area] / "f"
+    target.write_bytes(b"synthetic original\n")
+    version = bench.stores[area].stat("f").version
+    entries = [entry("f", intent="replace", expected_version=version), entry("d/new")]
+    publication_id = bench.begin(entries, workspace=workspace)
+    bench.stage(publication_id, {"f": body("f"), "d.new": body("d/new")})
+    bench.ledger.finalize(CREATOR, publication_id, bench.manifest(publication_id))
+    return publication_id, target
+
+
 @pytest.mark.parametrize("workspace", ["direct", "work"])
-def test_a_replace_in_the_ledger_is_refused_at_its_attempt_beside_settled_siblings(
+def test_a_replace_installs_through_the_ledger_and_keeps_its_preimage(
     bench: Bench, workspace: str
 ) -> None:
-    """AC-06, R04: a restarted worker, a created parent and an applied sibling."""
+    """AC-05/06, S04: a restarted worker, a created parent and an applied sibling."""
     area = "direct" if workspace == "direct" else "work"
-    publication_id, target = _forged_replace(bench, workspace, area)
-    before, token = identity(target), bench.stores[area].stat("f").version
+    publication_id, target = _replace_set(bench, workspace, area)
+    original = identity(target)
     lease = bench.claim("worker-1")
     if workspace == "direct":
         bench.apply_directory(lease, "d")
@@ -757,33 +781,76 @@ def test_a_replace_in_the_ledger_is_refused_at_its_attempt_beside_settled_siblin
         assert bench.approve(lease, "d.new", change)["status"] == "applied"
     bench.at += 61
     lease = Bench(bench.engine, bench.base, at=bench.at).claim("worker-2")
-    with recorded(bench.roots[area], "f") as calls:
-        start = bench.ledger.start_attempt(lease, "f")
-    assert (start.attempt_id, start.reason) == (None, REFUSED)
-    assert calls.events == []
-    assert identity(target) == before and bench.stores[area].stat("f").version == token
+    if workspace == "direct":
+        bench.apply_direct(lease, "f")
+    else:
+        change = bench.request_approval(lease, "f")
+        bench.at += 30
+        assert bench.approve(lease, "f", change)["status"] == "applied"
+        assert bench.scalar("SELECT count(*) FROM knowledge.file_workspace_versions") == 1
+    assert target.read_bytes() == body("f")
     row = bench.item(publication_id, "f")
-    assert (row["state"], row["reason"], row["installed_version"]) == ("refused", REFUSED, None)
-    refused = [r for r in bench.rows("file_publication_attempts") if r["item_id"] == "f"]
-    assert [(r["outcome"], r["installed"]) for r in refused] == [("refused", False)]
-    assert bench.item(publication_id, "d.new")["state"] == "verified"
+    assert row["state"] == "verified"
+    assert row["installed_version"] == bench.stores[area].stat("f").version
+    versions = bench.roots[area] / ".my-pa" / "versions"
+    (kept,) = [p for p in versions.iterdir() if not p.name.startswith(".")]
+    assert kept.read_bytes() == b"synthetic original\n"
+    assert identity(kept)["ino"] == original["ino"]
     (header,) = bench.rows("file_publications", publication_id)
-    assert header["state"] == "PARTIAL"
-    assert bench.scalar("SELECT count(*) FROM knowledge.file_workspace_versions") == 0
-    bench.ledger.sweep(PRINCIPAL)
-    assert set(bench.space()) == {"released", "transferred"}
-    with recorded(bench.roots[area], "f") as calls:
-        assert bench.ledger.claim(PRINCIPAL, "worker-3") is None  # terminal: nothing replays
-    assert calls.events == [] and identity(target) == before
+    assert header["state"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("workspace", ["direct", "work"])
+def test_a_writer_in_the_window_makes_the_item_a_conflict_and_loses_nothing(
+    bench: Bench, workspace: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S04: displaced and kept, never put back; the ledger credits no version."""
+    area = "direct" if workspace == "direct" else "work"
+    publication_id, target = _replace_set(bench, workspace, area)
+    real_fsync, fired = store_module.os.fsync, []
+
+    def after_link(descriptor: int) -> None:
+        real_fsync(descriptor)
+        versions = bench.roots[area] / ".my-pa" / "versions"
+        if not fired and versions.is_dir() and len(list(versions.iterdir())) >= 2:
+            fired.append(True)
+            other = bench.roots[area] / "other"
+            other.write_bytes(b"a competing writer\n")
+            other.rename(target)
+
+    lease = bench.claim("worker-1")
+    if workspace == "direct":
+        bench.apply_directory(lease, "d")
+    else:
+        bench.stores["work"].mkdir("d", parents=False)
+        bench.ledger.settle_parent(lease, "d", "created")
+    monkeypatch.setattr(store_module.os, "fsync", after_link)
+    if workspace == "direct":
+        bench.apply_direct(lease, "f")
+    else:
+        change = bench.request_approval(lease, "f")
+        bench.at += 30
+        answer = bench.approve(lease, "f", change)
+        assert (answer["status"], answer["reason"]) == ("failed", DISPLACED)
+    monkeypatch.undo()
+    assert fired and target.read_bytes() == body("f")
+    row = bench.item(publication_id, "f")
+    assert (row["state"], row["reason"], row["installed_version"]) == ("conflict", DISPLACED, None)
+    versions = bench.roots[area] / ".my-pa" / "versions"
+    kept = sorted(p.read_bytes() for p in versions.iterdir() if not p.name.startswith("."))
+    assert kept == sorted([b"synthetic original\n", b"a competing writer\n"])
 
 
 @pytest.mark.parametrize("workspace", ["direct", "work"])
 def test_a_replace_that_skipped_the_ledger_is_refused_by_the_store_and_the_operator(
-    bench: Bench, workspace: str
+    bench: Bench, workspace: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The last two layers, with the ledger's own check removed; delayed for the operator."""
+    """The last two layers on a volume that cannot exchange names, the ledger's check removed."""
     area = "direct" if workspace == "direct" else "work"
     publication_id, target = _forged_replace(bench, workspace, area)
+    monkeypatch.setattr(
+        store_module.FilesystemFileWorkspaceStore, "_can_exchange", lambda *_a: False
+    )
     before, token = identity(target), bench.stores[area].stat("f").version
     lease = bench.claim()
     item = bench.item(publication_id, "f")
@@ -804,7 +871,7 @@ def test_a_replace_that_skipped_the_ledger_is_refused_by_the_store_and_the_opera
         with recorded(bench.roots[area], "f") as calls:
             answer = bench.operator.approve("work", change_id, service_binding(change))
         assert (answer["status"], answer["reason"]) == ("failed", REFUSED)
-        assert bench.staged("work") == []  # refused before the copy
+        assert bench.staged("work") == []  # the refused copy is discarded
     assert not any(e["original_is_source"] or e["original_is_destination"] for e in calls.events)
     assert identity(target) == before and bench.stores[area].stat("f").version == token
     assert bench.scalar("SELECT count(*) FROM knowledge.file_workspace_versions") == 0
@@ -1030,6 +1097,10 @@ def test_decisions_are_limited_per_client_and_for_everyone(
 
 
 def test_live_batches_are_limited_per_client_and_workspace(bench: Bench) -> None:
+    """The mechanism at a small limit; the default is owner-liberal (dependency 21)."""
+    bench = Bench(
+        bench.engine, bench.base, limits=PublicationLimits(admitting=True, live_per_client=2)
+    )
     first = bench.begin([entry("a")], request_key=key(1))
     bench.begin([entry("b")], request_key=key(2))
     assert _refused(bench, [entry("c")], request_key=key(3)) == "quota"

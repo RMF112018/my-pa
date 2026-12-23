@@ -156,29 +156,29 @@
    "rationale": "the files plane's PAGE_SIZE; default and maximum"
   },
   "live_batches_per_client_workspace": {
-   "value": 2,
-   "source": "R01",
-   "rationale": "proposed starting limit"
+   "value": 1024,
+   "source": "owner 2026-12-22",
+   "rationale": "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
   },
   "active_streams_per_batch": {
-   "value": 2,
-   "source": "R01",
-   "rationale": "proposed starting limit"
+   "value": 32,
+   "source": "owner 2026-12-22",
+   "rationale": "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
   },
   "live_batches_global": {
-   "value": 8,
-   "source": "R02.6",
-   "rationale": "proposed starting limit"
+   "value": 8192,
+   "source": "owner 2026-12-22",
+   "rationale": "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
   },
   "outstanding_decisions_per_client": {
-   "value": 512,
-   "source": "R02.6",
-   "rationale": "proposed starting limit"
+   "value": 1000000,
+   "source": "owner 2026-12-22",
+   "rationale": "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
   },
   "outstanding_decisions_global": {
-   "value": 2048,
-   "source": "R02.6",
-   "rationale": "proposed starting limit"
+   "value": 8000000,
+   "source": "owner 2026-12-22",
+   "rationale": "extremely liberal by owner decision; a ceiling against runaway use, not pacing"
   }
  },
  "precedence": {
@@ -495,7 +495,7 @@
    "store invocation"
   ],
   "origin": "recorded in the staged object itself, apart from the strategy fields; an object and a record that disagree are refused before displacement",
-  "replace_install": "none: refused before the target is named, no mount being qualified",
+  "replace_install": "hard-link the observed file into history, exchange the staged object into the name in one call, examine what came out; another writer's object is kept as its own history version and the item is a conflict (EXTERNAL_CHANGE_DISPLACED), never put back; a volume without the exchange or hard links refuses before the target is named (owner decision 2026-12-22)",
   "create_install": "exclusive link or exclusive rename, else refused",
   "observation": "the attempt's held object at the full target path; otherwise INSTALLED_VERSION_UNVERIFIED and no version"
  },

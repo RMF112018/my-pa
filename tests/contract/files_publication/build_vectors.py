@@ -614,6 +614,7 @@ request_keys = [
 
 LOST = "INSTALLED_VERSION_UNVERIFIED"
 STRATEGY = "UNSUPPORTED_REPLACEMENT_STRATEGY"
+DISPLACED = "EXTERNAL_CHANGE_DISPLACED"
 LATE = "approval_expired"
 
 
@@ -661,6 +662,9 @@ settlement = [
     s("cancelled", "CANCELLED", ["cancelled", "cancelled"], ("cancelled",), "cancelled"),
     s("cancel-after-denial", "CANCELLED", ["denied", "cancelled"], fence="cancelled"),
     s("strategy-refused-alone", "FAILED", [["refused", STRATEGY]]),
+    s("displaced-conflict-alone", "PARTIAL", [["conflict", DISPLACED]]),
+    s("displaced-conflict-with-verified-sibling", "PARTIAL", ["verified", ["conflict", DISPLACED]]),
+    s("version-conflict-alone", "FAILED", [["conflict", "version_conflict"]]),
     s("strategy-refused-with-verified-sibling", "PARTIAL", ["verified", ["refused", STRATEGY]]),
     s("strategy-refused-with-created-parent", "PARTIAL", [["refused", STRATEGY]], ("created",)),
     s("strategy-refused-with-reused-parent", "FAILED", [["refused", STRATEGY]], ("reused",)),

@@ -52,6 +52,7 @@ from my_pa.domain.files.publication import (
     MAX_STAGE_TEXT_BYTES,
     RECEIPT_RETENTION_SECONDS,
     SCHEMA_VERSION,
+    ExternalChangeDisplaced,
     KeyDecision,
     PublicationBinding,
     PublicationRefusal,
@@ -330,8 +331,15 @@ class FilePublicationLedger:
         store = space.store
         # An approval workspace's mount is read-only here; its apply mount answers.
         direct = space.write_mode is WriteMode.DIRECT
-        if direct and store.publication_support().create_exclusive is False:
+        support = store.publication_support() if direct else None
+        if support is not None and support.create_exclusive is False:
             raise PublicationRefusal("entries", StrategyRefusal.CODE.lower())
+        if support is not None and support.conditional_replace is False:
+            # A volume that cannot exchange names or link: every replace, before
+            # anything is reserved (the store would refuse it before the target too).
+            for index, entry in enumerate(entries):
+                if entry["intent"] == "replace":
+                    raise PublicationRefusal("entries", StrategyRefusal.CODE.lower(), index)
 
         def kind(path: str) -> EntryKind | None:
             try:
@@ -360,8 +368,14 @@ class FilePublicationLedger:
                 raise PublicationRefusal("relative_path", "exists")
         for index, entry in enumerate(entries):
             path = entry["relative_path"]
-            if _above(path) not in absent and kind(full(path)) is not None:
-                raise PublicationRefusal("relative_path", "exists", index)
+            found = None if _above(path) in absent else kind(full(path))
+            if entry["intent"] != "replace":
+                if found is not None:
+                    raise PublicationRefusal("relative_path", "exists", index)
+            elif found is None:
+                raise PublicationRefusal("relative_path", "not_found", index)
+            elif found is not EntryKind.FILE:
+                raise PublicationRefusal("relative_path", "unsupported_entry", index)
 
     def _storage(self, space: ComposedFileWorkspace) -> _Storage:
         """The disks as they are now; call it under the admission lock.
@@ -1185,6 +1199,10 @@ class FilePublicationLedger:
                 installed_version=observed.version,
                 observed_at=observed.observed_at,
             )
+        elif outcome is AttemptOutcome.UNVERIFIED and reason == ExternalChangeDisplaced.CODE:
+            # Installed over another writer's change, which is kept as history
+            # (owner decision 2026-12-22): a conflict, and no version is credited.
+            changes.update(state="conflict", reason=reason)
         elif outcome is AttemptOutcome.UNVERIFIED:
             reason = UncertainInstall.UNVERIFIED
             changes.update(state="applied_unverified", reason=reason)

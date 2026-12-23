@@ -82,16 +82,25 @@ rename fails after the preimage link was made, the preimage stays under
 the preimage was renamed there instead (no hard links), it is renamed back to
 the path, best effort, so the path is not left absent.
 
-**Bulk publications (`publication=`) create only.** Another writer's bytes put
-back after an exchange are not preserved (the version token moved), and POSIX
-has no compare-and-rename, so no mount is qualified to replace an existing path
-while a writer outside the product may hold it. A publication's replacement is
-therefore refused before any call that names the target, on every mount and
-every attempt, and no replacing or exchanging call exists on that path. A
-create without a link or an exclusive rename is refused likewise. The version
-returned is read from the descriptor held since staging, never from the name
-alone. Which kind an upload is, is part of its staging name
-(`_PUBLICATION_SUFFIX`), not an argument a caller may omit.
+**Bulk publications (`publication=`) never lose another writer's bytes.** Their
+replacement never renames over a name: the observed file is hard-linked into
+`versions/<preimage id>`, the staged object is exchanged with the name in one
+call (`renameatx_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), and what came
+out is examined. The observed file coming out is success. Anything else is a
+writer outside the product that changed the name after the last re-check: its
+object is *not* put back (a put-back moves its version token, so it would not be
+preservation; owner decision 2026-12-22). It is kept, single-named and
+unedited, as `versions/<displaced id>`, and the call raises
+`ExternalChangeDisplaced` naming the preimage, the displaced version and the
+installed one, so the item settles as a conflict and nothing is credited as
+applied. POSIX has no compare-and-exchange, so that interval cannot be closed;
+what it can no longer do is lose bytes. A process that dies between the exchange
+and the examination leaves the displaced object under `versions/.install-<id>`,
+never unlinked. A filesystem without the exchange or hard links is refused
+before the file is touched, and a create without a link or an exclusive rename
+likewise. The version returned is read from the descriptor
+held since staging, never from the name alone. Which kind an upload is, is part
+of its staging name (`_PUBLICATION_SUFFIX`), not an argument a caller may omit.
 
 **Hard links.** A regular file with `st_nlink > 1` may be a host hard link to a
 file outside the root, so its bytes are never read out: preview, download,
@@ -148,6 +157,7 @@ from my_pa.contracts.ports import (
     FileWorkspaceTrashing,
     FileWorkspaceUnavailableError,
 )
+from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesArgumentError, FilesRefusal
 from my_pa.domain.files.paths import (
     WorkspacePath,
@@ -156,6 +166,7 @@ from my_pa.domain.files.paths import (
     validate_name,
 )
 from my_pa.domain.files.publication import (
+    ExternalChangeDisplaced,
     PublicationBinding,
     PublicationSupport,
     StrategyRefusal,
@@ -181,6 +192,7 @@ from my_pa.domain.files.vocabulary import (
     SEARCH_WALK_MAX_ENTRIES,
     FilesReason,
 )
+from my_pa.domain.source.registry import issue_identifier
 
 __all__ = ["FilesystemFileWorkspaceStore"]
 
@@ -231,8 +243,10 @@ _RENAME_TARGET_TAKEN: Final = frozenset(
 )
 #: A staged upload of a bulk publication carries its origin in its own name.
 _PUBLICATION_SUFFIX: Final = ".publication"
-#: The `renameatx_np` (macOS) or `renameat2` (Linux) flag that never replaces.
-_EXCLUSIVE: Final = 0x4 if sys.platform == "darwin" else 0x1
+#: Under `versions`: the name a publication's object is exchanged through.
+_SLOT_PREFIX: Final = ".install-"
+#: `renameatx_np` (macOS) and `renameat2` (Linux) flags: exclusive, exchange.
+_EXCLUSIVE, _EXCHANGE = (0x4, 0x2) if sys.platform == "darwin" else (0x1, 0x2)
 #: A mount or directory this process may not write.
 _READ_ONLY: Final = frozenset({errno.EROFS, errno.EACCES, errno.EPERM})
 _RENAME_UNSUPPORTED: Final = frozenset(
@@ -323,8 +337,8 @@ def _translated() -> Iterator[None]:
         raise _unavailable() from None
 
 
-def _rename_exclusive(source: int, name: str, target: int, target_name: str) -> None:
-    """A rename that fails on an existing name; `ENOSYS` where libc has none."""
+def _rename_at(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+    """One flagged rename between held directories; `ENOSYS` where libc has none."""
     libc = ctypes.CDLL(None, use_errno=True)
     try:
         call = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
@@ -334,7 +348,7 @@ def _rename_exclusive(source: int, name: str, target: int, target_name: str) -> 
         ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint
     )  # fmt: skip
     call.restype = ctypes.c_int
-    if call(source, os.fsencode(name), target, os.fsencode(target_name), _EXCLUSIVE) != 0:
+    if call(source, os.fsencode(name), target, os.fsencode(target_name), flag) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
 
@@ -1531,14 +1545,17 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
     def _publish_bound(
         self,
+        stack: ExitStack,
         staging: int,
         temporary: str,
         held: int,
         sha256: str,
         path: WorkspacePath,
         parent: int,
+        current: os.stat_result | None,
+        preimage: str | None,
     ) -> FileWorkspacePublication:
-        """Give the held staged object its first name, or refuse.
+        """Install the held staged object, or refuse with the target untouched.
 
         `held` stays open throughout, so its inode number cannot be reused.
         """
@@ -1547,11 +1564,30 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         source = self._lstat(staging, temporary)
         if source is None or _token(source) != _token(staged):
             raise _refuse("upload_id", FilesReason.EXTERNAL_CHANGE_DETECTED)
-        self._create_bound(staging, temporary, staged, parent, path.name)
+        if current is None or preimage is None:
+            self._create_bound(staging, temporary, staged, parent, path.name)
+            preimage = None
+        else:
+            versions = self._control(stack, VERSIONS, create=True)
+            if versions is None:  # pragma: no cover - created above
+                raise _unavailable()
+            displaced = self._replace_bound(
+                staging, temporary, staged, parent, path.name, current, versions, preimage
+            )
+            if displaced is not None:
+                displaced_id, foreign = displaced
+                installed = self._observed_install(held, staged, sha256, path)
+                raise ExternalChangeDisplaced(
+                    preimage_version_id=preimage,
+                    displaced_version_id=displaced_id,
+                    displaced_version=_token(foreign),
+                    displaced_size=foreign.st_size,
+                    installed_version=None if installed is None else installed.version,
+                )
         entry = self._observed_install(held, staged, sha256, path)
         if entry is None:
-            raise UncertainInstall(UncertainInstall.UNVERIFIED)
-        return FileWorkspacePublication(entry=entry)
+            raise UncertainInstall(UncertainInstall.UNVERIFIED, preimage_version_id=preimage)
+        return FileWorkspacePublication(entry=entry, preimage_version_id=preimage)
 
     def _create_bound(
         self, staging: int, temporary: str, staged: os.stat_result, target: int, name: str
@@ -1578,7 +1614,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             renamed = True
         if renamed:
             try:
-                _rename_exclusive(staging, temporary, target, name)
+                _rename_at(_EXCLUSIVE, staging, temporary, target, name)
             except FileExistsError:
                 raise _refuse("path", FilesReason.EXISTS) from None
             except OSError as error:
@@ -1593,29 +1629,190 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         except OSError:
             raise UncertainInstall(UncertainInstall.UNVERIFIED) from None
 
+    def _can_exchange(self, versions: int, slot: str) -> bool:
+        """Whether this volume exchanges names, asked with two private files only.
+
+        `slot` holds the staged object before and after.
+        """
+        probe = f"{slot}.probe"
+        _close(os.open(probe, _CREATE_FLAGS, _STAGED_MODE, dir_fd=versions))
+        try:
+            _rename_at(_EXCHANGE, versions, probe, versions, slot)
+        except OSError as error:
+            os.unlink(probe, dir_fd=versions)
+            if error.errno in _RENAME_UNSUPPORTED:
+                return False
+            raise
+        os.rename(probe, slot, src_dir_fd=versions, dst_dir_fd=versions)
+        return True
+
+    def _replace_bound(
+        self,
+        staging: int,
+        temporary: str,
+        staged: os.stat_result,
+        parent: int,
+        name: str,
+        current: os.stat_result,
+        versions: int,
+        preimage: str,
+    ) -> tuple[str, os.stat_result] | None:
+        """Preserve `current` by a hard link and exchange the staged object into its name.
+
+        Returns `None` when what came out was `current`, or the displaced
+        version id and the object now kept under it when it was another writer's.
+        """
+        slot = f"{_SLOT_PREFIX}{preimage}"
+        for taken in (preimage, slot):
+            if self._lstat(versions, taken) is not None:
+                raise _refuse("preimage_version_id", FilesReason.EXISTS)
+        try:
+            os.link(temporary, slot, src_dir_fd=staging, dst_dir_fd=versions, follow_symlinks=False)
+        except OSError as error:
+            if error.errno in _LINK_UNSUPPORTED:
+                raise StrategyRefusal("link_unsupported") from None
+            raise
+        linked = False
+        try:
+            if not self._can_exchange(versions, slot):
+                raise StrategyRefusal("exchange_unsupported")
+            self._recheck(parent, name, current, "path")
+            self._after_recheck("publish")
+            try:
+                os.link(
+                    name, preimage, src_dir_fd=parent, dst_dir_fd=versions, follow_symlinks=False
+                )
+            except FileExistsError:
+                raise _refuse("preimage_version_id", FilesReason.EXISTS) from None
+            except OSError as error:
+                if error.errno not in _LINK_UNSUPPORTED:
+                    raise
+                probe = self._lstat(parent, name)
+                if probe is None or not _same_file(probe, current):
+                    raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
+                raise StrategyRefusal("link_unsupported") from None
+            linked = True
+            kept = self._lstat(versions, preimage)
+            if kept is None or not _same_file(kept, current) or kept.st_nlink != 2:
+                raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
+            placed = self._lstat(versions, slot)
+            if placed is None or not _same_file(placed, staged):
+                raise _refuse("upload_id", FilesReason.EXTERNAL_CHANGE_DETECTED)
+            os.fsync(versions)
+            try:
+                _rename_at(_EXCHANGE, versions, slot, parent, name)
+            except FileNotFoundError:
+                raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
+            except OSError as error:
+                if error.errno in _RENAME_UNSUPPORTED:
+                    raise StrategyRefusal("exchange_unsupported") from None
+                raise
+        except BaseException:
+            # Unless the exchange happened and still reported an error, take back
+            # the two private names this call made and leave the target alone.
+            placed = self._lstat(versions, slot)
+            if placed is not None and not _same_inode(placed, staged):
+                raise UncertainInstall(UncertainInstall.INDETERMINATE) from None
+            with suppress(OSError):
+                os.unlink(slot, dir_fd=versions)
+            if linked:
+                with suppress(OSError):
+                    os.unlink(preimage, dir_fd=versions)
+            raise
+        try:
+            displaced = self._lstat(versions, slot)
+            if displaced is None:
+                raise UncertainInstall(UncertainInstall.INDETERMINATE)
+            foreign = None
+            if not _same_file(displaced, current) or displaced.st_nlink != 2:
+                foreign = self._keep_displaced(versions, slot, displaced, current, preimage)
+        except OSError:
+            raise UncertainInstall(UncertainInstall.INDETERMINATE) from None
+        try:
+            os.fsync(parent)
+            if foreign is None:
+                os.unlink(slot, dir_fd=versions)
+            os.unlink(temporary, dir_fd=staging)
+            os.fsync(versions)
+            os.fsync(staging)
+        except OSError:
+            raise UncertainInstall(
+                UncertainInstall.UNVERIFIED, preimage_version_id=preimage
+            ) from None
+        return foreign
+
+    def _keep_displaced(
+        self,
+        versions: int,
+        slot: str,
+        displaced: os.stat_result,
+        current: os.stat_result,
+        preimage: str,
+    ) -> tuple[str, os.stat_result]:
+        """Keep another writer's object that the exchange took out of the name.
+
+        It is never put back and never unlinked. An in-place edit of the
+        observed file is the preimage's own inode: that one object is both, and
+        the slot's extra name is dropped. Anything else gets its own version id
+        under `versions`, by an exclusive rename of the slot.
+        """
+        if _same_inode(displaced, current):
+            os.unlink(slot, dir_fd=versions)
+            os.fsync(versions)
+            kept = self._lstat(versions, preimage)
+            if kept is None or not _same_inode(kept, current):
+                raise UncertainInstall(UncertainInstall.INDETERMINATE)
+            return preimage, kept
+        displaced_id = issue_identifier(IdKind.FILE_VERSION)
+        try:
+            _rename_at(_EXCLUSIVE, versions, slot, versions, displaced_id)
+        except OSError as error:
+            if error.errno not in _RENAME_UNSUPPORTED:
+                raise
+            # The volume exchanged names, so it renames; the id is fresh.
+            os.rename(slot, displaced_id, src_dir_fd=versions, dst_dir_fd=versions)
+        os.fsync(versions)
+        kept = self._lstat(versions, displaced_id)
+        if kept is None or not _same_inode(kept, displaced):
+            raise UncertainInstall(UncertainInstall.INDETERMINATE)
+        return displaced_id, kept
+
     def publication_support(self) -> PublicationSupport:
+        """Asked with private files under `versions` only: exclusive create, links, exchange."""
         with ExitStack() as stack, _translated():
             try:
-                staging = self._control(stack, STAGING, create=True)
-                if staging is None:  # pragma: no cover - created above
+                versions = self._control(stack, VERSIONS, create=True)
+                if versions is None:  # pragma: no cover - created above
                     raise _unavailable()
-                source, target = (f".probe-{secrets.token_hex(12)}" for _ in range(2))
-                _close(os.open(source, _CREATE_FLAGS, _STAGED_MODE, dir_fd=staging))
+                source, target, linked = (f".probe-{secrets.token_hex(12)}" for _ in range(3))
+                _close(os.open(source, _CREATE_FLAGS, _STAGED_MODE, dir_fd=versions))
             except OSError as error:
                 if error.errno in _READ_ONLY:
-                    return PublicationSupport(create_exclusive=None)
+                    return PublicationSupport(create_exclusive=None, conditional_replace=None)
                 raise
             try:
-                self._create_exclusively(staging, source, staging, target)
-            except StrategyRefusal:
-                return PublicationSupport(create_exclusive=False)
-            except UncertainInstall:
-                raise _unavailable() from None
+                try:
+                    self._create_exclusively(versions, source, versions, target)
+                    exclusive = True
+                except StrategyRefusal:
+                    exclusive = False
+                    os.rename(source, target, src_dir_fd=versions, dst_dir_fd=versions)
+                except UncertainInstall:
+                    raise _unavailable() from None
+                replace = False
+                try:
+                    os.link(target, linked, src_dir_fd=versions, dst_dir_fd=versions)
+                except OSError as error:
+                    if error.errno not in _LINK_UNSUPPORTED:
+                        raise
+                else:
+                    _close(os.open(source, _CREATE_FLAGS, _STAGED_MODE, dir_fd=versions))
+                    replace = self._can_exchange(versions, source)
+                return PublicationSupport(create_exclusive=exclusive, conditional_replace=replace)
             finally:
-                for name in (source, target):
+                for name in (source, target, linked):
                     with suppress(FileNotFoundError):
-                        os.unlink(name, dir_fd=staging)
-            return PublicationSupport(create_exclusive=True)
+                        os.unlink(name, dir_fd=versions)
 
     def _observed_install(
         self, held: int, staged: os.stat_result, sha256: str, path: WorkspacePath
@@ -1825,7 +2022,6 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         publication: PublicationBinding | None = None,
     ) -> FileWorkspacePublication:
         if publication is not None:
-            # First, so a refused replacement never resolves or names the target.
             publication.require(replace=expected_version is not None)
         file_path = parse_path(path)
         self._sdcr_create(file_path.text, directory=False, expected_version=expected_version)
@@ -1866,8 +2062,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             try:
                 if publication is not None:
                     return self._publish_bound(
-                        staging, name, descriptor, claimed_sha256, file_path, parent
-                    )
+                        stack, staging, name, descriptor, claimed_sha256,
+                        file_path, parent, current, preimage,
+                    )  # fmt: skip
                 return self._publish(
                     stack, staging, name, staged, file_path, parent, current, preimage
                 )

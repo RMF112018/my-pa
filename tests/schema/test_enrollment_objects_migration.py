@@ -571,6 +571,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_family_members",
         "project_document_relation_states",
         "project_document_associations",
+        # WP-NIX-5 stacks the MasterFormat CSI catalog.
+        "masterformat_editions",
+        "masterformat_codes",
     }
 )
 

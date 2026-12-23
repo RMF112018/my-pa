@@ -142,9 +142,16 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
     name, as `installed_version`. Nothing is lost and nothing is credited as
     applied: the item settles `conflict` with code `EXTERNAL_CHANGE_DISPLACED`.
 
-    `displaced_kind` says what was kept. Only a `file` is a readable version and
-    gets a history row; a directory, symlink or special file is kept under that
-    id for an operator and is reported, never offered as a version.
+    `displaced_kind` says what was kept: `file`, `directory`, or `other` for a
+    symlink, FIFO, socket or device. `displaced_readable` is whether it is a file
+    with no other name. Only then is it a version with its own history row: bytes
+    reachable through another hard link can still change, and are never read out.
+    Anything else is kept under that id for an operator and only reported.
+
+    `preimage_version` and `preimage_size` describe the preimage as kept, which
+    an in-place edit inside the window changes. `cleanup_complete` is false when
+    a sync or an unlink after the exchange failed. A caller with no pending
+    change to hold these (a direct worker) must store the id and kind itself.
     """
 
     CODE: Final = "EXTERNAL_CHANGE_DISPLACED"
@@ -157,6 +164,10 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
         displaced_version: str,
         displaced_size: int,
         displaced_kind: EntryKind,
+        displaced_readable: bool,
+        preimage_version: str,
+        preimage_size: int,
+        cleanup_complete: bool,
         installed_version: str | None,
     ) -> None:
         super().__init__("path", self.CODE)
@@ -165,6 +176,10 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
         self.displaced_version = displaced_version
         self.displaced_size = displaced_size
         self.displaced_kind = displaced_kind
+        self.displaced_readable = displaced_readable
+        self.preimage_version = preimage_version
+        self.preimage_size = preimage_size
+        self.cleanup_complete = cleanup_complete
         self.installed_version = installed_version
 
 
@@ -174,15 +189,24 @@ class UncertainInstall(FilesDomainError):  # noqa: N818 - contract vocabulary
     `UNVERIFIED`: this attempt's object was installed, but no observation of it
     at the path was made, so no version is given (another writer's object is
     never described instead). `INDETERMINATE`: the attempt could not prove what
-    the name holds; every object it took out of the name is kept.
+    the name holds; every object it took out of the name is kept. `kept_names`
+    are then the entries of `versions` that may hold it, for an operator, and
+    `preimage_version_id` is the preimage kept before the exchange.
     """
 
     UNVERIFIED: Final = "INSTALLED_VERSION_UNVERIFIED"
     INDETERMINATE: Final = "INDETERMINATE"
 
-    def __init__(self, code: str, *, preimage_version_id: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        preimage_version_id: str | None = None,
+        kept_names: tuple[str, ...] = (),
+    ) -> None:
         super().__init__("path", code)
         self.preimage_version_id = preimage_version_id
+        self.kept_names = kept_names
 
 
 @dataclass(frozen=True, slots=True)

@@ -53,7 +53,6 @@ from my_pa.domain.files.publication import (
     StrategyRefusal,
     UncertainInstall,
 )
-from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.workspaces import WriteMode
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace import store as store_module
@@ -142,6 +141,7 @@ def recorded(
     *,
     fail_link: int | None = None,
     fail_after: int | None = None,
+    fail_unlink: Callable[[str], bool] | None = None,
     after: Callable[[str], None] | None = None,
 ) -> Iterator[Recorder]:
     """Record every call; `fail_link` injects that errno for a link of the original only.
@@ -149,7 +149,8 @@ def recorded(
     `after(event)` runs after `link`, `link-refused`, `rename-original`, `fsync` and an
     `exchange` of the original's name, so
     a test can act (or die) between two system calls. `fail_after` injects an errno
-    for a first link that names the original and has already taken effect. An
+    for a first link that names the original and has already taken effect;
+    `fail_unlink(name)` chooses unlinks that fail with `EIO` and do nothing. An
     exchange is seen when it goes through `swap` or the store's `_rename_at`, its
     only route to one (`test_the_store_exchanges_only_to_install_and_probe` reads it).
     """
@@ -195,6 +196,8 @@ def recorded(
             code: int | None = None
             hit = recorder._is_target(name, dir_fd)
             try:
+                if call == "unlink" and fail_unlink is not None and fail_unlink(str(name)):
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
                 real[call](name, dir_fd=dir_fd)
             except OSError as error:
                 code = error.errno
@@ -400,10 +403,10 @@ class World:
         except (FilesRefusal, StrategyRefusal) as refusal:
             return {"status": "failed", "reason": refusal.code, "upload_id": upload_id}
         except ExternalChangeDisplaced as displaced:
+            kept = SimpleNamespace(version=displaced.preimage_version, size=displaced.preimage_size)
+            self._history(displaced.preimage_version_id, path, kept)
             edited = displaced.displaced_version_id == displaced.preimage_version_id
-            if not edited:
-                self._history(displaced.preimage_version_id, path, replaced)
-            if edited or displaced.displaced_kind is EntryKind.FILE:
+            if not edited and displaced.displaced_readable:
                 self.rows.record_version(
                     version_id=displaced.displaced_version_id,
                     principal_id=PRINCIPAL,
@@ -423,13 +426,23 @@ class World:
                     "preimage_version_id": displaced.preimage_version_id,
                     "displaced_version_id": displaced.displaced_version_id,
                     "displaced_kind": displaced.displaced_kind.value,
+                    "displaced_readable": displaced.displaced_readable,
+                    "cleanup_complete": displaced.cleanup_complete,
                     "installed_version": displaced.installed_version,
                 },
             }
         except UncertainInstall as uncertain:
-            if replaced is not None and uncertain.code == UncertainInstall.UNVERIFIED:
+            if replaced is not None and uncertain.preimage_version_id is not None:
                 self._history(uncertain.preimage_version_id, path, replaced)
-            return {"status": "uncertain", "reason": uncertain.code, "upload_id": upload_id}
+            return {
+                "status": "uncertain",
+                "reason": uncertain.code,
+                "upload_id": upload_id,
+                "result": {
+                    "preimage_version_id": uncertain.preimage_version_id,
+                    "kept_names": list(uncertain.kept_names),
+                },
+            }
         except FileWorkspaceUnavailableError:
             return {"status": "failed", "reason": "unavailable", "upload_id": upload_id}
         if replaced is not None and done.preimage_version_id is not None:

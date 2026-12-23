@@ -145,6 +145,7 @@ import shutil
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Final
@@ -577,6 +578,16 @@ class _HeldFile(FileWorkspaceReader):
         if self._descriptor is not None:
             _close(self._descriptor)
             self._descriptor = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Displaced:
+    """Another writer's object a replacement took out of the name, as it is now kept."""
+
+    version_id: str
+    kept: os.stat_result
+    preimage: os.stat_result
+    clean: bool
 
 
 class FilesystemFileWorkspaceStore(FileWorkspaceStore):
@@ -1578,14 +1589,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 staging, temporary, staged, parent, path.name, current, versions, preimage
             )
             if displaced is not None:
-                displaced_id, foreign = displaced
                 installed = self._observed_install(held, staged, sha256, path)
                 raise ExternalChangeDisplaced(
                     preimage_version_id=preimage,
-                    displaced_version_id=displaced_id,
-                    displaced_version=_token(foreign),
-                    displaced_size=foreign.st_size,
-                    displaced_kind=_kind(foreign.st_mode),
+                    preimage_version=_token(displaced.preimage),
+                    preimage_size=displaced.preimage.st_size,
+                    displaced_version_id=displaced.version_id,
+                    displaced_version=_token(displaced.kept),
+                    displaced_size=displaced.kept.st_size,
+                    displaced_kind=_kind(displaced.kept.st_mode),
+                    displaced_readable=S_ISREG(displaced.kept.st_mode)
+                    and not _hard_linked(displaced.kept),
+                    cleanup_complete=displaced.clean,
                     installed_version=None if installed is None else installed.version,
                 )
         entry = self._observed_install(held, staged, sha256, path)
@@ -1660,11 +1675,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         current: os.stat_result,
         versions: int,
         preimage: str,
-    ) -> tuple[str, os.stat_result] | None:
+    ) -> _Displaced | None:
         """Preserve `current` by a hard link and exchange the staged object into its name.
 
-        Returns `None` when what came out was `current`, or the displaced
-        version id and the object now kept under it when it was another writer's.
+        Returns `None` when what came out was `current`, or another writer's
+        object as it is now kept.
         """
         slot = f"{_SLOT_PREFIX}{preimage}"
         for taken in (preimage, slot):
@@ -1705,44 +1720,75 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             os.fsync(versions)
             try:
                 _rename_at(_EXCHANGE, versions, slot, parent, name)
-            except FileNotFoundError:
-                raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
             except OSError as error:
-                if error.errno in _RENAME_UNSUPPORTED:
-                    raise StrategyRefusal("exchange_unsupported") from None
-                raise
+                # An error is not proof that nothing happened: an exchange that
+                # took effect is examined below like any other.
+                if not self._exchanged(versions, slot, staged, preimage):
+                    if isinstance(error, FileNotFoundError):
+                        raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
+                    if error.errno in _RENAME_UNSUPPORTED:
+                        raise StrategyRefusal("exchange_unsupported") from None
+                    raise
+        except UncertainInstall:
+            raise
         except BaseException:
-            # Unless the exchange happened and still reported an error, take back
-            # the two private names this call made and leave the target alone.
-            placed = self._lstat(versions, slot)
-            if placed is not None and not _same_inode(placed, staged):
-                raise UncertainInstall(UncertainInstall.INDETERMINATE) from None
+            # Unless the exchange happened all the same, take back the two
+            # private names this call made and leave the target alone.
+            if self._exchanged(versions, slot, staged, preimage):
+                raise self._unproven(preimage, slot) from None
             with suppress(OSError):
                 os.unlink(slot, dir_fd=versions)
             if linked:
                 with suppress(OSError):
                     os.unlink(preimage, dir_fd=versions)
             raise
-        try:
-            displaced = self._lstat(versions, slot)
-            if displaced is None:
-                raise UncertainInstall(UncertainInstall.INDETERMINATE)
-            foreign = None
-            if not _same_file(displaced, current) or displaced.st_nlink != 2:
-                foreign = self._keep_displaced(versions, slot, displaced, current, preimage)
-        except OSError:
-            raise UncertainInstall(UncertainInstall.INDETERMINATE) from None
+        displaced = self._seen(versions, slot)
+        if displaced is None:
+            raise self._unproven(preimage, slot)
+        foreign = None
+        if not _same_file(displaced, current) or displaced.st_nlink != 2:
+            foreign = self._keep_displaced(versions, slot, displaced, current, preimage)
         clean = self._attempted(os.fsync, parent)
         if foreign is None:
             clean &= self._attempted(os.unlink, slot, dir_fd=versions)
         clean &= self._attempted(os.unlink, temporary, dir_fd=staging)
         clean &= self._attempted(os.fsync, versions)
         clean &= self._attempted(os.fsync, staging)
+        if foreign is None:
+            if not clean:
+                raise UncertainInstall(UncertainInstall.UNVERIFIED, preimage_version_id=preimage)
+            return None
         # A displaced object outranks a failed cleanup: its id is known only
         # here, and without it the kept bytes would have no history row.
-        if not clean and foreign is None:
-            raise UncertainInstall(UncertainInstall.UNVERIFIED, preimage_version_id=preimage)
-        return foreign
+        displaced_id, kept, synced = foreign
+        # The preimage may have been edited in place before the name was replaced.
+        # Unedited, it keeps the token it was observed with at the path.
+        original = self._seen(versions, preimage)
+        if original is None or _same_file(original, current):
+            original = current
+        return _Displaced(displaced_id, kept, original, clean and synced)
+
+    def _exchanged(self, versions: int, slot: str, staged: os.stat_result, preimage: str) -> bool:
+        """Whether the slot no longer holds the staged object, so an exchange happened."""
+        try:
+            placed = self._lstat(versions, slot)
+        except OSError:
+            raise self._unproven(preimage, slot) from None
+        return placed is not None and not _same_inode(placed, staged)
+
+    def _seen(self, directory: int, name: str) -> os.stat_result | None:
+        """`_lstat` after the exchange, where an error proves nothing and hides nothing."""
+        try:
+            return self._lstat(directory, name)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _unproven(preimage: str, *names: str) -> UncertainInstall:
+        """Indeterminate, naming what is kept: the only record of where it is."""
+        return UncertainInstall(
+            UncertainInstall.INDETERMINATE, preimage_version_id=preimage, kept_names=names
+        )
 
     @staticmethod
     def _attempted(call: Callable[..., None], *arguments: int | str, **where: int) -> bool:
@@ -1760,35 +1806,41 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         displaced: os.stat_result,
         current: os.stat_result,
         preimage: str,
-    ) -> tuple[str, os.stat_result]:
+    ) -> tuple[str, os.stat_result, bool]:
         """Keep another writer's object that the exchange took out of the name.
 
         It is never put back and never unlinked. An in-place edit of the
         observed file is the preimage's own inode: that one object is both, and
         the slot's extra name is dropped. Anything else, whatever its kind, gets
         its own version id under `versions`, by an exclusive rename of the slot.
-        A failed drop or sync leaves the object kept, so it is still reported.
+        Returns the id, the object as kept, and whether every step worked: a
+        failed drop or sync leaves the object kept, so it is still reported.
         """
         if _same_inode(displaced, current):
-            self._attempted(os.unlink, slot, dir_fd=versions)
-            self._attempted(os.fsync, versions)
-            kept = self._lstat(versions, preimage)
+            # Tried twice: while the slot remains, the preimage has two names and
+            # is never read out (`displaced_readable` is then false).
+            dropped = self._attempted(os.unlink, slot, dir_fd=versions) or self._attempted(
+                os.unlink, slot, dir_fd=versions
+            )
+            synced = self._attempted(os.fsync, versions)
+            kept = self._seen(versions, preimage)
             if kept is None or not _same_inode(kept, current):
-                raise UncertainInstall(UncertainInstall.INDETERMINATE)
-            return preimage, kept
+                raise self._unproven(preimage, preimage, slot)
+            return preimage, kept, dropped and synced
         displaced_id = issue_identifier(IdKind.FILE_VERSION)
+        moved = True
         try:
             _rename_at(_EXCLUSIVE, versions, slot, versions, displaced_id)
         except OSError as error:
-            if error.errno not in _RENAME_UNSUPPORTED:
-                raise
             # The volume exchanged names, so it renames; the id is fresh.
-            os.rename(slot, displaced_id, src_dir_fd=versions, dst_dir_fd=versions)
-        self._attempted(os.fsync, versions)
-        kept = self._lstat(versions, displaced_id)
+            moved = error.errno in _RENAME_UNSUPPORTED and self._attempted(
+                os.rename, slot, displaced_id, src_dir_fd=versions, dst_dir_fd=versions
+            )
+        synced = self._attempted(os.fsync, versions)
+        kept = self._seen(versions, displaced_id)
         if kept is None or not _same_inode(kept, displaced):
-            raise UncertainInstall(UncertainInstall.INDETERMINATE)
-        return displaced_id, kept
+            raise self._unproven(preimage, *((displaced_id,) if moved else (slot, displaced_id)))
+        return displaced_id, kept, synced
 
     def publication_support(self) -> PublicationSupport:
         """Asked with private files under `versions` only: exclusive create, links, exchange."""

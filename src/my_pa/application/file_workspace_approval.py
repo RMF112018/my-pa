@@ -223,6 +223,7 @@ class FileApprovalOperator:
                     status=FilePendingStatus.APPLYING,
                     now=now,
                     decision="approved",
+                    result=_uncertain_result(uncertain),
                     reason=uncertain.code,
                 )
             except FileWorkspaceUnavailableError:
@@ -422,24 +423,23 @@ class FileApprovalOperator:
                 entry = entry_shape(change.workspace_id, published.entry)
                 preimage = published.preimage_version_id
             except ExternalChangeDisplaced as displaced:
-                # An in-place edit is the preimage's own object, already edited:
-                # its row describes the bytes kept, not the ones first observed.
-                edited = displaced.displaced_version_id == version_id
+                # Each row describes the bytes kept: an in-place edit inside the
+                # window changed the preimage after it was observed.
                 if current is not None and version_id is not None:
                     context.rows.record_version(
                         version_id=version_id,
                         principal_id=change.owner_principal_id,
                         workspace_id=change.workspace_id,
                         path=current.path,
-                        version=displaced.displaced_version if edited else current.version,
-                        size=displaced.displaced_size if edited else current.size or 0,
+                        version=displaced.preimage_version,
+                        size=displaced.preimage_size,
                         sha256=None,
                         cause=cause,
                         captured_at=context.now,
                     )
-                # Only a file is a readable version; anything else is kept and named
-                # in the result, with no row that would offer it for download.
-                if not edited and displaced.displaced_kind is EntryKind.FILE:
+                # Only a file with no other name is a version; anything else is
+                # named in the result, with no row that would offer its bytes.
+                if displaced.displaced_version_id != version_id and displaced.displaced_readable:
                     context.rows.record_version(
                         version_id=displaced.displaced_version_id,
                         principal_id=change.owner_principal_id,
@@ -454,6 +454,19 @@ class FileApprovalOperator:
                 raise
             except UncertainInstall as uncertain:
                 if uncertain.code != UncertainInstall.UNVERIFIED:
+                    if current is not None and uncertain.preimage_version_id is not None:
+                        # Linked and synced before the exchange, whatever followed.
+                        context.rows.record_version(
+                            version_id=uncertain.preimage_version_id,
+                            principal_id=change.owner_principal_id,
+                            workspace_id=change.workspace_id,
+                            path=current.path,
+                            version=current.version,
+                            size=current.size or 0,
+                            sha256=None,
+                            cause=cause,
+                            captured_at=context.now,
+                        )
                     raise
                 # Installed, and its preimage kept, but never observed: no
                 # version is given, least of all the one now at the path.
@@ -486,5 +499,18 @@ def _displaced_result(displaced: ExternalChangeDisplaced) -> dict[str, Any]:
         "preimage_version_id": displaced.preimage_version_id,
         "displaced_version_id": displaced.displaced_version_id,
         "displaced_kind": displaced.displaced_kind.value,
+        "displaced_readable": displaced.displaced_readable,
+        "cleanup_complete": displaced.cleanup_complete,
         "installed_version": displaced.installed_version,
+    }
+
+
+def _uncertain_result(uncertain: UncertainInstall) -> dict[str, Any] | None:
+    """Where an unproven replacement kept what it took out; names in `versions` only."""
+    if uncertain.preimage_version_id is None:
+        return None
+    return {
+        "observation": uncertain.code,
+        "preimage_version_id": uncertain.preimage_version_id,
+        "kept_names": list(uncertain.kept_names),
     }

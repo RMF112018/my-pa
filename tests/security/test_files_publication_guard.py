@@ -46,6 +46,7 @@ from tests.security.files_publication_guard_harness import (
 
 from my_pa.application.file_workspace import pending_binding
 from my_pa.application.file_workspace_approval import ApprovalRefused
+from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import PublicationBinding, UncertainInstall, settle
 from my_pa.infrastructure.file_workspace import store as store_module
 from my_pa.infrastructure.file_workspace.pending import _decode
@@ -414,9 +415,14 @@ def _in_the_window(world: World, kind: str) -> Callable[[str], None]:
             armed[0] = True
         elif event == "fsync" and armed[0] and not done[0]:
             done[0] = True
-            if kind == "edit-in-place":
+            if kind in {"edit-in-place", "edit-then-rename-over"}:
                 with world.target.open("ab") as stream:
                     stream.write(INTRUSION)
+            if kind == "edit-in-place":
+                pass
+            elif kind == "linked-file":
+                _write_file(world, INTRUSION)
+                os.link(world.target, world.root / "another-name")
             elif kind == "directory":
                 world.target.unlink()
                 world.target.mkdir()
@@ -430,10 +436,19 @@ def _in_the_window(world: World, kind: str) -> Callable[[str], None]:
     return act
 
 
-def _assert_rows_describe_the_kept_files(world: World) -> None:
+def _assert_rows_describe_the_kept_files(world: World, observed: str) -> None:
+    """An unedited preimage keeps the token observed at the path; any other row is of
+    the object as it is kept."""
     versions = world.root / ".my-pa" / "versions"
     for version_id, row in world.rows.versions.items():
-        assert row.size == (versions / version_id).lstat().st_size
+        kept = versions / version_id
+        assert row.size == kept.lstat().st_size
+        unedited = kept.read_bytes() == ORIGINAL
+        assert row.version == (observed if unedited else store_module._token(kept.lstat()))
+
+
+def _slot(name: str) -> bool:
+    return name.startswith(".install-") and not name.endswith(".probe")
 
 
 @pytest.mark.parametrize("nth", range(4))
@@ -445,7 +460,8 @@ def test_a_failed_sync_after_a_displacement_still_reports_it(
     """Each sync after the exchange fails in turn: the kept object keeps its id and row."""
     if not world.exchanges:
         pytest.skip("this volume cannot exchange names")
-    dispatch = world.apply(mode, world.original(), binding())
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
     intrude = _in_the_window(world, kind)
     exchanged, seen, failed = [False], [0], [False]
 
@@ -466,12 +482,179 @@ def test_a_failed_sync_after_a_displacement_still_reports_it(
     result = outcome["result"]
     kept = {result["preimage_version_id"], result["displaced_version_id"]}
     assert set(world.rows.versions) == kept == set(world.preserved)
+    assert result["cleanup_complete"] is False
     assert any(INTRUSION in payload for payload in _kept_bytes(world))
-    _assert_rows_describe_the_kept_files(world)
+    _assert_rows_describe_the_kept_files(world, version)
     assert world.target.read_bytes() == REPLACEMENT
     assert result["installed_version"] == world.store.stat("f").version
     evidence(world, "injected", errno="EIO", mode=mode, kind=kind, sync=nth,
              outcome=DISPLACED_CODE)  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", ["rename-over", "edit-in-place"])
+@pytest.mark.parametrize("name", ["slot", "staged"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_failed_unlink_after_a_displacement_still_reports_it(
+    world: World, evidence: Callable[..., None], mode: str, name: str, kind: str
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    if (name, kind) == ("slot", "rename-over"):
+        pytest.skip("the slot is renamed, not unlinked")
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
+    refused: list[str] = []
+
+    def fail(unlinked: str) -> bool:
+        hit = _slot(unlinked) if name == "slot" else unlinked.startswith("fwupl_")
+        refused.extend([unlinked] * hit)
+        return hit
+
+    with recorded(world.root, "f", fail_unlink=fail, after=_in_the_window(world, kind)):
+        outcome = dispatch()
+    assert refused and outcome["reason"] == DISPLACED_CODE
+    result = outcome["result"]
+    assert result["cleanup_complete"] is False
+    # A preimage still sharing its object with the slot is said to be unreadable.
+    assert result["displaced_readable"] is (name == "staged")
+    displaced = result["displaced_version_id"]
+    if name == "staged":
+        world.store.open_preserved_version(displaced).close()
+    else:
+        with pytest.raises(FilesRefusal):
+            world.store.open_preserved_version(displaced)
+    assert set(world.rows.versions) == {result["preimage_version_id"], displaced}
+    _assert_rows_describe_the_kept_files(world, version)
+    evidence(world, "injected", errno="EIO", mode=mode, kind=kind, unlink=name,
+             outcome=DISPLACED_CODE)  # fmt: skip
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_failed_slot_unlink_after_a_clean_exchange_is_unverified(
+    world: World, evidence: Callable[..., None], mode: str
+) -> None:
+    """Nothing was displaced, but the preimage still has two names: no version is given."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    with recorded(world.root, "f", fail_unlink=_slot):
+        outcome = dispatch()
+    if mode == "direct":
+        assert (outcome["status"], outcome["reason"]) == ("uncertain", UNVERIFIED)
+    else:
+        assert (outcome["status"], outcome["result"]["entry"]) == ("applied", None)
+    assert set(world.rows.versions) == set(world.preserved)
+    assert world.target.read_bytes() == REPLACEMENT
+    evidence(world, "injected", errno="EIO", mode=mode, outcome=UNVERIFIED)
+
+
+def _break_after_the_exchange(
+    world: World, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> list[bool]:
+    """One call after the exchange fails, or the exchange works and reports an error."""
+    exchanged, hit = [False], [False]
+    flagged, lstat = store_module._rename_at, world.store._lstat
+
+    def failed() -> OSError:
+        hit[0] = True
+        return OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def rename(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if fault == "displaced-rename" and exchanged[0]:
+            raise failed()
+        flagged(flag, source, name, target, target_name)
+        if flag == store_module._EXCHANGE and target_name == "f":
+            exchanged[0] = True
+            if fault.startswith("exchange-reports-error"):
+                raise failed()
+
+    def status(directory: int, name: str) -> os.stat_result | None:
+        if exchanged[0] and (
+            (fault in {"slot-lstat", "exchange-reports-error+slot-lstat"} and _slot(name))
+            or (fault == "displaced-lstat" and name.startswith("fwver_"))
+        ):
+            raise failed()
+        return lstat(directory, name)
+
+    monkeypatch.setattr(store_module, "_rename_at", rename)
+    monkeypatch.setattr(world.store, "_lstat", status)
+    return hit
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["slot-lstat", "displaced-rename", "displaced-lstat", "exchange-reports-error+slot-lstat"],
+)
+@pytest.mark.parametrize("mode", MODES)
+def test_an_unproven_replacement_says_where_the_displaced_object_is(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    fault: str,
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    version = world.original()
+    dispatch = world.apply(mode, version, binding())
+    hit = _break_after_the_exchange(world, monkeypatch, fault)
+    with recorded(world.root, "f", after=_in_the_window(world, "rename-over")):
+        outcome = dispatch()
+    assert hit[0] and outcome["reason"] == "INDETERMINATE"
+    assert outcome["status"] == ("uncertain" if mode == "direct" else "applying")
+    result = outcome["result"]
+    preimage = result["preimage_version_id"]
+    versions = world.root / ".my-pa" / "versions"
+    held = [versions / name for name in result["kept_names"] if (versions / name).exists()]
+    assert [path.read_bytes() for path in held] == [INTRUSION]
+    assert (versions / preimage).read_bytes() == ORIGINAL
+    assert set(world.rows.versions) == {preimage}
+    assert world.rows.versions[preimage].version == version
+    assert world.target.read_bytes() == REPLACEMENT
+    evidence(world, "injected", errno="EIO", mode=mode, fault=fault, outcome="INDETERMINATE")
+
+
+@pytest.mark.parametrize("intruder", [None, "rename-over"])
+@pytest.mark.parametrize("mode", MODES)
+def test_an_exchange_that_worked_but_reported_an_error_is_examined(
+    world: World,
+    evidence: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    intruder: str | None,
+) -> None:
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    hit = _break_after_the_exchange(world, monkeypatch, "exchange-reports-error")
+    act = None if intruder is None else _in_the_window(world, intruder)
+    with recorded(world.root, "f", after=act):
+        outcome = dispatch()
+    assert hit[0] and world.target.read_bytes() == REPLACEMENT
+    if intruder is None:
+        assert _outcome(outcome) == ("applied", None)
+    else:
+        assert outcome["reason"] == DISPLACED_CODE and INTRUSION in _kept_bytes(world)
+    assert set(world.rows.versions) == set(world.preserved)
+    evidence(world, "injected", errno="EIO", mode=mode, intruder=intruder)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_displaced_file_with_another_name_is_kept_but_is_never_a_version(
+    world: World, evidence: Callable[..., None], mode: str
+) -> None:
+    """Its bytes can still change through the other name, and are never read out."""
+    if not world.exchanges:
+        pytest.skip("this volume cannot exchange names")
+    dispatch = world.apply(mode, world.original(), binding())
+    with recorded(world.root, "f", after=_in_the_window(world, "linked-file")):
+        outcome = dispatch()
+    assert outcome["reason"] == DISPLACED_CODE
+    result = outcome["result"]
+    assert (result["displaced_kind"], result["displaced_readable"]) == ("file", False)
+    assert set(world.rows.versions) == {result["preimage_version_id"]}
+    assert INTRUSION in _kept_bytes(world)
+    evidence(world, "injected", mode=mode, kind="linked-file", outcome=DISPLACED_CODE)
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink"])
@@ -500,7 +683,7 @@ def test_a_displaced_non_file_is_kept_and_named_but_is_never_a_version(
     evidence(world, "injected", mode=mode, kind=kind, outcome=DISPLACED_CODE)
 
 
-@pytest.mark.parametrize("kind", ["rename-over", "edit-in-place"])
+@pytest.mark.parametrize("kind", ["rename-over", "edit-in-place", "edit-then-rename-over"])
 @pytest.mark.parametrize("mode", MODES)
 def test_a_writer_inside_the_window_is_displaced_kept_and_never_put_back(
     world: World, evidence: Callable[..., None], mode: str, kind: str
@@ -530,12 +713,14 @@ def test_a_writer_inside_the_window_is_displaced_kept_and_never_put_back(
         assert identity(versions / preimage)["ino"] == original_ino
     else:
         assert sorted(world.preserved) == sorted([preimage, displaced])
-        assert (versions / preimage).read_bytes() == ORIGINAL
+        edited = INTRUSION if kind == "edit-then-rename-over" else b""
+        assert (versions / preimage).read_bytes() == ORIGINAL + edited
         assert (versions / displaced).read_bytes() == INTRUSION
         assert identity(versions / displaced)["nlink"] == 1
     assert set(world.rows.versions) == {preimage, displaced}
-    assert result["displaced_kind"] == "file"
-    _assert_rows_describe_the_kept_files(world)
+    assert (result["displaced_kind"], result["displaced_readable"]) == ("file", True)
+    assert result["cleanup_complete"] is True
+    _assert_rows_describe_the_kept_files(world, version)
     assert result["installed_version"] == world.store.stat("f").version
     assert not [p for p in versions.iterdir() if p.name.startswith(".install-")]
     evidence(world, "injected", mode=mode, kind=kind, outcome=DISPLACED_CODE,

@@ -933,32 +933,8 @@ def _sheet_related(
                     "\n".join(notes),
                     EXTRACTORS["xlsx"].method,
                 )
-        elif kind.endswith("/threadedComment"):
-            try:
-                threads = _threaded_comments(package, target)
-            except _RefusedError as refused:
-                if str(refused) != "malformed":
-                    raise
-                gaps.add(_quoted(name), "threaded_comments_unreadable")
-                continue
-            if threads:
-                extras.append((f"{_quoted(name)} threaded comments", "\n".join(threads)))
-        elif kind.endswith("/drawing"):
-            drawing_rels = _relationships(package, target)
-            for code in sorted(_not_extracted(drawing_rels)):
-                gaps.add(_quoted(name), code)
-            text = _read_extra(package, "drawing", target)
-            if text is None:
-                gaps.add(_quoted(name), "drawing_text_unreadable")
-            elif text.strip():
-                extras.append((f"{_quoted(name)} drawing text", text))
-            _collect_related(
-                package,
-                drawing_rels,
-                _quoted(name),
-                extras,
-                functools.partial(gaps.add, _quoted(name)),
-            )
+        else:
+            _sheet_extras(package, kind, target, _quoted(name), gaps, extras)
 
 
 def _sheet_notes(package: _Package, part: str) -> list[str]:
@@ -1151,6 +1127,42 @@ def _chart_text(package: _Package, part: str) -> str:
 
     parse(package.chunks(part), start, end, text)
     return "\n".join(line for line in lines if line.strip())
+
+
+def _sheet_extras(
+    package: _Package,
+    kind: str,
+    target: str,
+    where: str,
+    gaps: _Gaps,
+    extras: list[tuple[str, str]],
+) -> bool:
+    """A sheet's threaded comments, text boxes, charts and SmartArt (WP-NIX-6), queued
+    in `extras` as `where ...` units; `False` when `kind` is neither. Shared by the
+    `.xlsx` and `.xlsb` readers (a binary workbook's drawings and threads are XML)."""
+    if kind.endswith("/threadedComment"):
+        try:
+            threads = _threaded_comments(package, target)
+        except _RefusedError as refused:
+            if str(refused) != "malformed":
+                raise
+            gaps.add(where, "threaded_comments_unreadable")
+            return True
+        if threads:
+            extras.append((f"{where} threaded comments", "\n".join(threads)))
+        return True
+    if not kind.endswith("/drawing"):
+        return False
+    drawing_rels = _relationships(package, target)
+    for code in sorted(_not_extracted(drawing_rels)):
+        gaps.add(where, code)
+    text = _read_extra(package, "drawing", target)
+    if text is None:
+        gaps.add(where, "drawing_text_unreadable")
+    elif text.strip():
+        extras.append((f"{where} drawing text", text))
+    _collect_related(package, drawing_rels, where, extras, functools.partial(gaps.add, where))
+    return True
 
 
 def _threaded_comments(package: _Package, part: str) -> list[str]:

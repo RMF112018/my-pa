@@ -56,10 +56,11 @@ _FIELDS_AFTER: Final = (
     "'role', 'summary', 'vendor')"
 )
 
-_REFUSE_DOWNGRADE: Final = f"""
+_REFUSE_DOWNGRADE: Final = """
     DO $$
     BEGIN
-      IF EXISTS (SELECT 1 FROM {_TABLE} WHERE field = 'outline') THEN
+      IF EXISTS (SELECT 1 FROM knowledge.project_document_classification_values
+                 WHERE field = 'outline') THEN
         RAISE EXCEPTION
           'outline classification values exist; refusing to downgrade be18c51d7e0f'
           USING ERRCODE = 'restrict_violation';

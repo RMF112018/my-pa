@@ -53,6 +53,7 @@ from my_pa.domain.files.publication import (
     StrategyRefusal,
     UncertainInstall,
 )
+from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.workspaces import WriteMode
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace import store as store_module
@@ -399,8 +400,10 @@ class World:
         except (FilesRefusal, StrategyRefusal) as refusal:
             return {"status": "failed", "reason": refusal.code, "upload_id": upload_id}
         except ExternalChangeDisplaced as displaced:
-            self._history(displaced.preimage_version_id, path, replaced)
-            if displaced.displaced_version_id != displaced.preimage_version_id:
+            edited = displaced.displaced_version_id == displaced.preimage_version_id
+            if not edited:
+                self._history(displaced.preimage_version_id, path, replaced)
+            if edited or displaced.displaced_kind is EntryKind.FILE:
                 self.rows.record_version(
                     version_id=displaced.displaced_version_id,
                     principal_id=PRINCIPAL,
@@ -419,6 +422,7 @@ class World:
                 "result": {
                     "preimage_version_id": displaced.preimage_version_id,
                     "displaced_version_id": displaced.displaced_version_id,
+                    "displaced_kind": displaced.displaced_kind.value,
                     "installed_version": displaced.installed_version,
                 },
             }

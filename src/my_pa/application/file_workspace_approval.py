@@ -422,19 +422,24 @@ class FileApprovalOperator:
                 entry = entry_shape(change.workspace_id, published.entry)
                 preimage = published.preimage_version_id
             except ExternalChangeDisplaced as displaced:
+                # An in-place edit is the preimage's own object, already edited:
+                # its row describes the bytes kept, not the ones first observed.
+                edited = displaced.displaced_version_id == version_id
                 if current is not None and version_id is not None:
                     context.rows.record_version(
                         version_id=version_id,
                         principal_id=change.owner_principal_id,
                         workspace_id=change.workspace_id,
                         path=current.path,
-                        version=current.version,
-                        size=0 if current.size is None else current.size,
+                        version=displaced.displaced_version if edited else current.version,
+                        size=displaced.displaced_size if edited else current.size or 0,
                         sha256=None,
                         cause=cause,
                         captured_at=context.now,
                     )
-                if displaced.displaced_version_id != version_id:
+                # Only a file is a readable version; anything else is kept and named
+                # in the result, with no row that would offer it for download.
+                if not edited and displaced.displaced_kind is EntryKind.FILE:
                     context.rows.record_version(
                         version_id=displaced.displaced_version_id,
                         principal_id=change.owner_principal_id,
@@ -480,5 +485,6 @@ def _displaced_result(displaced: ExternalChangeDisplaced) -> dict[str, Any]:
         "conflict": displaced.code,
         "preimage_version_id": displaced.preimage_version_id,
         "displaced_version_id": displaced.displaced_version_id,
+        "displaced_kind": displaced.displaced_kind.value,
         "installed_version": displaced.installed_version,
     }

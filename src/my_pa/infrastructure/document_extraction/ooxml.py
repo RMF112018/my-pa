@@ -976,13 +976,14 @@ def _sheet_notes(package: _Package, part: str) -> list[str]:
 
 
 def _related_parts(package: _Package, rels: dict[str, tuple[str, str]]) -> list[tuple[str, str]]:
-    """`(noun, part)` of each chart and SmartArt data part `rels` name, in part order."""
+    """`(noun, part)` of each chart and SmartArt data part `rels` name, in part order
+    (one named and absent is there too: `_read_extra` makes it an `_unreadable` gap)."""
     found = sorted(
         {
             (noun, target)
             for kind, target in rels.values()
             for suffix, noun in _READ_RELATED.items()
-            if kind.endswith(suffix) and package.has(target)
+            if kind.endswith(suffix)
         },
         key=lambda item: item[1],
     )
@@ -990,7 +991,9 @@ def _related_parts(package: _Package, rels: dict[str, tuple[str, str]]) -> list[
 
 
 def _read_extra(package: _Package, noun: str, part: str) -> str | None:
-    """A chart's or SmartArt's text; `None` when the part does not parse."""
+    """A chart's or SmartArt's text; `None` when the part is absent or does not parse."""
+    if not package.has(part):
+        return None
     try:
         # `drawing` (text boxes) and `smartart` are both DrawingML text runs.
         return _chart_text(package, part) if noun == "chart" else _drawing_text(package, part)
@@ -1055,6 +1058,9 @@ def _drawing_text(package: _Package, part: str) -> str:
             runs.append(data)
 
     parse(package.chunks(part), start, end, text)
+    stray = "".join(runs).strip()  # runs outside any paragraph: still text
+    if stray:
+        paragraphs.append(stray)
     return "\n".join(paragraphs)
 
 
@@ -1141,6 +1147,9 @@ def _sheet_extras(
     in `extras` as `where ...` units; `False` when `kind` is neither. Shared by the
     `.xlsx` and `.xlsb` readers (a binary workbook's drawings and threads are XML)."""
     if kind.endswith("/threadedComment"):
+        if not package.has(target):
+            gaps.add(where, "threaded_comments_unreadable")
+            return True
         try:
             threads = _threaded_comments(package, target)
         except _RefusedError as refused:
@@ -1153,6 +1162,9 @@ def _sheet_extras(
         return True
     if not kind.endswith("/drawing"):
         return False
+    if not package.has(target):
+        gaps.add(where, "drawing_text_unreadable")
+        return True
     drawing_rels = _relationships(package, target)
     for code in sorted(_not_extracted(drawing_rels)):
         gaps.add(where, code)

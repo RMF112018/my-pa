@@ -13,8 +13,10 @@ of `.xlsx`: `'Sheet'!A1:F40`, one line `REF: value` per non-empty cell, and
 WP-NIX-6: threaded comments, text boxes, charts and SmartArt (XML parts even in
 a binary workbook) are read as `.xlsx` reads them (`ooxml._sheet_extras`).
 What is there and not read is a gap, by the `.xlsx` reader's name where it has
-one: embedded objects, `macros: macros_not_executed`, `sheet_limit`, and
-`related_part_missing` (a thread or drawing listed without its part).
+one: embedded objects, `macros: macros_not_executed`, `sheet_limit`, and a
+thread, drawing, chart or SmartArt that is absent or does not parse
+(`threaded_comments_unreadable`, `drawing_text_unreadable`, `chart_unreadable`,
+`smartart_unreadable`).
 Besides those: `formulas_not_extracted` (a formula is stored compiled, and
 `.xlsx` has its text), `comments_not_extracted` (a notes part that is missing or
 not one), `cells_not_extracted` (a cell record of a kind this reader does not
@@ -294,11 +296,8 @@ def _sheet_related(
                 gaps.add(where, "comments_not_extracted")
             elif notes:
                 _add(collector, f"{where} comments", "\n".join(notes), _METHOD)
-        elif kind.endswith(("/threadedComment", "/drawing")):
-            if not package.has(target):
-                gaps.add(where, "related_part_missing")
-            else:
-                _sheet_extras(package, kind, target, where, gaps, extras)
+        else:
+            _sheet_extras(package, kind, target, where, gaps, extras)
     for code in sorted(_not_extracted(related)):
         gaps.add(where, code)
 

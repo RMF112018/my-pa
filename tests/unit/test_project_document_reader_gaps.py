@@ -283,14 +283,13 @@ def test_a_binary_sheets_notes_and_gaps_are_those_of_the_same_xlsx(tmp_path: Pat
     plain = run(tmp_path, "a.xlsx", edited(xlsx(row, sheet="S"), related("xml")))
     binary = run(tmp_path, "a.xlsb", edited(xlsb_bytes({"S": [["a"]]}), related("bin")))
     assert [(u.locator, u.text) for u in binary.units] == [(u.locator, u.text) for u in plain.units]
-    assert binary.units[-1].locator == "'S' comments"
-    assert binary.units[-1].text == "B3: check rebar\nA5: and this"
-    assert binary.gaps == plain.gaps
-    assert {gap.split(": ")[1] for gap in binary.gaps} == {
-        "threaded_comments_not_extracted",
-        "chart_not_extracted",
-        "drawing_text_not_extracted",
-    }
+    found = {u.locator: u.text for u in binary.units}
+    assert found["'S' comments"] == "B3: check rebar\nA5: and this"
+    # WP-NIX-6: the text box is read (after every other unit); the thread is empty;
+    # the chart the drawing names is absent, so a settled gap.
+    assert binary.units[-1].locator == "'S' drawing text"
+    assert binary.units[-1].text == "in a box"
+    assert binary.gaps == plain.gaps == ("'S': chart_unreadable",)
 
 
 @pytest.mark.parametrize(
@@ -322,7 +321,7 @@ def test_what_a_binary_sheet_embeds_or_misses_is_a_gap_and_nothing_else_is(tmp_p
         return run(tmp_path, "a.xlsb", edited(xlsb_bytes({"S": [["a"]]}), listed)).gaps
 
     assert gaps(("/oleObject", "../embeddings/o.bin")) == ("'S': embedded_object_not_extracted",)
-    assert gaps(("/drawing", "../drawings/d.xml")) == ("'S': drawing_text_not_extracted",)
+    assert gaps(("/drawing", "../drawings/d.xml")) == ("'S': drawing_text_unreadable",)
     assert gaps(("/drawing", "../drawings/d.xml"), d=DRAWING.format(" ")) == ()
     assert gaps(("/printerSettings", "../p.bin")) == ()
 
@@ -340,7 +339,7 @@ def test_a_chart_sheet_has_no_cells_to_miss(tmp_path: Path) -> None:
             "xl/_rels/d.xml.rels": relationships(("/chart", "charts/c.xml")),
         },
     )
-    assert run(tmp_path, "a.xlsb", data).gaps == ("'S': chart_not_extracted",)
+    assert run(tmp_path, "a.xlsb", data).gaps == ("'S': chart_unreadable",)
 
 
 # --- declared character sets --------------------------------------------------------------

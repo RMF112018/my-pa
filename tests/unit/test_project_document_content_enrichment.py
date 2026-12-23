@@ -241,8 +241,17 @@ def test_a_title_printed_twice_is_a_code_and_once_is_not() -> None:
 
 
 def test_the_longest_title_wins_at_a_position() -> None:
-    hits = phrase_hits(CATALOG, "gypsum board shaft wall assemblies; gypsum board assemblies")
-    assert [hit.code for hit in hits] == ["09 21 16.23", "09 21 16"]
+    nested = CsiCatalog.of(
+        "synthetic-nested",
+        "0" * 64,
+        [
+            CsiEntry("08 11 13", "Hollow Metal Doors", 4, "08", "Openings"),
+            CsiEntry("08 11 13.13", "Hollow Metal Doors and Frames", 5, "08", "Openings"),
+        ],
+    )
+    hits = phrase_hits(nested, "hollow metal doors and frames; hollow-metal doors")
+    assert [hit.code for hit in hits] == ["08 11 13.13", "08 11 13"]
+    assert phrase_hits(CATALOG, "gypsum board shaft wall assemblies")[0].code == "09 21 16.23"
 
 
 def test_general_requirements_and_division_titles_are_never_phrases() -> None:

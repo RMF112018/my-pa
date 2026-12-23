@@ -24,7 +24,7 @@ from typing import Final
 
 from my_pa.domain.files.errors import FilesArgumentError, FilesDomainError, FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
-from my_pa.domain.files.versions import parse_version_token
+from my_pa.domain.files.versions import EntryKind, parse_version_token
 from my_pa.domain.files.vocabulary import MAX_PATH_BYTES, MAX_UPLOAD_BYTES, MAX_WRITE_TEXT_BYTES
 
 __all__ = [
@@ -141,6 +141,10 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
     object is kept as `preimage_version_id`; the publication's object holds the
     name, as `installed_version`. Nothing is lost and nothing is credited as
     applied: the item settles `conflict` with code `EXTERNAL_CHANGE_DISPLACED`.
+
+    `displaced_kind` says what was kept. Only a `file` is a readable version and
+    gets a history row; a directory, symlink or special file is kept under that
+    id for an operator and is reported, never offered as a version.
     """
 
     CODE: Final = "EXTERNAL_CHANGE_DISPLACED"
@@ -152,6 +156,7 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
         displaced_version_id: str,
         displaced_version: str,
         displaced_size: int,
+        displaced_kind: EntryKind,
         installed_version: str | None,
     ) -> None:
         super().__init__("path", self.CODE)
@@ -159,6 +164,7 @@ class ExternalChangeDisplaced(FilesDomainError):  # noqa: N818 - contract vocabu
         self.displaced_version_id = displaced_version_id
         self.displaced_version = displaced_version
         self.displaced_size = displaced_size
+        self.displaced_kind = displaced_kind
         self.installed_version = installed_version
 
 

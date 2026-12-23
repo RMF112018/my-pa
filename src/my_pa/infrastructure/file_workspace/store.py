@@ -93,12 +93,15 @@ preservation; owner decision 2026-12-22). It is kept, single-named and
 unedited, as `versions/<displaced id>`, and the call raises
 `ExternalChangeDisplaced` naming the preimage, the displaced version and the
 installed one, so the item settles as a conflict and nothing is credited as
-applied. POSIX has no compare-and-exchange, so that interval cannot be closed;
-what it can no longer do is lose bytes. A process that dies between the exchange
-and the examination leaves the displaced object under `versions/.install-<id>`,
-never unlinked. A filesystem without the exchange or hard links is refused
-before the file is touched, and a create without a link or an exclusive rename
-likewise. The version returned is read from the descriptor
+applied. A directory, symlink or special file found there is kept the same way
+and reported by kind (`displaced_kind`): it is never a readable version. A
+failed sync or cleanup after the exchange never hides that outcome. POSIX has no
+compare-and-exchange, so that interval cannot be closed; what it can no longer
+do is lose bytes. A process that dies between the exchange and the examination
+leaves the displaced object under `versions/.install-<id>`, never unlinked. A
+filesystem without the exchange or hard links is refused before the file is
+touched, and a create without a link or an exclusive rename likewise. The
+version returned is read from the descriptor
 held since staging, never from the name alone. Which kind an upload is, is part
 of its staging name (`_PUBLICATION_SUFFIX`), not an argument a caller may omit.
 
@@ -1582,6 +1585,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                     displaced_version_id=displaced_id,
                     displaced_version=_token(foreign),
                     displaced_size=foreign.st_size,
+                    displaced_kind=_kind(foreign.st_mode),
                     installed_version=None if installed is None else installed.version,
                 )
         entry = self._observed_install(held, staged, sha256, path)
@@ -1728,18 +1732,26 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 foreign = self._keep_displaced(versions, slot, displaced, current, preimage)
         except OSError:
             raise UncertainInstall(UncertainInstall.INDETERMINATE) from None
-        try:
-            os.fsync(parent)
-            if foreign is None:
-                os.unlink(slot, dir_fd=versions)
-            os.unlink(temporary, dir_fd=staging)
-            os.fsync(versions)
-            os.fsync(staging)
-        except OSError:
-            raise UncertainInstall(
-                UncertainInstall.UNVERIFIED, preimage_version_id=preimage
-            ) from None
+        clean = self._attempted(os.fsync, parent)
+        if foreign is None:
+            clean &= self._attempted(os.unlink, slot, dir_fd=versions)
+        clean &= self._attempted(os.unlink, temporary, dir_fd=staging)
+        clean &= self._attempted(os.fsync, versions)
+        clean &= self._attempted(os.fsync, staging)
+        # A displaced object outranks a failed cleanup: its id is known only
+        # here, and without it the kept bytes would have no history row.
+        if not clean and foreign is None:
+            raise UncertainInstall(UncertainInstall.UNVERIFIED, preimage_version_id=preimage)
         return foreign
+
+    @staticmethod
+    def _attempted(call: Callable[..., None], *arguments: int | str, **where: int) -> bool:
+        """Run one step after the exchange; whether it worked, never an exception."""
+        try:
+            call(*arguments, **where)
+        except OSError:
+            return False
+        return True
 
     def _keep_displaced(
         self,
@@ -1753,12 +1765,13 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
         It is never put back and never unlinked. An in-place edit of the
         observed file is the preimage's own inode: that one object is both, and
-        the slot's extra name is dropped. Anything else gets its own version id
-        under `versions`, by an exclusive rename of the slot.
+        the slot's extra name is dropped. Anything else, whatever its kind, gets
+        its own version id under `versions`, by an exclusive rename of the slot.
+        A failed drop or sync leaves the object kept, so it is still reported.
         """
         if _same_inode(displaced, current):
-            os.unlink(slot, dir_fd=versions)
-            os.fsync(versions)
+            self._attempted(os.unlink, slot, dir_fd=versions)
+            self._attempted(os.fsync, versions)
             kept = self._lstat(versions, preimage)
             if kept is None or not _same_inode(kept, current):
                 raise UncertainInstall(UncertainInstall.INDETERMINATE)
@@ -1771,7 +1784,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 raise
             # The volume exchanged names, so it renames; the id is fresh.
             os.rename(slot, displaced_id, src_dir_fd=versions, dst_dir_fd=versions)
-        os.fsync(versions)
+        self._attempted(os.fsync, versions)
         kept = self._lstat(versions, displaced_id)
         if kept is None or not _same_inode(kept, displaced):
             raise UncertainInstall(UncertainInstall.INDETERMINATE)

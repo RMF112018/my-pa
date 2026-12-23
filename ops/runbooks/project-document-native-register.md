@@ -166,14 +166,17 @@ contents of a document; most documents are about no single CSI code, or none
   01 titles and whole-division titles are never matched this way. Numbered
   headings (`csi.section_heading`) still apply and are not repeated.
 * **Not applicable:** a document whose content shows it to be a `Resume`,
-  `Policy` or `Insurance Certificate` (confidence 0.8 or more, and at least as
-  sure as any trade type) keeps no CSI code from its body or its path. A
-  proposal that carries staff resumes stays a proposal.
+  `Policy` or `Insurance Certificate` (confidence 0.8 or more) and nothing else
+  (no other type, so no printed section heading either) serves no CSI code. A
+  CV or a policy is read only from a title or heading line of its own, never
+  from words in running text ("installer experience", "work will resume",
+  "manufacturer policy statement"). The gate deletes nothing: the codes stay
+  stored and are served as `csi_withheld`.
 * **New types:** `Estimate`, `Manual`, `Policy`, `Resume`, `Warranty`.
 * **Register:** each row serves `doc_types` and `csi_codes` (every value, surest
   first, with confidence, method and the catalog `title`), `doc_type_outcome`
   and `csi_outcome` (`evidenced`, `none_found`, `not_applicable`, `path_only`,
-  `no_content`), the path's suggestions apart as `doc_type_path_hints` and
+  `no_content`), any gated codes as `csi_withheld`, the path's suggestions apart as `doc_type_path_hints` and
   `csi_path_hints` (a path is never the answer), and `outline` (kind, text,
   locator). `doc_type` and `csi_division` stay, as the first served value.
   Outline text is omitted from interaction capture (`text`).

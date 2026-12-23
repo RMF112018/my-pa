@@ -4,7 +4,8 @@
 database or the NAS. The following are owner steps, and this document authorizes
 none of them:
 
-* applying migrations `7c1698fa0d84`, `9d4e1b6a2c70` and `be18c51d7e0f`;
+* applying migrations `7c1698fa0d84`, `9d4e1b6a2c70`, `be18c51d7e0f` and
+  `f2d04ef568b7` (WP-NIX-6: the extractor CHECKs admit `heif` and `appdata`);
 * registering or enabling a root;
 * granting the two reads;
 * unpausing `my-pa-remote-mcp-my-pa-cycle-scheduler-1`;
@@ -184,6 +185,10 @@ contents of a document; most documents are about no single CSI code, or none
   step is switched back on (owner decision; it stays off).
 
 ## 8. Rollback
+
+* `f2d04ef568b7` downgrades only while no `heif` or `appdata` job, attempt,
+  passage, checkpoint or classification row exists (it refuses with
+  `restrict_violation`, deleting nothing). Roll the image back first.
 
 * `be18c51d7e0f` downgrades only while no `outline` value exists (it refuses
   with `restrict_violation`, deleting nothing). Roll the image back first:

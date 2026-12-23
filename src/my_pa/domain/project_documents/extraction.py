@@ -95,6 +95,7 @@ __all__ = [
     "MEDIA_FORMAT",
     "MEMORY_FILESYSTEMS",
     "NESTING_DEPTH_EXCEEDED",
+    "NOW_READ_PART_CODES",
     "NO_EXTRACTOR",
     "OCR_ENGINE_UNAVAILABLE",
     "OCR_FAILED",
@@ -464,6 +465,18 @@ _EXTENDED_BY_SUFFIX: Final[Mapping[str, str]] = {
 #: extended formats only), never read: owner 2026-12-23, video and audio are
 #: labelled media, not transcribed.
 MEDIA_FORMAT: Final = "media_format"
+#: WP-NIX-6: OOXML parts that were gaps and are read now (charts, SmartArt, Excel
+#: threaded comments, sheet text boxes). A `partial` job whose reason or gaps
+#: name one is read once more (`due`); a part that still does not parse is
+#: recorded `*_unreadable`, never one of these, so it is reopened only once.
+NOW_READ_PART_CODES: Final = frozenset(
+    {
+        "chart_not_extracted",
+        "smartart_not_extracted",
+        "threaded_comments_not_extracted",
+        "drawing_text_not_extracted",
+    }
+)
 #: A `.dat` that is not text: an application's own data (Revit backup parts).
 APPLICATION_DATA: Final = "application_data"
 SHORTCUT_FILE: Final = "shortcut_file"
@@ -2372,6 +2385,12 @@ def due(
     if status is JobStatus.UNSUPPORTED and reason == LEGACY_ENCRYPTED:
         # WP-PDI-22: settled before passwords were read (or by an old-code pass
         # racing the deploy); read now, so it stages or waits for a password.
+        return True
+    if status is JobStatus.PARTIAL and (
+        reason in NOW_READ_PART_CODES
+        or any(gap.rsplit(":", 1)[-1].strip() in NOW_READ_PART_CODES for gap in gaps)
+    ):
+        # WP-NIX-6: a part read now that its last attempt could only record.
         return True
     if status is JobStatus.PARTIAL and (
         reason in LEGACY_RESUMABLE

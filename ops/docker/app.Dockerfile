@@ -140,6 +140,10 @@ RUN /opt/my-pa/tools/jre/bin/java -Xmx512m -XX:+UseSerialGC -version \
 # Debian keys apt already trusts; a snapshot's Valid-Until has passed by design).
 # A security update of LibreOffice means moving both arguments together.
 ARG LIBREOFFICE_VERSION=4:7.4.7-1+deb12u14
+# WP-NIX-6: libheif's `heif-convert` (LGPL-3.0; HEVC by libde265, LGPL-3.0) for the
+# converter's `heif-png` operation (iPhone HEIC photos), from the same snapshot.
+ARG LIBHEIF_VERSION=1.15.1-1+deb12u1
+ARG LIBDE265_VERSION=1.0.11-1+deb12u2
 ARG DEBIAN_SNAPSHOT=20261220T000000Z
 RUN set -eu; \
     signed='check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg'; \
@@ -156,11 +160,15 @@ RUN set -eu; \
       "libreoffice-writer-nogui=${LIBREOFFICE_VERSION}" \
       "libreoffice-calc-nogui=${LIBREOFFICE_VERSION}" \
       "libreoffice-impress-nogui=${LIBREOFFICE_VERSION}" \
-      "libreoffice-core-nogui=${LIBREOFFICE_VERSION}"; \
+      "libreoffice-core-nogui=${LIBREOFFICE_VERSION}" \
+      "libheif-examples=${LIBHEIF_VERSION}" "libheif1=${LIBHEIF_VERSION}" \
+      "libde265-0=${LIBDE265_VERSION}"; \
     apt-get clean; rm -rf /var/lib/apt/lists/* /tmp/snapshot.list /tmp/snapshot.conf; \
     if dpkg -l | grep -qE '^ii +(default-jre|openjdk-|libreoffice-java|libreoffice-gnome|libreoffice-gtk)'; then \
       echo 'libreoffice pulled in java or a desktop' >&2; exit 1; fi; \
     printf '%s\n' "${LIBREOFFICE_VERSION}" > /opt/my-pa/tools/libreoffice.version; \
+    printf '%s\n' "${LIBHEIF_VERSION}" > /opt/my-pa/tools/libheif.version; \
+    command -v heif-convert; \
     soffice --headless --version
 COPY pyproject.toml README.md ./
 COPY ops/docker/python-runtime.lock ./ops/docker/python-runtime.lock

@@ -287,8 +287,12 @@ class ExtractionSettings:
         return min(self.max_file_bytes, self.max_bytes)
 
     def file_limit_for(self, extractor_id: str) -> int:
-        """The largest file this extractor reads (`paged_max_file_bytes` for paged)."""
-        if extractor_id in PAGED_EXTRACTORS:
+        """The largest file this extractor reads (`paged_max_file_bytes` for paged).
+
+        WP-NIX-6: a `.zip` too: it is read from disk member by member, each member
+        bounded on its own (`max_part_bytes`), so its size never sizes the work.
+        """
+        if extractor_id in PAGED_EXTRACTORS or extractor_id == "zip":
             return self.paged_max_file_bytes
         return self.file_byte_limit
 

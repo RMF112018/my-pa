@@ -545,7 +545,13 @@ def _assess(
         cand.reasons.append("multi_line_cells")
     if cand.reasons:
         return cand
-    sides = inner_v + [r for r in vertical_rules if abs(r[0] - xa) <= 1.5 or abs(r[0] - xb) <= 1.5]
+    # Every run on a column line counts here, however short: a band or a spanned note cuts the rule,
+    # and the short run beside it still separates its row's cells.
+    sides = [
+        r
+        for r in vertical_rules
+        if r[2] > ya and r[1] < yb and any(abs(r[0] - x) <= 1.5 for x in rxs)
+    ]
 
     def vertical(x: float, y0: float, y1: float) -> float:
         return _coverage(sides, x, y0, y1, 1.0)

@@ -190,6 +190,34 @@ def test_a_spanned_data_cell_never_takes_a_value_from_the_row_above() -> None:
     ]
 
 
+def test_a_row_cut_off_by_a_spanned_row_keeps_its_own_cells() -> None:
+    # The rules of the last row are one row tall: too short to find a column, enough to divide one.
+    rows = (*SPANNED_ROWS, ("AHU-3", "900", "", "208", "NORTH"))
+    found, _ = read(sheet(lambda p: _spanned_schedule(p, rows)))
+    assert len(found) == 1
+    assert found[0].grid[4] == ("AHU-3", "900", "", "208", "NORTH")
+    assert facts(found)[3][1] == "schedule 1 | AHU-3 | CFM: 900; VOLTS: 208; AREA: NORTH"
+
+
+def test_a_title_block_divided_only_by_short_rules_is_never_a_table() -> None:
+    # Each row's text runs across the one divider's position, so only the divider's length
+    # (one row of five) keeps it from being read as a column of a two-column table.
+    def title_block(pdf: canvas.Canvas) -> None:
+        rows: GridRows = (
+            ("PROJECT 100 SYNTHETIC TOWER EAST WING", None),
+            ("SHEET", "M-101"),
+            ("MECHANICAL FLOOR PLAN LEVEL 1 NORTH", None),
+            ("ISSUED FOR CONSTRUCTION 2026 SET 4", None),
+            ("REVISION 2 COORDINATION UPDATE ALL", None),
+        )
+        pdf.translate(300, -590)
+        _spanned_schedule(pdf, rows)
+
+    found, events = read(sheet(plan, title_block))
+    assert found == []
+    assert events["schedule_tables"] == 0
+
+
 def test_a_plan_with_a_regular_grid_is_never_a_table() -> None:
     found, events = read(sheet(plan))
     assert found == []

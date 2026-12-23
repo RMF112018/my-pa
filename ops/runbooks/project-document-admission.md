@@ -560,11 +560,18 @@ doubling, capped at 24 hours. `deferred` `ocr_engine_unavailable` and
 | PPTX | `pdi-pptx-v1` | `ooxml_presentation` | `slide N`, `slide N notes` |
 
 OOXML coverage is honest: of each `mc:AlternateContent` only the first branch
-is read (a text box is extracted once, in its place in the body). Parts that
-are present but not extracted are gaps and make the document `partial`:
-`chart_not_extracted`, `smartart_not_extracted`,
-`embedded_object_not_extracted` (DOCX, PPTX by slide, XLSX drawings),
-`threaded_comments_not_extracted` and `drawing_text_not_extracted` (XLSX). An
+is read (a text box is extracted once, in its place in the body). WP-NIX-6
+reads charts (`… chart N`: title, then `series: category = value; …` from the
+cached values), SmartArt (`… smartart N`), XLSX threaded comments (`'Sheet'
+threaded comments`, `REF: text` per reply) and XLSX drawing text boxes
+(`'Sheet' drawing text`); these units come after every other unit, so no
+earlier ordinal moves. One of those parts that is named and absent, or does not
+parse, is a settled gap (`chart_unreadable`, `smartart_unreadable`,
+`threaded_comments_unreadable`, `drawing_text_unreadable`). Parts still present
+and not extracted are gaps and make the document `partial`:
+`embedded_object_not_extracted` (DOCX, PPTX by slide, XLSX drawings). A job left
+`partial` by the old `*_not_extracted` codes for these four parts is due once
+and read again (`NOW_READ_PART_CODES`). An
 XLSX cell or row reference is used only when it is a valid, increasing A1
 reference within Excel's limits (column ≤ `XFD`, row ≤ 1,048,576); otherwise
 the position is counted.
@@ -629,9 +636,27 @@ What a reader of these formats sees and does not read is a gap:
 |---|---|
 | `formulas_not_extracted` | an `.xlsb` sheet with formulas; their cached values are read |
 | `sheet_missing`, `sheet_truncated`, `cells_not_extracted`, `comments_not_extracted` | an `.xlsb` sheet listed without its part; one that ends inside its cells; a cell of an unknown kind or a string that is not there; notes that cannot be read |
-| `threaded_comments_not_extracted`, `drawing_text_not_extracted`, `chart_not_extracted`, `smartart_not_extracted`, `embedded_object_not_extracted`, `macros_not_executed` | `.xlsb`, as in `.xlsx` and `.xlsm` |
+| `threaded_comments_unreadable`, `drawing_text_unreadable`, `chart_unreadable`, `smartart_unreadable`, `embedded_object_not_extracted`, `macros_not_executed` | `.xlsb`, as in `.xlsx` and `.xlsm` (WP-NIX-6: threads, text boxes, charts and SmartArt are read as there) |
 | `charset_unknown`, `charset_undecodable` | `.html` (`document:`) and `.msg` (`message:`, its HTML, RTF or narrow text): the declared character set is not known, or does not decode the bytes; the text is read as well as it can be |
 | `calendar_data_not_extracted` | a `.xer` calendar whose data the schedule parser cannot read |
+
+**Failing file types resolved (WP-NIX-6).** With the extended formats on:
+
+| What | Now |
+|---|---|
+| Video and audio (`.mov .mp4 .m4v .avi .wmv .mkv .webm .mpg .mpeg .3gp .mts .mp3 .m4a .wav .aac .wma .flac .ogg .aif .aiff`) | `unsupported`, `media_format`: labelled, never transcribed |
+| `.lnk`, `.crdownload .part .download`, `.osp` | `unsupported`: `shortcut_file`, `incomplete_download`, `takeoff_project_format` (On-Screen Takeoff project, a cabinet archive) |
+| `.heic .heif .hif` | `pdi-heif-v1`: converted to PNG by the converter's `heif-png` operation (libheif `heif-convert`, pinned in the image, version in `/opt/my-pa/tools/libheif.version`), then OCR'd as an image; the first image of a burst |
+| `.jfif .jpe` | the image reader |
+| `.dat` | `pdi-appdata-v1`: text is read; binary (a Revit backup part, say) is `unsupported`, `application_data` |
+| A `.pdf`, `.jpg`, `.png`, `.gif` or `.heic` whose bytes are another of those formats | read by the reader of what its first 16 bytes are; video bytes are `media_format`; anything else still fails `content_type_mismatch` |
+| An `.html` over 64 MiB | streamed: its codec from its head, script, style and template bodies skipped as they stream, so a "viewer" page that is almost all script is never held whole |
+| A `.zip` | bounded by the paged file limit, as PDFs are: the walk streams from disk and each member keeps its own bound |
+| A job `failed` (`retries_exhausted`) after only limit deferrals (`resource_limit`, `extraction_timeout`, `extraction_stalled`): the rule before WP-PDI-20d | reopened once, its failure count cleared |
+
+The unread profile is `pdi-none-v2`, so every unread file takes today's reason
+on the next pass (an old `pdi-none-v1` row stays as history; the status report
+counts each file under its current route). No migration.
 
 So a job can stay `partial` with everything else staged: its `reason` and `gaps`
 name what it waits for. What is *not* read, ever: the members of the last row,

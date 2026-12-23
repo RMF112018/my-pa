@@ -12,8 +12,8 @@ Nothing here writes.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, Final
+from collections.abc import Callable, Sequence
+from typing import Any, Final, cast
 
 from sqlalchemy import (
     ColumnElement,
@@ -26,7 +26,7 @@ from sqlalchemy import (
     true,
     tuple_,
 )
-from sqlalchemy.dialects.postgresql import aggregate_order_by
+from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_order_by
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentRegisterRepository
@@ -59,6 +59,9 @@ passages = project_document_extraction_passages
 #: The stored vector's configuration (revision `9d4e1b6a2c70`, the CONTENT
 #: passages' `simple`): a constant, never a parameter.
 _SIMPLE: Final[ColumnElement[Any]] = literal_column("'simple'::regconfig")
+#: `aggregate_order_by`, typed: untyped at the declared SQLAlchemy floor (see
+#: `embedding_chunks`).
+aggregate_order_by = cast("Callable[..., ColumnElement[Any]]", _aggregate_order_by)
 #: WP-NIX-7: the classification fields a register row serves besides the summary.
 _SERVED_FIELDS: Final = ("doc_type", "csi_division", "outline")
 _HEADLINE: Final = "MaxFragments=2, MaxWords=40, MinWords=12, StartSel=<<, StopSel=>>"

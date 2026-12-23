@@ -29723,3 +29723,59 @@ sci_situation_dispositions = Table(
         "revision_no",
     ),
 )
+
+
+#: WP-NIX-5 (`ec898bdc44f6`): one loaded MasterFormat edition, the reference the
+#: native classifier and its model stage check every CSI value against. Global
+#: reference data (no Principal): the operator loads the owner's file with
+#: `project_document_classification load-csi`; the code list is never in the
+#: repository. `source_sha256` is the loaded file's digest.
+masterformat_editions = Table(
+    "masterformat_editions",
+    METADATA,
+    Column("edition", Text, primary_key=True),
+    Column("source_sha256", Text, nullable=False),
+    Column("code_count", Integer, nullable=False),
+    Column("loaded_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "edition ~ '^[a-z0-9][a-z0-9-]{2,62}$'", name="a_masterformat_edition_name_is_closed"
+    ),
+    CheckConstraint(
+        "source_sha256 ~ '^[0-9a-f]{64}$'", name="a_masterformat_edition_digest_is_sha256"
+    ),
+    CheckConstraint("code_count > 0", name="a_masterformat_edition_holds_codes"),
+)
+
+#: WP-NIX-5 (`ec898bdc44f6`): every code of one edition with its title, level
+#: (1-5) and division. A code is `NN NN NN` (levels 1-4) or `NN NN NN.NN`
+#: (level 5); its division is its first pair. Replaced whole on each load.
+masterformat_codes = Table(
+    "masterformat_codes",
+    METADATA,
+    Column("edition", Text, nullable=False),
+    Column("code", Text, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("level", SmallInteger, nullable=False),
+    Column("division", Text, nullable=False),
+    Column("division_title", Text, nullable=False),
+    PrimaryKeyConstraint("edition", "code", name="masterformat_codes_pkey"),
+    ForeignKeyConstraint(
+        ["edition"],
+        [f"{SCHEMA}.masterformat_editions.edition"],
+        ondelete="CASCADE",
+        name="a_masterformat_code_belongs_to_its_edition",
+    ),
+    CheckConstraint(
+        "code ~ '^[0-9]{2} [0-9]{2} [0-9]{2}([.][0-9]{2})?$'",
+        name="a_masterformat_code_is_well_formed",
+    ),
+    CheckConstraint("level BETWEEN 1 AND 5", name="a_masterformat_level_is_one_to_five"),
+    CheckConstraint(
+        "(level = 5) = (code ~ '[.][0-9]{2}$')", name="a_masterformat_level_five_is_a_dotted_code"
+    ),
+    CheckConstraint("division = left(code, 2)", name="a_masterformat_division_is_its_first_pair"),
+    CheckConstraint(
+        "length(trim(title)) > 0 AND length(trim(division_title)) > 0",
+        name="a_masterformat_title_is_not_blank",
+    ),
+)

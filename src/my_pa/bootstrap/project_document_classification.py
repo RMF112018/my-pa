@@ -5,6 +5,8 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_document_classification status 
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_classification run-once --dry-run
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_classification run-once \\
     --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_classification load-csi \\
+    --file PATH|- --edition masterformat-2016 --expected-database NAME
 ```
 
 An operator command, not a capability: no MCP client can reach it. The cycles
@@ -23,6 +25,15 @@ plane composes the same `ProjectDocumentClassification` (`apps/worker.py`).
   model stage runs only when `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` (and so
   `MY_PA_LOCAL_MODEL_ENABLED`) is on.
 
+* `load-csi` (WP-NIX-5) validates the owner's MasterFormat file (`--file`, or
+  `-` for standard input, so it can be piped into a container) and writes it as
+  one edition of `masterformat_editions` / `masterformat_codes`, replacing an
+  earlier load of the same edition in one transaction. It prints the edition,
+  the file's SHA-256 and the code count; a file that fails validation is
+  refused with a closed code (`csi_<code>`) and nothing is written. The
+  classifier reads the most recently loaded edition at the start of each pass;
+  until one is loaded it produces no CSI value.
+
 Every command that writes refuses `target_mismatch` unless `--expected-database`
 names the configured database. The Principal is the local operator
 (`local_principal`). Exit `0` done, `1` refused, `2` usage. Any failure prints a
@@ -33,9 +44,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Final
 
 from sqlalchemy import Engine
@@ -53,8 +66,10 @@ from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.contracts.local_model import LocalModelPort
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.classification_model import ModelLimits
+from my_pa.domain.project_documents.csi_catalog import CatalogError, parse_catalog_csv
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
+from my_pa.infrastructure.persistence.masterformat import replace_catalog
 from my_pa.infrastructure.persistence.project_document_classification import (
     SqlProjectDocumentClassificationStore,
 )
@@ -146,6 +161,10 @@ def _parser() -> argparse.ArgumentParser:
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--expected-database")
+    load = commands.add_parser("load-csi", help="load the owner's MasterFormat file")
+    load.add_argument("--file", required=True)
+    load.add_argument("--edition", required=True)
+    load.add_argument("--expected-database", required=True)
     return parser
 
 
@@ -171,7 +190,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         engine.dispose()
 
 
+def _load_csi(args: argparse.Namespace, engine: Engine) -> int:
+    raw = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
+    try:
+        catalog = parse_catalog_csv(raw, args.edition)
+    except CatalogError as error:
+        _print({"refused": f"csi_{error}"})
+        return 1
+    with engine.begin() as connection:
+        count = replace_catalog(connection, catalog, utc_now())
+    _print({"edition": catalog.edition, "source_sha256": catalog.source_sha256, "codes": count})
+    return 0
+
+
 def _command(args: argparse.Namespace, settings: Settings, engine: Engine, principal: str) -> int:
+    if args.command == "load-csi":
+        return _load_csi(args, engine)
     service = project_document_classification(settings, engine)
     if args.command == "status":
         _print(service.status(principal, args.project_id))

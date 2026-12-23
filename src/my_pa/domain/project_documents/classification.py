@@ -23,7 +23,12 @@ by `max_scan_chars`, in ordinal order. They find:
 * the document type (a closed vocabulary, `DOC_TYPES`) from title-area phrases
   (the first `HEAD_PASSAGES` passages) and from path tokens;
 * the CSI division (a MasterFormat section or division heading in the title
-  area, or a section number in the file name), only when evidenced;
+  area, or a section number in the file name), only when evidenced **and** the
+  loaded MasterFormat catalog holds the code (WP-NIX-5, `csi_catalog`): a path
+  number also needs its segment's corroboration (a dotted section spelling, a
+  cue such as `Div`/`Section`/`Submittal #`, or a word of the code's title), so
+  dates in folder and file names are never read as sections. A division alone
+  is its catalog code (`09 00 00`). Without a catalog no CSI value is produced;
 * a party or vendor, only a *known* name: an organization taking part in the
   project in the entity graph (`KnownParty`), matched as a whole phrase;
 * identifiers (RFI, submittal, change order, drawing and specification section
@@ -58,12 +63,12 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
+from my_pa.domain.project_documents.csi_catalog import CsiCatalog, path_candidates
 from my_pa.domain.project_documents.extraction import JobStatus
 
 __all__ = [
     "CLASSIFIER_ID",
     "CLASSIFIER_VERSION",
-    "DIVISIONS",
     "DOC_TYPES",
     "HEAD_PASSAGES",
     "IDENTIFIER_KINDS",
@@ -109,7 +114,9 @@ __all__ = [
 #: The native classifier's id and its deterministic rule-set version. Bump the
 #: version to re-classify every document under the new rules (the job key names it).
 CLASSIFIER_ID: Final = "pdi-native"
-CLASSIFIER_VERSION: Final = "pdi-classify-v1"
+#: WP-NIX-5: v2 reads CSI only against the loaded MasterFormat catalog
+#: (`csi_catalog`); a new version re-classifies every document once.
+CLASSIFIER_VERSION: Final = "pdi-classify-v2"
 
 #: Counted failures of the deterministic stage before a job is `failed`.
 MAX_FAILURES: Final = 4
@@ -286,27 +293,6 @@ OBSERVATION_FIELDS: Final = (
     "qualifications",
     "validity",
 )
-#: MasterFormat 2016 divisions that exist (00-14, 21-23, 25-28, 31-35, 40-46, 48).
-DIVISIONS: Final = frozenset(
-    f"{number:02d}"
-    for number in (
-        *range(15),
-        21,
-        22,
-        23,
-        25,
-        26,
-        27,
-        28,
-        31,
-        32,
-        33,
-        34,
-        35,
-        *range(40, 47),
-        48,
-    )
-)
 
 
 # --- records ----------------------------------------------------------------------
@@ -417,6 +403,8 @@ class DocumentInput:
     path: str | None
     passages: tuple[Passage, ...] = field(default=(), repr=False)
     parties: tuple[KnownParty, ...] = field(default=(), repr=False)
+    #: WP-NIX-5: the loaded MasterFormat edition; `None` (not loaded) yields no CSI value.
+    catalog: CsiCatalog | None = field(default=None, repr=False, compare=False)
 
 
 # --- input and status ---------------------------------------------------------------
@@ -620,7 +608,6 @@ _PATH_PHRASES: Final[Mapping[tuple[str, str], str]] = {
 
 _SECTION: Final = re.compile(r"\bSECTION\s+(\d{2})\s?(\d{2})\s?(\d{2})(?:\.(\d{2}))?\b", re.I)
 _DIVISION: Final = re.compile(r"\bDIVISION\s+(\d{2})\b", re.I)
-_PATH_SECTION: Final = re.compile(r"(?<!\d)(\d{2})[ _.-]?(\d{2})[ _.-]?(\d{2})(?!\d)")
 
 _IDENTIFIER_RULES: Final = (
     (
@@ -859,7 +846,9 @@ def _value(
     )
 
 
-def _path_values(path: str, parties: Sequence[KnownParty]) -> list[ClassifiedValue]:
+def _path_values(
+    path: str, parties: Sequence[KnownParty], catalog: CsiCatalog | None
+) -> list[ClassifiedValue]:
     values: list[ClassifiedValue] = []
     seen: set[tuple[Field, str]] = set()
 
@@ -889,15 +878,21 @@ def _path_values(path: str, parties: Sequence[KnownParty]) -> list[ClassifiedVal
         for pair in itertools.pairwise(tokens):
             if pair in _PATH_PHRASES:
                 add(Field.DOC_TYPE, _PATH_PHRASES[pair], segment, "path.doc_type_phrase", None)
-        for match in _PATH_SECTION.finditer(segment):
-            division = match.group(1)
-            if division in DIVISIONS:
-                section = " ".join(match.groups())
-                add(Field.CSI_DIVISION, section, segment, "path.csi_section", None)
         lowered = segment.lower()
         for party in parties:
             if _party_pattern(party.name).search(lowered):
                 add(Field.VENDOR, party.name, segment, "path.known_party", party.entity_id)
+    if catalog is not None:
+        # WP-NIX-5: only a code the catalog holds, corroborated by its segment.
+        for candidate in path_candidates(catalog, _segments(path)):
+            if candidate.verified:
+                add(
+                    Field.CSI_DIVISION,
+                    candidate.code,
+                    candidate.segment,
+                    f"path.csi_{candidate.tier.value}",
+                    None,
+                )
     return values
 
 
@@ -931,13 +926,17 @@ def _type_values(head: Sequence[Passage]) -> list[ClassifiedValue]:
     return values
 
 
-def _csi_values(head: Sequence[Passage]) -> list[ClassifiedValue]:
+def _csi_values(head: Sequence[Passage], catalog: CsiCatalog | None) -> list[ClassifiedValue]:
+    """SECTION and DIVISION headings whose code the catalog holds (none without a catalog)."""
     values: list[ClassifiedValue] = []
+    if catalog is None:
+        return values
+    divisions = catalog.divisions
     seen: set[str] = set()
     for passage, match in _matches(_SECTION, head):
-        if match.group(1) not in DIVISIONS:
-            continue
         section = " ".join(match.group(1, 2, 3))
+        if catalog.get(section) is None:
+            continue
         if section in seen:
             continue
         seen.add(section)
@@ -955,17 +954,18 @@ def _csi_values(head: Sequence[Passage]) -> list[ClassifiedValue]:
         )
     for passage, match in _matches(_DIVISION, head):
         division = match.group(1)
+        code = f"{division} 00 00"
         if (
-            division not in DIVISIONS
-            or division in seen
+            division not in divisions
+            or code in seen
             or any(section.startswith(division) for section in seen)
         ):
             continue
-        seen.add(division)
+        seen.add(code)
         values.append(
             _value(
                 Field.CSI_DIVISION,
-                division,
+                code,
                 Method.LEXICAL_RULE,
                 0.75,
                 Label.ADVISORY,
@@ -1205,12 +1205,12 @@ def classify(document: DocumentInput, *, max_scan_chars: int) -> tuple[Classifie
     """
     values: list[ClassifiedValue] = []
     if document.path:
-        values.extend(_path_values(document.path, document.parties))
+        values.extend(_path_values(document.path, document.parties, document.catalog))
     if document.basis is ContentBasis.CONTENT and document.passages:
         passages = _scan(document.passages, max_scan_chars)
         head = _head(passages)
         values.extend(_type_values(head))
-        values.extend(_csi_values(head))
+        values.extend(_csi_values(head, document.catalog))
         values.extend(_party_values(passages, head, document.parties))
         values.extend(_identifier_values(passages))
         values.extend(_role_values(passages))

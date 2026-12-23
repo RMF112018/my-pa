@@ -497,6 +497,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_family_members",
         "project_document_relation_states",
         "project_document_associations",
+        # WP-NIX-5 stacks the MasterFormat CSI catalog.
+        "masterformat_editions",
+        "masterformat_codes",
     }
     assert {
         "entities",

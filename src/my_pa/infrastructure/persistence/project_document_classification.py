@@ -65,6 +65,7 @@ from my_pa.domain.project_documents.classification import (
     StageResult,
     backoff,
 )
+from my_pa.domain.project_documents.csi_catalog import CsiCatalog
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
     PAGE_PENDING_METHOD,
@@ -77,6 +78,7 @@ from my_pa.domain.project_documents.extraction import JobRow as ExtractionJob
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
 from my_pa.domain.relationship.entity import EntityStatus, EntityType
+from my_pa.infrastructure.persistence.masterformat import read_catalog
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -271,6 +273,10 @@ class SqlProjectDocumentClassificationStore(SqlProjectDocumentStore):
             Passage(row._mapping["ordinal"], row._mapping["locator"], row._mapping["text"])
             for row in rows
         ]
+
+    def csi_catalog(self) -> CsiCatalog | None:
+        """WP-NIX-5: the most recently loaded MasterFormat edition, or `None`."""
+        return read_catalog(self._connection)
 
     def known_parties(self, principal_id: str, project_id: str) -> list[KnownParty]:
         """Active organizations taking part in the project's bound entity, by display name.

@@ -823,6 +823,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "file_publication_reservations",
         }
     ),
+    # WP-NIX-5: the MasterFormat CSI reference catalog (global, operator-loaded).
+    "ec898bdc44f6": frozenset({"masterformat_editions", "masterformat_codes"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

@@ -130,6 +130,17 @@ UNPARTITIONED_USER_OWNED: Final = {
         "it (`test_knowledge_registry_has_no_runtime_writer.py`). The other "
         "thirteen `knowledge_*` tables all carry `principal_id`."
     ),
+    # --- WP-NIX-5: the MasterFormat CSI reference catalog ---------------------
+    "masterformat_editions": (
+        "a global reference catalog -- the owner's MasterFormat file as loaded "
+        "by the operator command `project_document_classification load-csi`, "
+        "like a lookup table, not user-owned data. No Principal-facing write "
+        "path exists; the classifier only reads it."
+    ),
+    "masterformat_codes": (
+        "the codes and titles of a `masterformat_editions` row; the same "
+        "global reference catalog, replaced whole by the operator loader."
+    ),
 }
 
 NATIVE_PARTITIONED: Final = frozenset(

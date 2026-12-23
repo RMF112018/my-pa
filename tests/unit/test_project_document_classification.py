@@ -48,6 +48,9 @@ from my_pa.domain.project_documents.classification_model import (
 )
 from my_pa.domain.project_documents.classification_selection import LegacyFields, select
 from my_pa.domain.project_documents.extraction import JobStatus
+from tests.project_document_csi_samples import catalog
+
+CATALOG: Final = catalog()
 
 NOW: Final = datetime(2026, 12, 12, 12, tzinfo=UTC)
 PATH: Final = "Synthetic/Mirror/Team/03 Submittals/Acme Steel/RFI-012 rebar.pdf"
@@ -64,7 +67,9 @@ PARTIES: Final = (KnownParty("ent_synthetic01", "Acme Steel Supply"),)
 
 
 def _doc(basis: ContentBasis = ContentBasis.CONTENT, path: str = PATH) -> DocumentInput:
-    return DocumentInput(basis, path, PASSAGES if basis is ContentBasis.CONTENT else (), PARTIES)
+    return DocumentInput(
+        basis, path, PASSAGES if basis is ContentBasis.CONTENT else (), PARTIES, CATALOG
+    )
 
 
 def _by(values: tuple[ClassifiedValue, ...], field: Field, method: Method) -> list[str]:
@@ -465,16 +470,19 @@ def _csi(value: str) -> dict[str, object]:
 
 def test_a_csi_division_is_never_read_out_of_a_date_or_an_amount() -> None:
     shown = _one("Issued 09/14/2026, total $1,509.00, call 555-0909")
-    parsed = parse_output(_csi("09"), shown, model="judge")
+    parsed = parse_output(_csi("09"), shown, model="judge", catalog=CATALOG)
     assert parsed.values == ()
     assert parsed.dropped == {"not_in_evidence": 1}
-    kept = parse_output(_csi("09"), _one("SECTION 09 - FINISHES"), model="judge")
+    kept = parse_output(_csi("09"), _one("SECTION 09 - FINISHES"), model="judge", catalog=CATALOG)
     [value] = kept.values
-    assert (value.value, value.evidence[0].quote) == ("09", "SECTION 09")
-    full = parse_output(_csi("09 21 16"), _one("Refer to 09 21 16 gypsum board"), model="judge")
+    # WP-NIX-5: a division is its catalog code.
+    assert (value.value, value.evidence[0].quote) == ("09 00 00", "SECTION 09")
+    full = parse_output(
+        _csi("09 21 16"), _one("Refer to 09 21 16 gypsum board"), model="judge", catalog=CATALOG
+    )
     [value] = full.values
     assert value.evidence[0].quote == "09 21 16"
-    inside = parse_output(_csi("09 21 16"), _one("Ref 1092116 4"), model="judge")
+    inside = parse_output(_csi("09 21 16"), _one("Ref 1092116 4"), model="judge", catalog=CATALOG)
     assert inside.values == ()
 
 

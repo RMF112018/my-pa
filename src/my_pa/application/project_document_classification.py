@@ -108,11 +108,13 @@ from my_pa.domain.project_documents.classification_model import (
     PROMPT_VERSION,
     ModelLimits,
     ModelOutputError,
+    csi_reference,
     parse_output,
     select_passages,
     system_prompt,
     user_prompt,
 )
+from my_pa.domain.project_documents.csi_catalog import CsiCatalog
 from my_pa.domain.project_documents.extraction import JobKey, ObservedFile, select_extractor
 from my_pa.domain.project_documents.extraction import JobRow as ExtractionJob
 
@@ -178,6 +180,8 @@ class ClassificationStore(Protocol):
 
     def known_parties(self, principal_id: str, project_id: str) -> list[KnownParty]: ...
 
+    def csi_catalog(self) -> CsiCatalog | None: ...
+
     def insert_jobs(
         self, principal_id: str, new: Sequence[tuple[ClassificationKey, str]], now: datetime
     ) -> int: ...
@@ -227,6 +231,8 @@ class _Pass:
     model_left: int
     model_down: bool = False
     parties: dict[str, tuple[KnownParty, ...]] = field(default_factory=dict)
+    #: WP-NIX-5: the MasterFormat edition read once per pass (`None`: not loaded).
+    catalog: CsiCatalog | None = None
 
 
 class ProjectDocumentClassification:
@@ -325,6 +331,7 @@ class ProjectDocumentClassification:
             observed = session.stable_observations(principal_id)
             extraction = session.extraction_jobs(principal_id)
             queue = session.jobs(principal_id)
+            state.catalog = session.csi_catalog()
         groups: dict[JobKey, list[ObservedFile]] = {}
         for file in observed:
             extractor, _ = select_extractor(file.path, extended=settings.extended_formats)
@@ -571,7 +578,9 @@ class ProjectDocumentClassification:
                 [] if candidate.deterministic else session.values(principal_id, candidate.key)
             )
         if candidate.deterministic:
-            document = DocumentInput(basis, candidate.path, tuple(passages), state.parties[project])
+            document = DocumentInput(
+                basis, candidate.path, tuple(passages), state.parties[project], state.catalog
+            )
             deterministic = classify(document, max_scan_chars=settings.max_scan_chars)
         else:
             # A model-only run: the stored deterministic values stand, unchanged.
@@ -648,7 +657,7 @@ class ProjectDocumentClassification:
             return ModelResult(ModelState.PENDING, None, None, "model_budget", PROMPT_VERSION, name)
         state.model_left -= 1
         shown = select_passages(passages, signal_passages(deterministic), settings.model_limits)
-        user = user_prompt(shown)
+        user = user_prompt(shown, csi_reference(state.catalog, candidate.path, shown))
         records = tuple(ShownRecord(s.label, s.ordinal, len(s.text)) for s in shown)
         started = self._clock()
         clock = self._monotonic()
@@ -696,7 +705,11 @@ class ProjectDocumentClassification:
         model_name = answer.model or name
         try:
             parsed = parse_output(
-                answer.output, shown, model=model_name, prompt_version=PROMPT_VERSION
+                answer.output,
+                shown,
+                model=model_name,
+                prompt_version=PROMPT_VERSION,
+                catalog=state.catalog,
             )
         except ModelOutputError as error:
             report.counts["model_parse_refused"] += 1

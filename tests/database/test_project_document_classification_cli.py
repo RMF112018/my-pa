@@ -61,7 +61,7 @@ def test_status_a_dry_run_and_a_pass_print_counts_and_budgets_only(
     budgets = line["budgets"]
     assert isinstance(budgets, dict)
     assert budgets["model_enabled"] is False
-    assert (budgets["max_documents"], budgets["classifier_version"]) == (200, "pdi-classify-v1")
+    assert (budgets["max_documents"], budgets["classifier_version"]) == (200, "pdi-classify-v2")
     code, line = _run(
         ["run-once", "--expected-database", _database(cloned_database_url)],
         cloned_database_url,

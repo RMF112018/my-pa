@@ -124,6 +124,7 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
             ocr_dpi=settings.pdi_extraction_ocr_dpi,
             max_page_pixels=settings.pdi_extraction_max_page_pixels,
             ocr_tile_pixels=settings.pdi_extraction_ocr_tile_pixels,
+            schedule_tables=int(settings.pdi_extraction_schedule_tables_enabled),
         ),
     )
 

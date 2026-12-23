@@ -20,9 +20,11 @@ method and (for CSI) the loaded catalog's title, plus an explicit outcome per
 field (`classification.Outcome`): `evidenced`, `none_found`,
 `not_applicable` (a CV or a policy has no CSI code), `path_only` or
 `no_content`. A path value is a hint, listed apart, never the answer
-(`classification.ranked`). The row also serves the document's outline
-(subject and header lines, extent, named parts, members, headings) with each
-entry's locator; outline text is source text and interaction capture omits it.
+(`classification.ranked`). The codes a `not_applicable` gate holds back stay
+stored and are served apart as `csi_withheld`, so a wrong gate can be seen.
+The row also serves the document's outline (subject and header lines, extent,
+named parts, members, headings) with each entry's locator; outline text is
+source text and interaction capture omits it.
 The single `doc_type` and `csi_division` keys stay, as the first served value,
 for existing clients.
 
@@ -67,6 +69,7 @@ from my_pa.domain.project_documents.classification import (
     csi_outcome,
     ranked,
     type_outcome,
+    withheld,
 )
 from my_pa.domain.project_documents.extraction import JobStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
@@ -215,13 +218,22 @@ class RegisterRow:
 
     def _csi(self, basis: ContentBasis | None) -> dict[str, object]:
         if basis is None:
-            return {"csi_codes": [], "csi_outcome": None, "csi_path_hints": []}
+            return {
+                "csi_codes": [],
+                "csi_outcome": None,
+                "csi_withheld": [],
+                "csi_path_hints": [],
+            }
         answer, hints = ranked(basis, self.values, Field.CSI_DIVISION)
         return {
             "csi_codes": [
                 {**_judged(value), "title": self.csi_titles.get(value.value)} for value in answer
             ],
             "csi_outcome": csi_outcome(basis, self.values).value,
+            "csi_withheld": [
+                {**_judged(value), "title": self.csi_titles.get(value.value)}
+                for value in withheld(basis, self.values)
+            ],
             "csi_path_hints": [
                 {"code": code, "title": self.csi_titles.get(code)}
                 for code in sorted({value.value for value in hints})

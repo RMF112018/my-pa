@@ -117,6 +117,7 @@ __all__ = [
     "signal_passages",
     "status_of",
     "type_outcome",
+    "withheld",
 ]
 
 #: The native classifier's id and its deterministic rule-set version. Bump the
@@ -328,8 +329,9 @@ DOC_TYPES: Final = (
     "Warranty",
 )
 #: WP-NIX-7c: types that are about a person, a company rule or cover, never
-#: about a trade's work: a document the content shows to be one of these has
-#: no CSI code (its CSI outcome is `not_applicable`), whatever its path says.
+#: about a trade's work: a document the content shows to be one of these, and
+#: nothing else (`non_trade_type`), serves no CSI code (its CSI outcome is
+#: `not_applicable`); its stored codes are served apart as withheld.
 NON_TRADE_TYPES: Final = frozenset({"Insurance Certificate", "Policy", "Resume"})
 #: A non-trade type gates CSI only when its content evidence is at least this sure.
 NON_TRADE_CONFIDENCE: Final = 0.8
@@ -637,20 +639,36 @@ _TYPE_RULES: Final = (
         0.75,
     ),
     _rule("doctype.letter", "Letter", r"^\s*dear\s+\w", 0.5),
-    # WP-NIX-7c: documents that are not about a trade's work.
-    _rule("doctype.resume", "Resume", r"\b(?:curriculum\s+vitae|r[eé]sum[eé])\b", 0.75),
+    # WP-NIX-7c: documents that are not about a trade's work. A CV and a
+    # policy are named by a title or heading line of their own, never by the
+    # words in running text ("work will resume Monday", "installer experience",
+    # "Department of Education", "manufacturer policy statement").
+    _rule(
+        "doctype.resume",
+        "Resume",
+        r"(?im)^[ \t]*(?:curriculum[ \t]+vitae|r[eé]sum[eé])"
+        r"(?:[ \t]+(?:of|for)[ \t]+[^\n]{1,60})?[ \t]*:?[ \t]*$",
+        0.85,
+    ),
+    _rule(
+        "doctype.curriculum_vitae", "Resume", r"\bcurriculum\s+vitae\b|\br\u00e9sum\u00e9\b", 0.7
+    ),
     _rule(
         "doctype.resume_sections",
         "Resume",
-        r"(?s)\b(?:professional\s+|work\s+)?experience\b.{0,4000}?\beducation\b"
-        r"|\beducation\b.{0,4000}?\b(?:professional\s+|work\s+)?experience\b",
+        r"(?ims)^[ \t]*(?:professional[ \t]+|work[ \t]+)?experience[ \t]*:?[ \t]*$"
+        r".{0,4000}?^[ \t]*education[ \t]*:?[ \t]*$"
+        r"|^[ \t]*education[ \t]*:?[ \t]*$.{0,4000}?"
+        r"^[ \t]*(?:professional[ \t]+|work[ \t]+)?experience[ \t]*:?[ \t]*$",
         0.8,
     ),
     _rule(
         "doctype.policy",
         "Policy",
-        r"\b(?:policy|policies)\s+(?:and|&)\s+procedures?\b|\bemployee\s+handbook\b"
-        r"|\bcode\s+of\s+(?:business\s+)?conduct\b|\bpolicy\s+statement\b",
+        r"(?im)^[ \t]*(?:[A-Za-z&'-]+[ \t]+){0,4}(?:policy|policies)"
+        r"(?:[ \t]+(?:and|&)[ \t]+procedures?)?(?:[ \t]+manual)?[ \t]*:?[ \t]*$"
+        r"|^[ \t]*(?:employee[ \t]+handbook|code[ \t]+of[ \t]+(?:business[ \t]+)?conduct)"
+        r"[ \t]*:?[ \t]*$",
         0.8,
     ),
     _rule(
@@ -1376,11 +1394,17 @@ def non_trade_type(values: Iterable[ClassifiedValue]) -> str | None:
     """The non-trade type the content shows the document to be, if any (WP-NIX-7c).
 
     A type in `NON_TRADE_TYPES`, evidenced by content at `NON_TRADE_CONFIDENCE`
-    or more and at least as sure as every trade type the content evidences: a
-    proposal carrying staff resumes stays a proposal.
+    or more, and only when no other type is evidenced: nothing in the content
+    speaks for a trade. A printed CSI section heading is covered, since the
+    same title-area line is the `doctype.spec_section` rule's Specification.
+    A specification asking for installer experience, a proposal carrying staff
+    resumes or a submittal with a policy statement keeps its codes. The gate
+    never deletes a code: the codes stay stored and are served apart as
+    withheld (`withheld`), so a wrong gate can be seen and undone.
     """
+    found = tuple(values)
     content_types = [
-        value for value in values if value.field is Field.DOC_TYPE and content_evidenced(value)
+        value for value in found if value.field is Field.DOC_TYPE and content_evidenced(value)
     ]
     gating = [
         value
@@ -1389,11 +1413,9 @@ def non_trade_type(values: Iterable[ClassifiedValue]) -> str | None:
     ]
     if not gating:
         return None
-    best = max(gating, key=lambda value: (value.confidence, value.value))
-    trade = [value.confidence for value in content_types if value.value not in NON_TRADE_TYPES]
-    if trade and max(trade) > best.confidence:
+    if any(value.value not in NON_TRADE_TYPES for value in content_types):
         return None
-    return best.value
+    return max(gating, key=lambda value: (value.confidence, value.value)).value
 
 
 def type_outcome(basis: ContentBasis, values: Iterable[ClassifiedValue]) -> Outcome:
@@ -1425,19 +1447,13 @@ def ranked(
     """One field's values as served: (the values, the path hints), content first.
 
     With staged content only content-evidenced values are the document's
-    values, surest first; a path value is a hint, never the answer, and a CSI
-    code of a non-trade document is neither (`csi_outcome`). Without content
-    the path values are all there is, served as hints with an empty answer so
-    a path is never mistaken for content.
+    values, surest first; a path value is a hint, never the answer. A CSI code
+    of a document the gate calls non-trade is neither (`withheld` serves it).
+    Without content the path values are all there is, served as hints with an
+    empty answer so a path is never mistaken for content.
     """
     found = tuple(values)
     of_field = [value for value in found if value.field is field_]
-    if (
-        field_ is Field.CSI_DIVISION
-        and basis is ContentBasis.CONTENT
-        and non_trade_type(found) is not None
-    ):
-        return (), ()
     content = sorted(
         (value for value in of_field if content_evidenced(value)),
         key=lambda value: (-value.confidence, value.method is not Method.LOCAL_MODEL, value.value),
@@ -1455,7 +1471,28 @@ def ranked(
     )
     if basis is not ContentBasis.CONTENT:
         return (), hints
+    if field_ is Field.CSI_DIVISION and non_trade_type(found) is not None:
+        return (), ()
     return tuple(answer), hints
+
+
+def withheld(basis: ContentBasis, values: Iterable[ClassifiedValue]) -> tuple[ClassifiedValue, ...]:
+    """The stored CSI codes a non-trade gate keeps out of the answer, surest first.
+
+    Served apart so a reader can see what the gate held back and challenge it.
+    """
+    found = tuple(values)
+    if basis is not ContentBasis.CONTENT or non_trade_type(found) is None:
+        return ()
+    codes = sorted(
+        (value for value in found if value.field is Field.CSI_DIVISION),
+        key=lambda value: (-value.confidence, value.value),
+    )
+    kept: list[ClassifiedValue] = []
+    for value in codes:
+        if value.value not in {seen.value for seen in kept}:
+            kept.append(value)
+    return tuple(kept)
 
 
 # --- WP-NIX-7a: the document outline ------------------------------------------------
@@ -1664,9 +1701,6 @@ def classify(document: DocumentInput, *, max_scan_chars: int) -> tuple[Classifie
         values.extend(_role_values(passages))
         values.extend(_observation_values(passages))
         values.extend(_keyword_values(passages))
-        if non_trade_type(values) is not None:
-            # WP-NIX-7c: a CV or a policy has no CSI code, whatever its path or words say.
-            values = [value for value in values if value.field is not Field.CSI_DIVISION]
         outline = _outline_values(document.passages)
     order = {id(value): index for index, value in enumerate(outline)}
     return tuple(

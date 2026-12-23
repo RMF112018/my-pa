@@ -36,6 +36,7 @@ from my_pa.domain.project_documents.classification import (
     signal_passages,
     status_of,
     type_outcome,
+    withheld,
 )
 from my_pa.domain.project_documents.csi_catalog import (
     CsiCatalog,
@@ -320,16 +321,79 @@ CV: Final = (
 )
 
 
-def test_a_cv_has_no_csi_code_whatever_its_words_or_path_say() -> None:
+def test_a_cv_serves_no_csi_code_and_keeps_its_codes_withheld() -> None:
     values = classify(
         _doc(Passage(1, "page 1", CV), path="Submittals/09 21 16 Gypsum Board Assemblies/cv.pdf"),
         max_scan_chars=SCAN,
     )
     assert "Resume" in [v.value for v in _of(values, Field.DOC_TYPE)]
     assert non_trade_type(values) == "Resume"
-    assert _codes(values) == []
     assert csi_outcome(ContentBasis.CONTENT, values) is Outcome.NOT_APPLICABLE
     assert ranked(ContentBasis.CONTENT, values, Field.CSI_DIVISION) == ((), ())
+    # The gate never deletes: what it held back stays stored and is served apart.
+    assert {"07 54 00", "09 21 16"} <= set(_codes(values))
+    assert {v.value for v in withheld(ContentBasis.CONTENT, values)} == set(_codes(values))
+
+
+#: WP-NIX-7c review (2026-12-23): ordinary trade documents whose running text
+#: says "experience", "education", "resume" or "policy" are never gated.
+_SPEC_HEAD: Final = "SECTION 09 21 16 - GYPSUM BOARD ASSEMBLIES\n"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "1.4 QUALITY ASSURANCE\nInstaller Qualifications: experience of 5 years. "
+        "Continuing education credits.",
+        "Contractor shall have five years experience. Project: Palm Beach Education Center.",
+        "Department of Education project. Installer experience: minimum ten years.",
+        "PROPOSAL\nWe propose to furnish drywall.\nProject manager experience: 20 years. "
+        "Education: BS.",
+        "Submittal 09 21 16\nManufacturer policy statement attached.",
+        "SUBCONTRACT AGREEMENT\nSubcontractor shall follow the code of conduct and policies "
+        "and procedures.",
+        "Work will resume Monday after inspection.",
+        "Concrete pour to resume Tuesday.",
+    ],
+)
+def test_a_trade_document_is_never_gated_by_words_in_its_text(tail: str) -> None:
+    values = classify(_doc(Passage(1, "page 1", _SPEC_HEAD + tail)), max_scan_chars=SCAN)
+    types = [v.value for v in _of(values, Field.DOC_TYPE) if v.method is Method.LEXICAL_RULE]
+    assert "Resume" not in types and "Policy" not in types
+    assert non_trade_type(values) is None
+    assert csi_outcome(ContentBasis.CONTENT, values) is Outcome.EVIDENCED
+    answer, _ = ranked(ContentBasis.CONTENT, values, Field.CSI_DIVISION)
+    assert [v.value for v in answer] == ["09 21 16"]
+    assert withheld(ContentBasis.CONTENT, values) == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "JANE DOE\nCurriculum Vitae\nProfessional Experience\nEducation\nBS Civil.",
+        "Résumé of John Example\nSuperintendent, membrane roofing.",
+        "JOHN EXAMPLE\nWORK EXPERIENCE\nForeman, 2010-2020\nEDUCATION:\nTrade school",
+    ],
+)
+def test_a_real_cv_still_gates(text: str) -> None:
+    values = classify(_doc(Passage(1, "page 1", text)), max_scan_chars=SCAN)
+    assert non_trade_type(values) == "Resume"
+    assert csi_outcome(ContentBasis.CONTENT, values) is Outcome.NOT_APPLICABLE
+
+
+def test_a_cv_with_any_trade_type_is_not_gated() -> None:
+    values = classify(_doc(Passage(1, "page 1", "SUBMITTAL NO. 4\n" + CV)), max_scan_chars=SCAN)
+    assert {"Resume", "Submittal"} <= {v.value for v in _of(values, Field.DOC_TYPE)}
+    assert non_trade_type(values) is None
+    assert csi_outcome(ContentBasis.CONTENT, values) is Outcome.EVIDENCED
+
+
+def test_a_cv_that_prints_a_section_heading_is_not_gated() -> None:
+    values = classify(_doc(Passage(1, "page 1", _SPEC_HEAD + CV)), max_scan_chars=SCAN)
+    assert non_trade_type(values) is None
+    assert "09 21 16" in [
+        v.value for v in ranked(ContentBasis.CONTENT, values, Field.CSI_DIVISION)[0]
+    ]
 
 
 def test_a_proposal_with_staff_resumes_keeps_its_trade_codes() -> None:
@@ -493,7 +557,7 @@ def test_the_register_serves_every_type_code_outcome_and_the_outline() -> None:
     assert {"kind": "heading", "text": "PROPOSAL", "locator": "page 1"} in outline
 
 
-def test_a_cv_row_says_not_applicable_and_serves_no_code() -> None:
+def test_a_cv_row_says_not_applicable_and_serves_its_codes_only_as_withheld() -> None:
     values = classify(
         _doc(Passage(1, "page 1", CV), path="Submittals/07.5400 Membrane Roofing/cv.pdf"),
         max_scan_chars=SCAN,
@@ -502,6 +566,8 @@ def test_a_cv_row_says_not_applicable_and_serves_no_code() -> None:
     assert isinstance(classification, dict)
     assert (classification["csi_codes"], classification["csi_division"]) == ([], None)
     assert classification["csi_outcome"] == "not_applicable"
+    held = {c["value"]: c["title"] for c in classification["csi_withheld"]}
+    assert held["07 54 00"] == "Membrane Roofing" and "09 21 16" in held
 
 
 def test_an_unclassified_row_serves_no_outcome() -> None:

@@ -286,7 +286,7 @@ def test_a_classifier_version_bump_requeues_under_the_new_version_and_keeps_the_
 ) -> None:
     cworld.run()
     before = len(cworld.jobs())
-    monkeypatch.setattr(service_module, "CLASSIFIER_VERSION", "pdi-classify-v3")
+    monkeypatch.setattr(service_module, "CLASSIFIER_VERSION", "pdi-classify-v9999")
     counts = cworld.run()
     assert counts["enqueued"] == before
     assert len(cworld.jobs()) == before

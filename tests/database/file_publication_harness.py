@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -450,7 +451,11 @@ def _die_before_commit() -> None:
 
 
 def run_job(job: str, options: dict[str, Any]) -> Any:
-    engine = create_engine(options["url"], pool_size=1)
+    engine = create_engine(
+        options["url"],
+        pool_size=1,
+        connect_args={"application_name": options.get("session", "publication-job")},
+    )
     bench = Bench(
         engine,
         Path(options["base"]),
@@ -569,9 +574,25 @@ def together(job: str, each: Sequence[Mapping[str, Any]]) -> list[Any]:
 
 
 def killed(job: str, options: Mapping[str, Any]) -> None:
-    child = spawn(job, options)
+    """Run a job that dies, and return once the server has ended its session too.
+
+    The server notices a dead client a moment later, and until then holds the
+    row locks of its open transaction, which `claim` skips: it would find nothing.
+    """
+    session = f"killed-{secrets.token_hex(8)}"
+    child = spawn(job, {**options, "session": session})
     _out, err = child.communicate(timeout=60)
     assert child.returncode == 9, (child.returncode, err[-2000:])
+    engine = create_engine(options["url"], isolation_level="AUTOCOMMIT")
+    alive = text("SELECT count(*) FROM pg_stat_activity WHERE application_name = :session")
+    try:
+        with engine.connect() as connection:
+            deadline = time.monotonic() + 30
+            while connection.execute(alive, {"session": session}).scalar_one():
+                assert time.monotonic() < deadline, "the dead job's session never ended"
+                time.sleep(0.01)
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

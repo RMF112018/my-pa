@@ -1,7 +1,7 @@
 """The operator's approval and apply of pending changes (files-workspace contract section 18.5).
 
 Reached only from the operator command (`apps/cli/remote_mcp.py`
-`files-pending`, `files-approve`, `files-deny`); no `files.*` name, OAuth
+`files-pending`, `files-show`, `files-approve`, `files-deny`); no `files.*` name, OAuth
 client grant or HTTP route reaches it. Every decision runs in one unit of work
 under the workspace's advisory lock, so it serializes with the clients' own
 pending writes:
@@ -140,6 +140,23 @@ class FileApprovalOperator:
                 listed.append(item)
         return listed
 
+    # ---- show ----------------------------------------------------------------------------
+
+    def show(self, workspace_id: str, pending_change_id: str) -> dict[str, Any]:
+        """One change in any state, decided ones included, with its result and reason.
+
+        The list holds only undecided changes, and the journal no ids of kept
+        objects: this is where an operator finds them. It changes nothing.
+        """
+        space = self._space(workspace_id)
+        assert space.pending is not None  # noqa: S101 - checked by `_space`
+        change = space.pending.get(pending_change_id)
+        if change is None or change.workspace_id != workspace_id:
+            raise ApprovalRefused("not_found")
+        item = pending_item(change, now=self._clock())
+        item["client_ref"] = change.client_ref
+        return item
+
     # ---- deny -------------------------------------------------------------------------
 
     def deny(self, workspace_id: str, pending_change_id: str) -> dict[str, Any]:
@@ -223,6 +240,7 @@ class FileApprovalOperator:
                     status=FilePendingStatus.APPLYING,
                     now=now,
                     decision="approved",
+                    result=_uncertain_result(uncertain),
                     reason=uncertain.code,
                 )
             except FileWorkspaceUnavailableError:
@@ -409,6 +427,20 @@ class FileApprovalOperator:
                 version_id = issue_identifier(IdKind.FILE_VERSION)
                 replacing = {"expected_version": expected, "preimage_version_id": version_id}
             unverified: dict[str, Any] = {}
+
+            def record(kept_id: str, version: str, size: int) -> None:
+                context.rows.record_version(
+                    version_id=kept_id,
+                    principal_id=change.owner_principal_id,
+                    workspace_id=change.workspace_id,
+                    path=path if current is None else current.path,
+                    version=version,
+                    size=size,
+                    sha256=None,
+                    cause=cause,
+                    captured_at=context.now,
+                )
+
             try:
                 published = apply.publish_upload(
                     upload_id,
@@ -422,55 +454,40 @@ class FileApprovalOperator:
                 entry = entry_shape(change.workspace_id, published.entry)
                 preimage = published.preimage_version_id
             except ExternalChangeDisplaced as displaced:
-                # An in-place edit is the preimage's own object, already edited:
-                # its row describes the bytes kept, not the ones first observed.
-                edited = displaced.displaced_version_id == version_id
-                if current is not None and version_id is not None:
-                    context.rows.record_version(
-                        version_id=version_id,
-                        principal_id=change.owner_principal_id,
-                        workspace_id=change.workspace_id,
-                        path=current.path,
-                        version=displaced.displaced_version if edited else current.version,
-                        size=displaced.displaced_size if edited else current.size or 0,
-                        sha256=None,
-                        cause=cause,
-                        captured_at=context.now,
-                    )
-                # Only a file is a readable version; anything else is kept and named
-                # in the result, with no row that would offer it for download.
-                if not edited and displaced.displaced_kind is EntryKind.FILE:
-                    context.rows.record_version(
-                        version_id=displaced.displaced_version_id,
-                        principal_id=change.owner_principal_id,
-                        workspace_id=change.workspace_id,
-                        path=path if current is None else current.path,
-                        version=displaced.displaced_version,
-                        size=displaced.displaced_size,
-                        sha256=None,
-                        cause=cause,
-                        captured_at=context.now,
+                # Each row describes the bytes kept: an in-place edit inside the
+                # window changed the preimage after it was observed.
+                record(
+                    displaced.preimage_version_id,
+                    displaced.preimage_version,
+                    displaced.preimage_size,
+                )
+                # Only a file with no other name is a version; anything else is
+                # named in the result, with no row that would offer its bytes.
+                if displaced.displaced_version_id != version_id and displaced.displaced_readable:
+                    record(
+                        displaced.displaced_version_id,
+                        displaced.displaced_version,
+                        displaced.displaced_size,
                     )
                 raise
             except UncertainInstall as uncertain:
+                # A preimage is named only once linked and verified, and is
+                # described as it is kept, whatever followed.
+                preimage = uncertain.preimage_version_id
+                if preimage is not None:
+                    assert uncertain.preimage_version is not None  # noqa: S101 - named together
+                    record(preimage, uncertain.preimage_version, uncertain.preimage_size or 0)
                 if uncertain.code != UncertainInstall.UNVERIFIED:
                     raise
-                # Installed, and its preimage kept, but never observed: no
-                # version is given, least of all the one now at the path.
-                entry, preimage = None, uncertain.preimage_version_id
+                # Installed, but never observed: no version is given, least of
+                # all the one now at the path.
+                entry = None
                 unverified = {"observation": uncertain.code}
-            if current is not None and version_id is not None:
-                context.rows.record_version(
-                    version_id=version_id,
-                    principal_id=change.owner_principal_id,
-                    workspace_id=change.workspace_id,
-                    path=current.path,
-                    version=current.version,
-                    size=0 if current.size is None else current.size,
-                    sha256=None,
-                    cause=cause,
-                    captured_at=context.now,
-                )
+                if preimage is not None:
+                    unverified["preimage_readable"] = uncertain.preimage_readable
+            else:
+                if current is not None and version_id is not None:
+                    record(version_id, current.version, current.size or 0)
             return {"entry": entry, "preimage_version_id": preimage, **unverified}
         finally:
             # Published bytes were renamed out of the apply staging; anything
@@ -484,7 +501,22 @@ def _displaced_result(displaced: ExternalChangeDisplaced) -> dict[str, Any]:
     return {
         "conflict": displaced.code,
         "preimage_version_id": displaced.preimage_version_id,
+        "preimage_readable": displaced.preimage_readable,
         "displaced_version_id": displaced.displaced_version_id,
         "displaced_kind": displaced.displaced_kind.value,
+        "displaced_readable": displaced.displaced_readable,
+        "cleanup_complete": displaced.cleanup_complete,
         "installed_version": displaced.installed_version,
+    }
+
+
+def _uncertain_result(uncertain: UncertainInstall) -> dict[str, Any] | None:
+    """Where an unproven replacement kept what it took out; names in `versions` only."""
+    if uncertain.preimage_version_id is None:
+        return None
+    return {
+        "observation": uncertain.code,
+        "preimage_version_id": uncertain.preimage_version_id,
+        "preimage_readable": uncertain.preimage_readable,
+        "kept_names": list(uncertain.kept_names),
     }

@@ -748,6 +748,19 @@ def test_the_operator_list_names_each_live_change_with_its_binding(world: _Work)
         world.operator.list_pending("mcp")
 
 
+def test_the_operator_is_never_shown_another_workspaces_change(world: _Work) -> None:
+    identifier = world.run(
+        MakeFileDirectory(workspace_id="work", path="L", idempotency_key=_key("sh"))
+    )["pending_change_id"]
+    assert world.operator.show("work", identifier)["pending_change_id"] == identifier
+    change = world.pending.get(identifier)
+    assert change is not None
+    world.pending.replace(replace(change, workspace_id="elsewhere"))
+    with pytest.raises(ApprovalRefused) as refused:
+        world.operator.show("work", identifier)
+    assert refused.value.reason == "not_found"
+
+
 def test_the_direct_workspace_is_unchanged(world: _Work) -> None:
     answer = world.run(
         WriteFileText(workspace_id="mcp", path="d.txt", text="direct", idempotency_key=_key("dd"))

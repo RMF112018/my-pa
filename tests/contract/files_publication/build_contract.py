@@ -765,8 +765,10 @@ def contract() -> dict[str, Any]:
             "object and a record that disagree are refused before displacement",
             "replace_install": "hard-link the observed file into history, exchange the staged "
             "object into the name in one call, examine what came out; another writer's object "
-            "is kept as its own history version and the item is a conflict "
-            "(EXTERNAL_CHANGE_DISPLACED), never put back; a volume without the exchange or "
+            "is kept and the item is a conflict (EXTERNAL_CHANGE_DISPLACED), never put back; it "
+            "is its own history version only if it is a file with no other name, and is "
+            "otherwise reported by kind (directory, or other: a symlink, FIFO, socket or "
+            "device); a volume without the exchange or "
             "hard links refuses before the target is named (owner decision 2026-12-22)",
             "create_install": "exclusive link or exclusive rename, else refused",
             "observation": "the attempt's held object at the full target path; otherwise "

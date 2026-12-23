@@ -98,7 +98,7 @@ def _refused(bench: Bench, entries: list[dict[str, Any]], **more: Any) -> str:
 
 # ---- the contract's transition vectors, against the real ledger --------------------------
 
-#: Cursors, filters and pinned revisions are the transport's (WP3).
+#: Cursors, filters and pinned revisions are the status operation's (WP6).
 PAGED = {
     "tr-status-pages-pin-a-revision",
     "tr-status-cursor-boundaries",

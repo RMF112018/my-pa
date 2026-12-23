@@ -138,6 +138,7 @@ from __future__ import annotations
 import codecs
 import ctypes
 import errno
+import fcntl
 import hashlib
 import os
 import secrets
@@ -152,6 +153,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Final
 
 from my_pa.contracts.ports import (
+    FileWorkspaceBusyError,
     FileWorkspaceEntry,
     FileWorkspacePage,
     FileWorkspacePreview,
@@ -2057,6 +2059,40 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         with ExitStack() as stack, _translated():
             return self._staged(stack, upload_id)[1].endswith(_PUBLICATION_SUFFIX)
 
+    @contextmanager
+    def exclusive_upload(self, upload_id: str) -> Iterator[None]:
+        with ExitStack() as stack:
+            with _translated():
+                staging, name, _status = self._staged(stack, upload_id)
+                if not name.endswith(_PUBLICATION_SUFFIX):
+                    raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
+                descriptor = os.open(name, _READ_FLAGS, dir_fd=staging)
+                stack.callback(_close, descriptor)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise FileWorkspaceBusyError from None
+                # The lock is the inode's: the name must still lead to it.
+                named = self._lstat(staging, name)
+                if named is None:
+                    raise _refuse("upload_id", FilesReason.NOT_FOUND)
+                if not _same_inode(os.fstat(descriptor), named):
+                    raise FileWorkspaceBusyError
+            yield
+
+    def restart_upload(self, upload_id: str) -> None:
+        with ExitStack() as stack, _translated():
+            staging, name, status = self._staged(stack, upload_id)
+            if not name.endswith(_PUBLICATION_SUFFIX):
+                raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
+            descriptor = os.open(name, _APPEND_FLAGS, dir_fd=staging)
+            stack.callback(_close, descriptor)
+            held = os.fstat(descriptor)
+            if _hard_linked(held) or not _same_inode(held, status):
+                raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
+            os.ftruncate(descriptor, 0)
+            os.fsync(descriptor)
+
     def upload_offset(self, upload_id: str) -> int:
         with ExitStack() as stack, _translated():
             _staging, _name, status = self._staged(stack, upload_id)
@@ -2091,7 +2127,8 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                     if not isinstance(chunk, bytes | bytearray | memoryview):
                         raise FilesArgumentError("body", "type")
                     if position + len(chunk) > ceiling:
-                        os.ftruncate(descriptor, start)
+                        if position != start:  # truncating nothing would still move the token
+                            os.ftruncate(descriptor, start)
                         position = start
                         raise _refuse("body", FilesReason.TOO_LARGE)
                     self.ensure_free_space(len(chunk))

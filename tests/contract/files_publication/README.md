@@ -76,13 +76,29 @@ This supersedes the WP2 B rule that refused every replace (coordinator decision 
 `application/file_publication.py` keeps these rules in PostgreSQL (seven `knowledge.file_publication*` tables, revision and parent provisional until the integrator assigns them). `tests/database/test_file_publications.py` replays the transition vectors against it, except the three `tr-status-*` paging ones, which are the transport's. Nothing composes the service, and its limits admit nothing by default.
 
 - **Rows are kept.** Nothing deletes one. After 30 days a settled key answers `expired_intent` by its time, so no purge can revive it.
-- **No token.** The ledger says a ticket is due; it never has one to store or repeat.
+- **No token.** The ledger says a ticket is due; its own rows never hold one or its digest. The ticket is minted beside it, in the same transaction (WP3).
 - **A row is not proof of an install.** `verified` needs an observed version, length and digest. A lost observation is `applied_unverified`, and a dead worker's attempt is `indeterminate` unless the staged object is provably untouched.
 - **Space.** Stage, install, old content, directories and approval requests are held from begin and end once: transferred, released after the staged bytes are gone, or retained with an unknown outcome.
 - **One budget for all storage.** Every reservation in every workspace, targets and state alike, counts in one total of bytes and inodes. Under the admission lock every workspace is read, and the total must fit each configured budget and, with headroom, the free space of each area. Paths, device numbers, volume sizes and an operator's word do not show separate disks, so none of them splits the budget. Truly separate disks are under-used. One unreadable workspace stops admission and growth.
 - **An end ends directories too.** A cancel or an expiry settles every `waiting_parent` or `pending` directory as `cancelled` with the header and its outbox row. Directories have no `expired`; the header says why.
 - **Configuration inputs, not measurements:** every number in `PublicationLimits`, and the budget and headroom.
 
+## The stage-only data plane (WP3)
+
+`application/file_publication_staging.py` puts a publication's bytes in private staging over the ledger and the existing `/files/v1/uploads/{id}` route. It installs nothing and asks for no approval. Nothing composes it: `FileTransferGate` takes it as `publications`, and without it every publication ticket is `ticket_invalid`.
+
+- **A ticket is one row for one generation** in `file_workspace_transfers`, so there is no new table or column. Its id is the item's staging id, `g`, and two digits of generation. No staged object has that name, so `files.upload.finalize` and `files.upload.abort` find nothing under it; both refuse it by name as well. The token is in the one `ISSUED` answer, and only its digest is kept.
+- **The ledger says who may write,** on each request and every 5 s while a body streams: an open publication, a receiving item, the current unexpired generation, the same creator. The client's standing and its `files.upload.begin` grant are read again too, and completing needs `files.upload.finalize`.
+- **One writer.** Appending, completing, rotating and inline text each hold a lock on the staged object, which works between processes, and ask the ledger only once they have it. A stage call holds it until its commit. A superseded ticket therefore writes nothing after its successor exists.
+- **A rotation does not interrupt a transfer.** While the current ticket's holder is sending, a new ticket or an inline text for that item answers `REFUSED` with `unavailable`. Nothing is recorded, so the same request works once that transfer ends (at most the route's 600 s, or 30 s after the client falls silent). R03 allows draining or fencing; this drains.
+- **Resuming.** `HEAD` gives the staged length. A complete upload with the wrong digest is emptied, so the same ticket starts again at 0, and a control answer then gives the lower offset although the row only counts forward. A completion that is short, or names another length or digest, is `digest_mismatch` and keeps the bytes.
+- **Completing** answers 200 with `{publication_id, item_id, disposition: "STAGED", generation, offset}`. The ticket is then used up: a repeat is 401, and the stage operation answers `STAGED`.
+- **Sharing the route.** One publication has at most 32 streams in a process (`active_streams_per_batch`), and a publication's `PATCH` never takes the last free slot.
+- **Cleanup** leaves an object that is being written, and its reservation, for a later sweep.
+- **Begin** also refuses what a single-file write would: a replaced version that is not current (`version_conflict`), and a file or new directory the placement policy does not allow (`invalid_path`).
+
+Not here: capabilities and grants for the five operations (WP6), file handles as a source (to be qualified separately), and the citation check of prose, which belongs to the seal and needs the request's authorization (WP6).
+
 ## What the vectors do not show
 
-They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. The WP2 tests show the ledger half of quota, concurrency and recovery; the rest needs WP3 to WP6.
+They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. The WP2 tests show the ledger half of quota, concurrency and recovery; the WP3 tests show tickets on the wire and storage up to the seal; the rest needs WP4 to WP6.

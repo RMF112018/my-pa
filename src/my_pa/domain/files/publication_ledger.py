@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -65,6 +66,7 @@ class PublicationLimits:
     live_global: int = 8192
     decisions_per_client: int = 1_000_000
     decisions_global: int = 8_000_000
+    streams_per_batch: int = 32  # per process, as every byte-route cap is
     idle_expiry_seconds: int = 24 * 3600  # the contract's own (tr-idle-expiry), kept
     lease_seconds: int = 60
 
@@ -92,6 +94,26 @@ class StageDecision:
     disposition: str
     facts: Mapping[str, object] = field(default_factory=dict)
     record: bool = False
+
+
+_TICKET_ID: Final = re.compile(r"\A(.+)g([0-9]{2})\Z")
+
+
+def publication_ticket_id(staged_upload_id: str, generation: int) -> str:
+    """The transfer id of one generation's ticket: the item's staging id, then `g` and it.
+
+    No staged object ever has this name, so a single-file operation given it
+    finds no bytes to publish. A plain upload id is hexadecimal and has no `g`.
+    """
+    if not 1 <= generation <= MAX_GENERATIONS:
+        raise ValueError("not a ticket generation")
+    return f"{staged_upload_id}g{generation:02d}"
+
+
+def parse_publication_ticket_id(transfer_id: str) -> tuple[str, int] | None:
+    """The staging id and generation a publication ticket's id names, or `None`."""
+    found = _TICKET_ID.match(transfer_id)
+    return None if found is None else (found[1], int(found[2]))
 
 
 def issuance_fingerprint(entry: Mapping[str, object]) -> str:

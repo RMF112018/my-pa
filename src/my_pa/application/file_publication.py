@@ -31,9 +31,10 @@ import hashlib
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from my_pa.application.file_workspace import ComposedFileWorkspace
 from my_pa.contracts.file_publications import (
@@ -43,7 +44,13 @@ from my_pa.contracts.file_publications import (
     FilePublicationRecord,
     FilePublicationRepository,
 )
-from my_pa.contracts.ports import FileWorkspaceStore, FileWorkspaceUnavailableError, UnitOfWork
+from my_pa.contracts.ports import (
+    FileWorkspaceBusyError,
+    FileWorkspaceEntry,
+    FileWorkspaceStore,
+    FileWorkspaceUnavailableError,
+    UnitOfWork,
+)
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
@@ -80,7 +87,9 @@ from my_pa.domain.files.publication_ledger import (
     issuance_fingerprint,
     item_needs,
     parent_needs,
+    parse_publication_ticket_id,
 )
+from my_pa.domain.files.sdcc_placement import PlacementDeniedError
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import (
     TICKET_TTL_DEFAULT_SECONDS,
@@ -97,6 +106,8 @@ __all__ = [
     "ObservedInstall",
     "PublicationCreator",
     "PublicationLease",
+    "PublicationUpload",
+    "StageTickets",
     "StalePublicationLease",
 ]
 
@@ -154,6 +165,47 @@ class AttemptStart:
     reason: str | None = None
 
 
+class StageTickets(Protocol):
+    """Who mints and closes the tickets, in the ledger's own transaction (BWFP WP3)."""
+
+    def issue(
+        self,
+        unit_of_work: UnitOfWork,
+        publication: FilePublicationRecord,
+        item: FilePublicationItemRecord,
+        *,
+        generation: int,
+        now: datetime,
+        expires_at: datetime,
+    ) -> dict[str, str]:
+        """The new generation's ticket, for this one answer; only its digest is kept."""
+
+    def close(
+        self,
+        unit_of_work: UnitOfWork,
+        item: FilePublicationItemRecord,
+        *,
+        principal_id: str,
+        completed: bool,
+        now: datetime,
+    ) -> None:
+        """End the item's current ticket: its bytes are `completed`, or it is superseded."""
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationUpload:
+    """The item one usable ticket writes to, as the ledger holds it now."""
+
+    creator: PublicationCreator
+    publication_id: str
+    workspace_id: str
+    item_id: str
+    generation: int
+    staged_upload_id: str
+    byte_length: int
+    sha256: str
+
+
 @dataclass(frozen=True, slots=True)
 class _Storage:
     """One workspace's target and state, and every area whose space they may share."""
@@ -199,7 +251,9 @@ class FilePublicationLedger:
         budgets: Sequence[PoolBudget],
         limits: PublicationLimits | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        tickets: StageTickets | None = None,
     ) -> None:
+        self._tickets: Final = tickets
         self._spaces: Final = {space.workspace_id: space for space in workspaces}
         self._unit_of_work = unit_of_work
         self._budgets: Final = tuple(budgets)
@@ -341,13 +395,28 @@ class FilePublicationLedger:
                 if entry["intent"] == "replace":
                     raise PublicationRefusal("entries", StrategyRefusal.CODE.lower(), index)
 
-        def kind(path: str) -> EntryKind | None:
+        def seen(path: str) -> FileWorkspaceEntry | None:
             try:
-                return store.stat(path).kind
+                return store.stat(path)
             except FilesRefusal as refusal:
                 if refusal.code == FilesReason.NOT_FOUND:
                     return None
                 raise
+
+        def kind(path: str) -> EntryKind | None:
+            entry = seen(path)
+            return None if entry is None else entry.kind
+
+        gate = space.sdcr_placement_gate
+
+        def placed(path: str, index: int | None, *, directory: bool, version: str | None) -> None:
+            """The single-file writes' own placement decision, before anything is held."""
+            if gate is None:
+                return
+            try:
+                gate.admit_create(path, is_directory=directory, expected_version=version)
+            except PlacementDeniedError:
+                raise PublicationRefusal("relative_path", "invalid_path", index) from None
 
         base = parse_path(root, "destination_root", allow_root=True)
         if base.components and kind(base.text) is not EntryKind.DIRECTORY:
@@ -360,15 +429,20 @@ class FilePublicationLedger:
         for parent in parents:  # shallowest first: nothing is below an absent one
             if _above(parent) in absent:
                 absent.add(parent)
+                placed(full(parent), None, directory=True, version=None)
                 continue
             found = kind(full(parent))
             if found is None:
                 absent.add(parent)
+                placed(full(parent), None, directory=True, version=None)
             elif found is not EntryKind.DIRECTORY:
                 raise PublicationRefusal("relative_path", "exists")
         for index, entry in enumerate(entries):
             path = entry["relative_path"]
-            found = None if _above(path) in absent else kind(full(path))
+            expected = entry.get("expected_version")
+            placed(full(path), index, directory=False, version=expected)
+            current = None if _above(path) in absent else seen(full(path))
+            found = None if current is None else current.kind
             if entry["intent"] != "replace":
                 if found is not None:
                     raise PublicationRefusal("relative_path", "exists", index)
@@ -376,6 +450,8 @@ class FilePublicationLedger:
                 raise PublicationRefusal("relative_path", "not_found", index)
             elif found is not EntryKind.FILE:
                 raise PublicationRefusal("relative_path", "unsupported_entry", index)
+            elif current is not None and current.version != expected:
+                raise PublicationRefusal("expected_version", "version_conflict", index)
 
     def _storage(self, space: ComposedFileWorkspace) -> _Storage:
         """The disks as they are now; call it under the admission lock.
@@ -525,9 +601,23 @@ class FilePublicationLedger:
         items: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
         """One answer per item, in order. A text that is `STAGED` is on disk and synced."""
+        return self.stage_in(creator, publication_id, manifest_sha256, items)[1]
+
+    def stage_in(
+        self,
+        creator: PublicationCreator,
+        publication_id: str,
+        manifest_sha256: str,
+        items: Sequence[Mapping[str, Any]],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """`stage`, with the publication's state.
+
+        An item is held against ticket writers until the commit, not only while
+        its bytes move: a writer that takes it next then reads the new row.
+        """
         self._check_stage(items)
         now = self._clock()
-        with self._unit_of_work() as unit_of_work:
+        with ExitStack() as holds, self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
             publication = self._owned(rows, creator, publication_id, now)
             if manifest_sha256 != publication.manifest_sha256:
@@ -537,11 +627,13 @@ class FilePublicationLedger:
                 {
                     "index": index,
                     "item_id": entry["item_id"],
-                    **self._stage_one(rows, publication, held.get(entry["item_id"]), entry, now),
+                    **self._stage_one(
+                        unit_of_work, holds, publication, held.get(entry["item_id"]), entry, now
+                    ),
                 }
                 for index, entry in enumerate(items)
             ]
-        return answers
+        return publication.state, answers
 
     @staticmethod
     def _check_stage(items: Sequence[Mapping[str, Any]]) -> None:
@@ -594,7 +686,8 @@ class FilePublicationLedger:
 
     def _stage_one(
         self,
-        rows: FilePublicationRepository,
+        unit_of_work: UnitOfWork,
+        holds: ExitStack[bool | None],
         publication: FilePublicationRecord,
         item: FilePublicationItemRecord | None,
         entry: Mapping[str, Any],
@@ -602,6 +695,7 @@ class FilePublicationLedger:
     ) -> dict[str, Any]:
         if item is None:
             return {"disposition": "UNKNOWN_ITEM"}
+        rows, tickets = unit_of_work.file_publications, self._tickets
         owner, name = publication.owner_principal_id, publication.publication_id
         text = entry["text"].encode("utf-8") if "text" in entry else None
         matches = None
@@ -619,12 +713,34 @@ class FilePublicationLedger:
             text_matches=matches,
             now=int(now.timestamp()),
         )
-        answer = {"disposition": decision.disposition, **decision.facts}
+        answer: dict[str, Any] = {"disposition": decision.disposition, **decision.facts}
         if not decision.record:
+            if tickets is not None and "offset" in answer and item.generation:
+                answer["offset"] = self._resumable(publication, item)
             return answer
+        store = self._space_of(publication).staging_store
+        if text is not None or tickets is not None:
+            try:
+                self._hold(holds, store, item)
+            except FileWorkspaceBusyError:
+                # Its ticket's holder is sending now. Nothing changed: not the
+                # ticket, not the bytes, and this issuance id is still unused.
+                return {"disposition": "REFUSED", "reason": "unavailable"}
+        if tickets is not None and item.generation:
+            tickets.close(unit_of_work, item, principal_id=owner, completed=False, now=now)
         if text is None:
             issued = item.generation + 1
             ttl = entry.get("ttl_seconds", TICKET_TTL_DEFAULT_SECONDS)
+            if tickets is not None:
+                answer["offset"] = store.upload_offset(item.staged_upload_id)
+                answer["ticket"] = tickets.issue(
+                    unit_of_work,
+                    publication,
+                    item,
+                    generation=issued,
+                    now=now,
+                    expires_at=now + timedelta(seconds=ttl),
+                )
             changes: dict[str, object] = {
                 "state": "receiving",
                 "generation": issued,
@@ -632,7 +748,6 @@ class FilePublicationLedger:
             }
         else:
             issued = item.generation
-            store = self._space_of(publication).staging_store
             changes = {"state": "staged", "staged_version": self._write(store, item, text)}
             # The whole content is durable, whatever a ticket had sent before.
             changes["received_bytes"] = item.byte_length
@@ -654,14 +769,81 @@ class FilePublicationLedger:
 
     @staticmethod
     def _write(store: FileWorkspaceStore, item: FilePublicationItemRecord, text: bytes) -> str:
-        """Private bytes under the item's own staging id, replacing a crashed attempt's."""
-        store.discard_upload(item.staged_upload_id)
-        store.begin_upload(item.staged_upload_id, publication=True)
+        """Private bytes under the item's own staging id, replacing what a ticket had sent.
+
+        In place, so the object the caller holds is the one written.
+        """
+        store.restart_upload(item.staged_upload_id)
         store.append_upload(item.staged_upload_id, 0, [text], limit=item.byte_length)
         length, sha256, version = store.upload_digest(item.staged_upload_id)
         if (length, sha256) != (item.byte_length, item.sha256):
             raise FileWorkspaceUnavailableError
         return version
+
+    @staticmethod
+    def _hold(
+        holds: ExitStack[bool | None], store: FileWorkspaceStore, item: FilePublicationItemRecord
+    ) -> None:
+        """Make the item's staged object if there is none, and hold it."""
+        try:
+            store.begin_upload(item.staged_upload_id, publication=True)
+        except FilesRefusal as refusal:
+            if refusal.reason is not FilesReason.EXISTS:
+                raise
+        holds.enter_context(store.exclusive_upload(item.staged_upload_id))
+
+    def _resumable(
+        self, publication: FilePublicationRecord, item: FilePublicationItemRecord
+    ) -> int:
+        """Where a ticket's holder goes on: recorded as durable, and still on disk.
+
+        The row only counts forward, and wrong bytes are thrown away, so the disk
+        can hold less; an append not yet recorded makes it hold more.
+        """
+        store = self._space_of(publication).staging_store
+        try:
+            return min(item.received_bytes, store.upload_offset(item.staged_upload_id))
+        except FilesRefusal:
+            return 0
+
+    def upload(self, creator: PublicationCreator, transfer_id: str) -> PublicationUpload | None:
+        """The item this creator's ticket may write to now; `None` for every other case."""
+        named = parse_publication_ticket_id(transfer_id)
+        if named is None:
+            return None
+        staged_upload_id, generation = named
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            origin = rows.origin(creator.principal_id, staged_upload_id=staged_upload_id)
+            if origin is None:
+                return None
+            publication = rows.get(creator.principal_id, origin[0], for_update=False)
+            items = rows.items(creator.principal_id, origin[0])
+        item = next(each for each in items if each.item_id == origin[1])
+        if (
+            publication is None
+            or publication.client_ref != creator.client_ref
+            or publication.state != "OPEN"
+            or item.state != "receiving"
+            or self._superseded(item, generation, self._clock()) is not None
+        ):
+            return None
+        return PublicationUpload(
+            creator=creator,
+            publication_id=publication.publication_id,
+            workspace_id=publication.workspace_id,
+            item_id=item.item_id,
+            generation=generation,
+            staged_upload_id=staged_upload_id,
+            byte_length=item.byte_length,
+            sha256=item.sha256,
+        )
+
+    def staging_store(self, upload: PublicationUpload) -> FileWorkspaceStore:
+        space = self._spaces.get(upload.workspace_id)
+        if space is None:
+            raise FileWorkspaceUnavailableError
+        return space.staging_store
 
     def _ticketed(
         self,
@@ -715,7 +897,11 @@ class FilePublicationLedger:
                 answer = self._superseded(item, generation, now)
             if answer is None:
                 rows.update_item(
-                    creator.principal_id, publication_id, item_id, received_bytes=received_bytes
+                    creator.principal_id,
+                    publication_id,
+                    item_id,
+                    # The row only counts forward; bytes sent again start lower.
+                    received_bytes=max(item.received_bytes, received_bytes),
                 )
                 rows.update(creator.principal_id, publication_id, touched_at=now)
                 answer = {"disposition": "RECEIVING", "offset": received_bytes}
@@ -724,21 +910,41 @@ class FilePublicationLedger:
     def complete_stage(
         self, creator: PublicationCreator, publication_id: str, item_id: str, *, generation: int
     ) -> dict[str, Any]:
-        """Check the staged bytes and record them; never installs or asks for approval."""
-        now = self._clock()
-        with self._unit_of_work() as unit_of_work:
-            rows = unit_of_work.file_publications
-            item, answer = self._ticketed(rows, creator, publication_id, item_id, now)
+        """Check the staged bytes and record them; never installs or asks for approval.
+
+        They are read outside any transaction (up to 10 GiB, and a cancel must not
+        wait), so the item is asked about before and after. A caller that shares
+        the staged object with writers holds it throughout.
+        """
+
+        def answered(rows: FilePublicationRepository) -> tuple[Any, dict[str, Any] | None]:
+            item, answer = self._ticketed(rows, creator, publication_id, item_id, self._clock())
             if answer is None and item.state == "staged":
                 answer = {"disposition": "STAGED"}
+            return item, answer or self._superseded(item, generation, self._clock())
+
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            item, answer = answered(rows)
+            publication = rows.get(creator.principal_id, publication_id)
+        if answer is not None:
+            return answer
+        assert publication is not None  # noqa: S101 - its item was just read
+        version = self._staged_version(self._space_of(publication).staging_store, item)
+        if version is None:
+            return {"disposition": "DIGEST_MISMATCH"}
+        with self._unit_of_work() as unit_of_work:
+            rows, now = unit_of_work.file_publications, self._clock()
+            item, answer = answered(rows)
             if answer is None:
-                answer = self._superseded(item, generation, now)
-            if answer is None:
-                publication = rows.get(creator.principal_id, publication_id)
-                assert publication is not None  # noqa: S101 - its row is locked
-                version = self._staged_version(self._space_of(publication).staging_store, item)
-                if version is None:
-                    return {"disposition": "DIGEST_MISMATCH"}
+                if self._tickets is not None:
+                    self._tickets.close(
+                        unit_of_work,
+                        item,
+                        principal_id=creator.principal_id,
+                        completed=True,
+                        now=now,
+                    )
                 rows.update_item(
                     creator.principal_id,
                     publication_id,
@@ -829,7 +1035,7 @@ class FilePublicationLedger:
         }
 
     def status(self, creator: PublicationCreator, publication_id: str) -> dict[str, Any]:
-        """The creator's current view, unpaged. Pages, cursors and filters are WP3's."""
+        """The creator's current view, unpaged. Pages, cursors and filters are WP6's."""
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
@@ -1321,6 +1527,8 @@ class FilePublicationLedger:
 
         The bytes go first and the rows after, so a crash between them is
         finished by the next sweep, and a second sweep finds nothing to release.
+        An object a ticket's holder still writes to keeps its bytes and its space
+        until a sweep after that request ends.
         """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
@@ -1331,7 +1539,7 @@ class FilePublicationLedger:
             rows = unit_of_work.file_publications
             for publication in rows.lock_unreleased(principal_id, limit):
                 name, ended = publication.publication_id, publication.settled_at is not None
-                store = self._space_of(publication).staging_store
+                store, writing = self._space_of(publication).staging_store, False
                 held = {
                     each.subject
                     for each in rows.reservations(principal_id, name)
@@ -1340,10 +1548,25 @@ class FilePublicationLedger:
                 for item in rows.items(principal_id, name):
                     subject = f"item:{item.item_id}"
                     if subject in held and (ended or item.settled_at is not None):
-                        store.discard_upload(item.staged_upload_id)
+                        if not self._discarded(store, item):
+                            writing = True
+                            continue
                         released += rows.close_reservations(
                             principal_id, name, "released", now, subject=subject
                         )
-                if ended:
+                if ended and not writing:
                     released += rows.close_reservations(principal_id, name, "released", now)
         return {"expired": expired, "released": released}
+
+    @staticmethod
+    def _discarded(store: FileWorkspaceStore, item: FilePublicationItemRecord) -> bool:
+        """Whether the staged bytes are gone; false while someone is writing them."""
+        try:
+            with store.exclusive_upload(item.staged_upload_id):
+                store.discard_upload(item.staged_upload_id)
+        except FileWorkspaceBusyError:
+            return False
+        except FilesRefusal as refusal:
+            if refusal.reason is not FilesReason.NOT_FOUND:
+                raise
+        return True

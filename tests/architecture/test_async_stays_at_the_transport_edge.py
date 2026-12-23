@@ -177,8 +177,9 @@ def test_the_files_transfer_async_surface_is_exact_and_bounded() -> None:
     # Files-workspace contract section 17.6 adds the browser link endpoint: its
     # 404, link authentication, call, serve, body generator and bounded send --
     # 10 -> 16 coroutines, 30 -> 48 awaits, 2 -> 3 `async with`.
+    # BWFP WP3: `_finalize` offloads a publication's completion, 48 -> 49 awaits.
     assert found.count("AsyncFunctionDef") == 16, found
-    assert found.count("Await") == 48, found
+    assert found.count("Await") == 49, found
     assert found.count("AsyncWith") == 3, found
     assert found.count("AsyncFor") == 0, found
 

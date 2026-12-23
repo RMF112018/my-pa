@@ -813,11 +813,12 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "application/file_workspace_approval.py": (("standing", "principal_id"),),
     # BWFP WP2's ledger, which nothing composes yet. `PublicationCreator` and
     # `PublicationLease` are constructed values, never parsed from a request:
-    # the creator is the authenticated scope a transport must resolve (WP3), the
+    # the creator is the authenticated scope a transport must resolve (on the byte
+    # route, WP3: the owner and client of the ticket row its token opened), the
     # lease is what `claim` returned for the Principal a worker runs as. Every
     # read goes to the repository, which composes `partition_criterion`.
     "application/file_publication.py": (
-        *((("creator", "principal_id"),) * 21),
+        *((("creator", "principal_id"),) * 25),
         *((("lease", "principal_id"),) * 12),
     ),
     "application/goodnotes.py": (

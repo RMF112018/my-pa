@@ -15503,6 +15503,10 @@ class FileWorkspaceUnavailableError(PortError):
     """
 
 
+class FileWorkspaceBusyError(FileWorkspaceUnavailableError):
+    """Another request is writing this publication upload; the same call works later."""
+
+
 @dataclass(frozen=True, slots=True)
 class FileWorkspaceEntry:
     """One `lstat` observation of a workspace entry (contract section 4).
@@ -15716,6 +15720,18 @@ class FileWorkspaceStore(ABC):
 
     def storage_observation(self) -> StorageObservation:
         """The device, block size and free space under this root now."""
+        raise NotImplementedError
+
+    def exclusive_upload(self, upload_id: str) -> AbstractContextManager[None]:
+        """Hold a publication's staged upload against every other holder, in any process.
+
+        Whoever writes its bytes or moves its ticket holds it until that is
+        committed. Never waits: `FileWorkspaceBusyError` when it is held.
+        """
+        raise NotImplementedError
+
+    def restart_upload(self, upload_id: str) -> None:
+        """Empty a publication's staged upload in place; the caller holds it."""
         raise NotImplementedError
 
     @abstractmethod

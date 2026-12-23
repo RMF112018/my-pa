@@ -11,6 +11,7 @@ passages print or describe.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Final
 
 import pytest
@@ -32,9 +33,12 @@ from my_pa.domain.project_documents.classification_model import (
 )
 from my_pa.domain.project_documents.csi_catalog import (
     CatalogError,
+    CsiCatalog,
+    CsiEntry,
     Tier,
     parse_catalog_csv,
     path_candidates,
+    reads_as_date,
     stems,
     title_supported,
 )
@@ -141,6 +145,89 @@ def test_a_date_or_timestamp_in_a_path_is_never_a_verified_section(segment: str)
 )
 def test_a_corroborated_catalog_code_is_verified(segment: str, code: str, tier: Tier) -> None:
     assert _codes(segment).get(code) is tier
+
+
+#: WP-NIX-5b: the spellings a date takes in the owner's folder and file names
+#: (integrator sweep 2026-12-23 against the 2016 edition: each of these made a
+#: verified code for some days). `{m} {d} {y}` are two digits, `{Y}` four.
+DATE_FORMS: Final = (
+    "Submittal {m}.{d}.{y}",
+    "Sub {m}{d}{y}",
+    "Spec {m}.{d}.{y}",
+    "Section {m}{d}{y}",
+    "# {m}.{d}.{y}",
+    "Submittal #{m}{d}{y} received",
+    "Drawings {m}.{d}{y}",
+    "Meeting {m}.{Y}",
+    "Submittal {y}{m}{d}",
+    "Rec'd {m}.{d}.{y}",
+    "Package_{m}{d}{y}",
+)
+
+
+def _days() -> list[date]:
+    day, last = date(2015, 1, 1), date(2027, 12, 31)
+    found = []
+    while day <= last:
+        found.append(day)
+        day += timedelta(days=1)
+    return found
+
+
+def _segment(form: str, day: date) -> str:
+    return form.format(m=f"{day:%m}", d=f"{day:%d}", y=f"{day:%y}", Y=f"{day:%Y}")
+
+
+def test_no_date_in_any_spelling_is_a_verified_section_on_any_day() -> None:
+    """Every day 2015-2027 in every form, against a catalog that holds every code
+    those dates spell (the worst case: the real edition holds only some)."""
+    segments = [_segment(form, day) for day in _days() for form in DATE_FORMS]
+    codes = set()
+    for segment in segments:
+        digits = "".join(ch for ch in segment if ch.isdigit())[:6]
+        codes.add(f"{digits[0:2]} {digits[2:4]} {digits[4:6]}")
+    everything = CsiCatalog.of(
+        "synthetic-dates",
+        "0" * 64,
+        [CsiEntry(code, "Synthetic Assembly", 3, code[:2], "Synthetic") for code in codes],
+    )
+    verified = [
+        (segment, candidate.code, candidate.tier)
+        for segment in segments
+        for candidate in path_candidates(everything, [segment])
+        if candidate.verified
+    ]
+    assert verified == []
+    # The codes are there: each date is still offered to the model, as a candidate.
+    assert path_candidates(everything, ["Submittal 12.21.26"])[0].tier is Tier.CANDIDATE
+
+
+def test_a_date_like_code_with_its_title_after_it_is_still_verified() -> None:
+    titled = CsiCatalog.of(
+        "synthetic-dates", "0" * 64, [CsiEntry("08 14 16", "Flush Wood Doors", 4, "08", "Openings")]
+    )
+    found = path_candidates(titled, ["Submittal 08.14.16 Flush Wood Doors"])
+    assert [(c.code, c.tier) for c in found] == [("08 14 16", Tier.PREFIXED)]
+    # Without the title it reads as 14 Aug 2016: the model must confirm it.
+    found = path_candidates(titled, ["Submittal 08.14.16"])
+    assert [(c.code, c.tier) for c in found] == [("08 14 16", Tier.CANDIDATE)]
+
+
+@pytest.mark.parametrize(
+    ("pairs", "is_date"),
+    [
+        (("12", "21", "26"), True),  # MMDDYY
+        (("25", "12", "21"), True),  # YYMMDD
+        (("06", "20", "23"), True),  # MM.YYYY (and MMDDYY)
+        (("02", "30", "26"), False),  # no 30 February; nor YYMMDD
+        (("05", "44", "00"), False),  # 05.4400 Metal Trusses
+        (("23", "00", "00"), False),
+        (("01", "54", "16"), False),
+        (("07", "54", "00"), False),
+    ],
+)
+def test_reads_as_date(pairs: tuple[str, str, str], is_date: bool) -> None:
+    assert reads_as_date(*pairs) is is_date
 
 
 def test_an_uncorroborated_catalog_code_is_only_a_candidate() -> None:

@@ -19,12 +19,20 @@ a *verified* CSI value only when its code exists in the catalog **and** the
 segment corroborates it:
 
 * `dotted`: the section spelling `NN.NNNN` (`05.4400 - Metal Trusses`,
-  `Alina - 520-05.4400-1 ...`), which no date uses;
+  `Alina - 520-05.4400-1 ...`);
 * `prefixed`: a cue directly before it (`Div`, `Division`, `Section`, `Spec`,
   `Submittal #`, `Sub`, `#`, `CSI`);
 * `titled`: a word of the code's own title, stemmed, after the number
   (`09 20 00 Plaster and Gypsum Board`, `23 00 00 HVAC SCOPE SHEET`);
 * `division`: `Div NN` alone names the division (`NN 00 00`).
+
+Dates do use those spellings ("Drawings 12.2126", "Meeting 06.2023",
+"Submittal 12.21.26", "Submittal 251221"). WP-NIX-5b: a dotted or prefixed
+number that also reads as a plausible date (`reads_as_date`: MMDDYY, YYMMDD or
+MM.YYYY, years 2000-2039 / 1990-2039) is verified only when a word of its
+code's title follows it, as `titled` is; otherwise it is a candidate. That
+costs a real code that looks like a date ("Submittal 08 14 16"): the model
+stage confirms it.
 
 A code that exists but is not corroborated is a *candidate* only: it is never a
 value by itself and is offered to the model stage to confirm or reject. A
@@ -63,6 +71,7 @@ __all__ = [
     "Tier",
     "parse_catalog_csv",
     "path_candidates",
+    "reads_as_date",
     "stems",
     "title_supported",
 ]
@@ -234,6 +243,27 @@ def title_supported(catalog: CsiCatalog, code: str, text: str) -> bool:
     return shared >= min(2, len(wanted))
 
 
+_DAYS: Final = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+#: Two-digit years read as 2000-2039; four-digit years 1990-2039.
+_LATEST_YY: Final = 39
+
+
+def _day(month: int, day: int) -> bool:
+    return 1 <= month <= 12 and 1 <= day <= _DAYS[month - 1]
+
+
+def reads_as_date(first: str, second: str, third: str) -> bool:
+    """Whether the pairs `first second third` also read as a plausible date:
+    MMDDYY, YYMMDD, or MM.YYYY (month, then a year 1990-2039)."""
+    a, b, c = int(first), int(second), int(third)
+    if c <= _LATEST_YY and _day(a, b):  # MM DD YY
+        return True
+    if a <= _LATEST_YY and _day(b, c):  # YY MM DD
+        return True
+    year = b * 100 + c
+    return 1 <= a <= 12 and 1990 <= year <= 2000 + _LATEST_YY  # MM.YYYY
+
+
 def path_candidates(catalog: CsiCatalog, segments: Sequence[str]) -> tuple[CsiCandidate, ...]:
     """Every code the segments name, verified or candidate (module docstring), once per code."""
     found: dict[str, CsiCandidate] = {}
@@ -246,12 +276,22 @@ def path_candidates(catalog: CsiCatalog, segments: Sequence[str]) -> tuple[CsiCa
         if current is None or (not current.verified and tier is not Tier.CANDIDATE):
             found[code] = CsiCandidate(code, tier, segment, start, end)
 
+    def spelled(
+        pairs: tuple[str, str, str], tier: Tier, segment: str, span: tuple[int, int]
+    ) -> None:
+        """A dotted or prefixed number: a candidate when it reads as a date and no
+        word of its code's title follows it (WP-NIX-5b, module docstring)."""
+        code = " ".join(pairs)
+        if reads_as_date(*pairs) and not catalog.title_stems(code) & stems(segment[span[1] :]):
+            tier = Tier.CANDIDATE
+        add(code, tier, segment, *span)
+
     divisions = catalog.divisions
     for segment in segments:
         for match in _DOTTED.finditer(segment):
-            add(" ".join(match.group(1, 2, 3)), Tier.DOTTED, segment, *match.span())
+            spelled((match[1], match[2], match[3]), Tier.DOTTED, segment, match.span())
         for match in _PREFIXED.finditer(segment):
-            add(" ".join(match.groups()), Tier.PREFIXED, segment, *match.span())
+            spelled((match[1], match[2], match[3]), Tier.PREFIXED, segment, match.span())
         for match in _SPACED.finditer(segment):
             code = " ".join(match.groups())
             after = stems(segment[match.end() :])

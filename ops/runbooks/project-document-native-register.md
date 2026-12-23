@@ -124,7 +124,9 @@ Now CSI is read only against the owner's MasterFormat file, loaded into
 * A path number is a value only when the catalog holds the code **and** its
   segment corroborates it (a dotted spelling `05.4400`, a cue `Div`/`Section`/
   `Submittal #`, or a word of the code's title); otherwise it is shown to the
-  model as a candidate. A content heading needs a catalog code.
+  model as a candidate. A dotted or cued number that also reads as a date
+  (MMDDYY, YYMMDD, MM.YYYY) needs its title word too, else it is a candidate
+  (WP-NIX-5b). A content heading needs a catalog code.
 * The model prompt (`pdi-classify-prompt-v2`) carries a CSI reference block:
   the path's codes and the catalog entries whose titles best match the shown
   passages. A model CSI answer is kept only for a catalog code its cited

@@ -380,7 +380,7 @@ because a request "failed": it may be the only copy.
 | `reason` | `status` | What happened | What to do |
 |---|---|---|---|
 | `EXTERNAL_CHANGE_DISPLACED` | `failed` | The new content **is** at the path. Someone else changed the file in the last instant, and their object was kept. | Compare the path with `displaced_version_id`, and decide with the file's owner which content stands. A new request needs the file's new version. |
-| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path holds either the old or the new content. | Fix the volume first. Compare the path's SHA-256 with the change's `sha256`, then look at every name in `kept_names`. It is never applied again. |
+| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path may hold the old content, the new content, or something a third writer put there since. | Fix the volume first, then follow "After `INDETERMINATE`" below. It is never applied again. |
 
 An `applied` change whose result has `observation:
 INSTALLED_VERSION_UNVERIFIED` was installed; its new version could not be read
@@ -389,9 +389,11 @@ back. Read the path's current version before the next write.
 Fields of `result`:
 
 - `preimage_version_id`: the file as it was before, always with a history row.
-  `preimage_readable: false` means the product will not open it, because it has
-  another name (see leftover slots below) or could not be examined; in the
-  second case its row may describe it as first observed.
+  `preimage_readable: false` means one of two things; the link count (third
+  column of `ls -li`) tells them apart. Above 1, it has another name, and the
+  product will not open it until that name is gone. At 1, it could not be
+  examined at the time: it opens now, but its row may describe it as first
+  observed.
 - `displaced_version_id`, `displaced_kind`, `displaced_readable`: the other
   writer's object. If it is the same id as the preimage, the file was edited in
   place. If it is not readable (a `directory`, an `other`, or a file with
@@ -399,28 +401,70 @@ Fields of `result`:
   out as an administrator.
 - `kept_names`: entries of `versions/` that may hold the other writer's object.
   Some may not exist.
+- `installed_version`: the new content's version. `null` means the path changed
+  again after the install: read what is there before deciding anything.
 - `cleanup_complete: false`: a sync, an unlink or a check failed afterwards.
   Look for a leftover slot.
 
-**Leftover slots.** Nothing removes `versions/.install-<version id>` yet. A
-process that died, or an unlink that failed twice, can leave one. While it
-exists, the preimage of the same id has two names and cannot be read. As an
-administrator on the NAS, with no approval running:
+**Before touching a kept object.** Work as an administrator on the NAS, with no
+approval running. `ID` is the `preimage_version_id`, or for a leftover slot the
+part after `.install-`:
 
 ```sh
+ID=fwver_…                             # from files-show, or from the slot's name
+FILE='<work root>/<path of the change>'
 cd '<work root>/.my-pa/versions'
-ls -li ".install-$ID" "$ID"       # inode is the first column
-sha256sum ".install-$ID"
+ls -lid "$FILE" "$ID" ".install-$ID"   # inode, mode, link count, ...
 ```
 
+Go on only for lines that start, after the inode, with `-` (a regular file).
+`sha256sum` follows a symlink and hangs on a FIFO; a directory, a symlink or a
+special file is someone else's object, to be kept and copied out by hand.
+
+**After `INDETERMINATE`.** Decide in this order:
+
+1. **`$FILE` and `$ID` have the same inode: nothing was replaced.** The live file
+   and its history copy are one object. The product refuses to read or write the
+   file (`unsupported_entry`), and an in-place edit would change the history copy
+   too. Give the history its own copy, which leaves the live file untouched:
+
+   ```sh
+   cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID"
+   ls -lid "$FILE" "$ID"               # now different inodes, link count 1 each
+   ```
+
+   With no room for a copy, `rm "$ID"` also frees the live file, but the history
+   row then points at nothing. If the count of `$FILE` is still above 1, the slot
+   or a name outside `versions/` shares it: see leftover slots. Then the change
+   can be asked for again.
+2. **Otherwise compare hashes:** `sha256sum "$FILE" "$ID"`, and the change's
+   `sha256`.
+   - `$FILE` has the change's `sha256`: the new content is in place.
+   - `$FILE` has the hash of `$ID`: the old content is there, as another object.
+   - Neither: **a third writer's work is at the path.** Do not repeat the change
+     over it; decide with the file's owner.
+3. Look at every name in `kept_names` as below. One that is neither the preimage
+   nor the change's content is another writer's object, perhaps the only copy.
+
+**Leftover slots.** Nothing removes `versions/.install-<version id>` yet. A
+process that died, or an unlink that failed twice, can leave one. While it
+exists, the preimage of the same id may have two names and be unreadable. Take
+the first line that applies:
+
+- `$ID` does not exist: keep the slot. It may be the only copy of someone's work.
+  Copy it out, and decide with the file's owner. The exception is a slot whose
+  `sha256sum` is the change's `sha256`, which is content never installed.
 - Same inode as `$ID`: the slot is only a second name. `rm ".install-$ID"`
-  removes the name, not the bytes, and the version becomes readable.
-- Different inode, and its SHA-256 is the change's `sha256`: it is the new
-  content, never installed. It can be removed.
-- `.install-$ID.probe` is an empty test file or a second name of content that was
-  never installed. It can be removed.
-- `$ID` does not exist, or anything else: it may be the only copy of someone's
-  work. Keep it, copy it out, and decide with the file's owner.
+  removes the name, not the bytes.
+- Different inode, and `sha256sum ".install-$ID"` is the change's `sha256`: it is
+  the new content, never installed. It can be removed.
+- Anything else: keep it, as in the first line.
+
+`.install-$ID.probe` is an empty test file or a second name of content that was
+never installed. It can be removed.
+
+These steps have not been rehearsed on the NAS. Rehearse them on a scratch folder
+of the same volume before bulk publication is switched on.
 
 ### 9.5 Rollback
 

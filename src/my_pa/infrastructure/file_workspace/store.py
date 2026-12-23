@@ -1708,21 +1708,30 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 raise _refuse("preimage_version_id", FilesReason.EXISTS)
         try:
             os.link(temporary, slot, src_dir_fd=staging, dst_dir_fd=versions, follow_symlinks=False)
+        except FileExistsError:
+            raise
         except OSError as error:
+            # A link that reports an error may still have been made.
+            self._dropped(versions, slot)
             if error.errno in _LINK_UNSUPPORTED:
                 raise StrategyRefusal("link_unsupported") from None
             raise
         linked = attempted = False
+        slot_is_ours = True
         try:
             if not self._can_exchange(versions, slot):
                 raise StrategyRefusal("exchange_unsupported")
             self._recheck(parent, name, current, "path")
             self._after_recheck("publish")
+            # Set first: a link that reports an error may still have been made, and
+            # left behind it is a second name that makes the live file unusable.
+            linked = True
             try:
                 os.link(
                     name, preimage, src_dir_fd=parent, dst_dir_fd=versions, follow_symlinks=False
                 )
             except FileExistsError:
+                linked = False
                 raise _refuse("preimage_version_id", FilesReason.EXISTS) from None
             except OSError as error:
                 if error.errno not in _LINK_UNSUPPORTED:
@@ -1731,12 +1740,12 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 if probe is None or not _same_file(probe, current):
                     raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
                 raise StrategyRefusal("link_unsupported") from None
-            linked = True
             kept = self._lstat(versions, preimage)
             if kept is None or not _same_file(kept, current) or kept.st_nlink != 2:
                 raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
             placed = self._lstat(versions, slot)
             if placed is None or not _same_file(placed, staged):
+                slot_is_ours = placed is not None and _same_inode(placed, staged)
                 raise _refuse("upload_id", FilesReason.EXTERNAL_CHANGE_DETECTED)
             os.fsync(versions)
             attempted = True
@@ -1760,8 +1769,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             # the target is left alone. After it, only what the slot shows counts.
             if attempted and self._exchanged(versions, slot, staged, preimage, current):
                 raise self._unproven(versions, preimage, current, slot) from None
-            for name_made in (slot, f"{slot}{_PROBE_SUFFIX}"):
-                self._dropped(versions, name_made)
+            if slot_is_ours:
+                self._dropped(versions, slot)
+            self._dropped(versions, f"{slot}{_PROBE_SUFFIX}")
             if linked:
                 self._dropped(versions, preimage)
             raise

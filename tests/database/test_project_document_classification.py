@@ -295,7 +295,7 @@ def test_a_classifier_version_bump_requeues_under_the_new_version_and_keeps_the_
         old = connection.execute(
             select(func.count())
             .select_from(table)
-            .where(table.c.classifier_version == "pdi-classify-v2")
+            .where(table.c.classifier_version == "pdi-classify-v3")
         ).scalar_one()
     assert old == before
 
@@ -367,7 +367,7 @@ def test_the_model_adds_only_values_it_was_shown_evidence_for(cworld: CWorld) ->
     model_values = cworld.values(method="local_model")
     assert model_values
     for value in model_values:
-        assert value["prompt_version"] == "pdi-classify-prompt-v2"
+        assert value["prompt_version"] == "pdi-classify-prompt-v3"
         assert value["model_name"] == JUDGE
         assert value["label"] == "advisory"
         assert value["evidence"]
@@ -526,7 +526,7 @@ def test_a_read_explains_the_native_and_legacy_selection_beside_the_unchanged_le
     assert block["coverage"]["legacy"] == "current_content"
     assert block["coverage"]["native"] in ("content_classified", "unresolved")
     native = block["native"]
-    assert (native["extractor_id"], native["classifier_version"]) == ("pdf", "pdi-classify-v2")
+    assert (native["extractor_id"], native["classifier_version"]) == ("pdf", "pdi-classify-v3")
     keywords = block["fields"]["keywords"]
     assert keywords["selected"]["origin"] == "native"
     assert keywords["selected"]["evidence_quality"] == "content_rule"

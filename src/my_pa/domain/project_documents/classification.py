@@ -63,7 +63,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
-from my_pa.domain.project_documents.csi_catalog import CsiCatalog, path_candidates
+from my_pa.domain.project_documents.csi_catalog import CsiCatalog, path_candidates, phrase_hits
 from my_pa.domain.project_documents.extraction import JobStatus
 
 __all__ = [
@@ -74,6 +74,8 @@ __all__ = [
     "IDENTIFIER_KINDS",
     "MAX_FAILURES",
     "MAX_MODEL_FAILURES",
+    "MAX_OUTLINE",
+    "NON_TRADE_TYPES",
     "OBSERVATION_FIELDS",
     "ROLES",
     "SETTLED_EXTRACTION",
@@ -94,6 +96,8 @@ __all__ = [
     "ModelResult",
     "ModelState",
     "NativeRecord",
+    "Outcome",
+    "OutlineKind",
     "Passage",
     "ShownRecord",
     "StageResult",
@@ -101,14 +105,18 @@ __all__ = [
     "basis_of",
     "classify",
     "content_evidenced",
+    "csi_outcome",
     "identifiers_in",
     "input_marker",
     "model_due",
+    "non_trade_type",
     "parties_in",
+    "ranked",
     "roles_in",
     "schedule",
     "signal_passages",
     "status_of",
+    "type_outcome",
 ]
 
 #: The native classifier's id and its deterministic rule-set version. Bump the
@@ -116,7 +124,10 @@ __all__ = [
 CLASSIFIER_ID: Final = "pdi-native"
 #: WP-NIX-5: v2 reads CSI only against the loaded MasterFormat catalog
 #: (`csi_catalog`); a new version re-classifies every document once.
-CLASSIFIER_VERSION: Final = "pdi-classify-v2"
+#: WP-NIX-7: v3 adds the document outline, CSI from catalog title phrases in the
+#: content, the non-trade types (a CV, a policy) that make CSI not applicable,
+#: and keeps every evidenced type and code (0..N), content ranked over path.
+CLASSIFIER_VERSION: Final = "pdi-classify-v3"
 
 #: Counted failures of the deterministic stage before a job is `failed`.
 MAX_FAILURES: Final = 4
@@ -142,6 +153,17 @@ MAX_KEYWORDS: Final = 8
 MAX_QUOTE: Final = 300
 #: A value is cut to this many characters.
 MAX_VALUE: Final = 500
+#: WP-NIX-7a: the most outline entries kept per document, and an entry's length.
+MAX_OUTLINE: Final = 60
+MAX_OUTLINE_VALUE: Final = 200
+#: The most heading lines one passage contributes to the outline.
+MAX_HEADINGS_PER_PASSAGE: Final = 3
+#: The most units (sheets, tables, members) the outline names before headings.
+MAX_OUTLINE_UNITS: Final = 30
+#: WP-NIX-7c: the most CSI codes found from title phrases in the content.
+MAX_CSI_PHRASES: Final = 5
+#: A title phrase names a code only when printed at least this many times.
+MIN_CSI_PHRASE_COUNT: Final = 2
 #: Known party names shorter than this are never matched (too ambiguous).
 MIN_PARTY_CHARS: Final = 4
 MAX_PARTIES: Final = 2000
@@ -181,6 +203,41 @@ class Field(StrEnum):
     KEYWORD = "keyword"
     SUMMARY = "summary"
     OBSERVATION = "observation"
+    #: WP-NIX-7a: one entry of the document's outline (its qualifier is an
+    #: `OutlineKind`), captured from the staged passages and their locators.
+    OUTLINE = "outline"
+
+
+class OutlineKind(StrEnum):
+    """What one outline entry is (its value's qualifier)."""
+
+    #: An e-mail's subject line.
+    SUBJECT = "subject"
+    #: An e-mail header line (From, To, Cc, Date).
+    HEADER = "header"
+    #: How far the document runs: "pages 1-12", "slides 1-8".
+    EXTENT = "extent"
+    #: A named part: a worksheet, a schedule table, a project record.
+    UNIT = "unit"
+    #: A file inside an archive or attached to a message.
+    MEMBER = "member"
+    #: A line shaped like a heading (numbered, or a short line in capitals).
+    HEADING = "heading"
+
+
+class Outcome(StrEnum):
+    """WP-NIX-7c: what classification concluded about a field, never a missing value."""
+
+    #: Staged content evidences at least one value.
+    EVIDENCED = "evidenced"
+    #: Staged content was read and evidences none.
+    NONE_FOUND = "none_found"
+    #: The content shows a document CSI does not apply to (`NON_TRADE_TYPES`).
+    NOT_APPLICABLE = "not_applicable"
+    #: No staged content: only the path suggests a value.
+    PATH_ONLY = "path_only"
+    #: No staged content and nothing from the path.
+    NO_CONTENT = "no_content"
 
 
 class Label(StrEnum):
@@ -252,19 +309,30 @@ DOC_TYPES: Final = (
     "Change Order",
     "Contract",
     "Drawing",
+    "Estimate",
     "Insurance Certificate",
     "Invoice",
     "Letter",
+    "Manual",
     "Meeting Minutes",
     "Permit",
+    "Policy",
     "Proposal",
     "Report",
+    "Resume",
     "RFI",
     "Schedule",
     "Specification",
     "Submittal",
     "Transmittal",
+    "Warranty",
 )
+#: WP-NIX-7c: types that are about a person, a company rule or cover, never
+#: about a trade's work: a document the content shows to be one of these has
+#: no CSI code (its CSI outcome is `not_applicable`), whatever its path says.
+NON_TRADE_TYPES: Final = frozenset({"Insurance Certificate", "Policy", "Resume"})
+#: A non-trade type gates CSI only when its content evidence is at least this sure.
+NON_TRADE_CONFIDENCE: Final = 0.8
 #: Roles a part of a document may play (PLAT-10: a role inside a document, not
 #: a distinct file and never an owner approval).
 ROLES: Final = (
@@ -430,8 +498,16 @@ def input_marker(status: JobStatus, passages: int, staged_attempt: int | None) -
 
 
 def content_evidenced(value: ClassifiedValue) -> bool:
-    """Evidenced by staged content (a lexical rule's or the model's passage ref)."""
-    return value.method is not Method.PATH_METADATA and any(ref.content for ref in value.evidence)
+    """Evidenced by staged content (a lexical rule's or the model's passage ref).
+
+    An outline entry is captured structure, not a classification: it never
+    makes a document `content_classified` on its own.
+    """
+    return (
+        value.method is not Method.PATH_METADATA
+        and value.field is not Field.OUTLINE
+        and any(ref.content for ref in value.evidence)
+    )
 
 
 def status_of(basis: ContentBasis, values: Iterable[ClassifiedValue]) -> ClassificationStatus:
@@ -561,6 +637,37 @@ _TYPE_RULES: Final = (
         0.75,
     ),
     _rule("doctype.letter", "Letter", r"^\s*dear\s+\w", 0.5),
+    # WP-NIX-7c: documents that are not about a trade's work.
+    _rule("doctype.resume", "Resume", r"\b(?:curriculum\s+vitae|r[eé]sum[eé])\b", 0.75),
+    _rule(
+        "doctype.resume_sections",
+        "Resume",
+        r"(?s)\b(?:professional\s+|work\s+)?experience\b.{0,4000}?\beducation\b"
+        r"|\beducation\b.{0,4000}?\b(?:professional\s+|work\s+)?experience\b",
+        0.8,
+    ),
+    _rule(
+        "doctype.policy",
+        "Policy",
+        r"\b(?:policy|policies)\s+(?:and|&)\s+procedures?\b|\bemployee\s+handbook\b"
+        r"|\bcode\s+of\s+(?:business\s+)?conduct\b|\bpolicy\s+statement\b",
+        0.8,
+    ),
+    _rule(
+        "doctype.estimate",
+        "Estimate",
+        r"\b(?:cost|budget|construction|conceptual|preliminary|detailed)\s+estimate\b"
+        r"|\bestimate\s+summary\b|\bopinion\s+of\s+probable\s+(?:construction\s+)?cost\b",
+        0.75,
+    ),
+    _rule(
+        "doctype.manual",
+        "Manual",
+        r"\boperations?\s+(?:and|&)\s+maintenance\b|\bO\s?&\s?M\s+manual\b"
+        r"|\b(?:installation|owner'?s|user'?s?)\s+manual\b",
+        0.8,
+    ),
+    _rule("doctype.warranty", "Warranty", r"\b(?:limited\s+|manufacturer'?s\s+)?warranty\b", 0.6),
 )
 
 #: Path tokens (a folder or the file name) that name a type.
@@ -595,6 +702,18 @@ _PATH_TYPES: Final[Mapping[str, str]] = {
     "schedule": "Schedule",
     "schedules": "Schedule",
     "leveling": "Bid Leveling",
+    "resume": "Resume",
+    "resumes": "Resume",
+    "cv": "Resume",
+    "policy": "Policy",
+    "policies": "Policy",
+    "handbook": "Policy",
+    "estimate": "Estimate",
+    "estimates": "Estimate",
+    "warranty": "Warranty",
+    "warranties": "Warranty",
+    "manual": "Manual",
+    "manuals": "Manual",
 }
 #: Two-word path phrases that name a type.
 _PATH_PHRASES: Final[Mapping[tuple[str, str], str]] = {
@@ -1197,6 +1316,330 @@ def _keyword_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:
     ]
 
 
+# --- WP-NIX-7c: CSI from title phrases, and the non-trade gate ------------------------
+
+
+def _csi_phrase_values(
+    passages: Sequence[Passage],
+    head: Sequence[Passage],
+    catalog: CsiCatalog | None,
+    known: set[str],
+) -> list[ClassifiedValue]:
+    """Catalog titles the content prints word for word, the most printed first.
+
+    A trade named in the body ("gypsum board" in four passages) is a CSI code
+    the document is about even when no section number is printed. A title must
+    be printed `MIN_CSI_PHRASE_COUNT` times; at most `MAX_CSI_PHRASES` codes;
+    a code a numbered heading already gave (`known`) is not repeated.
+    """
+    if catalog is None:
+        return []
+    counts: Counter[str] = Counter()
+    places: dict[str, set[int]] = {}
+    refs: dict[str, list[Evidence]] = {}
+    head_ordinals = {passage.ordinal for passage in head}
+    in_head: set[str] = set()
+    for passage in passages:
+        for hit in phrase_hits(catalog, passage.text):
+            if hit.code in known:
+                continue
+            counts[hit.code] += 1
+            places.setdefault(hit.code, set()).add(passage.ordinal)
+            if len(refs.setdefault(hit.code, [])) < MAX_REFS:
+                refs[hit.code].append(_ref(passage, hit.start, hit.end))
+            if passage.ordinal in head_ordinals:
+                in_head.add(hit.code)
+    ranked = sorted(
+        (code for code, count in counts.items() if count >= MIN_CSI_PHRASE_COUNT),
+        key=lambda code: (-counts[code], -len(places[code]), code),
+    )[:MAX_CSI_PHRASES]
+    values: list[ClassifiedValue] = []
+    for code in ranked:
+        confidence = 0.5 + 0.05 * min(4, counts[code] - MIN_CSI_PHRASE_COUNT)
+        confidence += 0.05 if code in in_head else 0.0
+        values.append(
+            _value(
+                Field.CSI_DIVISION,
+                code,
+                Method.LEXICAL_RULE,
+                min(0.75, confidence),
+                Label.ADVISORY,
+                "title_phrase",
+                refs[code],
+                rule_id="csi.title_phrase",
+            )
+        )
+    return values
+
+
+def non_trade_type(values: Iterable[ClassifiedValue]) -> str | None:
+    """The non-trade type the content shows the document to be, if any (WP-NIX-7c).
+
+    A type in `NON_TRADE_TYPES`, evidenced by content at `NON_TRADE_CONFIDENCE`
+    or more and at least as sure as every trade type the content evidences: a
+    proposal carrying staff resumes stays a proposal.
+    """
+    content_types = [
+        value for value in values if value.field is Field.DOC_TYPE and content_evidenced(value)
+    ]
+    gating = [
+        value
+        for value in content_types
+        if value.value in NON_TRADE_TYPES and value.confidence >= NON_TRADE_CONFIDENCE
+    ]
+    if not gating:
+        return None
+    best = max(gating, key=lambda value: (value.confidence, value.value))
+    trade = [value.confidence for value in content_types if value.value not in NON_TRADE_TYPES]
+    if trade and max(trade) > best.confidence:
+        return None
+    return best.value
+
+
+def type_outcome(basis: ContentBasis, values: Iterable[ClassifiedValue]) -> Outcome:
+    """What classification concluded about the document's type."""
+    found = [value for value in values if value.field is Field.DOC_TYPE]
+    if basis is ContentBasis.CONTENT:
+        if any(content_evidenced(value) for value in found):
+            return Outcome.EVIDENCED
+        return Outcome.NONE_FOUND
+    return Outcome.PATH_ONLY if found else Outcome.NO_CONTENT
+
+
+def csi_outcome(basis: ContentBasis, values: Iterable[ClassifiedValue]) -> Outcome:
+    """What classification concluded about CSI: codes, none, or not applicable."""
+    found = tuple(values)
+    codes = [value for value in found if value.field is Field.CSI_DIVISION]
+    if basis is ContentBasis.CONTENT:
+        if non_trade_type(found) is not None:
+            return Outcome.NOT_APPLICABLE
+        if any(content_evidenced(value) for value in codes):
+            return Outcome.EVIDENCED
+        return Outcome.NONE_FOUND
+    return Outcome.PATH_ONLY if codes else Outcome.NO_CONTENT
+
+
+def ranked(
+    basis: ContentBasis, values: Iterable[ClassifiedValue], field_: Field
+) -> tuple[tuple[ClassifiedValue, ...], tuple[ClassifiedValue, ...]]:
+    """One field's values as served: (the values, the path hints), content first.
+
+    With staged content only content-evidenced values are the document's
+    values, surest first; a path value is a hint, never the answer, and a CSI
+    code of a non-trade document is neither (`csi_outcome`). Without content
+    the path values are all there is, served as hints with an empty answer so
+    a path is never mistaken for content.
+    """
+    found = tuple(values)
+    of_field = [value for value in found if value.field is field_]
+    if (
+        field_ is Field.CSI_DIVISION
+        and basis is ContentBasis.CONTENT
+        and non_trade_type(found) is not None
+    ):
+        return (), ()
+    content = sorted(
+        (value for value in of_field if content_evidenced(value)),
+        key=lambda value: (-value.confidence, value.method is not Method.LOCAL_MODEL, value.value),
+    )
+    answer: list[ClassifiedValue] = []
+    seen: set[str] = set()
+    for value in content:
+        if value.value not in seen:
+            seen.add(value.value)
+            answer.append(value)
+    hints = tuple(
+        value
+        for value in of_field
+        if value.method is Method.PATH_METADATA and value.value not in seen
+    )
+    if basis is not ContentBasis.CONTENT:
+        return (), hints
+    return tuple(answer), hints
+
+
+# --- WP-NIX-7a: the document outline ------------------------------------------------
+
+#: A locator's trailing row, line or range span: "rows 1-40", "line 7", "!A1:K40".
+_SPAN_TAIL: Final = re.compile(r"(?:\s+(?:rows?|lines?)\s+\d+(?:-\d+)?|![A-Z]+\d+(?::[A-Z]+\d+)?)$")
+_PAGE: Final = re.compile(r"^page (\d+)$")
+_SLIDE: Final = re.compile(r"^slide (\d+)(?: notes)?$")
+#: Locators that are a body of text, not a named part.
+_BODY_UNIT: Final = re.compile(r"^(?:body|paragraphs?|lines?|table \d+|header|subject)\b")
+_HEADER_LINE: Final = re.compile(r"^(?:From|To|Cc|Date|Sent)\s*:\s*\S")
+_NUMBERED_HEADING: Final = re.compile(
+    r"^(?:(?:SECTION|PART|ARTICLE|CHAPTER|DIVISION|APPENDIX|EXHIBIT|SCHEDULE)\s+[\dA-Z]"
+    r"|\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+[A-Z][A-Za-z]"
+    r"|[A-Z]\.\s+[A-Z][A-Za-z])"
+)
+
+
+def _outline_value(
+    kind: OutlineKind, text: str, evidence: Evidence, confidence: float, uncertainty: str
+) -> ClassifiedValue:
+    return _value(
+        Field.OUTLINE,
+        " ".join(text.split())[:MAX_OUTLINE_VALUE],
+        Method.LEXICAL_RULE,
+        confidence,
+        Label.CAPTURED,
+        uncertainty,
+        [evidence],
+        rule_id=f"outline.{kind.value}",
+        qualifier=kind.value,
+    )
+
+
+def _heading_shaped(line: str) -> bool:
+    """A short line that reads as a heading: numbered, or in capitals."""
+    if not 3 <= len(line) <= 80 or "|" in line or "@" in line or "http" in line.lower():
+        return False
+    letters = [char for char in line if char.isalpha()]
+    if len(letters) < 3:
+        return False
+    digits = sum(char.isdigit() for char in line)
+    if digits > len(line) * 0.4:
+        return False
+    if line.endswith((".", ",", ";")) and not _NUMBERED_HEADING.match(line):
+        return False
+    if _NUMBERED_HEADING.match(line) and len(line.split()) <= 12:
+        return True
+    upper = sum(char.isupper() for char in letters)
+    return upper >= len(letters) * 0.85 and len(letters) >= 5 and len(line.split()) <= 10
+
+
+def _extent(label: str, numbers: Sequence[int]) -> str:
+    low, high = min(numbers), max(numbers)
+    return f"{label} {low}" if low == high else f"{label} {low}-{high} ({len(set(numbers))})"
+
+
+def _outline_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:
+    """The document's outline, in document order (module docstring, WP-NIX-7a).
+
+    Read from every staged passage, not only the scanned ones: e-mail subject
+    and header lines, the page or slide extent, named parts (worksheets,
+    schedule tables), archive and attachment members, then heading lines.
+    """
+    ordered = sorted(passages, key=lambda p: p.ordinal)
+    front: list[ClassifiedValue] = []
+    units: list[ClassifiedValue] = []
+    headings: list[ClassifiedValue] = []
+    seen_units: set[tuple[str, str]] = set()
+    seen_headings: set[str] = set()
+    pages: list[int] = []
+    slides: list[int] = []
+    first_page: Passage | None = None
+    first_slide: Passage | None = None
+
+    def unit(kind: OutlineKind, name: str, passage: Passage) -> None:
+        name = name.strip().strip("'\"")
+        if not name or (kind.value, name) in seen_units or len(units) >= MAX_OUTLINE_UNITS:
+            return
+        seen_units.add((kind.value, name))
+        where = Evidence(passage=passage.ordinal, locator=passage.locator)
+        units.append(_outline_value(kind, name, where, 1.0, "structure"))
+
+    for passage in ordered:
+        parts = passage.locator.split("#")
+        for member in parts[:-1]:
+            unit(OutlineKind.MEMBER, member, passage)
+        inner = parts[-1].strip()
+        if inner == "subject" and passage.text.strip():
+            line = passage.text.strip().splitlines()[0]
+            front.append(
+                _outline_value(
+                    OutlineKind.SUBJECT, line, _ref(passage, 0, len(line)), 1.0, "structure"
+                )
+            )
+        elif inner == "header":
+            offset = 0
+            for line in passage.text.splitlines(keepends=True):
+                stripped = line.strip()
+                if _HEADER_LINE.match(stripped):
+                    start = offset + line.index(stripped)
+                    kind = (
+                        OutlineKind.SUBJECT
+                        if stripped.lower().startswith("subject")
+                        else OutlineKind.HEADER
+                    )
+                    front.append(
+                        _outline_value(
+                            kind,
+                            stripped,
+                            _ref(passage, start, start + len(stripped)),
+                            1.0,
+                            "structure",
+                        )
+                    )
+                elif stripped.lower().startswith("subject:"):
+                    start = offset + line.index(stripped)
+                    front.append(
+                        _outline_value(
+                            OutlineKind.SUBJECT,
+                            stripped,
+                            _ref(passage, start, start + len(stripped)),
+                            1.0,
+                            "structure",
+                        )
+                    )
+                offset += len(line)
+        elif page := _PAGE.match(inner):
+            pages.append(int(page.group(1)))
+            first_page = first_page or passage
+        elif slide := _SLIDE.match(inner):
+            slides.append(int(slide.group(1)))
+            first_slide = first_slide or passage
+        elif not _BODY_UNIT.match(inner):
+            name = _SPAN_TAIL.sub("", inner)
+            if name != inner and name:
+                unit(OutlineKind.UNIT, name, passage)
+        if inner in {"subject", "header"}:
+            continue
+        kept = 0
+        offset = 0
+        for line in passage.text.splitlines(keepends=True):
+            stripped = line.strip()
+            if kept < MAX_HEADINGS_PER_PASSAGE and _heading_shaped(stripped):
+                folded = stripped.casefold()
+                if folded not in seen_headings:
+                    seen_headings.add(folded)
+                    start = offset + line.index(stripped)
+                    headings.append(
+                        _outline_value(
+                            OutlineKind.HEADING,
+                            stripped,
+                            _ref(passage, start, start + len(stripped)),
+                            0.7,
+                            "heading_shape",
+                        )
+                    )
+                    kept += 1
+            offset += len(line)
+    extent: list[ClassifiedValue] = []
+    if pages and first_page is not None:
+        extent.append(
+            _outline_value(
+                OutlineKind.EXTENT,
+                _extent("pages", pages),
+                Evidence(passage=first_page.ordinal, locator=first_page.locator),
+                1.0,
+                "structure",
+            )
+        )
+    if slides and first_slide is not None:
+        extent.append(
+            _outline_value(
+                OutlineKind.EXTENT,
+                _extent("slides", slides),
+                Evidence(passage=first_slide.ordinal, locator=first_slide.locator),
+                1.0,
+                "structure",
+            )
+        )
+    entries = [*front, *extent, *units, *headings]
+    return entries[:MAX_OUTLINE]
+
+
 def classify(document: DocumentInput, *, max_scan_chars: int) -> tuple[ClassifiedValue, ...]:
     """Every deterministic value of one document version (module docstring).
 
@@ -1204,20 +1647,39 @@ def classify(document: DocumentInput, *, max_scan_chars: int) -> tuple[Classifie
     The result is in a stable order (field, method, value).
     """
     values: list[ClassifiedValue] = []
+    outline: list[ClassifiedValue] = []
     if document.path:
         values.extend(_path_values(document.path, document.parties, document.catalog))
     if document.basis is ContentBasis.CONTENT and document.passages:
         passages = _scan(document.passages, max_scan_chars)
         head = _head(passages)
         values.extend(_type_values(head))
-        values.extend(_csi_values(head, document.catalog))
+        headed = _csi_values(head, document.catalog)
+        values.extend(headed)
+        values.extend(
+            _csi_phrase_values(passages, head, document.catalog, {value.value for value in headed})
+        )
         values.extend(_party_values(passages, head, document.parties))
         values.extend(_identifier_values(passages))
         values.extend(_role_values(passages))
         values.extend(_observation_values(passages))
         values.extend(_keyword_values(passages))
+        if non_trade_type(values) is not None:
+            # WP-NIX-7c: a CV or a policy has no CSI code, whatever its path or words say.
+            values = [value for value in values if value.field is not Field.CSI_DIVISION]
+        outline = _outline_values(document.passages)
+    order = {id(value): index for index, value in enumerate(outline)}
     return tuple(
-        sorted(values, key=lambda v: (v.field.value, v.method.value, v.qualifier or "", v.value))
+        sorted(
+            [*values, *outline],
+            key=lambda v: (
+                v.field.value,
+                order.get(id(v), 0),
+                v.method.value,
+                v.qualifier or "",
+                v.value,
+            ),
+        )
     )
 
 
@@ -1225,6 +1687,8 @@ def signal_passages(values: Iterable[ClassifiedValue]) -> Counter[int]:
     """How many content values each passage evidences (the model's highest-signal passages)."""
     counts: Counter[int] = Counter()
     for value in values:
+        if value.field is Field.OUTLINE:
+            continue
         for ref in value.evidence:
             if ref.passage is not None:
                 counts[ref.passage] += 1

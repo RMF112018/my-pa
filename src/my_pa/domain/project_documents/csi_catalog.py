@@ -64,13 +64,16 @@ from typing import Final
 __all__ = [
     "CATALOG_COLUMNS",
     "MAX_SHORTLIST",
+    "PHRASE_EXCLUDED_DIVISIONS",
     "CatalogError",
     "CsiCandidate",
     "CsiCatalog",
     "CsiEntry",
+    "PhraseHit",
     "Tier",
     "parse_catalog_csv",
     "path_candidates",
+    "phrase_hits",
     "reads_as_date",
     "stems",
     "title_supported",
@@ -80,6 +83,13 @@ __all__ = [
 CATALOG_COLUMNS: Final = ("Code", "Title", "Level", "Division", "Division_Title")
 #: The most catalog entries one model prompt is shown.
 MAX_SHORTLIST: Final = 12
+#: WP-NIX-7c: divisions whose titles are never matched as phrases in running
+#: text: procurement (00) and general requirements (01) name project
+#: administration ("Submittal Procedures", "Temporary Facilities") that nearly
+#: every document mentions, so their words say nothing about a trade.
+PHRASE_EXCLUDED_DIVISIONS: Final = frozenset({"00", "01"})
+#: A title is a phrase to match only with at least this many words.
+MIN_PHRASE_WORDS: Final = 2
 #: The fewest entries a loaded edition may hold (a truncated file is refused).
 MIN_ENTRIES: Final = 30
 
@@ -131,6 +141,24 @@ class CsiEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class PhraseHit:
+    """One catalog title printed, word for word, in running text."""
+
+    code: str
+    #: Where the phrase stands in the text it was found in.
+    start: int
+    end: int
+
+
+#: A word of a title or of running text, for phrase matching: letters and digits.
+_PHRASE_WORD: Final = re.compile(r"[a-z0-9]+")
+
+
+def _phrase_words(text: str) -> list[re.Match[str]]:
+    return list(_PHRASE_WORD.finditer(text.lower()))
+
+
+@dataclass(frozen=True, slots=True)
 class CsiCandidate:
     """One code read from a path segment, with how the segment supports it."""
 
@@ -170,6 +198,13 @@ class CsiCatalog:
     entries: Mapping[str, CsiEntry]
     _index: Mapping[str, frozenset[str]] = field(repr=False, compare=False)
     _stems: Mapping[str, frozenset[str]] = field(repr=False, compare=False)
+    #: WP-NIX-7c: a title's words (lower case, in order) -> its code, for the
+    #: titles `phrases` may match (`MIN_PHRASE_WORDS`, levels 2-5, divisions
+    #: outside `PHRASE_EXCLUDED_DIVISIONS`); a title shared by codes keeps the
+    #: least specific code.
+    _phrases: Mapping[tuple[str, ...], str] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False
+    )
 
     @classmethod
     def of(cls, edition: str, source_sha256: str, entries: Iterable[CsiEntry]) -> CsiCatalog:
@@ -181,12 +216,24 @@ class CsiCatalog:
             title_stems[code] = words
             for word in words:
                 index.setdefault(word, set()).add(code)
+        phrases: dict[tuple[str, ...], str] = {}
+        for code in sorted(by_code, key=lambda c: (by_code[c].level, c)):
+            entry = by_code[code]
+            phrase = tuple(match.group(0) for match in _phrase_words(entry.title))
+            if (
+                entry.level > 1
+                and entry.division not in PHRASE_EXCLUDED_DIVISIONS
+                and len(phrase) >= MIN_PHRASE_WORDS
+                and len(title_stems[code]) >= MIN_PHRASE_WORDS
+            ):
+                phrases.setdefault(phrase, code)
         return cls(
             edition,
             source_sha256,
             MappingProxyType(by_code),
             MappingProxyType({word: frozenset(codes) for word, codes in index.items()}),
             MappingProxyType(title_stems),
+            MappingProxyType(phrases),
         )
 
     @property
@@ -232,6 +279,42 @@ class CsiCatalog:
             )
         )
         return tuple(self.entries[code] for code in kept[:limit])
+
+
+def phrase_hits(catalog: CsiCatalog, text: str) -> tuple[PhraseHit, ...]:
+    """Every catalog title printed word for word in `text` (WP-NIX-7c).
+
+    Words are compared in lower case, ignoring punctuation between them, so
+    "Cast-in-Place Concrete" matches "cast in place concrete". At each word the
+    longest title wins and the scan continues after it, so "Gypsum Board
+    Assemblies" is not also counted as "Gypsum Board".
+    """
+    phrases = catalog._phrases
+    if not phrases:
+        return ()
+    longest = max(len(words) for words in phrases)
+    firsts = {words[0] for words in phrases}
+    words = _phrase_words(text)
+    hits: list[PhraseHit] = []
+    position = 0
+    while position < len(words):
+        found = None
+        if words[position].group(0) not in firsts:
+            position += 1
+            continue
+        for size in range(min(longest, len(words) - position), MIN_PHRASE_WORDS - 1, -1):
+            key = tuple(match.group(0) for match in words[position : position + size])
+            code = phrases.get(key)
+            if code is not None:
+                found = (code, size)
+                break
+        if found is None:
+            position += 1
+            continue
+        code, size = found
+        hits.append(PhraseHit(code, words[position].start(), words[position + size - 1].end()))
+        position += size
+    return tuple(hits)
 
 
 def title_supported(catalog: CsiCatalog, code: str, text: str) -> bool:

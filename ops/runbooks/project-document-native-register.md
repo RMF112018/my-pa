@@ -1,4 +1,4 @@
-# My PA native document register (WP-NIX-1 to WP-NIX-4)
+# My PA native document register (WP-NIX-1 to WP-NIX-5)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. The following are owner steps, and this document authorizes
@@ -113,9 +113,44 @@ Claude) in a profile bump that the owner activates.
   `MY_PA_LOCAL_MODEL_CAPACITY_URL` set, a probe returns `{"ok": true}` only
   while the Mac has capacity. Otherwise the pass keeps its work and waits.
 
-## 6. Rollback
+## 6. CSI catalog (WP-NIX-5)
 
+Before WP-NIX-5 any six digits in a folder or file name whose first pair was a
+MasterFormat division became a CSI section, so dates were classified as CSI.
+Now CSI is read only against the owner's MasterFormat file, loaded into
+`knowledge.masterformat_editions` / `knowledge.masterformat_codes` (migration
+`ec898bdc44f6`). The code list is the owner's file and is never committed.
+
+* A path number is a value only when the catalog holds the code **and** its
+  segment corroborates it (a dotted spelling `05.4400`, a cue `Div`/`Section`/
+  `Submittal #`, or a word of the code's title); otherwise it is shown to the
+  model as a candidate. A content heading needs a catalog code.
+* The model prompt (`pdi-classify-prompt-v2`) carries a CSI reference block:
+  the path's codes and the catalog entries whose titles best match the shown
+  passages. A model CSI answer is kept only for a catalog code its cited
+  passages print or describe by title.
+* No catalog loaded: no CSI value at all.
+* `pdi-classify-v2` re-classifies every document once after deploy.
+
+Load (once per edition; a reload replaces the edition whole), from the Mac:
+
+```sh
+ssh bf-nas 'sudo -n /usr/local/bin/docker exec -i <scheduler container> \
+  python -m my_pa.bootstrap.project_document_classification load-csi \
+  --file - --edition masterformat-2016 --expected-database my_pa' \
+  < csi_masterformat_2016_codes_and_titles.csv
+```
+
+It prints `{"edition", "source_sha256", "codes"}` (8,774 codes for the owner's
+2016 file, sha256 `6562bfb4…`), or `{"refused": "csi_<code>"}` and writes
+nothing. Load it before the classification step is switched back on.
+
+## 7. Rollback
+
+* `ec898bdc44f6` drops both catalog tables (their rows are a copy of the
+  owner's file; reload it after a re-upgrade). Classifier v2 code without the
+  tables would fail its pass, so roll the image back first.
 * `9d4e1b6a2c70` downgrades only while no audit event names either read.
 * `7c1698fa0d84` downgrades only while no native root exists and every
   extraction job's project is registered.
-* Neither downgrade deletes rows.
+* Neither of those two downgrades deletes rows.

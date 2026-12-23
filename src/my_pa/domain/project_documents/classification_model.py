@@ -31,10 +31,16 @@ its own and dropped, with a counted reason, unless:
   keyword at least one letter), and a shorter identifier must follow its own cue
   ("Rev. 1", "RFI No. 7") (`value_bounds`, `not_in_evidence`);
 * a type or role is in the closed vocabulary (`not_in_vocabulary`);
-* a CSI value is a real MasterFormat division or section that stands in a cited
-  passage as its own number (a division alone only right after SECTION,
-  DIVISION, DIV or CSI), never digits taken from a date, amount or phone number
-  (`not_in_evidence`);
+* a CSI value is a code the loaded MasterFormat catalog holds (WP-NIX-5,
+  `not_in_vocabulary`; none at all without a catalog) and a cited passage
+  either prints it as its own number (a division alone only right after
+  SECTION, DIVISION, DIV or CSI), never digits taken from a date, amount or
+  phone number, or carries the code's title words (`title_supported`); else
+  `not_in_evidence`. The prompt shows a *CSI reference*: the codes the path
+  names (`path_candidates`, corroborated or not) and the catalog entries whose
+  titles best match the shown passages (`CsiCatalog.shortlist`), each with its
+  title, so the model can confirm or reject a path candidate and name a
+  section the document describes without numbering it;
 * it does not assert an approval, rejection, execution or other decision
   (`assertion_refused`);
 * the summary is at most `MAX_SUMMARY` characters.
@@ -54,7 +60,6 @@ from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.project_documents.classification import (
-    DIVISIONS,
     DOC_TYPES,
     IDENTIFIER_KINDS,
     MAX_QUOTE,
@@ -66,6 +71,13 @@ from my_pa.domain.project_documents.classification import (
     Method,
     Passage,
 )
+from my_pa.domain.project_documents.csi_catalog import (
+    MAX_SHORTLIST,
+    CsiCatalog,
+    CsiEntry,
+    path_candidates,
+    title_supported,
+)
 
 __all__ = [
     "MAX_SUMMARY",
@@ -76,6 +88,7 @@ __all__ = [
     "ModelOutputError",
     "ParsedOutput",
     "ShownPassage",
+    "csi_reference",
     "parse_output",
     "select_passages",
     "system_prompt",
@@ -84,7 +97,8 @@ __all__ = [
 
 #: The judgement's task name and prompt version (recorded on every model value).
 MODEL_TASK: Final = "pdi_document_classification"
-PROMPT_VERSION: Final = "pdi-classify-prompt-v1"
+#: WP-NIX-5: v2 adds the CSI reference block and the catalog check.
+PROMPT_VERSION: Final = "pdi-classify-prompt-v2"
 MAX_SUMMARY: Final = 500
 MAX_ROLES: Final = 8
 MAX_IDENTIFIERS: Final = 20
@@ -262,8 +276,11 @@ def system_prompt() -> str:
         "Answer with one JSON object with exactly these keys: doc_type, csi_division, "
         "vendor, roles, identifiers, keywords, summary.\n"
         f"doc_type.value is one of: {', '.join(DOC_TYPES)}; or null.\n"
-        "csi_division.value is a MasterFormat division (two digits, e.g. 09) or section "
-        "(e.g. 09 21 16) printed in the passages; or null.\n"
+        "csi_division.value is the MasterFormat code of the work the document covers, "
+        "written NN NN NN (a whole division NN 00 00): a code printed in the passages, or "
+        "an entry of the CSI reference after the passages whose title the passages "
+        "describe; or null. A path number in the reference may be a date: choose it only "
+        "if the passages describe that entry's work.\n"
         "vendor.value is the company that issued the document, copied exactly as "
         "printed; or null.\n"
         f"roles: parts the document contains, each one of: {', '.join(ROLES)}.\n"
@@ -279,10 +296,38 @@ def system_prompt() -> str:
     )
 
 
-def user_prompt(shown: Sequence[ShownPassage]) -> str:
-    """The passages as shown, each under its label and locator."""
+def csi_reference(
+    catalog: CsiCatalog | None, path: str | None, shown: Sequence[ShownPassage]
+) -> tuple[CsiEntry, ...]:
+    """The CSI reference one prompt shows: path codes first, then the title shortlist.
+
+    Path codes are every code the path's segments name that the catalog holds,
+    corroborated or not; the shortlist is matched against the shown text. At
+    most `MAX_SHORTLIST` entries, each once.
+    """
+    if catalog is None:
+        return ()
+    found: dict[str, CsiEntry] = {}
+    if path:
+        parts = [part for part in re.split(r"[\\/]", path) if part][-3:]
+        for candidate in path_candidates(catalog, parts):
+            entry = catalog.get(candidate.code)
+            if entry is not None:
+                found.setdefault(entry.code, entry)
+    text = "\n".join(passage.text for passage in shown)
+    for entry in catalog.shortlist(text, limit=MAX_SHORTLIST):
+        found.setdefault(entry.code, entry)
+    return tuple(found.values())[:MAX_SHORTLIST]
+
+
+def user_prompt(shown: Sequence[ShownPassage], reference: Sequence[CsiEntry] = ()) -> str:
+    """The passages as shown, each under its label and locator, then the CSI reference."""
     blocks = [f"[{passage.label}] ({passage.locator})\n{passage.text}" for passage in shown]
-    return "Passages:\n\n" + "\n\n".join(blocks)
+    text = "Passages:\n\n" + "\n\n".join(blocks)
+    if reference:
+        lines = [f"{entry.code}: {entry.title}" for entry in reference]
+        text += "\n\nCSI reference (MasterFormat code: title):\n" + "\n".join(lines)
+    return text
 
 
 # --- parsing ----------------------------------------------------------------------------
@@ -414,6 +459,7 @@ def parse_output(
     *,
     model: str,
     prompt_version: str = PROMPT_VERSION,
+    catalog: CsiCatalog | None = None,
 ) -> ParsedOutput:
     """The strict parse and per-value checks (module docstring)."""
     raw = _object(output, _KEYS, "output_keys")
@@ -470,7 +516,7 @@ def parse_output(
             check.add(Field.DOC_TYPE, chosen, _whole(passages), confidence)
     csi, labels, confidence = parsed_single["csi_division"]
     if csi is not None and csi.strip():
-        _csi(check, csi.strip(), labels, confidence)
+        _csi(check, csi.strip(), labels, confidence, catalog)
     vendor, labels, confidence = parsed_single["vendor"]
     if vendor is not None and vendor.strip():
         _literal(check, Field.VENDOR, vendor.strip(), labels, confidence)
@@ -538,21 +584,32 @@ def _literal(
         check.add(field_, value, refs, confidence, qualifier=qualifier)
 
 
-def _csi(check: _Checker, value: str, labels: Sequence[str], confidence: str) -> None:
+def _csi(
+    check: _Checker,
+    value: str,
+    labels: Sequence[str],
+    confidence: str,
+    catalog: CsiCatalog | None,
+) -> None:
     match = _SECTION.match(re.sub(r"\s+", " ", value))
-    if match is None or match.group(1) not in DIVISIONS:
+    if catalog is None or match is None:
+        check.dropped["not_in_vocabulary"] += 1
+        return
+    groups = [group for group in match.groups() if group]
+    division_only = len(groups) == 1 or (len(groups) == 3 and groups[1:] == ["00", "00"])
+    code = f"{groups[0]} 00 00" if len(groups) == 1 else " ".join(groups)
+    if catalog.get(code) is None:
         check.dropped["not_in_vocabulary"] += 1
         return
     passages = check.refs(labels)
     if passages is None:
         return
-    groups = [group for group in match.groups() if group]
-    normalized = " ".join(groups)
-    body = r"[\s.]?".join(groups)
-    if len(groups) == 1:
+    if division_only:
         # A division alone must follow its cue ("SECTION 09", "Division 09").
+        body = groups[0] + r"(?:[\s.]?00[\s.]?00)?"
         pattern = re.compile(_DIVISION_CUE + r"(?<!\d)" + body + r"(?!\d)")
     else:
+        body = r"[\s.]?".join(groups)
         pattern = re.compile(r"(?<!\d)" + body + r"(?:\.\d{2})?(?!\d)")
     for passage in passages:
         found = pattern.search(passage.text)
@@ -560,7 +617,7 @@ def _csi(check: _Checker, value: str, labels: Sequence[str], confidence: str) ->
             start, end = found.start(), min(found.end(), found.start() + MAX_QUOTE)
             check.add(
                 Field.CSI_DIVISION,
-                normalized,
+                code,
                 [
                     Evidence(
                         passage=passage.ordinal,
@@ -573,4 +630,9 @@ def _csi(check: _Checker, value: str, labels: Sequence[str], confidence: str) ->
                 confidence,
             )
             return
+    described = [p for p in passages if title_supported(catalog, code, p.text)]
+    if described and not division_only:
+        # The passages describe the entry's work without printing its number.
+        check.add(Field.CSI_DIVISION, code, _whole(described), confidence)
+        return
     check.dropped["not_in_evidence"] += 1

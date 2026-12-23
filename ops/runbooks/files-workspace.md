@@ -452,18 +452,25 @@ If `$FILE` and `$ID` have the same inode, **nothing was replaced**. This gives t
 history its own copy and leaves the live file untouched:
 
 ```sh
-[ "$FILE" -ef "$ID" ] && cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID"
+[ ! -L "$FILE" ] && [ "$FILE" -ef "$ID" ] && cp -p "$ID" "$ID.copy" && mv -f "$ID.copy" "$ID"
 ```
 
-With no room for a copy, `[ "$FILE" -ef "$ID" ] && rm "$ID"` also frees the live
-file, but a history row for it then points at nothing. Never run `rm "$ID"`
-without that check: once the inodes differ, `$ID` may be the only copy.
+**Only if `cp` failed for lack of room:** the first line removes the partial copy
+it left, and the second frees the live file without making one. A history row for
+`$ID` then points at nothing, so free some space and repeat the command above
+instead if you can. Never run `rm "$ID"` without these checks: once the inodes
+differ, or `$FILE` is a symlink, `$ID` may be the only copy.
+
+```sh
+rm -f "$ID.copy"
+[ ! -L "$FILE" ] && [ ! -L "$ID" ] && [ "$FILE" -ef "$ID" ] && rm "$ID"
+```
 
 If `find` printed a name in `../staging/`, **the new content is in place**, and
 that name is only what the upload was called before:
 
 ```sh
-find ../staging -samefile "$FILE" -exec rm {} \;
+[ ! -L "$FILE" ] && find ../staging -samefile "$FILE" -exec rm {} \;
 ```
 
 *Step 3, remove the slot if it is only a second name.* The first command applies
@@ -471,8 +478,8 @@ when it is another name of `$ID`, the second when it is the change's own content
 never installed:
 
 ```sh
-[ ".install-$ID" -ef "$ID" ] && rm ".install-$ID"
-[ -f ".install-$ID" ] && echo "$SHA  .install-$ID" | sha256sum -c - && rm ".install-$ID"
+[ ! -L ".install-$ID" ] && [ ! -L "$ID" ] && [ ".install-$ID" -ef "$ID" ] && rm ".install-$ID"
+[ ! -L ".install-$ID" ] && [ -f ".install-$ID" ] && echo "$SHA  .install-$ID" | sha256sum -c - && rm ".install-$ID"
 ```
 
 A slot that is still there is another writer's object, or the only copy of the

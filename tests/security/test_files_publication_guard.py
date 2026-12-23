@@ -776,13 +776,26 @@ def _runbook_blocks() -> list[str]:
     text = (ROOT / "ops" / "runbooks" / "files-workspace.md").read_text(encoding="utf-8")
     steps = text.split("**The recovery steps.**")[1].split("### 9.5")[0]
     blocks = [part.split("```")[0] for part in steps.split("```sh\n")[1:]]
-    assert len(blocks) == 5
+    assert len(blocks) == 6
     return blocks
 
 
-def _recover(world: World, preimage: str, *, path: str = "f", blocks: int = 5) -> str:
+#: The blocks, in order; the third is pasted only when there is no room for a copy.
+LOOK, COPY, NO_ROOM, STAGING, SLOT, _PROBE = range(6)
+USUAL = (LOOK, COPY, STAGING, SLOT, _PROBE)
+
+
+def _recover(
+    world: World,
+    preimage: str,
+    *,
+    path: str = "f",
+    blocks: tuple[int, ...] = USUAL,
+    cwd: Path | None = None,
+) -> str:
     """Run the runbook's own blocks in order, with only its placeholders filled in."""
-    script = "".join(_runbook_blocks()[:blocks])
+    written = _runbook_blocks()
+    script = "".join(written[each] for each in blocks)
     for placeholder, value in {
         "<work root>": str(world.root),
         "<path of the change>": path,
@@ -792,7 +805,13 @@ def _recover(world: World, preimage: str, *, path: str = "f", blocks: int = 5) -
         assert script.count(placeholder) == 1
         script = script.replace(placeholder, value)
     return subprocess.run(
-        ["/bin/sh"], input=script, capture_output=True, text=True, check=False, timeout=60
+        ["/bin/sh"],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+        cwd=cwd or world.root,
     ).stdout
 
 
@@ -901,12 +920,125 @@ def test_the_runbook_removes_nothing_that_may_be_an_only_copy(world: World, stat
     assert not list(versions.glob("*.copy"))
 
 
+def _areas(world: World) -> tuple[Path, Path, str]:
+    """`versions/` and `staging/`, made if needed, and a new version id."""
+    areas = [world.root / ".my-pa" / name for name in ("versions", "staging")]
+    for area in areas:
+        area.mkdir(parents=True, exist_ok=True)
+    return areas[0], areas[1], issue_identifier(IdKind.FILE_VERSION)
+
+
+def test_the_runbook_copies_history_and_leaves_the_live_file_its_own_object(world: World) -> None:
+    world.original()
+    versions, _, preimage = _areas(world)
+    world.target.chmod(0o640)
+    os.utime(world.target, ns=(10**18, 10**18))
+    os.link(world.target, versions / preimage)
+    live = identity(world.target)["ino"]
+    _recover(world, preimage)
+    kept = (versions / preimage).stat()
+    assert identity(world.target)["ino"] == live != kept.st_ino
+    assert (kept.st_mode & 0o777, kept.st_mtime_ns) == (0o640, 10**18)
+
+
+def test_the_runbook_takes_only_the_live_files_name_out_of_staging(world: World) -> None:
+    """Other uploads are waiting there, and other areas may hold the live file's object."""
+    world.original()
+    versions, staging, preimage = _areas(world)
+    waiting = staging / issue_identifier(IdKind.FILE_UPLOAD)
+    waiting.write_bytes(INTRUSION)
+    os.link(world.target, staging / "was-the-upload")
+    other = versions / issue_identifier(IdKind.FILE_VERSION)
+    os.link(world.target, other)
+    _recover(world, preimage)
+    assert [each.name for each in staging.iterdir()] == [waiting.name]
+    assert waiting.read_bytes() == INTRUSION
+    assert other.samefile(world.target)
+
+
+@pytest.mark.parametrize("state", ["one-object", "two-objects", "symlink-to-id", "id-is-symlink"])
+def test_the_runbook_without_room_removes_only_a_second_name(world: World, state: str) -> None:
+    world.original()
+    versions, _, preimage = _areas(world)
+    kept = versions / preimage
+    if state == "one-object":
+        os.link(world.target, kept)
+    elif state == "id-is-symlink":
+        kept.symlink_to(world.target)
+    else:
+        kept.write_bytes(INTRUSION)
+    if state == "symlink-to-id":
+        world.target.unlink()
+        world.target.symlink_to(kept)
+    (versions / f"{preimage}.copy").write_bytes(ORIGINAL[:3])  # what a full volume left
+    _recover(world, preimage, blocks=(LOOK, NO_ROOM))
+    assert not list(versions.glob("*.copy"))
+    if state == "one-object":
+        assert not kept.exists()
+        assert identity(world.target)["nlink"] == 1
+        assert world.target.read_bytes() == ORIGINAL
+    else:
+        assert kept.is_symlink() is (state == "id-is-symlink")
+        assert kept.read_bytes() == (ORIGINAL if kept.is_symlink() else INTRUSION)
+        assert world.target.exists()
+
+
+@pytest.mark.parametrize("block", [COPY, STAGING])
+def test_the_runbook_changes_nothing_through_a_symlink_at_the_live_path(
+    world: World, block: int
+) -> None:
+    world.original()
+    versions, staging, preimage = _areas(world)
+    only = (versions if block == COPY else staging) / preimage
+    only.write_bytes(INTRUSION)
+    world.target.unlink()
+    world.target.symlink_to(only)
+    held = identity(only)["ino"]
+    _recover(world, preimage)
+    assert (identity(only)["ino"], only.read_bytes()) == (held, INTRUSION)
+    assert world.target.is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "link-to-id", "link-to-the-change", "id-links-to-slot"])
+def test_the_runbook_keeps_a_slot_that_is_not_a_plain_second_name(world: World, kind: str) -> None:
+    world.original()
+    versions, _, preimage = _areas(world)
+    kept, slot, elsewhere = versions / preimage, versions / f".install-{preimage}", world.root / "e"
+    elsewhere.write_bytes(REPLACEMENT)
+    if kind == "id-links-to-slot":
+        slot.write_bytes(INTRUSION)
+        kept.symlink_to(slot)
+    else:
+        kept.write_bytes(ORIGINAL)
+        if kind == "fifo":
+            os.mkfifo(slot)  # reading it would never end
+        else:
+            slot.symlink_to(kept if kind == "link-to-id" else elsewhere)
+    held = slot.lstat()
+    _recover(world, preimage)
+    assert (slot.lstat().st_ino, slot.lstat().st_mode) == (held.st_ino, held.st_mode)
+    assert elsewhere.read_bytes() == REPLACEMENT
+
+
+def test_the_runbook_stops_when_there_is_no_versions_directory(
+    world: World, tmp_path: Path
+) -> None:
+    """Without the stop, every later command would act in the directory it was pasted in."""
+    world.original()
+    preimage, here = issue_identifier(IdKind.FILE_VERSION), tmp_path / "somewhere" / "else"
+    here.mkdir(parents=True)
+    (here / preimage).write_bytes(ORIGINAL)
+    os.link(here / preimage, here / f".install-{preimage}")
+    _recover(world, preimage, cwd=here)
+    assert {each.name for each in here.iterdir()} == {preimage, f".install-{preimage}"}
+
+
 def test_the_runbook_accepts_any_character_in_a_path(world: World) -> None:
     world.original()
     (world.root / ".my-pa" / "versions").mkdir(parents=True, exist_ok=True)
     name = 'o\'brien "$HOME" `x` \\ file'
     (world.root / name).write_bytes(ORIGINAL)
-    printed = _recover(world, "none", path=name, blocks=1)
+    printed = _recover(world, "none", path=name, blocks=(LOOK,))
     assert str(identity(world.root / name)["ino"]) in printed
 
 

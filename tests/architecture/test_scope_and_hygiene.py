@@ -268,6 +268,9 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
         # WP-PDI-20: a large PNG, JPEG or TIFF page is wrapped as a one-page PDF
         # in memory and rendered by pdfium for tiled OCR, here alone.
         "infrastructure/document_extraction/image_raster.py",
+        # WP-PDI-26: ruled schedules are read from the page's vector paths and text
+        # layer in this one module; the native extractor passes it the open page.
+        "infrastructure/document_extraction/schedules.py",
     ),
     "reportlab": "infrastructure/meeting_notebooks",
     # WP-PDI-20c: Pillow decodes the image pages the PDF wrapper refuses for their

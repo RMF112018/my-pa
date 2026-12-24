@@ -15551,6 +15551,9 @@ class FileWorkspacePublication:
 
     entry: FileWorkspaceEntry
     preimage_version_id: str | None = None
+    #: The preimage as it is kept, where the caller did not observe it itself.
+    preimage_version: str | None = None
+    preimage_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -15727,6 +15730,16 @@ class FileWorkspaceStore(ABC):
 
         Whoever writes its bytes or moves its ticket holds it until that is
         committed. Never waits: `FileWorkspaceBusyError` when it is held.
+        """
+        raise NotImplementedError
+
+    def recover_upload(
+        self, upload_id: str, path: str, *, sha256: str, preimage_version_id: str | None = None
+    ) -> FileWorkspacePublication | None:
+        """What a dead worker's `publish_upload` of a publication did, from the names it left.
+
+        `None`: the target was never changed. Otherwise the answer, or the
+        exception, `publish_upload` would have given.
         """
         raise NotImplementedError
 

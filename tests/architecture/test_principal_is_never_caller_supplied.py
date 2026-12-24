@@ -810,7 +810,7 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # apply re-reads the requesting client's standing the same way, server-resolved
     # from `identity.remote_clients`, to refuse a pending change whose owner is no
     # longer the Principal that client is bound to.
-    "application/file_workspace_approval.py": (("standing", "principal_id"),),
+    "application/file_workspace_approval.py": (("current", "principal_id"),),
     # BWFP WP2's ledger, which nothing composes yet. `PublicationCreator` and
     # `PublicationLease` are constructed values, never parsed from a request:
     # the creator is the authenticated scope a transport must resolve (on the byte
@@ -819,7 +819,7 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # read goes to the repository, which composes `partition_criterion`.
     "application/file_publication.py": (
         *((("creator", "principal_id"),) * 25),
-        *((("lease", "principal_id"),) * 12),
+        *((("lease", "principal_id"),) * 14),
     ),
     "application/goodnotes.py": (
         ("page", "principal_id"),

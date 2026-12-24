@@ -650,7 +650,7 @@ def test_a_finalize_reads_the_staged_bytes_again(bench: Bench, damage: str) -> N
     [
         ("after-journal", False, "retryable_error"),
         ("before-link", False, "indeterminate"),
-        ("after-link", True, "indeterminate"),
+        ("after-link", True, "verified"),
         ("before-receipt-commit", True, "indeterminate"),
         ("after-receipt-commit", True, "verified"),
     ],
@@ -659,7 +659,8 @@ def test_a_killed_apply_is_reconciled_never_repeated_or_credited(
     bench: Bench, point: str, installed: bool, after: str
 ) -> None:
     """AC-06. `before-link` did nothing visible, but the store had already set the
-    staged file's published mode, so it cannot be *proved* here (WP4's marker)."""
+    staged file's published mode, so it cannot be *proved* here. `after-link` left the
+    staged object with both names, which proves the install (WP4)."""
     publication_id = bench.sealed(["a"])
     killed("apply", _child(bench, worker="worker-1", item="a", point=point))
     target = bench.roots["direct"] / "a"
@@ -680,9 +681,16 @@ def test_a_killed_apply_is_reconciled_never_repeated_or_credited(
         bench.ledger.start_attempt(lease, "a")
     state = bench.ledger.reconcile(lease, attempt)
     row = bench.item(publication_id, "a")
-    assert (row["state"], row["installed_version"]) == (after, None)
-    assert identity(target) == before
-    if after == "indeterminate":
+    version = bench.stores["direct"].stat("a").version if after == "verified" else None
+    assert (row["state"], row["installed_version"]) == (after, version)
+    # Settling it may take the staging name off, and does nothing else to the file.
+    moved = {"nlink", "ctime_ns"} if after == "verified" else set()
+    assert {key: value for key, value in identity(target).items() if key not in moved} == {
+        key: value for key, value in before.items() if key not in moved
+    }
+    if after == "verified":
+        assert (state, bench.staged()) == ("VERIFIED", [])
+    elif after == "indeterminate":
         assert state == "PARTIAL"
         space = bench.space()
         assert set(space) == {"retained"}

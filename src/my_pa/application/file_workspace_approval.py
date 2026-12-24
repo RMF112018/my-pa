@@ -63,7 +63,7 @@ from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.reports.creator import CreatorKind
 from my_pa.domain.source.registry import issue_identifier
 
-__all__ = ["ApprovalRefused", "FileApprovalOperator"]
+__all__ = ["ApprovalRefused", "FileApprovalOperator", "client_may_write"]
 
 _REMOTE_CLIENT_REF: Final = f"{CreatorKind.REMOTE_CLIENT.value}:"
 _LIST_LIMIT: Final = 512
@@ -88,6 +88,35 @@ class _Context:
     space: ComposedFileWorkspace
     rows: FileWorkspaceRepository
     now: datetime
+
+
+def client_may_write(
+    space: ComposedFileWorkspace,
+    client_ref: str,
+    principal_id: str,
+    capability: Capability,
+    *,
+    standing: RemoteClientStandingReader | None,
+    remote_writes_enabled: bool,
+    now: datetime,
+) -> bool:
+    """Whether the client that asked for a write may still make it, read again now."""
+    if not client_ref.startswith(_REMOTE_CLIENT_REF):
+        # A local caller is the operator's own Principal; it has no grant row.
+        return True
+    if standing is None or not remote_writes_enabled:
+        return False
+    current = standing.standing(client_ref, now=now)
+    return (
+        current is not None
+        and current.principal_id == principal_id
+        and current.write_allowed
+        and (space.allowed_clients is None or current.oauth_client_id in space.allowed_clients)
+        and (
+            (capability, Purpose.FILE_WORKSPACE_AUTHORING) in current.capability_purposes
+            or (capability, None) in current.capability_purposes
+        )
+    )
 
 
 class FileApprovalOperator:
@@ -279,22 +308,14 @@ class FileApprovalOperator:
         self, space: ComposedFileWorkspace, change: FilePendingChange, now: datetime
     ) -> bool:
         """The requesting client may still make this write (contract section 18.5)."""
-        if not change.client_ref.startswith(_REMOTE_CLIENT_REF):
-            # A local caller is the operator's own Principal; it has no grant row.
-            return True
-        if self._standing is None or not self._remote_writes_enabled:
-            return False
-        standing = self._standing.standing(change.client_ref, now=now)
-        capability = Capability(change.operation)
-        return (
-            standing is not None
-            and standing.principal_id == change.owner_principal_id
-            and standing.write_allowed
-            and (space.allowed_clients is None or standing.oauth_client_id in space.allowed_clients)
-            and (
-                (capability, Purpose.FILE_WORKSPACE_AUTHORING) in standing.capability_purposes
-                or (capability, None) in standing.capability_purposes
-            )
+        return client_may_write(
+            space,
+            change.client_ref,
+            change.owner_principal_id,
+            Capability(change.operation),
+            standing=self._standing,
+            remote_writes_enabled=self._remote_writes_enabled,
+            now=now,
         )
 
     # ---- the operation ----------------------------------------------------------------

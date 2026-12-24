@@ -164,7 +164,6 @@ from my_pa.contracts.ports import (
     FileWorkspaceTrashing,
     FileWorkspaceUnavailableError,
 )
-from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesArgumentError, FilesRefusal
 from my_pa.domain.files.paths import (
     WorkspacePath,
@@ -178,6 +177,7 @@ from my_pa.domain.files.publication import (
     PublicationSupport,
     StrategyRefusal,
     UncertainInstall,
+    displaced_version_id,
 )
 from my_pa.domain.files.publication_ledger import StorageObservation
 from my_pa.domain.files.sdcc_placement import PlacementDeniedError, SDCRPlacementGate
@@ -199,7 +199,6 @@ from my_pa.domain.files.vocabulary import (
     SEARCH_WALK_MAX_ENTRIES,
     FilesReason,
 )
-from my_pa.domain.source.registry import issue_identifier
 
 __all__ = ["FilesystemFileWorkspaceStore"]
 
@@ -1609,20 +1608,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             )
             if displaced is not None:
                 installed = self._observed_install(held, staged, sha256, path)
-                raise ExternalChangeDisplaced(
-                    preimage_version_id=preimage,
-                    preimage_version=displaced.preimage.version,
-                    preimage_size=displaced.preimage.size,
-                    preimage_readable=displaced.preimage.readable,
-                    displaced_version_id=displaced.version_id,
-                    displaced_version=_token(displaced.kept),
-                    displaced_size=displaced.kept.st_size,
-                    displaced_kind=_kind(displaced.kept.st_mode),
-                    displaced_readable=S_ISREG(displaced.kept.st_mode)
-                    and not _hard_linked(displaced.kept),
-                    cleanup_complete=displaced.clean,
-                    installed_version=None if installed is None else installed.version,
-                )
+                raise self._displacement(preimage, displaced, installed)
             unverified = partial(
                 self._uncertain, UncertainInstall.UNVERIFIED, versions, preimage, current
             )
@@ -1630,6 +1616,178 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         if entry is None:
             raise unverified()
         return FileWorkspacePublication(entry=entry, preimage_version_id=preimage)
+
+    @staticmethod
+    def _displacement(
+        preimage: str, displaced: _Displaced, installed: FileWorkspaceEntry | None
+    ) -> ExternalChangeDisplaced:
+        return ExternalChangeDisplaced(
+            preimage_version_id=preimage,
+            preimage_version=displaced.preimage.version,
+            preimage_size=displaced.preimage.size,
+            preimage_readable=displaced.preimage.readable,
+            displaced_version_id=displaced.version_id,
+            displaced_version=_token(displaced.kept),
+            displaced_size=displaced.kept.st_size,
+            displaced_kind=_kind(displaced.kept.st_mode),
+            displaced_readable=S_ISREG(displaced.kept.st_mode) and not _hard_linked(displaced.kept),
+            cleanup_complete=displaced.clean,
+            installed_version=None if installed is None else installed.version,
+        )
+
+    # ---- what a dead worker's install left ---------------------------------------------
+
+    def recover_upload(
+        self, upload_id: str, path: str, *, sha256: str, preimage_version_id: str | None = None
+    ) -> FileWorkspacePublication | None:
+        """Settle one interrupted `publish_upload` of a publication from the names it left.
+
+        The caller knows that no process is still in that call. Objects are told
+        apart by identity, never by equal bytes. `None` says the target was never
+        changed, and the private names are taken back; otherwise it answers or
+        raises what `publish_upload` would have. What is not proven is
+        `INDETERMINATE`, and an object that may be an only copy is never unlinked.
+        """
+        file_path = parse_path(path)
+        claimed = validate_sha256(sha256)
+        name = _file_id(upload_id, UPLOAD_ID_PREFIX, "upload_id") + _PUBLICATION_SUFFIX
+        if preimage_version_id is not None:
+            _file_id(preimage_version_id, VERSION_ID_PREFIX, "preimage_version_id")
+        with ExitStack() as stack, _translated():
+            staging = self._control(stack, STAGING, create=False)
+            held = None if staging is None else self._left(stack, staging, name)
+            try:
+                named = self._lstat(
+                    self._directory(stack, file_path.parent, "path"), file_path.name
+                )
+            except FilesRefusal:
+                named = None  # its directory is gone, or is not one now
+            here = held is not None and named is not None and _same_inode(os.fstat(held), named)
+            if preimage_version_id is None:
+                if not here:
+                    # Nothing but the staged object could show that this call made the
+                    # name: without it, or with it alone, neither answer is proven.
+                    raise UncertainInstall(UncertainInstall.INDETERMINATE)
+                entry = self._finished(staging, held, name, claimed, file_path, here=here)
+                if entry is None:
+                    raise UncertainInstall(UncertainInstall.UNVERIFIED)
+                return FileWorkspacePublication(entry=entry)
+            versions = self._control(stack, VERSIONS, create=False)
+            if versions is not None:
+                replaced = self._recovered(versions, held, named, preimage_version_id)
+            elif held is not None and os.fstat(held).st_nlink == 1:
+                replaced = None  # it died before it needed a place for the old file
+            else:
+                raise UncertainInstall(UncertainInstall.INDETERMINATE)
+            if replaced is None or versions is None:
+                if held is not None and staging is not None:
+                    self._keep_private(held, staging, name)
+                return None
+            entry = self._finished(staging, held, name, claimed, file_path, here=here)
+            if isinstance(replaced, _Displaced):
+                raise self._displacement(preimage_version_id, replaced, entry)
+            if entry is None:
+                raise self._uncertain(
+                    UncertainInstall.UNVERIFIED, versions, preimage_version_id, replaced
+                )
+            kept = self._preimage(versions, preimage_version_id, replaced)
+            return FileWorkspacePublication(
+                entry=entry,
+                preimage_version_id=preimage_version_id,
+                preimage_version=kept.version,
+                preimage_size=kept.size,
+            )
+
+    def _finished(
+        self,
+        staging: int | None,
+        held: int | None,
+        name: str,
+        sha256: str,
+        path: WorkspacePath,
+        *,
+        here: bool,
+    ) -> FileWorkspaceEntry | None:
+        """Take the staging name off an installed object, and observe it if it has the path."""
+        if held is None or staging is None:
+            return None
+        self._attempted(os.unlink, name, dir_fd=staging)
+        self._attempted(os.fsync, staging)
+        return self._observed_install(held, os.fstat(held), sha256, path) if here else None
+
+    def _left(self, stack: ExitStack, staging: int, name: str) -> int | None:
+        """The staged object as a held descriptor, whatever other names it has by now."""
+        try:
+            descriptor = os.open(name, _READ_FLAGS, dir_fd=staging)
+        except FileNotFoundError:
+            return None
+        stack.callback(_close, descriptor)
+        if not S_ISREG(os.fstat(descriptor).st_mode):
+            raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
+        return descriptor
+
+    def _recovered(
+        self, versions: int, held: int | None, named: os.stat_result | None, preimage: str
+    ) -> os.stat_result | _Displaced | None:
+        """What an interrupted replacement did: nothing, or the preimage it kept, or both objects.
+
+        The order `_replace_bound` works in: slot, probe, preimage, exchange,
+        then the slot's object is dropped or kept, and the staging name goes last.
+        """
+        slot, other = f"{_SLOT_PREFIX}{preimage}", displaced_version_id(preimage)
+        probe = f"{slot}{_PROBE_SUFFIX}"
+        staged = None if held is None else os.fstat(held)
+        tried, placed = self._lstat(versions, probe), self._lstat(versions, slot)
+        kept, foreign = self._lstat(versions, preimage), self._lstat(versions, other)
+        if tried is not None:
+            swapped = staged is not None and _same_inode(tried, staged)
+            if swapped and placed is not None and S_ISREG(placed.st_mode) and not placed.st_size:
+                self._dropped(versions, slot)  # the empty probe, while it held this name
+                placed = None
+            if swapped or (S_ISREG(tried.st_mode) and not tried.st_size):
+                self._dropped(versions, probe)
+            staged = None if held is None else os.fstat(held)  # with the links it has left
+        ours = placed is not None and staged is not None and _same_inode(placed, staged)
+        untouched = kept is not None and named is not None and _same_inode(kept, named)
+        if (ours or placed is None) and foreign is None and (kept is None or untouched):
+            # Not exchanged: the target is still the file it was, or was never linked.
+            if ours:
+                self._dropped(versions, slot)
+            elif kept is None and (staged is None or staged.st_nlink != 1):
+                raise UncertainInstall(UncertainInstall.INDETERMINATE)
+            if kept is not None:
+                self._dropped(versions, preimage)
+            self._attempted(os.fsync, versions)
+            return None
+        if kept is None:
+            names = tuple(
+                each for each, seen in ((slot, placed), (other, foreign)) if seen is not None
+            )
+            raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=names)
+        if ours:
+            # Never exchanged, but someone else has the name: `kept` may be the only copy.
+            self._dropped(versions, slot)
+            raise self._unproven(versions, preimage, kept)
+        if placed is not None:
+            if _same_inode(placed, kept):
+                if not self._dropped(versions, slot):
+                    raise self._uncertain(UncertainInstall.UNVERIFIED, versions, preimage, kept)
+                return kept
+            found, foreign, synced = self._keep_displaced(versions, slot, placed, kept, preimage)
+            original = self._preimage(versions, preimage, kept)
+            return _Displaced(found, foreign, original, synced and original.seen)
+        if foreign is not None:
+            original = self._preimage(versions, preimage, kept)
+            return _Displaced(other, foreign, original, original.seen)
+        if (
+            staged is not None
+            and staged.st_nlink == 1
+            and not (named is not None and _same_inode(staged, named))
+        ):
+            # Taken back before an exchange, or exchanged and then replaced by
+            # someone: the same names either way.
+            raise self._unproven(versions, preimage, kept)
+        return kept
 
     def _create_bound(
         self, staging: int, temporary: str, staged: os.stat_result, target: int, name: str
@@ -1895,12 +2053,12 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             if kept is None or not _same_inode(kept, current):
                 raise self._unproven(versions, preimage, current, preimage, slot)
             return preimage, kept, dropped and synced
-        displaced_id = issue_identifier(IdKind.FILE_VERSION)
+        displaced_id = displaced_version_id(preimage)
         moved = True
         try:
             _rename_at(_EXCLUSIVE, versions, slot, versions, displaced_id)
         except OSError as error:
-            # The volume exchanged names, so it renames; the id is fresh.
+            # The volume exchanged names, so it renames; the id is this preimage's own.
             moved = error.errno in _RENAME_UNSUPPORTED and self._attempted(
                 os.rename, slot, displaced_id, src_dir_fd=versions, dst_dir_fd=versions
             )

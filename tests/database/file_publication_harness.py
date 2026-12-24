@@ -36,6 +36,7 @@ from my_pa.application.file_publication import (
     PublicationLease,
     StalePublicationLease,
 )
+from my_pa.application.file_publication_worker import FilePublicationWorker
 from my_pa.application.file_workspace import ComposedFileWorkspace, pending_binding
 from my_pa.application.file_workspace_approval import FileApprovalOperator
 from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
@@ -46,6 +47,7 @@ from my_pa.domain.files.publication import (
     PublicationRefusal,
     StrategyRefusal,
     UncertainInstall,
+    attempt_preimage_id,
 )
 from my_pa.domain.files.publication_ledger import (
     AttemptOutcome,
@@ -266,7 +268,7 @@ class Bench:
                 expected_version=item["expected_version"],
                 preimage_version_id=None
                 if item["expected_version"] is None
-                else issue_identifier(IdKind.FILE_VERSION),
+                else attempt_preimage_id(start.attempt_id),
                 staged_version=staged,
                 publication=start.binding,
             )
@@ -309,6 +311,13 @@ class Bench:
             store.mkdir(path, parents=False)
             outcome = "created"
         return self.ledger.settle_parent(lease, path, outcome)
+
+    def worker(self, name: str = "worker-1", **more: Any) -> FilePublicationWorker:
+        """The real one (WP4), over this bench's ledger and roots."""
+        options = {"standing": None, "remote_writes_enabled": True, **more}
+        return FilePublicationWorker(
+            name=name, ledger=self.ledger, workspaces=self.spaces, clock=self.now, **options
+        )
 
     def request_approval(self, lease: PublicationLease, item_id: str) -> str:
         """The bound pending change `pend_upload` writes, linked before it can be decided."""
@@ -509,6 +518,26 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
 
             bench.ledger._staged_version = staged_version  # type: ignore[method-assign]
             return bench.ledger.finalize(CREATOR, options["publication"], options["manifest"])
+        if job == "work":
+            # Dies as it is about to do what `point` names.
+            if options["point"] == "receipt":
+                settle_work = bench.ledger.settle_attempt
+
+                def settled(*arguments: Any, **more: Any) -> str:
+                    _die_before_commit()
+                    return settle_work(*arguments, **more)
+
+                bench.ledger.settle_attempt = settled  # type: ignore[method-assign]
+            else:
+                real_unlink = os.unlink
+
+                def unlinked(name: Any, **more: Any) -> None:
+                    if str(name).endswith(".publication"):
+                        os._exit(9)  # installed, and still named in staging
+                    real_unlink(name, **more)
+
+                os.unlink = unlinked  # type: ignore[assignment]
+            return bench.worker(options["worker"]).run_once(PRINCIPAL)
         if job == "apply":
             lease = bench.claim(options["worker"])
             start = bench.ledger.start_attempt(lease, options["item"])

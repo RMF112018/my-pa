@@ -405,10 +405,14 @@ class SqlFilePublicationRepository(FilePublicationRepository):
 
     # ---- workers --------------------------------------------------------------------
 
-    def lock_claimable(self, principal_id: str, now: datetime) -> FilePublicationRecord | None:
+    def lock_claimable(
+        self, principal_id: str, now: datetime, workspaces: Sequence[str] | None = None
+    ) -> FilePublicationRecord | None:
         table = file_publications
+        within = () if workspaces is None else (table.c.workspace_id.in_(workspaces),)
         found = self._publications(
             principal_id,
+            *within,
             or_(
                 table.c.state == "SEALED",
                 and_(

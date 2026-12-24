@@ -28,10 +28,11 @@ begin, so a crash cannot leave staged bytes no row accounts for.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
@@ -47,6 +48,7 @@ from my_pa.contracts.file_publications import (
 from my_pa.contracts.ports import (
     FileWorkspaceBusyError,
     FileWorkspaceEntry,
+    FileWorkspacePublication,
     FileWorkspaceStore,
     FileWorkspaceUnavailableError,
     UnitOfWork,
@@ -66,6 +68,7 @@ from my_pa.domain.files.publication import (
     ReplacementStrategy,
     StrategyRefusal,
     UncertainInstall,
+    attempt_preimage_id,
     decide_request_key,
     parse_inventory,
     settle,
@@ -103,13 +106,20 @@ from my_pa.domain.source.registry import issue_identifier
 __all__ = [
     "AttemptStart",
     "FilePublicationLedger",
+    "InstallOutcome",
+    "KeptVersion",
     "ObservedInstall",
     "PublicationCreator",
     "PublicationLease",
+    "PublicationPlan",
     "PublicationUpload",
     "StageTickets",
     "StalePublicationLease",
+    "full_path",
+    "install_outcome",
 ]
+
+_LOG: Final = logging.getLogger(__name__)
 
 _ISSUANCE_ID: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _STAGE_FIELDS: Final = frozenset({"item_id", "issuance_id", "expected_generation"})
@@ -163,6 +173,43 @@ class AttemptStart:
     attempt_id: str | None
     binding: PublicationBinding | None
     reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationPlan:
+    publication: FilePublicationRecord
+    parents: tuple[FilePublicationParentRecord, ...]
+    items: tuple[FilePublicationItemRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class KeptVersion:
+    """A file the store preserved under `version_id`, as it is kept."""
+
+    version_id: str
+    version: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class InstallOutcome:
+    """What one store call proved, in the ledger's terms."""
+
+    outcome: AttemptOutcome
+    reason: str | None = None
+    observed: ObservedInstall | None = None
+    kept: tuple[KeptVersion, ...] = ()
+    #: Another writer's object that is no version: kept, but with no history row.
+    unlisted: str | None = None
+
+    def report(self, attempt_id: str) -> None:
+        """Leave an operator the id no row holds; ids only, never a path."""
+        if self.unlisted is not None:
+            _LOG.warning(
+                "publication attempt %s kept another writer's object as %s",
+                attempt_id,
+                self.unlisted,
+            )
 
 
 class StageTickets(Protocol):
@@ -233,6 +280,84 @@ def _mint(prefix: str) -> str:
 
 def _not_found() -> FilesRefusal:
     return FilesRefusal("publication_id", FilesReason.NOT_FOUND)
+
+
+def full_path(root: str, relative: str) -> str:
+    """An item's or directory's path in its workspace."""
+    base = parse_path(root, "destination_root", allow_root=True)
+    return WorkspacePath((*base.components, *relative.split("/"))).text
+
+
+def install_outcome(
+    install: Callable[[], FileWorkspacePublication | None],
+    item: FilePublicationItemRecord,
+    clock: Callable[[], datetime],
+    *,
+    recovering: bool = False,
+) -> InstallOutcome:
+    """Run one guarded install, or the recovery of one, and say what it proved.
+
+    A store that cannot answer changed nothing in an install (after an exchange
+    it raises `UncertainInstall`), so that can be tried again. In a recovery it
+    proves nothing yet, and is raised for a later pass.
+    """
+    try:
+        done = install()
+    except ExternalChangeDisplaced as displaced:
+        kept = [
+            KeptVersion(
+                displaced.preimage_version_id, displaced.preimage_version, displaced.preimage_size
+            )
+        ]
+        unlisted = None
+        if displaced.displaced_version_id != displaced.preimage_version_id:
+            if displaced.displaced_readable:
+                kept.append(
+                    KeptVersion(
+                        displaced.displaced_version_id,
+                        displaced.displaced_version,
+                        displaced.displaced_size,
+                    )
+                )
+            else:
+                unlisted = displaced.displaced_version_id
+        return InstallOutcome(
+            AttemptOutcome.UNVERIFIED, displaced.code, kept=tuple(kept), unlisted=unlisted
+        )
+    except UncertainInstall as uncertain:
+        proven = uncertain.code == UncertainInstall.UNVERIFIED
+        preimage: tuple[KeptVersion, ...] = ()
+        if uncertain.preimage_version_id is not None and uncertain.preimage_version is not None:
+            preimage = (
+                KeptVersion(
+                    uncertain.preimage_version_id,
+                    uncertain.preimage_version,
+                    uncertain.preimage_size or 0,
+                ),
+            )
+        return InstallOutcome(
+            AttemptOutcome.UNVERIFIED if proven else AttemptOutcome.INDETERMINATE, kept=preimage
+        )
+    except (FilesRefusal, StrategyRefusal) as refusal:
+        if recovering:
+            return InstallOutcome(AttemptOutcome.INDETERMINATE)
+        return InstallOutcome(AttemptOutcome.REFUSED, refusal.code)
+    except FileWorkspaceUnavailableError:
+        if recovering:
+            raise
+        return InstallOutcome(AttemptOutcome.RETRYABLE, "unavailable")
+    if done is None:
+        return InstallOutcome(AttemptOutcome.RETRYABLE, "unavailable")
+    versions: tuple[KeptVersion, ...] = ()
+    if done.preimage_version_id is not None and done.preimage_version is not None:
+        versions = (
+            KeptVersion(done.preimage_version_id, done.preimage_version, done.preimage_size or 0),
+        )
+    return InstallOutcome(
+        AttemptOutcome.VERIFIED,
+        observed=ObservedInstall(done.entry.version, item.byte_length, item.sha256, clock()),
+        kept=versions,
+    )
 
 
 def _above(path: str) -> str | None:
@@ -1062,12 +1187,17 @@ class FilePublicationLedger:
 
     # ---- the worker's side: leases and fences -------------------------------------------------
 
-    def claim(self, principal_id: str, worker: str) -> PublicationLease | None:
-        """Take the oldest sealed publication, or one whose worker let its lease run out."""
+    def claim(
+        self, principal_id: str, worker: str, *, workspaces: Sequence[str] | None = None
+    ) -> PublicationLease | None:
+        """Take the oldest sealed publication, or one whose worker let its lease run out.
+
+        `workspaces` names those this worker can apply; `None` takes any.
+        """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
-            publication = rows.lock_claimable(principal_id, now)
+            publication = rows.lock_claimable(principal_id, now, workspaces)
             if publication is None:
                 return None
             fence = publication.lease_fence + 1
@@ -1082,6 +1212,14 @@ class FilePublicationLedger:
                 rows.deliver_outbox(principal_id, publication.publication_id, "sealed", now)
             rows.update(principal_id, publication.publication_id, **values)
         return PublicationLease(principal_id, publication.publication_id, worker, fence, expires)
+
+    def plan(self, lease: PublicationLease) -> PublicationPlan:
+        """What this lease has to work on, as the rows hold it now."""
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, self._clock())
+            owner, name = lease.principal_id, lease.publication_id
+            return PublicationPlan(publication, rows.parents(owner, name), rows.items(owner, name))
 
     def renew(self, lease: PublicationLease) -> PublicationLease:
         now = self._clock()
@@ -1336,8 +1474,13 @@ class FilePublicationLedger:
         *,
         reason: str | None = None,
         observed: ObservedInstall | None = None,
+        kept: Sequence[KeptVersion] = (),
     ) -> str:
-        """Record what one attempt did, once; answers the publication's state."""
+        """Record what one attempt did, once; answers the publication's state.
+
+        `kept` are the files the store preserved. Their history rows are written
+        with the outcome, or neither is.
+        """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
@@ -1345,8 +1488,30 @@ class FilePublicationLedger:
             attempt, item = self._open_attempt(rows, lease, attempt_id)
             if attempt.lease_fence != lease.fence and outcome is not AttemptOutcome.INDETERMINATE:
                 raise StalePublicationLease  # an inherited attempt is reconciled instead
+            self._record_kept(unit_of_work, publication, item, kept, now)
             return self._settle(
                 rows, publication, attempt, item, lease, outcome, reason, observed, now
+            )
+
+    @staticmethod
+    def _record_kept(
+        unit_of_work: UnitOfWork,
+        publication: FilePublicationRecord,
+        item: FilePublicationItemRecord,
+        kept: Sequence[KeptVersion],
+        now: datetime,
+    ) -> None:
+        for version in kept:
+            unit_of_work.file_workspace.record_version(
+                version_id=version.version_id,
+                principal_id=publication.owner_principal_id,
+                workspace_id=publication.workspace_id,
+                path=full_path(publication.destination_root, item.relative_path),
+                version=version.version,
+                size=version.size,
+                sha256=None,
+                cause="files.upload.finalize",
+                captured_at=now,
             )
 
     @staticmethod
@@ -1472,26 +1637,66 @@ class FilePublicationLedger:
 
         In a direct workspace the staged object is the one that would have been
         installed. If it still has the token it was sealed with, no link, rename
-        or mode change ever reached it. Everything else is `INDETERMINATE`:
-        equal bytes at the path do not say who wrote them, and an approval
-        apply's own copy is not recorded here.
+        or mode change ever reached it. Otherwise the names the attempt left say
+        what it did (`recover_upload`), and what they do not prove is
+        `INDETERMINATE`: equal bytes at the path do not say who wrote them, and an
+        approval apply's own copy is not recorded here.
+
+        A worker that only lost its lease may still be in the store call. It holds
+        the staged object, so this raises `FileWorkspaceBusyError` and changes
+        nothing. The files are read between two transactions, never inside one.
         """
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            publication = self._leased(rows, lease, self._clock())
+            attempt, item = self._open_attempt(rows, lease, attempt_id)
+        if attempt.lease_fence >= lease.fence:
+            raise StalePublicationLease
+        found = self._left_by(self._space_of(publication), publication, attempt, item)
+        found.report(attempt_id)
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
-            publication = self._leased(rows, lease, now)
+            publication = self._leased(rows, lease, now, settling=True)
             attempt, item = self._open_attempt(rows, lease, attempt_id)
-            if attempt.lease_fence >= lease.fence:
-                raise StalePublicationLease
-            space = self._space_of(publication)
-            untouched = (
-                space.write_mode is WriteMode.DIRECT
-                and item.staged_version is not None
-                and self._staged_version(space.staging_store, item) == item.staged_version
+            self._record_kept(unit_of_work, publication, item, found.kept, now)
+            return self._settle(
+                rows, publication, attempt, item, lease,
+                found.outcome, found.reason, found.observed, now,
+            )  # fmt: skip
+
+    def _left_by(
+        self,
+        space: ComposedFileWorkspace,
+        publication: FilePublicationRecord,
+        attempt: FilePublicationAttemptRecord,
+        item: FilePublicationItemRecord,
+    ) -> InstallOutcome:
+        store = space.staging_store
+        if space.write_mode is not WriteMode.DIRECT:
+            return InstallOutcome(AttemptOutcome.INDETERMINATE)
+        with ExitStack() as stack:
+            # A name that is gone: whoever installed it is past every change it makes.
+            with suppress(FilesRefusal):
+                stack.enter_context(store.exclusive_upload(item.staged_upload_id))
+            if (
+                item.staged_version is not None
+                and self._staged_version(store, item) == item.staged_version
+            ):
+                return InstallOutcome(AttemptOutcome.RETRYABLE, "unavailable")
+            return install_outcome(
+                lambda: store.recover_upload(
+                    item.staged_upload_id,
+                    full_path(publication.destination_root, item.relative_path),
+                    sha256=item.sha256,
+                    preimage_version_id=attempt_preimage_id(attempt.attempt_id)
+                    if item.intent == "replace"
+                    else None,
+                ),
+                item,
+                self._clock,
+                recovering=True,
             )
-            outcome = AttemptOutcome.RETRYABLE if untouched else AttemptOutcome.INDETERMINATE
-            reason = "unavailable" if untouched else None
-            return self._settle(rows, publication, attempt, item, lease, outcome, reason, None, now)
 
     # ---- space ------------------------------------------------------------------------
 
@@ -1560,13 +1765,16 @@ class FilePublicationLedger:
 
     @staticmethod
     def _discarded(store: FileWorkspaceStore, item: FilePublicationItemRecord) -> bool:
-        """Whether the staged bytes are gone; false while someone is writing them."""
+        """Whether the staged bytes are gone; false while someone is writing them.
+
+        False too for something else under that name, such as a directory: it is kept
+        and stays counted, and holds up nothing else.
+        """
         try:
             with store.exclusive_upload(item.staged_upload_id):
                 store.discard_upload(item.staged_upload_id)
         except FileWorkspaceBusyError:
             return False
         except FilesRefusal as refusal:
-            if refusal.reason is not FilesReason.NOT_FOUND:
-                raise
+            return refusal.reason is FilesReason.NOT_FOUND
         return True

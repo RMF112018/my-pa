@@ -267,8 +267,13 @@ class FilePublicationRepository(ABC):
     # ---- workers --------------------------------------------------------------------
 
     @abstractmethod
-    def lock_claimable(self, principal_id: str, now: datetime) -> FilePublicationRecord | None:
-        """Lock the oldest sealed publication, or one whose lease ran out; skip locked ones."""
+    def lock_claimable(
+        self, principal_id: str, now: datetime, workspaces: Sequence[str] | None = None
+    ) -> FilePublicationRecord | None:
+        """Lock the oldest sealed publication, or one whose lease ran out; skip locked ones.
+
+        `workspaces` limits it to those a worker can apply; `None` takes any.
+        """
 
     @abstractmethod
     def lock_idle(

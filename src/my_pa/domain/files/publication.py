@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
+from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesArgumentError, FilesDomainError, FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
 from my_pa.domain.files.versions import EntryKind, parse_version_token
@@ -52,8 +53,10 @@ __all__ = [
     "ReplacementStrategy",
     "StrategyRefusal",
     "UncertainInstall",
+    "attempt_preimage_id",
     "canonical_bytes",
     "decide_request_key",
+    "displaced_version_id",
     "parse_inventory",
     "settle",
 ]
@@ -237,6 +240,21 @@ class PublicationSupport:
 
     create_exclusive: bool | None
     conditional_replace: bool | None = False
+
+
+def attempt_preimage_id(attempt_id: str) -> str:
+    """The version id one attempt preserves the replaced file under.
+
+    Known before the store is called, so whoever settles a dead worker's attempt
+    can find what it left. The attempt's own suffix is random and names nothing.
+    """
+    return f"{IdKind.FILE_VERSION.value}_{attempt_id.rpartition('_')[2]}"
+
+
+def displaced_version_id(preimage_version_id: str) -> str:
+    """The version id beside `preimage_version_id` for another writer's object."""
+    digest = hashlib.sha256(preimage_version_id.encode()).hexdigest()
+    return f"{IdKind.FILE_VERSION.value}_{digest[:32]}"
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,7 +12,6 @@ Nothing composes this module.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
@@ -47,7 +46,6 @@ from my_pa.domain.identity.operation import Capability
 
 __all__ = ["FilePublicationWorker"]
 
-_LOG: Final = logging.getLogger(__name__)
 _READY: Final = frozenset({"staged", "waiting_parent", "retryable_error"})
 _THERE: Final = frozenset({"created", "reused"})
 #: A directory that cannot be made because of what someone else did there.
@@ -88,15 +86,9 @@ class FilePublicationWorker:
         lease = self._ledger.claim(principal_id, self._name, workspaces=tuple(self._spaces))
         if lease is not None:
             self._work_on(lease)
-        self._clean_up(principal_id)
+        # End idle publications, and give back what settled ones still hold in staging.
+        self._ledger.sweep(principal_id)
         return None if lease is None else lease.publication_id
-
-    def _clean_up(self, principal_id: str) -> None:
-        """End idle publications, and give back what settled ones still hold in staging."""
-        try:
-            self._ledger.sweep(principal_id)
-        except FileWorkspaceUnavailableError:
-            _LOG.warning("a publication sweep was cut short: a volume did not answer")
 
     def _work_on(self, lease: PublicationLease) -> None:
         try:
@@ -113,8 +105,6 @@ class FilePublicationWorker:
         for attempt_id in self._ledger.unresolved(lease):
             self._ledger.reconcile(lease, attempt_id)
         plan = self._ledger.plan(lease)
-        if plan.publication.fence is not None:
-            raise StalePublicationLease
         for parent in plan.parents:  # by path, so what is above comes first
             if parent.outcome == "waiting_parent":
                 lease = self._ledger.renew(lease)
@@ -140,11 +130,9 @@ class FilePublicationWorker:
     def _make_directory(self, lease: PublicationLease, relative: str) -> None:
         plan: PublicationPlan = self._ledger.plan(lease)
         publication = plan.publication
-        if publication.fence is not None:
-            raise StalePublicationLease
         found = {parent.path: parent.outcome for parent in plan.parents}
         if found[relative] != "waiting_parent":
-            return  # one above it was refused, and ended this one too
+            return  # one above it was refused, or a cancel ended it
         if not self._allowed(publication):
             self._ledger.settle_parent(lease, relative, "denied")
             return
@@ -155,8 +143,10 @@ class FilePublicationWorker:
             store.mkdir(path)
         except FilesRefusal as refusal:
             if refusal.code == FilesReason.EXISTS:
-                there = store.stat(path).kind is EntryKind.DIRECTORY
-                outcome = "reused" if there else "externally_changed"
+                there = None
+                with suppress(FilesRefusal):  # it may have gone again meanwhile
+                    there = store.stat(path).kind
+                outcome = "reused" if there is EntryKind.DIRECTORY else "externally_changed"
             else:
                 outcome = "externally_changed" if refusal.code in _CHANGED else "denied"
         self._ledger.settle_parent(lease, relative, outcome)

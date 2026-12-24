@@ -431,7 +431,9 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         idle = (table.c.state == "OPEN", table.c.touched_at < before)
         return self._publications(principal_id, *idle, limit=limit, lock="skip")
 
-    def lock_unreleased(self, principal_id: str, limit: int) -> tuple[FilePublicationRecord, ...]:
+    def lock_unreleased(
+        self, principal_id: str, workspace_id: str, limit: int
+    ) -> tuple[FilePublicationRecord, ...]:
         table, held, items = (
             file_publications,
             file_publication_reservations,
@@ -449,4 +451,5 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             held.c.state == "held",
             or_(table.c.settled_at.is_not(None), settled_item),
         )
-        return self._publications(principal_id, due, limit=limit, lock="skip")
+        here = table.c.workspace_id == workspace_id
+        return self._publications(principal_id, here, due, limit=limit, lock="skip")

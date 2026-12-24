@@ -282,5 +282,7 @@ class FilePublicationRepository(ABC):
         """Lock open publications untouched since `before`; skip locked ones."""
 
     @abstractmethod
-    def lock_unreleased(self, principal_id: str, limit: int) -> tuple[FilePublicationRecord, ...]:
-        """Lock publications with held space of settled work; skip locked ones."""
+    def lock_unreleased(
+        self, principal_id: str, workspace_id: str, limit: int
+    ) -> tuple[FilePublicationRecord, ...]:
+        """Lock one workspace's publications with held space of settled work; skip locked ones."""

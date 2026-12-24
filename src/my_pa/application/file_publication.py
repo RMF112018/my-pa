@@ -1296,6 +1296,12 @@ class FilePublicationLedger:
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
             publication = self._leased(rows, lease, now, settling=True)
+            if publication.fence is not None and any(
+                each.path == path and each.outcome == "cancelled"
+                for each in rows.parents(lease.principal_id, lease.publication_id)
+            ):
+                # The cancel ended it while the store was asked: the row keeps that.
+                return self._aggregate(rows, publication, now)
             self._end_parent(rows, publication, path, outcome, now)
             if outcome not in _SATISFIED_PARENTS:
                 self._end_below(rows, publication, path, now)
@@ -1733,35 +1739,52 @@ class FilePublicationLedger:
         The bytes go first and the rows after, so a crash between them is
         finished by the next sweep, and a second sweep finds nothing to release.
         An object a ticket's holder still writes to keeps its bytes and its space
-        until a sweep after that request ends.
+        until a sweep after that request ends. So does everything in a workspace
+        that cannot answer or is not configured, and it holds up no other: each
+        workspace has its own `limit`, and each publication is on its own.
         """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
             expired = self._expire_idle(rows, principal_id, now, limit=limit)
         released = 0
-        with self._unit_of_work() as unit_of_work:
-            rows = unit_of_work.file_publications
-            for publication in rows.lock_unreleased(principal_id, limit):
-                name, ended = publication.publication_id, publication.settled_at is not None
-                store, writing = self._space_of(publication).staging_store, False
-                held = {
-                    each.subject
-                    for each in rows.reservations(principal_id, name)
-                    if each.state == "held"
-                }
-                for item in rows.items(principal_id, name):
-                    subject = f"item:{item.item_id}"
-                    if subject in held and (ended or item.settled_at is not None):
-                        if not self._discarded(store, item):
-                            writing = True
-                            continue
-                        released += rows.close_reservations(
-                            principal_id, name, "released", now, subject=subject
-                        )
-                if ended and not writing:
-                    released += rows.close_reservations(principal_id, name, "released", now)
+        for workspace_id, space in self._spaces.items():
+            with self._unit_of_work() as unit_of_work:
+                rows = unit_of_work.file_publications
+                for publication in rows.lock_unreleased(principal_id, workspace_id, limit):
+                    released += self._release(rows, space.staging_store, publication, now)
         return {"expired": expired, "released": released}
+
+    def _release(
+        self,
+        rows: FilePublicationRepository,
+        store: FileWorkspaceStore,
+        publication: FilePublicationRecord,
+        now: datetime,
+    ) -> int:
+        """Give back what one publication's settled items still hold; how many reservations."""
+        principal_id, name = publication.owner_principal_id, publication.publication_id
+        ended, left, released = publication.settled_at is not None, False, 0
+        held = {
+            each.subject for each in rows.reservations(principal_id, name) if each.state == "held"
+        }
+        for item in rows.items(principal_id, name):
+            subject = f"item:{item.item_id}"
+            if subject in held and (ended or item.settled_at is not None):
+                try:
+                    gone = self._discarded(store, item)
+                except FileWorkspaceUnavailableError:
+                    _LOG.warning("a sweep left %s: its volume did not answer", name)
+                    return released
+                if not gone:
+                    left = True
+                    continue
+                released += rows.close_reservations(
+                    principal_id, name, "released", now, subject=subject
+                )
+        if ended and not left:
+            released += rows.close_reservations(principal_id, name, "released", now)
+        return released
 
     @staticmethod
     def _discarded(store: FileWorkspaceStore, item: FilePublicationItemRecord) -> bool:

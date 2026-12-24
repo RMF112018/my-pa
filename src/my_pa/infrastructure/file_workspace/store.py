@@ -1619,7 +1619,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
     @staticmethod
     def _displacement(
-        preimage: str, displaced: _Displaced, installed: FileWorkspaceEntry | None
+        preimage: str,
+        displaced: _Displaced,
+        installed: FileWorkspaceEntry | None,
+        *,
+        durable: bool = True,
     ) -> ExternalChangeDisplaced:
         return ExternalChangeDisplaced(
             preimage_version_id=preimage,
@@ -1631,7 +1635,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             displaced_size=displaced.kept.st_size,
             displaced_kind=_kind(displaced.kept.st_mode),
             displaced_readable=S_ISREG(displaced.kept.st_mode) and not _hard_linked(displaced.kept),
-            cleanup_complete=displaced.clean,
+            cleanup_complete=displaced.clean and durable,
             installed_version=None if installed is None else installed.version,
         )
 
@@ -1656,25 +1660,24 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         with ExitStack() as stack, _translated():
             staging = self._control(stack, STAGING, create=False)
             held = None if staging is None else self._left(stack, staging, name)
-            try:
-                named = self._lstat(
-                    self._directory(stack, file_path.parent, "path"), file_path.name
-                )
-            except FilesRefusal:
-                named = None  # its directory is gone, or is not one now
+            parent = named = None
+            with suppress(FilesRefusal):  # its directory is gone, or is not one now
+                parent = self._directory(stack, file_path.parent, "path")
+                named = self._lstat(parent, file_path.name)
             here = held is not None and named is not None and _same_inode(os.fstat(held), named)
             if preimage_version_id is None:
                 if not here:
                     # Nothing but the staged object could show that this call made the
                     # name: without it, or with it alone, neither answer is proven.
                     raise UncertainInstall(UncertainInstall.INDETERMINATE)
-                entry = self._finished(staging, held, name, claimed, file_path, here=here)
-                if entry is None:
+                durable = self._finished((parent,), staging, held, name)
+                entry = self._settled(held, claimed, file_path, here=here)
+                if entry is None or not durable:
                     raise UncertainInstall(UncertainInstall.UNVERIFIED)
                 return FileWorkspacePublication(entry=entry)
             versions = self._control(stack, VERSIONS, create=False)
             if versions is not None:
-                replaced = self._recovered(versions, held, named, preimage_version_id)
+                replaced = self._recovered(versions, held, named, preimage_version_id, claimed)
             elif held is not None and os.fstat(held).st_nlink == 1:
                 replaced = None  # it died before it needed a place for the old file
             else:
@@ -1683,10 +1686,13 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 if held is not None and staging is not None:
                     self._keep_private(held, staging, name)
                 return None
-            entry = self._finished(staging, held, name, claimed, file_path, here=here)
+            durable = self._finished((parent, versions), staging, held, name)
+            entry = self._settled(held, claimed, file_path, here=here)
             if isinstance(replaced, _Displaced):
-                raise self._displacement(preimage_version_id, replaced, entry)
-            if entry is None:
+                raise self._displacement(preimage_version_id, replaced, entry, durable=durable)
+            # A slot that would not go is a second name of the preimage.
+            durable &= self._lstat(versions, f"{_SLOT_PREFIX}{preimage_version_id}") is None
+            if entry is None or not durable:
                 raise self._uncertain(
                     UncertainInstall.UNVERIFIED, versions, preimage_version_id, replaced
                 )
@@ -1700,20 +1706,34 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
     def _finished(
         self,
+        changed: Iterable[int | None],
         staging: int | None,
         held: int | None,
         name: str,
-        sha256: str,
-        path: WorkspacePath,
-        *,
-        here: bool,
+    ) -> bool:
+        """Make an installed object durable, then take its staging name off.
+
+        In that order: while the names it was given may still be lost with the
+        power, the staging name is the one its bytes are found by. Answers whether
+        every step worked. The name goes even when a sync failed, as in the live
+        install: left behind, it is a second name, and the file is never read.
+        """
+        done = True
+        for directory in changed:
+            done &= directory is not None and self._attempted(os.fsync, directory)
+        if staging is None:
+            return done
+        if held is not None:
+            done &= self._attempted(os.unlink, name, dir_fd=staging)
+        return self._attempted(os.fsync, staging) and done
+
+    def _settled(
+        self, held: int | None, sha256: str, path: WorkspacePath, *, here: bool
     ) -> FileWorkspaceEntry | None:
-        """Take the staging name off an installed object, and observe it if it has the path."""
-        if held is None or staging is None:
+        """The installed object as it is at the path, if it is shown to have it."""
+        if held is None or not here:
             return None
-        self._attempted(os.unlink, name, dir_fd=staging)
-        self._attempted(os.fsync, staging)
-        return self._observed_install(held, os.fstat(held), sha256, path) if here else None
+        return self._observed_install(held, os.fstat(held), sha256, path)
 
     def _left(self, stack: ExitStack, staging: int, name: str) -> int | None:
         """The staged object as a held descriptor, whatever other names it has by now."""
@@ -1727,7 +1747,12 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         return descriptor
 
     def _recovered(
-        self, versions: int, held: int | None, named: os.stat_result | None, preimage: str
+        self,
+        versions: int,
+        held: int | None,
+        named: os.stat_result | None,
+        preimage: str,
+        sha256: str,
     ) -> os.stat_result | _Displaced | None:
         """What an interrupted replacement did: nothing, or the preimage it kept, or both objects.
 
@@ -1749,6 +1774,21 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             staged = None if held is None else os.fstat(held)  # with the links it has left
         ours = placed is not None and staged is not None and _same_inode(placed, staged)
         untouched = kept is not None and named is not None and _same_inode(kept, named)
+        if (
+            untouched
+            and foreign is None
+            and kept is not None
+            and placed is not None
+            and not (ours or _same_inode(placed, kept))
+        ):
+            # The path still has the old file, so nothing was exchanged and the slot
+            # holds what was staged, whose own name someone removed. Its bytes are
+            # looked at only to be sure that nothing else is unlinked.
+            if not self._holds(versions, slot, placed, sha256):
+                self._dropped(versions, preimage)
+                raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=(slot,))
+            self._dropped(versions, slot)
+            placed = None
         if (ours or placed is None) and foreign is None and (kept is None or untouched):
             # Not exchanged: the target is still the file it was, or was never linked.
             if ours:
@@ -1770,8 +1810,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             raise self._unproven(versions, preimage, kept)
         if placed is not None:
             if _same_inode(placed, kept):
-                if not self._dropped(versions, slot):
-                    raise self._uncertain(UncertainInstall.UNVERIFIED, versions, preimage, kept)
+                self._dropped(versions, slot)  # the caller looks whether it went
                 return kept
             found, foreign, synced = self._keep_displaced(versions, slot, placed, kept, preimage)
             original = self._preimage(versions, preimage, kept)
@@ -1788,6 +1827,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             # someone: the same names either way.
             raise self._unproven(versions, preimage, kept)
         return kept
+
+    @staticmethod
+    def _holds(versions: int, name: str, seen: os.stat_result, sha256: str) -> bool:
+        """Whether the private file seen under `name` has these bytes."""
+        if not S_ISREG(seen.st_mode):
+            return False
+        descriptor = os.open(name, _READ_FLAGS, dir_fd=versions)
+        try:
+            same = _same_inode(os.fstat(descriptor), seen)
+            return same and _hash_descriptor(descriptor)[1] == sha256
+        finally:
+            _close(descriptor)
 
     def _create_bound(
         self, staging: int, temporary: str, staged: os.stat_result, target: int, name: str

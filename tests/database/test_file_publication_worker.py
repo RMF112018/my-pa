@@ -12,7 +12,12 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine
 
-from my_pa.application.file_publication import PublicationCreator, PublicationLease
+from my_pa.application.file_publication import (
+    FilePublicationLedger,
+    PublicationCreator,
+    PublicationLease,
+    StalePublicationLease,
+)
 from my_pa.contracts.ports import FileWorkspaceBusyError, FileWorkspaceUnavailableError
 from my_pa.domain.files.publication import attempt_preimage_id, displaced_version_id
 from my_pa.domain.identity.operation import Capability
@@ -20,6 +25,7 @@ from my_pa.domain.identity.purpose import Purpose
 from tests.database.file_publication_harness import (
     CREATOR,
     LOCAL,
+    OTHER_PRINCIPAL,
     PRINCIPAL,
     Bench,
     body,
@@ -255,9 +261,8 @@ class Standing:
         return self if len(self.asked) <= self.until else None
 
 
-@pytest.mark.parametrize("until", [0, 1, 2])
-def test_a_client_that_lost_its_grant_changes_nothing_more(bench: Bench, until: int) -> None:
-    """AC-08: read again before each directory and each file."""
+def _sealed_by_a_client(bench: Bench) -> PublicationCreator:
+    """`d/a` and `d/b`, from a remote client."""
     client = PublicationCreator(PRINCIPAL, "remote_client:gcrt_" + "a" * 40)
     entries = [entry("d/a"), entry("d/b")]
     publication = str(bench.ledger.begin(client, request(entries))["publication_id"])
@@ -273,6 +278,28 @@ def test_a_client_that_lost_its_grant_changes_nothing_more(bench: Bench, until: 
     ]
     bench.ledger.stage(client, publication, manifest, items)
     bench.ledger.finalize(client, publication, manifest)
+    return client
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"principal_id": OTHER_PRINCIPAL},
+        {"write_allowed": False},
+        {"capability_purposes": frozenset()},
+    ],
+)
+def test_a_client_that_may_not_write_changes_nothing(bench: Bench, changed: dict[str, Any]) -> None:
+    _sealed_by_a_client(bench)
+    bench.worker(standing=Standing(**changed)).run_once(PRINCIPAL)
+    assert not (bench.roots["direct"] / "d").exists()
+    assert bench.rows("file_publications")[0]["state"] == "FAILED"
+
+
+@pytest.mark.parametrize("until", [0, 1, 2])
+def test_a_client_that_lost_its_grant_changes_nothing_more(bench: Bench, until: int) -> None:
+    """AC-08: read again before each directory and each file."""
+    client = _sealed_by_a_client(bench)
     standing = Standing(until=until)
     bench.worker(standing=standing).run_once(PRINCIPAL)
     assert (bench.roots["direct"] / "d").exists() is (until > 0)
@@ -407,6 +434,163 @@ def test_a_volume_that_is_away_during_the_sweep_does_not_undo_the_work(
     def away(*_: object, **__: object) -> None:
         raise FileWorkspaceUnavailableError(errno.EIO)
 
-    monkeypatch.setattr(bench.ledger, "sweep", away)
+    other = bench.begin([entry("b")], request_key=key(1))
+    bench.stage(other, {"b": body("b")})
+    bench.ledger.cancel(CREATOR, other)
+    monkeypatch.setattr(bench.stores["direct"], "discard_upload", away)
     assert bench.worker().run_once(PRINCIPAL) == publication
     assert _states(bench, publication)[0] == "VERIFIED"
+
+
+def _abandoned(bench: Bench, number: int, *, workspace: str) -> str:
+    """Staged, then cancelled: only a sweep gives its bytes and its space back."""
+    publication = bench.begin([entry("a")], workspace=workspace, request_key=key(number))
+    bench.stage(publication, {"a": body("a")})
+    bench.ledger.cancel(CREATOR, publication)
+    return publication
+
+
+def _held_by(bench: Bench) -> set[str]:
+    rows = bench.rows("file_publication_reservations")
+    return {row["publication_id"] for row in rows if row["state"] == "held"}
+
+
+def test_one_publication_that_cannot_be_swept_holds_up_no_other(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = (_abandoned(bench, number, workspace="direct") for number in (1, 2))
+    store, stuck = bench.stores["direct"], bench.item(first, "a")["staged_upload_id"]
+    real = store.discard_upload
+
+    def discard(upload_id: str) -> bool:
+        if upload_id == stuck:
+            raise FileWorkspaceUnavailableError
+        return real(upload_id)
+
+    monkeypatch.setattr(store, "discard_upload", discard)
+    assert _held_by(bench) == {first, second}
+    for _ in range(2):
+        bench.worker().run_once(PRINCIPAL)
+        assert _held_by(bench) == {first}
+    monkeypatch.undo()
+    bench.worker().run_once(PRINCIPAL)
+    assert (_held_by(bench), bench.staged()) == (set(), [])
+
+
+@pytest.mark.parametrize("away", ["direct", "work"])
+def test_a_workspace_that_is_away_takes_no_turn_from_the_other(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, away: str
+) -> None:
+    """Its publications are the oldest, and as many as one sweep takes."""
+    stuck = {_abandoned(bench, number, workspace=away) for number in (1, 2)}
+    bench.at += 1
+    _abandoned(bench, 3, workspace="work" if away == "direct" else "direct")
+    space = {space.workspace_id: space for space in bench.spaces}[away]
+
+    def failing(*_: object) -> None:
+        raise FileWorkspaceUnavailableError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(space.staging_store, "exclusive_upload", failing)
+        bench.ledger.sweep(PRINCIPAL, limit=2)
+    assert _held_by(bench) == stuck
+    bench.ledger.sweep(PRINCIPAL, limit=2)
+    assert _held_by(bench) == set()
+
+
+def test_a_workspace_no_longer_configured_keeps_its_own_and_stops_no_other(bench: Bench) -> None:
+    kept, _given_back = (
+        _abandoned(bench, 1, workspace="work"),
+        _abandoned(bench, 2, workspace="direct"),
+    )
+    without = FilePublicationLedger.__new__(FilePublicationLedger)
+    without.__dict__.update(vars(bench.ledger))
+    without._spaces = {"direct": bench.ledger._spaces["direct"]}  # type: ignore[misc]
+    without.sweep(PRINCIPAL)
+    assert _held_by(bench) == {kept}
+    bench.ledger.sweep(PRINCIPAL)
+    assert _held_by(bench) == set()
+
+
+def test_a_cancel_while_a_directory_is_made_ends_the_pass_quietly(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The directory is there and stays; its row keeps what the cancel said."""
+    other = _abandoned(bench, 1, workspace="direct")
+    publication = _sealed(bench, [entry("d/e/x"), entry("y")])
+    store = bench.stores["direct"]
+    real = store.mkdir
+
+    def cancelling(path: str, **more: Any) -> Any:  # noqa: ANN401 - the store's own signature
+        made = real(path, **more)
+        bench.ledger.cancel(CREATOR, publication)
+        return made
+
+    monkeypatch.setattr(store, "mkdir", cancelling)
+    assert bench.worker().run_once(PRINCIPAL) == publication
+    state, items = _states(bench, publication)
+    assert (state, {each[0] for each in items.values()}) == ("CANCELLED", {"cancelled"})
+    assert (bench.roots["direct"] / "d").is_dir()
+    assert list((bench.roots["direct"] / "d").iterdir()) == []
+    outcomes = {row["path"]: row["outcome"] for row in bench.rows("file_publication_parents")}
+    assert outcomes == {"d": "cancelled", "d/e": "cancelled"}
+    assert other and _held_by(bench) == set()  # and the sweep ran
+
+
+def test_a_directory_that_goes_again_is_an_external_change(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publication = _sealed(bench, [entry("d/x"), entry("y")])
+    there = bench.roots["direct"] / "d"
+    there.mkdir()
+    store = bench.stores["direct"]
+    real = store.stat
+
+    def gone(path: str, **more: Any) -> Any:  # noqa: ANN401 - the store's own signature
+        if path == "d":
+            there.rmdir()
+        return real(path, **more)
+
+    monkeypatch.setattr(store, "stat", gone)
+    bench.worker().run_once(PRINCIPAL)
+    assert _states(bench, publication) == (
+        "PARTIAL",
+        {"d.x": ("denied", "parent_unsatisfied"), "y": ("verified", None)},
+    )
+    (parent,) = bench.rows("file_publication_parents")
+    assert parent["outcome"] == "externally_changed"
+
+
+def test_staged_bytes_that_changed_since_the_seal_are_not_installed(bench: Bench) -> None:
+    publication = _sealed(bench, [entry("a"), entry("b")])
+    staging = bench.roots["direct"] / ".my-pa" / "staging"
+    (staged,) = (each for each in staging.iterdir() if each.read_bytes() == body("a"))
+    staged.write_bytes(body("other"))
+    bench.worker().run_once(PRINCIPAL)
+    state, items = _states(bench, publication)
+    assert (state, items["b"]) == ("PARTIAL", ("verified", None))
+    assert items["a"] == ("refused", "digest_mismatch")
+    assert not (bench.roots["direct"] / "a").exists()
+
+
+def test_an_attempt_is_reconciled_only_by_a_later_lease(bench: Bench) -> None:
+    """Its own worker knows what it did, or is still doing it."""
+    publication = _sealed(bench, [entry("a")])
+    lease = bench.claim()
+    attempt = bench.ledger.start_attempt(lease, "a").attempt_id
+    assert attempt is not None
+    with pytest.raises(StalePublicationLease):
+        bench.ledger.reconcile(lease, attempt)
+    assert _states(bench, publication)[1]["a"] == ("applying", None)
+
+
+def test_an_approval_apply_that_died_is_never_tried_again_from_the_staged_file(
+    bench: Bench,
+) -> None:
+    """The operator applies a copy, so an unmoved staged object proves nothing."""
+    publication = _sealed(bench, [entry("a")], workspace="work")
+    attempt = bench.ledger.start_attempt(bench.claim(), "a").attempt_id
+    assert attempt is not None
+    bench.at += 61
+    bench.ledger.reconcile(bench.claim("worker-2"), attempt)
+    assert _states(bench, publication)[1]["a"][0] == "indeterminate"

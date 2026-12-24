@@ -90,7 +90,7 @@ def test_content_rules_cite_the_exact_passage_span_with_rule_id_and_version() ->
     assert HEAD[ref.start : ref.end] == ref.quote == "REQUEST FOR INFORMATION"
     # Judgements are advisory; only literal quotes (identifiers, observations) are captured.
     for value in values:
-        literal = value.field in (Field.IDENTIFIER, Field.OBSERVATION)
+        literal = value.field in (Field.IDENTIFIER, Field.OBSERVATION, Field.OUTLINE)
         assert value.label is (Label.CAPTURED if literal else Label.ADVISORY)
     assert _by(values, Field.VENDOR, Method.LEXICAL_RULE) == ["Acme Steel Supply"]
     assert "03 21 00" in _by(values, Field.CSI_DIVISION, Method.LEXICAL_RULE)
@@ -139,7 +139,11 @@ def test_the_scan_is_bounded() -> None:
     unbounded = classify(long, max_scan_chars=100_000)
     bounded = classify(long, max_scan_chars=50)
     assert any(ref.passage == 2 for v in unbounded for ref in v.evidence)
-    assert all(ref.passage != 2 for v in bounded for ref in v.evidence)
+    rules = [v for v in bounded if v.field is not Field.OUTLINE]
+    assert all(ref.passage != 2 for v in rules for ref in v.evidence)
+    # WP-NIX-7a: the outline is the whole document's, past the rules' scan bound.
+    outline = [v for v in bounded if v.field is Field.OUTLINE]
+    assert any(ref.passage == 2 for v in outline for ref in v.evidence)
 
 
 def test_a_value_needs_evidence_and_a_bounded_confidence() -> None:

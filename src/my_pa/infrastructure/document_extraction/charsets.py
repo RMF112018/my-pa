@@ -15,7 +15,7 @@ import codecs
 import re
 from typing import Final
 
-__all__ = ["UNDECODABLE", "UNKNOWN", "codepage", "decoded_html", "known"]
+__all__ = ["UNDECODABLE", "UNKNOWN", "codepage", "decoded_html", "known", "streamed_html_codec"]
 
 UNKNOWN: Final = "charset_unknown"
 UNDECODABLE: Final = "charset_undecodable"
@@ -97,6 +97,29 @@ def codepage(number: object) -> str | None:
         return None
     number &= 0xFFFF
     return known(_CODEPAGES.get(number, f"cp{number}"))
+
+
+def streamed_html_codec(head: bytes, problems: list[str]) -> str:
+    """WP-NIX-6: the codec a streamed (very large) HTML file is read with, from its head.
+
+    Its mark (UTF-16, or UTF-8's), else its own declared `charset` when Python
+    knows it (an unknown one is a `charset_unknown` problem), else UTF-8. The
+    stream is decoded with replacement, so a wrong guess costs characters, never
+    the document (the caller records `charset_undecodable` if any are replaced).
+    """
+    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    if head.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    match = _DECLARED.search(head[:_HEAD_BYTES])
+    if match is None:
+        return "utf-8"
+    name = (match.group(1) or match.group(2)).decode("ascii")
+    declared = known(name)
+    if declared is None:
+        problems.append(UNKNOWN)
+        return "utf-8"
+    return "utf-8" if declared.startswith(("utf-16", "utf-32")) else declared
 
 
 def decoded_html(data: bytes, codec: str | None, problems: list[str]) -> str | None:

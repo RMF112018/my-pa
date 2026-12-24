@@ -1,10 +1,11 @@
-# My PA native document register (WP-NIX-1 to WP-NIX-5)
+# My PA native document register (WP-NIX-1 to WP-NIX-7)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. The following are owner steps, and this document authorizes
 none of them:
 
-* applying migrations `7c1698fa0d84` and `9d4e1b6a2c70`;
+* applying migrations `7c1698fa0d84`, `9d4e1b6a2c70`, `be18c51d7e0f` and
+  `f2d04ef568b7` (WP-NIX-6: the extractor CHECKs admit `heif` and `appdata`);
 * registering or enabling a root;
 * granting the two reads;
 * unpausing `my-pa-remote-mcp-my-pa-cycle-scheduler-1`;
@@ -147,7 +148,51 @@ It prints `{"edition", "source_sha256", "codes"}` (8,774 codes for the owner's
 2016 file, sha256 `6562bfb4…`), or `{"refused": "csi_<code>"}` and writes
 nothing. Load it before the classification step is switched back on.
 
-## 7. Rollback
+## 7. What the content says: outline, types and CSI 0..N (WP-NIX-7a/7c)
+
+Owner direction (2026-12-23): classification and CSI come from the true
+contents of a document; most documents are about no single CSI code, or none
+(a CV). Classifier `pdi-classify-v3` and prompt `pdi-classify-prompt-v3`:
+
+* **Outline** (field `outline`, migration `be18c51d7e0f`): from every staged
+  passage, in document order, at most 60 entries of at most 200 characters:
+  e-mail `subject` and `header` lines (From, To, Cc, Date), the page or slide
+  `extent`, named `unit`s (worksheets, schedule tables), archive and attachment
+  `member`s, then `heading` lines (numbered, or short lines in capitals, at most
+  3 per passage). Captured, method `lexical_rule`. An outline alone never makes
+  a document `content_classified` and is never a model signal.
+* **CSI from the body:** a catalog title printed word for word at least twice
+  (punctuation between words ignored, the longest title wins) is a code, rule
+  `csi.title_phrase`, confidence 0.5 to 0.75, at most 5 codes. Division 00 and
+  01 titles and whole-division titles are never matched this way. Numbered
+  headings (`csi.section_heading`) still apply and are not repeated.
+* **Not applicable:** a document whose content shows it to be a `Resume`,
+  `Policy` or `Insurance Certificate` (confidence 0.8 or more) and nothing else
+  (no other type, so no printed section heading either) serves no CSI code. A
+  CV or a policy is read only from a title or heading line of its own, never
+  from words in running text ("installer experience", "work will resume",
+  "manufacturer policy statement"). The gate deletes nothing: the codes stay
+  stored and are served as `csi_withheld`.
+* **New types:** `Estimate`, `Manual`, `Policy`, `Resume`, `Warranty`.
+* **Register:** each row serves `doc_types` and `csi_codes` (every value, surest
+  first, with confidence, method and the catalog `title`), `doc_type_outcome`
+  and `csi_outcome` (`evidenced`, `none_found`, `not_applicable`, `path_only`,
+  `no_content`), any gated codes as `csi_withheld`, the path's suggestions apart as `doc_type_path_hints` and
+  `csi_path_hints` (a path is never the answer), and `outline` (kind, text,
+  locator). `doc_type` and `csi_division` stay, as the first served value.
+  Outline text is omitted from interaction capture (`text`).
+* `pdi-classify-v3` re-classifies every document once when the classification
+  step is switched back on (owner decision; it stays off).
+
+## 8. Rollback
+
+* `f2d04ef568b7` downgrades only while no `heif` or `appdata` job, attempt,
+  passage, checkpoint or classification row exists (it refuses with
+  `restrict_violation`, deleting nothing). Roll the image back first.
+
+* `be18c51d7e0f` downgrades only while no `outline` value exists (it refuses
+  with `restrict_violation`, deleting nothing). Roll the image back first:
+  v3 code writes outline values.
 
 * `ec898bdc44f6` drops both catalog tables (their rows are a copy of the
   owner's file; reload it after a re-upgrade). Classifier v2 code without the

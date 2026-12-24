@@ -273,8 +273,11 @@ def test_an_extractor_is_chosen_by_name_and_unsupported_formats_say_why(
 
 
 def test_every_profile_is_versioned() -> None:
+    # WP-NIX-6 bumped `none` to v2 so every unread file takes today's reason.
+    bumped = {"none": 2}
     for extractor in EXTRACTORS.values():
-        assert extractor.version == f"pdi-{extractor.extractor_id}-v1"
+        number = bumped.get(extractor.extractor_id, 1)
+        assert extractor.version == f"pdi-{extractor.extractor_id}-v{number}"
 
 
 # --- PDF ----------------------------------------------------------------------------------
@@ -890,7 +893,7 @@ def test_docx_headers_footers_notes_and_comments_are_extracted(extract: Extract)
     ]
 
 
-def test_a_chart_or_embedded_object_is_a_gap_and_the_document_partial(extract: Extract) -> None:
+def test_an_embedded_object_is_a_gap_and_an_empty_chart_is_nothing(extract: Extract) -> None:
     data = _docx_with(
         {"word/charts/chart1.xml": "<c/>", "word/embeddings/x.bin": b"\x00"},
         [
@@ -900,11 +903,9 @@ def test_a_chart_or_embedded_object_is_a_gap_and_the_document_partial(extract: E
     )
     result = extract("a.docx", data)
     assert result.status is JobStatus.PARTIAL
-    assert result.gaps == (
-        "document: chart_not_extracted",
-        "document: embedded_object_not_extracted",
-    )
-    assert result.reason == "chart_not_extracted"
+    # WP-NIX-6: a chart is read; this one parses and holds no text, so adds nothing.
+    assert result.gaps == ("document: embedded_object_not_extracted",)
+    assert result.reason == "embedded_object_not_extracted"
 
 
 def test_cell_references_are_validated_against_excel_limits() -> None:
@@ -963,7 +964,7 @@ def _workbook_with(sheet_parts: dict[str, str], sheet_rels: list[tuple[str, str,
     return _office(str(data.pop("xl/workbook.xml")), data, kind="xl")
 
 
-def test_xlsx_notes_are_extracted_and_threaded_comments_are_a_gap(extract: Extract) -> None:
+def test_xlsx_notes_are_extracted_and_an_empty_thread_adds_nothing(extract: Extract) -> None:
     notes = (
         f'<comments xmlns="{SNS}"><commentList><comment ref="A1">'
         "<text><r><t>Synthetic note</t></r></text></comment></commentList></comments>"
@@ -984,11 +985,12 @@ def test_xlsx_notes_are_extracted_and_threaded_comments_are_a_gap(extract: Extra
         ("'S'!A1:A1", "A1: 1"),
         ("'S' comments", "A1: Synthetic note"),
     ]
-    assert result.status is JobStatus.PARTIAL
-    assert result.gaps == ("'S': threaded_comments_not_extracted",)
+    # WP-NIX-6: threads are read; this part parses and holds none.
+    assert result.status is JobStatus.STAGED
+    assert result.gaps == ()
 
 
-def test_pptx_charts_and_smartart_are_gaps_by_slide(extract: Extract) -> None:
+def test_pptx_charts_and_smartart_that_are_absent_are_gaps_by_slide(extract: Extract) -> None:
     source = zipfile.ZipFile(io.BytesIO(pptx([("One", None), ("Two", None)])))
     parts: dict[str, str | bytes] = {name: source.read(name) for name in source.namelist()}
     for n in (1, 2):
@@ -1001,8 +1003,8 @@ def test_pptx_charts_and_smartart_are_gaps_by_slide(extract: Extract) -> None:
     result = extract("a.pptx", package(parts))
     assert result.status is JobStatus.PARTIAL
     assert result.gaps == (
-        "slides 1-2: chart_not_extracted",
-        "slides 1-2: smartart_not_extracted",
+        "slides 1-2: chart_unreadable",
+        "slides 1-2: smartart_unreadable",
     )
 
 

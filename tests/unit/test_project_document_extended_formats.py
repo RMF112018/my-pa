@@ -196,11 +196,12 @@ def test_with_the_switch_off_routing_is_exactly_the_old_routing(name: str) -> No
 
 
 def test_every_new_profile_is_a_new_key_and_known_to_the_pacing() -> None:
-    for extractor in set(_EXTENDED_BY_SUFFIX.values()) | {"sniff"}:
+    # WP-NIX-6: `.jfif` and `.jpe` are JPEG, read by the image reader itself.
+    for extractor in (set(_EXTENDED_BY_SUFFIX.values()) - {"image"}) | {"sniff"}:
         assert extractor in EXTRACTORS
         assert extractor not in _BY_SUFFIX.values()
         assert extractor in UNIT_SEGMENTATION or extractor in PAGED_EXTRACTORS
-    assert {"image", "gif"} == set(IMAGE_EXTRACTORS)
+    assert {"image", "gif", "heif"} == set(IMAGE_EXTRACTORS)  # WP-NIX-6: heif
 
 
 # --- re-selection and the switch-off identity --------------------------------------------
@@ -603,9 +604,10 @@ def test_sniffing_reads_text_and_refuses_binary(tmp_path: Path) -> None:
     # Without a NUL the decoder accepts it: the control-character share refuses it.
     controls = bytes(range(1, 9)) * 50 + b"some text"
     assert sniff_text(controls) is None
-    assert run(tmp_path, "c.dat", controls).reason == "binary_unrecognised"
+    # WP-NIX-6: `.dat` is application data now; an unknown suffix is sniffed.
+    assert run(tmp_path, "c.xyz", controls).reason == "binary_unrecognised"
     assert sniff_text(b"x" * 1000 + b"\x01") is not None  # under 1%: still text
-    binary = run(tmp_path, "blob.dat", b"\x00\x01\x02\x03" * 100)
+    binary = run(tmp_path, "blob.xyz", b"\x00\x01\x02\x03" * 100)
     assert (binary.status, binary.reason) == (JobStatus.UNSUPPORTED, "binary_unrecognised")
     plain = run(tmp_path, "readme", b"line one\nline two\n")
     assert plain.status is JobStatus.STAGED and "line two" in text(plain)

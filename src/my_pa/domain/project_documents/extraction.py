@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from my_pa.domain.project_documents.containers import WalkPart
 
 __all__ = [
+    "APPLICATION_DATA",
     "ARCHIVE_ELEVATION",
     "ARCHIVE_LIMITS_EXCEEDED",
     "BINARY_UNRECOGNISED",
@@ -77,6 +78,7 @@ __all__ = [
     "IMAGE_EXTRACTORS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
+    "INCOMPLETE_DOWNLOAD",
     "LEASE_SUSPECTED",
     "LEGACY_ENCRYPTED",
     "LEGACY_GAP_CODES",
@@ -84,13 +86,16 @@ __all__ = [
     "LEGACY_RESUMABLE",
     "LIMIT_CUT_CODES",
     "LIMIT_DEFERRALS",
+    "LIMIT_ONLY_FAILURE_REASONS",
     "MACROS_NOT_EXECUTED",
     "MAX_FAILURES",
     "MAX_NESTING_DEPTH",
     "MAX_TILES",
     "MAX_UNIT_CHARS",
+    "MEDIA_FORMAT",
     "MEMORY_FILESYSTEMS",
     "NESTING_DEPTH_EXCEEDED",
+    "NOW_READ_PART_CODES",
     "NO_EXTRACTOR",
     "OCR_ENGINE_UNAVAILABLE",
     "OCR_FAILED",
@@ -109,9 +114,13 @@ __all__ = [
     "PENDING",
     "PROGRESS_LOCATOR",
     "PROGRESS_METHOD",
+    "REROUTABLE_EXTRACTORS",
+    "RETRIES_EXHAUSTED",
     "SETTLED",
+    "SHORTCUT_FILE",
     "SOURCE_RETRY",
     "STOP_CAUSES",
+    "TAKEOFF_PROJECT_FORMAT",
     "UNIT_SEGMENTATION",
     "UNSUPPORTED_ENCRYPTION",
     "AssemblyPlan",
@@ -149,6 +158,7 @@ __all__ = [
     "checkpoint_of",
     "checkpoint_profile",
     "clean_text",
+    "content_signature",
     "contiguous",
     "decode_text",
     "decrypted_method",
@@ -214,6 +224,15 @@ MAX_FAILURES: Final = 4
 #: backoff: it never counts, so it can never make a job `failed` and drop its
 #: checkpoints.
 COUNTED_FAILURES: Final = frozenset({"extractor_error"})
+#: The reason of a job made `failed` by its `MAX_FAILURES`-th counted failure.
+RETRIES_EXHAUSTED: Final = "retries_exhausted"
+#: WP-NIX-6: the deferral reasons that are limits under every rule since
+#: WP-PDI-20d. A job `failed` (`retries_exhausted`) before that, on attempts
+#: deferred only by these, would never have failed today: it is reopened once
+#: (`due(..., limit_failure=True)`), its failure count cleared.
+LIMIT_ONLY_FAILURE_REASONS: Final = frozenset(
+    {"resource_limit", "extraction_timeout", "extraction_stalled"}
+)
 #: Deferrals caused by a limit: retried with backoff, never counted.
 LIMIT_DEFERRALS: Final = frozenset(
     {
@@ -341,7 +360,9 @@ EXTRACTORS: Final[Mapping[str, Extractor]] = {
     "text": Extractor("text", "pdi-text-v1", "text_decode"),
     "eml": Extractor("eml", "pdi-eml-v1", "rfc5322_plain_body"),
     "image": Extractor("image", "pdi-image-v1", "ocr_tesseract"),
-    "none": Extractor("none", "pdi-none-v1", "none"),
+    # WP-NIX-6: v2 so every unread file takes today's reason once (a `.mov` that
+    # an older pass left `unknown_format` is now `media_format`).
+    "none": Extractor("none", "pdi-none-v2", "none"),
     # WP-PDI-25 (extended formats, `select_extractor(..., extended=True)` only):
     # each route a file newly takes is its own id and version, so switching the
     # extended formats on re-queues exactly the files whose route changed.
@@ -361,6 +382,10 @@ EXTRACTORS: Final[Mapping[str, Extractor]] = {
     "doc": Extractor("doc", "pdi-doc-v1", "ooxml_wordprocessing_converted"),
     "xls": Extractor("xls", "pdi-xls-v1", "ooxml_spreadsheet_cached_values_converted"),
     "ppt": Extractor("ppt", "pdi-ppt-v1", "ooxml_presentation_converted"),
+    # WP-NIX-6: HEIC/HEIF photos, decoded to PNG (libheif `heif-convert`) and OCR'd;
+    # `.dat` read as text when it is text, else labelled `application_data`.
+    "heif": Extractor("heif", "pdi-heif-v1", "ocr_tesseract"),
+    "appdata": Extractor("appdata", "pdi-appdata-v1", "text_decode"),
 }
 #: The extractor of every file no real parser here reads.
 NO_EXTRACTOR: Final = EXTRACTORS["none"]
@@ -430,6 +455,63 @@ _EXTENDED_BY_SUFFIX: Final[Mapping[str, str]] = {
     **dict.fromkeys((".doc", ".dot"), "doc"),
     **dict.fromkeys((".xls", ".xlt"), "xls"),
     **dict.fromkeys((".ppt", ".pot"), "ppt"),
+    # WP-NIX-6: iPhone photos; `.jfif`/`.jpe` are JPEG by another name; `.dat` is
+    # an application's own data (Revit backup parts and the like) unless text.
+    **dict.fromkeys((".heic", ".heif", ".hif"), "heif"),
+    **dict.fromkeys((".jfif", ".jpe"), "image"),
+    ".dat": "appdata",
+}
+#: WP-NIX-6: files that are not documents, labelled with a closed reason (with the
+#: extended formats only), never read: owner 2026-12-23, video and audio are
+#: labelled media, not transcribed.
+MEDIA_FORMAT: Final = "media_format"
+#: WP-NIX-6: OOXML parts that were gaps and are read now (charts, SmartArt, Excel
+#: threaded comments, sheet text boxes). A `partial` job whose reason or gaps
+#: name one is read once more (`due`); a part that still does not parse is
+#: recorded `*_unreadable`, never one of these, so it is reopened only once.
+NOW_READ_PART_CODES: Final = frozenset(
+    {
+        "chart_not_extracted",
+        "smartart_not_extracted",
+        "threaded_comments_not_extracted",
+        "drawing_text_not_extracted",
+    }
+)
+#: A `.dat` that is not text: an application's own data (Revit backup parts).
+APPLICATION_DATA: Final = "application_data"
+SHORTCUT_FILE: Final = "shortcut_file"
+INCOMPLETE_DOWNLOAD: Final = "incomplete_download"
+#: An On-Screen Takeoff project (`.osp`, a Cabinet archive of the tool's own data).
+TAKEOFF_PROJECT_FORMAT: Final = "takeoff_project_format"
+_LABELLED_SUFFIX: Final[Mapping[str, str]] = {
+    **dict.fromkeys(
+        (
+            ".mov",
+            ".mp4",
+            ".m4v",
+            ".avi",
+            ".wmv",
+            ".mkv",
+            ".webm",
+            ".mpg",
+            ".mpeg",
+            ".3gp",
+            ".mts",
+            ".mp3",
+            ".m4a",
+            ".wav",
+            ".aac",
+            ".wma",
+            ".flac",
+            ".ogg",
+            ".aif",
+            ".aiff",
+        ),
+        MEDIA_FORMAT,
+    ),
+    ".lnk": SHORTCUT_FILE,
+    **dict.fromkeys((".crdownload", ".part", ".download"), INCOMPLETE_DOWNLOAD),
+    ".osp": TAKEOFF_PROJECT_FORMAT,
 }
 #: WP-PDI-25: an unknown suffix whose bytes are not decodable text (`sniff`).
 BINARY_UNRECOGNISED: Final = "binary_unrecognised"
@@ -447,6 +529,41 @@ def _suffix(path: str) -> str:
     return name[dot:].lower() if dot > 0 else ""
 
 
+#: WP-NIX-6: the single-file extractors a file may be re-routed to by its bytes
+#: when the one its name selects finds a different format inside.
+REROUTABLE_EXTRACTORS: Final = frozenset({"pdf", "image", "gif", "heif"})
+#: ISO base media `ftyp` brands of HEIF/HEIC images (anything else is media).
+_HEIF_BRANDS: Final = frozenset(
+    {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1", b"avif", b"avis"}
+)
+#: The pseudo-extractor `content_signature` names for audio or video bytes.
+MEDIA_SIGNATURE: Final = "media"
+
+
+def content_signature(head: bytes) -> str | None:
+    """The extractor the first bytes of a file name, or `None` (WP-NIX-6).
+
+    Read from the format's own magic only, so a `.pdf` that is a PNG, or a
+    `.JPG` an iPhone wrote as HEIC, is read by the reader of what it is:
+    `pdf`, `image` (PNG, JPEG, TIFF), `gif`, `heif`, or `media`
+    (`MEDIA_SIGNATURE`: other ISO base media, RIFF AVI/WAVE, MP3, Matroska).
+    Nothing else is guessed.
+    """
+    if head.startswith(b"%PDF-"):
+        return "pdf"
+    if head.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"II*\x00", b"MM\x00*")):
+        return "image"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "heif" if head[8:12] in _HEIF_BRANDS else MEDIA_SIGNATURE
+    if head.startswith(b"RIFF") and head[8:12] in (b"AVI ", b"WAVE"):
+        return MEDIA_SIGNATURE
+    if head.startswith((b"ID3", b"\x1aE\xdf\xa3")):
+        return MEDIA_SIGNATURE
+    return None
+
+
 def select_extractor(path: str, *, extended: bool = False) -> tuple[Extractor, str | None]:
     """The extractor for `path` by its suffix, and the unsupported reason (or `None`).
 
@@ -454,13 +571,17 @@ def select_extractor(path: str, *, extended: bool = False) -> tuple[Extractor, s
     the extended routes (`_EXTENDED_BY_SUFFIX`) and sends every suffix that was
     `unknown_format` to `sniff` (its bytes decide: text, or `binary_unrecognised`).
     Off, the routing is exactly the routing before WP-PDI-25. Never a folder or
-    path rule: only the file name's suffix.
+    path rule: only the file name's suffix. WP-NIX-6 (extended only): media,
+    shortcuts, partial downloads and takeoff projects are labelled, never read.
     """
     suffix = _suffix(path)
     chosen = _BY_SUFFIX.get(suffix)
     if chosen is not None:
         return EXTRACTORS[chosen], None
     if extended:
+        label = _LABELLED_SUFFIX.get(suffix)
+        if label is not None:
+            return NO_EXTRACTOR, label
         routed = _EXTENDED_BY_SUFFIX.get(suffix)
         if routed is not None:
             return EXTRACTORS[routed], None
@@ -1469,9 +1590,9 @@ def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
 # --- resumable page-range extraction (WP-PDI-20) -----------------------------------
 
 #: The paged extractors: resumed from page-range checkpoints.
-PAGED_EXTRACTORS: Final = frozenset({"pdf", "image", "gif"})
+PAGED_EXTRACTORS: Final = frozenset({"pdf", "image", "gif", "heif"})
 #: The extractors that OCR an image file (WP-PDI-25: `gif` is an image too).
-IMAGE_EXTRACTORS: Final = frozenset({"image", "gif"})
+IMAGE_EXTRACTORS: Final = frozenset({"image", "gif", "heif"})
 #: The extractors that read a container's members through their own readers
 #: (WP-PDI-25), resumed member by member (`containers`), never by unit ordinal.
 CONTAINER_EXTRACTORS: Final = frozenset({"msg", "zip"})
@@ -1555,6 +1676,10 @@ UNIT_SEGMENTATION: Final = {
             "doc",
             "xls",
             "ppt",
+            # WP-NIX-6. A new member also changes every container's profile
+            # (`checkpoint_profile`), as it must: a zip's `.dat` and `.heic`
+            # members are now read, so its later unit ordinals can move.
+            "appdata",
         ),
         1,
     ),
@@ -2163,6 +2288,8 @@ class JobRow:
     #: WP-PDI-22: the fingerprint of the password set its last attempt tried (a
     #: `password_required` job is due again only when the set differs).
     password_set: str | None = None
+    #: WP-NIX-6: `failed` (`retries_exhausted`) on limits alone (`due`).
+    limit_failure: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2219,6 +2346,7 @@ def due(
     gaps: Iterable[str] = (),
     password_set: str | None = None,
     tried_password_set: str | None = None,
+    limit_failure: bool = False,
 ) -> bool:
     """Whether a job may be picked now.
 
@@ -2233,6 +2361,9 @@ def due(
     `password_required` job waits on the owner's password set, not on time:
     due exactly when a usable set (`password_set`, its fingerprint now)
     differs from the one its last attempt tried (`tried_password_set`).
+    WP-NIX-6: a job `failed` (`retries_exhausted`) whose attempts were all
+    limits (`limit_failure`: `LIMIT_ONLY_FAILURE_REASONS`, which count no more)
+    is reopened once.
     """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
         return True
@@ -2252,9 +2383,18 @@ def due(
         # reopened (once: it is never `failed` for it again), so it is retried
         # elevated and, if still past the bounds, held visibly as `deferred`.
         return True
+    if status is JobStatus.FAILED and reason == RETRIES_EXHAUSTED and limit_failure:
+        # WP-NIX-6: failed on limits before WP-PDI-20d made a limit only defer.
+        return True
     if status is JobStatus.UNSUPPORTED and reason == LEGACY_ENCRYPTED:
         # WP-PDI-22: settled before passwords were read (or by an old-code pass
         # racing the deploy); read now, so it stages or waits for a password.
+        return True
+    if status is JobStatus.PARTIAL and (
+        reason in NOW_READ_PART_CODES
+        or any(gap.rsplit(":", 1)[-1].strip() in NOW_READ_PART_CODES for gap in gaps)
+    ):
+        # WP-NIX-6: a part read now that its last attempt could only record.
         return True
     if status is JobStatus.PARTIAL and (
         reason in LEGACY_RESUMABLE

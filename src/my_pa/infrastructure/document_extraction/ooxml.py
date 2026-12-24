@@ -66,11 +66,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import io
+import itertools
 import posixpath
 import re
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -116,15 +119,20 @@ P: Final = "http://schemas.openxmlformats.org/presentationml/2006/main"
 R: Final = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PR: Final = "http://schemas.openxmlformats.org/package/2006/relationships"
 MC: Final = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+#: WP-NIX-6: charts, SmartArt data and Excel's threaded comments.
+C: Final = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+TC: Final = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
 _OFFICE_DOCUMENT: Final = "/officeDocument"
 
 #: Related parts present but not extracted: relationship type suffix -> gap code.
+#: WP-NIX-6: charts and SmartArt are read now (`_extras`); only embedded objects
+#: remain a gap. A chart or SmartArt part that does not parse is `*_unreadable`.
 _NOT_EXTRACTED: Final = {
-    "/chart": "chart_not_extracted",
-    "/diagramData": "smartart_not_extracted",
     "/oleObject": "embedded_object_not_extracted",
     "/package": "embedded_object_not_extracted",
 }
+#: WP-NIX-6: related parts read as text: relationship type suffix -> unit noun.
+_READ_RELATED: Final = {"/chart": "chart", "/diagramData": "smartart"}
 
 #: Excel's sheet limits: column `XFD`, row 1,048,576.
 MAX_COLUMN: Final = 16_384
@@ -639,6 +647,8 @@ def _docx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
     rels = _relationships(package, main)
     for code in sorted(_not_extracted(rels)):
         gaps.add("document", code)
+    extras: list[tuple[str, str]] = []
+    _collect_related(package, rels, "document", extras, lambda code: gaps.add("document", code))
     for suffix, noun, item in _DOCX_ITEMS:
         targets = sorted({target for kind, target in rels.values() if kind.endswith(suffix)})
         for number, target in enumerate(targets, start=1):
@@ -650,7 +660,7 @@ def _docx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
                     locator = f"{noun} {number}.{identity}"
                 _add(collector, locator, text, EXTRACTORS["docx"].method)
                 total += 1
-    return total
+    return total + _add_extras(collector, extras, EXTRACTORS["docx"].method)
 
 
 def _docx_items(package: _Package, part: str, item: str) -> list[tuple[str | None, str]]:
@@ -892,18 +902,25 @@ def _xlsx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
     for kind, target in rels.values():
         if kind.endswith("/sharedStrings") and package.has(target):
             strings = _shared_strings(package, target, collector)
+    extras: list[tuple[str, str]] = []
     for name, part in sheets:
         if not package.has(part):
             continue
         _sheet(package, part, name, strings, collector, gaps)
-        _sheet_related(package, part, name, collector, gaps)
-    return len(sheets)
+        _sheet_related(package, part, name, collector, gaps, extras)
+    return len(sheets) + _add_extras(collector, extras, EXTRACTORS["xlsx"].method)
 
 
 def _sheet_related(
-    package: _Package, part: str, name: str, collector: UnitCollector, gaps: _Gaps
+    package: _Package,
+    part: str,
+    name: str,
+    collector: UnitCollector,
+    gaps: _Gaps,
+    extras: list[tuple[str, str]],
 ) -> None:
-    """A sheet's notes (extracted) and its threaded comments and drawings (gaps)."""
+    """A sheet's notes (extracted); its threaded comments, text boxes, charts and
+    SmartArt (WP-NIX-6: queued in `extras`, added after every sheet)."""
     for kind, target in _relationships(package, part).values():
         if not package.has(target):
             continue
@@ -916,13 +933,8 @@ def _sheet_related(
                     "\n".join(notes),
                     EXTRACTORS["xlsx"].method,
                 )
-        elif kind.endswith("/threadedComment"):
-            gaps.add(_quoted(name), "threaded_comments_not_extracted")
-        elif kind.endswith("/drawing"):
-            for code in sorted(_not_extracted(_relationships(package, target))):
-                gaps.add(_quoted(name), code)
-            if _has_drawing_text(package, target):
-                gaps.add(_quoted(name), "drawing_text_not_extracted")
+        else:
+            _sheet_extras(package, kind, target, _quoted(name), gaps, extras)
 
 
 def _sheet_notes(package: _Package, part: str) -> list[str]:
@@ -960,29 +972,242 @@ def _sheet_notes(package: _Package, part: str) -> list[str]:
     return notes
 
 
-def _has_drawing_text(package: _Package, part: str) -> bool:
-    found = [False]
+# --- WP-NIX-6: charts, SmartArt, threaded comments, drawing text -------------------
 
-    def text(data: str) -> None:
-        if data.strip():
-            found[0] = True
 
+def _related_parts(package: _Package, rels: dict[str, tuple[str, str]]) -> list[tuple[str, str]]:
+    """`(noun, part)` of each chart and SmartArt data part `rels` name, in part order
+    (one named and absent is there too: `_read_extra` makes it an `_unreadable` gap)."""
+    found = sorted(
+        {
+            (noun, target)
+            for kind, target in rels.values()
+            for suffix, noun in _READ_RELATED.items()
+            if kind.endswith(suffix)
+        },
+        key=lambda item: item[1],
+    )
+    return found
+
+
+def _read_extra(package: _Package, noun: str, part: str) -> str | None:
+    """A chart's or SmartArt's text; `None` when the part is absent or does not parse."""
+    if not package.has(part):
+        return None
+    try:
+        # `drawing` (text boxes) and `smartart` are both DrawingML text runs.
+        return _chart_text(package, part) if noun == "chart" else _drawing_text(package, part)
+    except _RefusedError as refused:
+        if str(refused) != "malformed":
+            raise
+        return None
+
+
+def _add_extras(
+    collector: UnitCollector,
+    extras: list[tuple[str, str]],
+    method: str,
+) -> int:
+    """Add the extras after every other unit (so earlier unit ordinals never move)."""
+    for locator, text in extras:
+        _add(collector, locator, text, method)
+    return len(extras)
+
+
+def _collect_related(
+    package: _Package,
+    rels: dict[str, tuple[str, str]],
+    where: str,
+    extras: list[tuple[str, str]],
+    unreadable: Callable[[str], None],
+) -> None:
+    """Queue `rels`' charts and SmartArt as `where chart N` / `where smartart N`."""
+    counts: Counter[str] = Counter()
+    for noun, part in _related_parts(package, rels):
+        counts[noun] += 1
+        text = _read_extra(package, noun, part)
+        if text is None:
+            unreadable(f"{noun}_unreadable")
+        elif text.strip():
+            extras.append((f"{where} {noun} {counts[noun]}", text))
+
+
+def _drawing_text(package: _Package, part: str) -> str:
+    """Every DrawingML text run (`a:t`) of `part`, one line per paragraph (`a:p`)."""
+    paragraphs: list[str] = []
+    runs: list[str] = []
     depth = [0]
 
     def start(tag: str, _attrs: dict[str, str]) -> None:
-        if tag == _qname(A, "t"):
+        if tag == _qname(A, "p"):
+            runs.clear()
+        elif tag == _qname(A, "t"):
             depth[0] += 1
 
     def end(tag: str) -> None:
         if tag == _qname(A, "t"):
             depth[0] -= 1
+        elif tag == _qname(A, "p"):
+            line = "".join(runs).strip()
+            if line:
+                paragraphs.append(line)
+            runs.clear()
 
-    def guarded(data: str) -> None:
+    def text(data: str) -> None:
         if depth[0]:
-            text(data)
+            runs.append(data)
 
-    parse(package.chunks(part), start, end, guarded)
-    return found[0]
+    parse(package.chunks(part), start, end, text)
+    stray = "".join(runs).strip()  # runs outside any paragraph: still text
+    if stray:
+        paragraphs.append(stray)
+    return "\n".join(paragraphs)
+
+
+def _chart_text(package: _Package, part: str) -> str:
+    """A chart's title, then each series as `name: category = value; ...`."""
+    lines: list[str] = []
+    title: list[str] = []
+    series: dict[str, list[str]] = {"name": [], "cat": [], "val": []}
+    where = {"title": 0, "a_t": 0, "ser": 0, "tx": 0, "cat": 0, "val": 0, "v": 0}
+
+    def start(tag: str, _attrs: dict[str, str]) -> None:
+        if tag == _qname(C, "title"):
+            where["title"] += 1
+        elif tag == _qname(A, "t"):
+            where["a_t"] += 1
+        elif tag == _qname(C, "ser"):
+            where["ser"] += 1
+            for values in series.values():
+                values.clear()
+        elif where["ser"] and tag == _qname(C, "tx"):
+            where["tx"] += 1
+        elif where["ser"] and tag in (_qname(C, "cat"), _qname(C, "xVal")):
+            where["cat"] += 1
+        elif where["ser"] and tag in (_qname(C, "val"), _qname(C, "yVal")):
+            where["val"] += 1
+        elif tag == _qname(C, "v"):
+            where["v"] += 1
+            series.setdefault("_v", []).clear()
+
+    def end(tag: str) -> None:
+        if tag == _qname(C, "title"):
+            where["title"] -= 1
+            line = "".join(title).strip()
+            if line and not where["ser"]:
+                lines.append(f"title: {line}")
+            title.clear()
+        elif tag == _qname(A, "t"):
+            where["a_t"] -= 1
+        elif tag == _qname(C, "v"):
+            where["v"] -= 1
+            value = "".join(series.get("_v", [])).strip()
+            if where["tx"]:
+                series["name"].append(value)
+            elif where["cat"]:
+                series["cat"].append(value)
+            elif where["val"]:
+                series["val"].append(value)
+        elif tag == _qname(C, "tx") and where["tx"]:
+            where["tx"] -= 1
+        elif tag in (_qname(C, "cat"), _qname(C, "xVal")) and where["cat"]:
+            where["cat"] -= 1
+        elif tag in (_qname(C, "val"), _qname(C, "yVal")) and where["val"]:
+            where["val"] -= 1
+        elif tag == _qname(C, "ser"):
+            where["ser"] -= 1
+            name = " ".join(series["name"]).strip() or "series"
+            pairs = [
+                f"{category} = {value}" if category else value
+                for category, value in itertools.zip_longest(
+                    series["cat"], series["val"], fillvalue=""
+                )
+            ]
+            lines.append(f"{name}: " + "; ".join(pairs))
+
+    def text(data: str) -> None:
+        if where["v"]:
+            series.setdefault("_v", []).append(data)
+        elif where["title"] and where["a_t"]:
+            title.append(data)
+
+    parse(package.chunks(part), start, end, text)
+    return "\n".join(line for line in lines if line.strip())
+
+
+def _sheet_extras(
+    package: _Package,
+    kind: str,
+    target: str,
+    where: str,
+    gaps: _Gaps,
+    extras: list[tuple[str, str]],
+) -> bool:
+    """A sheet's threaded comments, text boxes, charts and SmartArt (WP-NIX-6), queued
+    in `extras` as `where ...` units; `False` when `kind` is neither. Shared by the
+    `.xlsx` and `.xlsb` readers (a binary workbook's drawings and threads are XML)."""
+    if kind.endswith("/threadedComment"):
+        if not package.has(target):
+            gaps.add(where, "threaded_comments_unreadable")
+            return True
+        try:
+            threads = _threaded_comments(package, target)
+        except _RefusedError as refused:
+            if str(refused) != "malformed":
+                raise
+            gaps.add(where, "threaded_comments_unreadable")
+            return True
+        if threads:
+            extras.append((f"{where} threaded comments", "\n".join(threads)))
+        return True
+    if not kind.endswith("/drawing"):
+        return False
+    if not package.has(target):
+        gaps.add(where, "drawing_text_unreadable")
+        return True
+    drawing_rels = _relationships(package, target)
+    for code in sorted(_not_extracted(drawing_rels)):
+        gaps.add(where, code)
+    text = _read_extra(package, "drawing", target)
+    if text is None:
+        gaps.add(where, "drawing_text_unreadable")
+    elif text.strip():
+        extras.append((f"{where} drawing text", text))
+    _collect_related(package, drawing_rels, where, extras, functools.partial(gaps.add, where))
+    return True
+
+
+def _threaded_comments(package: _Package, part: str) -> list[str]:
+    """`REF: text` per threaded comment (replies included, in document order)."""
+    found: list[str] = []
+    current: list[str] = []
+    state: dict[str, str] = {}
+    depth = [0]
+
+    def start(tag: str, attrs: dict[str, str]) -> None:
+        if tag == _qname(TC, "threadedComment"):
+            current.clear()
+            reference = cell_reference(attrs.get("ref", "").split(":")[0])
+            state["ref"] = (
+                f"{_column_letters(reference[0])}{reference[1]}" if reference is not None else "?"
+            )
+        elif tag == _qname(TC, "text"):
+            depth[0] += 1
+
+    def end(tag: str) -> None:
+        if tag == _qname(TC, "text"):
+            depth[0] -= 1
+        elif tag == _qname(TC, "threadedComment"):
+            body = "".join(current).strip()
+            if body:
+                found.append(f"{state.get('ref', '?')}: {body}")
+
+    def text(data: str) -> None:
+        if depth[0]:
+            current.append(data)
+
+    parse(package.chunks(part), start, end, text)
+    return found
 
 
 class _Position:
@@ -1190,6 +1415,7 @@ def _pptx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
                 order.append(target[1])
 
     parse(package.chunks(presentation), start, _ignore_end, _ignore_text)
+    extras: list[tuple[str, str]] = []
     for number, slide in enumerate(order, start=1):
         if not package.has(slide):
             continue
@@ -1197,6 +1423,13 @@ def _pptx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
         slide_rels = _relationships(package, slide)
         for code in sorted(_not_extracted(slide_rels)):
             gaps.add_number("slide", number, code)
+        _collect_related(
+            package,
+            slide_rels,
+            f"slide {number}",
+            extras,
+            functools.partial(gaps.add_number, "slide", number),
+        )
         notes = sorted(
             target
             for kind, target in slide_rels.values()
@@ -1204,7 +1437,7 @@ def _pptx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
         )
         if notes:
             _add(collector, f"slide {number} notes", _slide_text(package, notes[0]), method)
-    return len(order)
+    return len(order) + _add_extras(collector, extras, method)
 
 
 # --- macro-enabled packages (WP-PDI-25) -----------------------------------------------

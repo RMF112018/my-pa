@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from typing import Final
 
 from my_pa.infrastructure.document_extraction.charsets import UNDECODABLE, UNKNOWN, codepage
 
-__all__ = ["RtfError", "decompress_rtf", "html_text", "rtf_text"]
+__all__ = ["RtfError", "decompress_rtf", "html_text", "html_text_streamed", "rtf_text"]
 
 
 class RtfError(ValueError):
@@ -113,6 +114,66 @@ def html_text(markup: str) -> str:
     """The visible text of `markup`, block elements on their own lines."""
     parser = _Text()
     parser.feed(markup)
+    parser.close()
+    return _tidy("".join(parser.parts))
+
+
+#: WP-NIX-6: the opening of an element whose body is raw text (never visible).
+_RAW_OPEN: Final = re.compile(r"<(script|style|template)(?=[\s/>])", re.IGNORECASE)
+#: How much of a chunk's end is kept back so a tag cut by the chunk is still found.
+_RAW_TAIL: Final = 16
+
+
+def _without_raw_bodies(chunks: Iterable[str]) -> Iterator[str]:
+    """`chunks` with every `script`, `style` and `template` body left out, streamed.
+
+    The tags themselves are kept, so the parser sees a well-formed (empty)
+    element; the body is skipped as it streams, never held, so a page that is
+    almost all embedded script costs no more memory than its visible text.
+    """
+    pending = ""
+    closing: re.Pattern[str] | None = None  # inside a body: its closing tag
+    in_tag = False  # inside the opening tag, before its `>`
+    for chunk in chunks:
+        pending += chunk
+        while pending:
+            if in_tag:
+                end = pending.find(">")
+                if end < 0:
+                    yield pending
+                    pending = ""
+                    break
+                yield pending[: end + 1]
+                pending = pending[end + 1 :]
+                in_tag = False
+            elif closing is not None:
+                found = closing.search(pending)
+                if found is None:
+                    pending = pending[-_RAW_TAIL:]  # the body is dropped as it streams
+                    break
+                pending = pending[found.start() :]
+                closing = None
+            else:
+                found = _RAW_OPEN.search(pending)
+                if found is None:
+                    keep = max(0, len(pending) - _RAW_TAIL)
+                    yield pending[:keep]
+                    pending = pending[keep:]
+                    break
+                yield pending[: found.end()]
+                closing = re.compile(rf"</{found.group(1)}\s*>", re.IGNORECASE)
+                pending = pending[found.end() :]
+                in_tag = True
+    if closing is None and pending:
+        yield pending
+
+
+def html_text_streamed(chunks: Iterable[str]) -> str:
+    """`html_text` of a document given in pieces, raw-text bodies skipped as they stream."""
+    parser = _Text()
+    for piece in _without_raw_bodies(chunks):
+        if piece:
+            parser.feed(piece)
     parser.close()
     return _tidy("".join(parser.parts))
 

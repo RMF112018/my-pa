@@ -20,6 +20,13 @@ limits: macro-enabled OOXML, `.msg`, `.xlsb`, `.zip`, `.xer`, `.mpp` (MPXJ on
 the image's JRE, `mpxj`), text-shaped files, sniffed files, `.gif`, and legacy
 binary Office (LibreOffice, `office`). A container's members (`members`) are
 read by `walk.Walk`, through this same dispatch, to `MAX_NESTING_DEPTH`.
+
+WP-NIX-6: `heif` photos are converted to PNG by the conversion service
+(`heif-png`) and OCR'd as any image. A single-file extractor that finds another
+format inside (`content_type_mismatch`: a `.pdf` that is a PNG, a `.JPG` written
+as HEIC) hands the file once to the reader its first bytes name
+(`content_signature`, `REROUTABLE_EXTRACTORS`); audio or video bytes are
+labelled `media_format`. The job keeps its own extractor id.
 """
 
 from __future__ import annotations
@@ -34,8 +41,13 @@ from typing import Final
 
 from my_pa.domain.project_documents.containers import WalkItem
 from my_pa.domain.project_documents.extraction import (
+    APPLICATION_DATA,
+    BINARY_UNRECOGNISED,
     CONTAINER_EXTRACTORS,
     IMAGE_EXTRACTORS,
+    MEDIA_FORMAT,
+    MEDIA_SIGNATURE,
+    REROUTABLE_EXTRACTORS,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -43,6 +55,7 @@ from my_pa.domain.project_documents.extraction import (
     OcrEngine,
     PageProgress,
     PassAllowance,
+    content_signature,
 )
 from my_pa.infrastructure.document_extraction import (
     images,
@@ -61,7 +74,7 @@ from my_pa.infrastructure.document_extraction.convert import (
 )
 from my_pa.infrastructure.document_extraction.image_pillow import gif_to_png
 from my_pa.infrastructure.document_extraction.legacy import extract_legacy
-from my_pa.infrastructure.document_extraction.mpp import extract_mpp
+from my_pa.infrastructure.document_extraction.mpp import conversion_problem, extract_mpp
 from my_pa.infrastructure.document_extraction.passwords import PasswordFile
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
@@ -76,6 +89,9 @@ _MACRO: Final = frozenset({"docm", "xlsm", "pptm"})
 _LEGACY: Final = frozenset({"doc", "xls", "ppt"})
 #: A write the machine has no room for: a limit, never the document's fault.
 _NO_ROOM: Final = frozenset({errno.EFBIG, errno.ENOSPC, errno.EDQUOT, errno.ENOMEM})
+#: WP-NIX-6: the bytes `content_signature` reads.
+_SIGNATURE_BYTES: Final = 16
+_MISMATCH: Final = "content_type_mismatch"
 
 
 class NativeExtractors:
@@ -148,7 +164,57 @@ class NativeExtractors:
 
         `hard_deadline` (an extraction child's) is the last moment any single
         recognition may start; a page's tiles are gated against it one by one.
+
+        WP-NIX-6: a single-file extractor's `content_type_mismatch` is read once
+        more by the reader the file's own first bytes name (module docstring).
         """
+
+        def read(chosen: str) -> ExtractionResult:
+            return self._dispatch(
+                chosen,
+                path,
+                limits,
+                allowance,
+                deadline,
+                window,
+                hard_deadline,
+                progress=progress,
+                elevated=elevated,
+                walk=walk,
+                journal=journal,
+            )
+
+        result = read(extractor_id)
+        if result.status is not JobStatus.FAILED or result.reason != _MISMATCH:
+            return result
+        if extractor_id not in REROUTABLE_EXTRACTORS:
+            return result
+        try:
+            with path.open("rb") as handle:
+                found = content_signature(handle.read(_SIGNATURE_BYTES))
+        except OSError:
+            return result
+        if found == MEDIA_SIGNATURE:
+            return ExtractionResult(JobStatus.UNSUPPORTED, MEDIA_FORMAT)
+        if found is None or found == extractor_id or found not in REROUTABLE_EXTRACTORS:
+            return result
+        return read(found)
+
+    def _dispatch(
+        self,
+        extractor_id: str,
+        path: Path,
+        limits: ExtractionLimits,
+        allowance: PassAllowance,
+        deadline: float | None,
+        window: tuple[int, int] | None,
+        hard_deadline: float | None,
+        *,
+        progress: PageProgress | None,
+        elevated: bool,
+        walk: Sequence[WalkItem] | None,
+        journal: Journal | None,
+    ) -> ExtractionResult:
         try:
             if extractor_id == "pdf":
                 return pdf.extract_pdf(
@@ -212,6 +278,11 @@ class NativeExtractors:
                 return markup.extract_html(path, limits, window)
             if extractor_id == "sniff":
                 return markup.extract_sniffed(path, limits, window)
+            if extractor_id == "appdata":
+                read = markup.extract_sniffed(path, limits, window)
+                if read.status is JobStatus.UNSUPPORTED and read.reason == BINARY_UNRECOGNISED:
+                    return replace(read, reason=APPLICATION_DATA)
+                return read
             if extractor_id == "mpp":
                 seconds = conversion_seconds(hard_deadline)
                 return extract_mpp(path, limits, self._converter, self._scratch, seconds, window)
@@ -227,6 +298,25 @@ class NativeExtractors:
                     window,
                     self._candidates,
                 )
+            if extractor_id == "heif":
+                seconds = conversion_seconds(hard_deadline)
+                with self._scratch.workfile(".png") as png:
+                    outcome = self._converter.convert("heif-png", path, png, seconds=seconds)
+                    problem = conversion_problem(outcome)
+                    if problem is not None:
+                        return problem
+                    return images.extract_image(
+                        png,
+                        limits,
+                        allowance,
+                        self._ocr,
+                        deadline,
+                        self._scratch,
+                        window,
+                        hard_deadline,
+                        progress,
+                        render_bytes=self._elevated_render if elevated else None,
+                    )
             if extractor_id == "gif":
                 with self._scratch.workfile(".png") as png:
                     if not gif_to_png(path, png):

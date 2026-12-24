@@ -12,8 +12,8 @@ Nothing here writes.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, Final
+from collections.abc import Callable, Sequence
+from typing import Any, Final, cast
 
 from sqlalchemy import (
     ColumnElement,
@@ -26,10 +26,11 @@ from sqlalchemy import (
     true,
     tuple_,
 )
+from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_order_by
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentRegisterRepository
-from my_pa.domain.project_documents.register import NativeHit, RegisterRow
+from my_pa.domain.project_documents.register import NativeHit, RegisterRow, value_of
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -37,6 +38,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
 )
 from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumentStore
 from my_pa.infrastructure.persistence.tables import (
+    masterformat_codes,
     project_document_classification_jobs,
     project_document_classification_values,
     project_document_extraction_jobs,
@@ -57,6 +59,11 @@ passages = project_document_extraction_passages
 #: The stored vector's configuration (revision `9d4e1b6a2c70`, the CONTENT
 #: passages' `simple`): a constant, never a parameter.
 _SIMPLE: Final[ColumnElement[Any]] = literal_column("'simple'::regconfig")
+#: `aggregate_order_by`, typed: untyped at the declared SQLAlchemy floor (see
+#: `embedding_chunks`).
+aggregate_order_by = cast("Callable[..., ColumnElement[Any]]", _aggregate_order_by)
+#: WP-NIX-7: the classification fields a register row serves besides the summary.
+_SERVED_FIELDS: Final = ("doc_type", "csi_division", "outline")
 _HEADLINE: Final = "MaxFragments=2, MaxWords=40, MinWords=12, StartSel=<<, StopSel=>>"
 
 
@@ -122,6 +129,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 classified.c.classifier_version,
                 classified.c.status,
                 classified.c.classification_status,
+                classified.c.content_basis,
                 classified.c.model_state,
                 classified.c.model_name,
             )
@@ -153,6 +161,71 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
             )
             .order_by(values.c.ordinal)
             .limit(1)
+            .scalar_subquery()
+        )
+
+    def _served(self, principal_id: str, ej: Any, cj: Any) -> Any:  # noqa: ANN401
+        """Scalar: the served fields' values of that classification, in stored order.
+
+        WP-NIX-7: every type and CSI value (0..N, content and path alike, for
+        `domain.project_documents.classification.ranked`) and the outline.
+        """
+        row = func.jsonb_build_object(
+            "field",
+            values.c.field,
+            "value",
+            values.c.value,
+            "qualifier",
+            values.c.qualifier,
+            "method",
+            values.c.method,
+            "confidence",
+            values.c.confidence,
+            "label",
+            values.c.label,
+            "uncertainty",
+            values.c.uncertainty,
+            "evidence",
+            values.c.evidence,
+            "rule_id",
+            values.c.rule_id,
+            "rule_version",
+            values.c.rule_version,
+            "prompt_version",
+            values.c.prompt_version,
+            "model_name",
+            values.c.model_name,
+        )
+        return (
+            select(func.jsonb_agg(aggregate_order_by(row, values.c.ordinal)))
+            .where(
+                partition_criterion(values, capture_context(principal_id)),
+                values.c.project_id == observations.c.project_id,
+                values.c.sha256 == observations.c.sha256,
+                values.c.extractor_id == ej.c.extractor_id,
+                values.c.extractor_version == ej.c.extractor_version,
+                values.c.classifier_id == cj.c.classifier_id,
+                values.c.classifier_version == cj.c.classifier_version,
+                values.c.field.in_(_SERVED_FIELDS),
+            )
+            .scalar_subquery()
+        )
+
+    def _csi_titles(self, principal_id: str, ej: Any, cj: Any) -> Any:  # noqa: ANN401
+        """Scalar: the loaded catalog's title of each CSI code that classification holds."""
+        codes = select(values.c.value).where(
+            partition_criterion(values, capture_context(principal_id)),
+            values.c.project_id == observations.c.project_id,
+            values.c.sha256 == observations.c.sha256,
+            values.c.extractor_id == ej.c.extractor_id,
+            values.c.extractor_version == ej.c.extractor_version,
+            values.c.classifier_id == cj.c.classifier_id,
+            values.c.classifier_version == cj.c.classifier_version,
+            values.c.field == "csi_division",
+        )
+        return (
+            select(func.jsonb_object_agg(masterformat_codes.c.code, masterformat_codes.c.title))
+            .where(masterformat_codes.c.code.in_(codes))
             .scalar_subquery()
         )
 
@@ -195,10 +268,11 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 ej.c.gaps,
                 cj.c.status.label("classification_state"),
                 cj.c.classification_status,
+                cj.c.content_basis,
                 cj.c.model_state,
                 cj.c.model_name,
-                self._value(principal_id, ej, cj, "doc_type").label("doc_type"),
-                self._value(principal_id, ej, cj, "csi_division").label("csi_division"),
+                self._served(principal_id, ej, cj).label("served"),
+                self._csi_titles(principal_id, ej, cj).label("csi_titles"),
                 self._value(principal_id, ej, cj, "summary").label("summary"),
             )
             .select_from(self._joined().outerjoin(ej, true()).outerjoin(cj, true()))
@@ -389,8 +463,9 @@ def _row(row: Row[Any]) -> RegisterRow:
         classification_status=row.classification_status,
         model_state=row.model_state,
         model_name=row.model_name,
-        doc_type=row.doc_type,
-        csi_division=row.csi_division,
+        content_basis=row.content_basis,
+        values=tuple(value_of(item) for item in (row.served or ()) if isinstance(item, dict)),
+        csi_titles={str(code): str(title) for code, title in (row.csi_titles or {}).items()},
         summary=row.summary,
         observed_at=row.version_seen_at.isoformat() if row.version_seen_at else None,
     )

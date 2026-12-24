@@ -98,7 +98,9 @@ __all__ = [
 #: The judgement's task name and prompt version (recorded on every model value).
 MODEL_TASK: Final = "pdi_document_classification"
 #: WP-NIX-5: v2 adds the CSI reference block and the catalog check.
-PROMPT_VERSION: Final = "pdi-classify-prompt-v2"
+#: WP-NIX-7c: v3 offers the larger type vocabulary (Resume, Policy, Estimate, Manual,
+#: Warranty).
+PROMPT_VERSION: Final = "pdi-classify-prompt-v3"
 MAX_SUMMARY: Final = 500
 MAX_ROLES: Final = 8
 MAX_IDENTIFIERS: Final = 20

@@ -10,9 +10,13 @@ cached result); nothing is evaluated or executed. Units and locators are those
 of `.xlsx`: `'Sheet'!A1:F40`, one line `REF: value` per non-empty cell, and
 `'Sheet' comments`, one line `REF: text` per note.
 
+WP-NIX-6: threaded comments, text boxes, charts and SmartArt (XML parts even in
+a binary workbook) are read as `.xlsx` reads them (`ooxml._sheet_extras`).
 What is there and not read is a gap, by the `.xlsx` reader's name where it has
-one: `threaded_comments_not_extracted`, `drawing_text_not_extracted`, charts,
-SmartArt and embedded objects, `macros: macros_not_executed`, `sheet_limit`.
+one: embedded objects, `macros: macros_not_executed`, `sheet_limit`, and a
+thread, drawing, chart or SmartArt that is absent or does not parse
+(`threaded_comments_unreadable`, `drawing_text_unreadable`, `chart_unreadable`,
+`smartart_unreadable`).
 Besides those: `formulas_not_extracted` (a formula is stored compiled, and
 `.xlsx` has its text), `comments_not_extracted` (a notes part that is missing or
 not one), `cells_not_extracted` (a cell record of a kind this reader does not
@@ -44,9 +48,9 @@ from my_pa.infrastructure.document_extraction.ooxml import (
     MAX_ROW,
     Passwords,
     _add,
+    _add_extras,
     _column_letters,
     _Gaps,
-    _has_drawing_text,
     _main_part,
     _no_passwords,
     _not_extracted,
@@ -55,6 +59,7 @@ from my_pa.infrastructure.document_extraction.ooxml import (
     _RefusedError,
     _relationships,
     _run,
+    _sheet_extras,
 )
 
 __all__ = ["ENGINE_VERSION", "extract_xlsb"]
@@ -273,9 +278,15 @@ def _notes(package: _Package, part: str) -> list[str] | None:
 
 
 def _sheet_related(
-    package: _Package, part: str, name: str, collector: UnitCollector, gaps: _Gaps
+    package: _Package,
+    part: str,
+    name: str,
+    collector: UnitCollector,
+    gaps: _Gaps,
+    extras: list[tuple[str, str]],
 ) -> None:
-    """A sheet's notes (extracted), its threaded comments, drawings and objects (gaps)."""
+    """A sheet's notes (extracted), its embedded objects (gaps); WP-NIX-6: its threaded
+    comments, text boxes, charts and SmartArt queued in `extras` (`ooxml._sheet_extras`)."""
     related = _relationships(package, part)
     where = _quoted(name)
     for kind, target in related.values():
@@ -285,13 +296,8 @@ def _sheet_related(
                 gaps.add(where, "comments_not_extracted")
             elif notes:
                 _add(collector, f"{where} comments", "\n".join(notes), _METHOD)
-        elif kind.endswith("/threadedComment"):
-            gaps.add(where, "threaded_comments_not_extracted")
-        elif kind.endswith("/drawing"):
-            for code in sorted(_not_extracted(_relationships(package, target))):
-                gaps.add(where, code)
-            if not package.has(target) or _has_drawing_text(package, target):
-                gaps.add(where, "drawing_text_not_extracted")
+        else:
+            _sheet_extras(package, kind, target, where, gaps, extras)
     for code in sorted(_not_extracted(related)):
         gaps.add(where, code)
 
@@ -331,14 +337,15 @@ def _workbook(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
             strings = [
                 _wide(data, 1)[0] for record, data in _records(package, part) if record == biff12.SI
             ]
+    extras: list[tuple[str, str]] = []
     for name, kind, sheet in sheets:
         if not package.has(sheet):
             gaps.add(_quoted(name), "sheet_missing")
             continue
         if not kind.endswith(_CELLLESS):
             _sheet(package, sheet, name, strings, collector, gaps)
-        _sheet_related(package, sheet, name, collector, gaps)
-    return len(sheets)
+        _sheet_related(package, sheet, name, collector, gaps, extras)
+    return len(sheets) + _add_extras(collector, extras, _METHOD)
 
 
 def extract_xlsb(

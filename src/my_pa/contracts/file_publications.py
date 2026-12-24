@@ -283,6 +283,14 @@ class FilePublicationRepository(ABC):
 
     @abstractmethod
     def lock_unreleased(
-        self, principal_id: str, workspace_id: str, limit: int
+        self,
+        principal_id: str,
+        workspace_id: str,
+        limit: int,
+        *,
+        after: FilePublicationRecord | None = None,
     ) -> tuple[FilePublicationRecord, ...]:
-        """Lock one workspace's publications with held space of settled work; skip locked ones."""
+        """Lock one workspace's publications with held space of settled work; skip locked ones.
+
+        Oldest first; `after` continues behind the last one of an earlier answer.
+        """

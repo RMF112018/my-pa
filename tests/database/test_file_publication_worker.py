@@ -377,6 +377,28 @@ def test_a_cancel_between_files_closes_the_publication_in_the_same_pass(
     assert (_holds(bench), bench.staged()) == (0, [])
 
 
+def test_a_cancel_just_before_a_file_is_begun_ends_the_pass_quietly(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker has already read that the item is ready; only the fence tells it now."""
+    publication = _sealed(bench, [entry("a"), entry("b")])
+    store = bench.stores["direct"]
+    real = store.exclusive_upload
+
+    def cancelling(upload_id: str) -> Any:  # noqa: ANN401 - the store's own signature
+        bench.ledger.cancel(CREATOR, publication)
+        return real(upload_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "exclusive_upload", cancelling)
+        patched.setattr(bench.ledger, "sweep", lambda _principal: None)
+        assert bench.worker().run_once(PRINCIPAL) == publication
+    state, items = _states(bench, publication)
+    assert (state, {each[0] for each in items.values()}) == ("CANCELLED", {"cancelled"})
+    assert _attempts(bench) == []
+    assert not (bench.roots["direct"] / "a").exists()
+
+
 def test_an_approval_workspace_is_never_claimed(bench: Bench) -> None:
     _sealed(bench, [entry("a")], workspace="work")
     assert bench.worker().run_once(PRINCIPAL) is None
@@ -475,6 +497,35 @@ def test_one_publication_that_cannot_be_swept_holds_up_no_other(
     monkeypatch.undo()
     bench.worker().run_once(PRINCIPAL)
     assert (_held_by(bench), bench.staged()) == (set(), [])
+
+
+def test_as_many_stuck_publications_as_a_sweep_takes_starve_no_newer_one(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In one sweep, and with some at the same instant and some later."""
+    stuck = {_abandoned(bench, number, workspace="direct") for number in (1, 2)}
+    bench.at += 1
+    stuck.add(_abandoned(bench, 3, workspace="direct"))
+    bench.at += 1
+    newer = {_abandoned(bench, number, workspace="direct") for number in (4, 5, 6)}
+    store = bench.stores["direct"]
+    names = {bench.item(each, "a")["staged_upload_id"] for each in stuck}
+    real = store.discard_upload
+
+    def discard(upload_id: str) -> bool:
+        if upload_id in names:
+            raise FileWorkspaceUnavailableError
+        return real(upload_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "discard_upload", discard)
+        assert _held_by(bench) == stuck | newer
+        for _ in range(2):  # three newer ones, two to a sweep at least
+            bench.ledger.sweep(PRINCIPAL, limit=2)
+        assert _held_by(bench) == stuck
+    for _ in range(2):
+        bench.ledger.sweep(PRINCIPAL, limit=2)
+    assert _held_by(bench) == set()
 
 
 @pytest.mark.parametrize("away", ["direct", "work"])

@@ -38,6 +38,13 @@ request is made here, synchronously, off the event loop:
   401 `ticket_invalid` and the caller verifies with `files.stat` (contract
   section 10.1).
 
+- **Bulk publication tickets** (BWFP WP3) use the same upload route, token and
+  standing re-check, and are told apart by their id. `FilePublicationStaging`
+  says which item one may write to, on every request and every few seconds while
+  a body streams; the bytes only ever reach private staging, and the completing
+  PATCH stages the item instead of finalizing a file. Without a composed
+  `publications` such a ticket is `ticket_invalid`.
+
 Refusals are the domain's `FilesRefusal` (a section 7 token), `FilesArgumentError`
 (a malformed header), `RangeNotSatisfiableError`, `DeniedError`, or the store's
 `FileWorkspaceUnavailableError`; none names a path, a token or a body byte.
@@ -46,13 +53,16 @@ Refusals are the domain's `FilesRefusal` (a section 7 token), `FilesArgumentErro
 from __future__ import annotations
 
 import hmac
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 from my_pa.application.commands import FinalizeFileUpload
 from my_pa.application.errors import DeniedError
+from my_pa.application.file_publication import PublicationUpload
+from my_pa.application.file_publication_staging import FilePublicationStaging
 from my_pa.application.file_workspace import ComposedFileWorkspace
 from my_pa.application.service import ApplicationService
 from my_pa.contracts.ports import (
@@ -69,6 +79,7 @@ from my_pa.contracts.v1.envelope import RequestMetadata, ResponseEnvelope
 from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.publication_ledger import parse_publication_ticket_id
 from my_pa.domain.files.transfer import (
     DOWNLOAD_ID_PREFIX,
     UPLOAD_ID_PREFIX,
@@ -124,6 +135,14 @@ class FileTransferAccess:
 
     ticket: FileTransferRecord
     standing: RemoteClientStanding = field(repr=False)
+    #: The publication item this ticket stages; `None` for a single-file ticket.
+    publication: PublicationUpload | None = None
+
+    @property
+    def staged_upload_id(self) -> str:
+        """The staged object's own id, which a publication's ticket id only names."""
+        held = self.publication
+        return self.ticket.transfer_id if held is None else held.staged_upload_id
 
     @property
     def principal(self) -> Principal:
@@ -154,7 +173,12 @@ class FileTransferGate:
         workspaces: Sequence[ComposedFileWorkspace] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         browser_client_ids: frozenset[str] = frozenset(),
+        publications: FilePublicationStaging | None = None,
+        stream_recheck_seconds: float = 5.0,
     ) -> None:
+        #: `None` is bulk publication off.
+        self._publications: Final = publications
+        self._stream_recheck: Final = stream_recheck_seconds
         self._service = service
         if workspaces is None:
             if store is None:
@@ -205,7 +229,24 @@ class FileTransferGate:
             or not ticket.client_ref.startswith(_REMOTE_CLIENT_REF)
         ):
             raise _ticket_invalid()
-        return self._standing_checked(kind, ticket, now)
+        return self._admitted(kind, ticket, now)
+
+    def _admitted(
+        self, kind: FileTransferKind, ticket: FileTransferRecord, now: datetime
+    ) -> FileTransferAccess:
+        """The client's standing and, for a publication's ticket, the item it stages."""
+        if parse_publication_ticket_id(ticket.transfer_id) is None:
+            return self._standing_checked(kind, ticket, now)
+        upload = (
+            None
+            if self._publications is None
+            else self._publications.upload(
+                ticket.owner_principal_id, ticket.client_ref, ticket.transfer_id
+            )
+        )
+        if upload is None or upload.workspace_id != ticket.workspace_id:
+            raise _ticket_invalid()
+        return replace(self._standing_checked(kind, ticket, now), publication=upload)
 
     def authenticate_resource(
         self, path_id: object, *, principal_id: str, oauth_client_id: str | None
@@ -305,7 +346,7 @@ class FileTransferGate:
 
     def upload_offset(self, access: FileTransferAccess) -> int:
         """The staged byte count: the upload's current `Upload-Offset`."""
-        return self._space(access).staging_store.upload_offset(access.ticket.transfer_id)
+        return self._space(access).staging_store.upload_offset(access.staged_upload_id)
 
     def upload_ceiling(self, access: FileTransferAccess, offset: int) -> int:
         """The most bytes the upload may hold after one PATCH starting at `offset`.
@@ -352,6 +393,13 @@ class FileTransferGate:
         from what it holds now to the new staged length, in one short unit of
         work; a row that cannot move there is `offset_mismatch`.
         """
+        if access.publication is not None and self._publications is not None:
+            return self._publications.append(
+                access.publication,
+                offset,
+                self._watched(access, chunks),
+                limit=self.upload_ceiling(access, offset),
+            )
         upload_id = access.ticket.transfer_id
         position = self._space(access).staging_store.append_upload(
             upload_id, offset, chunks, limit=self.upload_ceiling(access, offset)
@@ -379,10 +427,17 @@ class FileTransferGate:
                 raise UploadOffsetMismatch(position)
         return position
 
-    def finalize(
-        self, access: FileTransferAccess, completion: UploadCompletion
-    ) -> ResponseEnvelope:
-        """`files.upload.finalize` through `invoke`, as the ticket's client (see the docstring)."""
+    def _watched(self, access: FileTransferAccess, chunks: Iterable[bytes]) -> Iterator[bytes]:
+        """`chunks` until the ticket, its item or its client's grants stop allowing it."""
+        due = time.monotonic() + self._stream_recheck
+        for chunk in chunks:
+            if time.monotonic() >= due:
+                self._admitted(FileTransferKind.UPLOAD, access.ticket, self._clock())
+                due = time.monotonic() + self._stream_recheck
+            yield chunk
+
+    @staticmethod
+    def _may_finalize(access: FileTransferAccess) -> None:
         grants = access.standing.capability_purposes
         if not (
             (Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING) in grants
@@ -391,6 +446,24 @@ class FileTransferGate:
             # The same 403 as a missing issuing grant; `invoke` would refuse it
             # too (`unsupported`), after this request had been audited.
             raise DeniedError()
+
+    def complete_publication(
+        self, access: FileTransferAccess, completion: UploadCompletion
+    ) -> dict[str, Any]:
+        """Stage the item, under the grants a single upload needs to finish."""
+        if access.publication is None or self._publications is None:
+            raise _ticket_invalid()
+        self._may_finalize(access)
+        return self._publications.complete(access.publication, completion)
+
+    def finalize(
+        self, access: FileTransferAccess, completion: UploadCompletion
+    ) -> ResponseEnvelope:
+        """`files.upload.finalize` through `invoke`, as the ticket's client (see the docstring)."""
+        if access.publication is not None:
+            raise _ticket_invalid()  # a publication's bytes are installed only after its seal
+        self._may_finalize(access)
+        grants = access.standing.capability_purposes
         upload_id = access.ticket.transfer_id
         command = FinalizeFileUpload(
             workspace_id=access.ticket.workspace_id,

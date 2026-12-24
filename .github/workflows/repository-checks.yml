@@ -701,6 +701,7 @@ jobs:
             tests/migration/test_personal_data_containment.py \
             tests/schema/test_files_workspace_migration.py \
             tests/security/test_cpm_workbench_security.py \
+            tests/security/test_files_publication_guard.py \
             tests/unit/test_frontend_protection_ledger.py \
             tests/unit/test_goodnotes_rollout.py \
             tests/unit/test_goodnotes_tbr_preservation.py \

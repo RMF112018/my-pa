@@ -8,6 +8,7 @@ gateway:
 - `PATCH /files/v1/uploads/{id}`: the raw body appended at `Upload-Offset`, 204
   with the new offset; with `Upload-Complete: sha256=<hex>, length=<n>`, then
   `files.upload.finalize` through `ApplicationService.invoke`, 200 and its result;
+  (a bulk publication's ticket: the item is staged, 200, and nothing is installed);
 - `GET /files/v1/downloads/{id}`: the file, or one `Range: bytes=a-b` of it (206).
 
 This module maps HTTP to `application.file_transfer.FileTransferGate` and back;
@@ -40,7 +41,8 @@ the gate decides. The rules the transport itself owns:
   the `/mcp` semaphores: an authenticated request that finds none free is 503
   with `Retry-After` and nothing read. Concurrent PATCHes of one upload are
   serialized by a per-upload lock, behind the store's offset check and the
-  row's offset CAS.
+  row's offset CAS. A bulk publication's PATCH never takes the last free slot,
+  so a batch that fills the rest leaves one for ordinary transfers.
 - **Off the event loop.** Every store and database call runs in a worker
   thread. The body is bridged into that thread one chunk at a time
   (`_BodyChunks`: the thread asks the loop for the next chunk and waits for it),
@@ -83,7 +85,11 @@ from my_pa.application.file_transfer import (
     FileTransferGate,
     UploadOffsetMismatch,
 )
-from my_pa.contracts.ports import FileTransferKind, FileWorkspaceUnavailableError
+from my_pa.contracts.ports import (
+    FileTransferKind,
+    FileWorkspaceBusyError,
+    FileWorkspaceUnavailableError,
+)
 from my_pa.contracts.v1.envelope import ResponseEnvelope
 from my_pa.domain.files.errors import (
     FilesArgumentError,
@@ -212,6 +218,8 @@ def _failure(error: BaseException) -> JSONResponse:
         return _error("invalid_request", None, 400)
     if isinstance(error, DeniedError):
         return _error("denied", None, 403)
+    if isinstance(error, FileWorkspaceBusyError):
+        return _busy()
     if isinstance(error, FileWorkspaceUnavailableError):
         return _error("unavailable", None, 503)
     if isinstance(error, _AuthBusy):
@@ -350,6 +358,8 @@ class _FileTransferEndpoint:
         self._gate = gate
         self._kind = kind
         self._slots = slots
+        #: What a publication leaves free; a single slot is shared as it is.
+        self._spare = 1 if slots[0] > 1 else 0
         self._auth_slots = auth_slots
         self._locks = upload_locks
         self._idle = body_idle_timeout_seconds
@@ -359,9 +369,9 @@ class _FileTransferEndpoint:
 
     # ---- shared plumbing --------------------------------------------------------
 
-    def _take_slot(self, held: _Held) -> bool:
-        """Non-blocking: one of the free slots, or `False` (the loop is one thread)."""
-        if self._slots[0] <= 0:
+    def _take_slot(self, held: _Held, *, leaving: int = 0) -> bool:
+        """Non-blocking: a free slot beyond `leaving`, or `False` (the loop is one thread)."""
+        if self._slots[0] <= leaving:
             return False
         self._slots[0] -= 1
 
@@ -482,12 +492,12 @@ class _FileTransferEndpoint:
         # Authenticated first -- an unauthenticated caller only ever learns the
         # one 401 -- and refused before it may hold a slot or queue behind the
         # upload's lock.
-        await self._authenticate(held, upload_id, authorization)
+        first = await self._authenticate(held, upload_id, authorization)
         presented = parse_upload_offset(request.headers.get("upload-offset"))
         raw_complete = request.headers.get("upload-complete")
         completion = None if raw_complete is None else parse_upload_complete(raw_complete)
         content_length = _content_length(request)
-        if not self._take_slot(held):
+        if not self._take_slot(held, leaving=0 if first.publication is None else self._spare):
             return _busy()
         lock = self._lock_for(upload_id, held)
         async with asyncio.timeout(self._idle):
@@ -518,6 +528,11 @@ class _FileTransferEndpoint:
     async def _finalize(
         self, held: _Held, access: FileTransferAccess, completion: UploadCompletion
     ) -> Response:
+        if access.publication is not None:
+            staged = await self._offload(
+                held, lambda: self._gate.complete_publication(access, completion)
+            )
+            return JSONResponse(staged, status_code=200, headers=_NO_STORE)
         envelope = await self._offload(held, lambda: self._gate.finalize(access, completion))
         return _envelope_answer(envelope)
 

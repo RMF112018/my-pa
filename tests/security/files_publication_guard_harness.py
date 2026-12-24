@@ -555,6 +555,10 @@ class World:
 # ---- a process that dies ---------------------------------------------------------------
 
 
+#: Death points of a replacement that is not made to refuse.
+SWAPPING = ("after-preimage-link", "after-exchange")
+
+
 def _child(base: str, state: str, change_id: str, point: str) -> None:
     """Approve `change_id` and die at `point` (the link refused, for the refusal points)."""
     world = World(Path(base), Path(state))
@@ -563,6 +567,7 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
         if (point, event) in {
             ("after-displacement", "rename-original"),
             ("after-exchange", "exchange"),
+            ("after-preimage-link", "link"),
         }:
             os._exit(9)
 
@@ -579,7 +584,7 @@ def _child(base: str, state: str, change_id: str, point: str) -> None:
             os._exit(9)
 
     world.pending.replace = persisted  # type: ignore[method-assign]
-    refused = None if "applied" in point or point == "after-exchange" else errno.EPERM
+    refused = None if "applied" in point or point in SWAPPING else errno.EPERM
     with recorded(world.root, "f", fail_link=refused, after=die):
         world.approve(change_id)
     os._exit(0)

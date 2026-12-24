@@ -117,6 +117,7 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.files.errors import FilesArgumentError, FilesRefusal
 from my_pa.domain.files.paths import parse_path
+from my_pa.domain.files.publication_ledger import parse_publication_ticket_id
 from my_pa.domain.files.sdcc_placement import PlacementDeniedError, SDCRPlacementGate
 from my_pa.domain.files.transfer import (
     BROWSER_DOWNLOAD_INSTRUCTIONS,
@@ -1138,6 +1139,10 @@ class FileWorkspaceApplication:
             raise _refusal(FilesReason.VERSION_CONFLICT)
 
     def _owned_upload(self, call: _Call, upload_id: str) -> FileTransferRecord:
+        if parse_publication_ticket_id(upload_id) is not None:
+            # A bulk publication's ticket only stages: no single-file operation
+            # may finalize or abort it.
+            raise NotFoundError(SafeDetail.NOT_FOUND)
         ticket = call.rows.get_transfer(upload_id, principal_id=call.owner, for_update=True)
         if (
             ticket is None

@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,8 +43,13 @@ from my_pa.application.commands import (
     Command,
     WriteFileText,
 )
+from my_pa.application.file_publication_staging import FilePublicationStaging
 from my_pa.application.file_transfer import FileTransferGate
-from my_pa.application.file_workspace import FILE_WORKSPACE_CAPABILITIES, FileWorkspaceApplication
+from my_pa.application.file_workspace import (
+    FILE_WORKSPACE_CAPABILITIES,
+    ComposedFileWorkspace,
+    FileWorkspaceApplication,
+)
 from my_pa.application.service import ApplicationService
 from my_pa.contracts.ports import UnitOfWork
 from my_pa.contracts.v1.capabilities import EffectiveLimits
@@ -180,6 +185,11 @@ class Harness:
         body_idle_timeout_seconds: float = 30.0,
         download_deadline_seconds: float = 600.0,
         download_recheck_seconds: float = 5.0,
+        publications: Callable[
+            [ComposedFileWorkspace, Callable[[], UnitOfWork]], FilePublicationStaging
+        ]
+        | None = None,
+        stream_recheck_seconds: float = 5.0,
     ) -> None:
         self.root = root
         self.engine = create_database_engine(url)
@@ -231,6 +241,15 @@ class Harness:
             workspace_id=WORKSPACE,
             max_upload_bytes=max_upload_bytes,
             remote_writes_enabled=remote_writes_enabled,
+            publications=None
+            if publications is None
+            else publications(
+                ComposedFileWorkspace(
+                    workspace_id=WORKSPACE, store=store, max_upload_bytes=max_upload_bytes
+                ),
+                unit_of_work,
+            ),
+            stream_recheck_seconds=stream_recheck_seconds,
         )
         self.app = create_remote_mcp_app(
             self.service,

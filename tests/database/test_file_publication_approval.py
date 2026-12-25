@@ -716,7 +716,7 @@ def test_a_record_that_says_applying_approves_nothing(bench: Bench, path: str) -
 
 def test_recovery_goes_to_the_ledgers_path(bench: Bench) -> None:
     """A record altered after the approval names no other place."""
-    _sealed(bench, entry("p/x"), _replacing(bench))
+    _sealed(bench, entry("p/x"), entry("a"))
     bench.requester().run_once(PRINCIPAL)
     asked = _asked(bench)
     killed("approve", _child(bench, change=asked["p"], point="approved-directory"))
@@ -728,12 +728,14 @@ def test_recovery_goes_to_the_ledgers_path(bench: Bench) -> None:
 
     altered("p")
     bench.operator.reconcile("work")
-    assert _visible(bench) == {"a": OLD, "p": None}
-    killed("approve", _child(bench, change=asked["a"], point="installed"))
+    assert _visible(bench) == {"p": None}
+    killed("approve", _child(bench, change=asked["a"], point="linked"))
     altered("a")
     bench.operator.reconcile("work")
     (item,) = bench.rows("file_publication_items", where="item_id = 'a'")
-    assert item["state"] in {"verified", "applied_unverified"}
+    # Its staged name is still there and proves the file at the ledger's path. At the
+    # forged one there is nothing, which would be `indeterminate`.
+    assert item["state"] == "verified"
 
 
 def _displaced(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:

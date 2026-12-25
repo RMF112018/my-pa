@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 from sqlalchemy import select
@@ -165,6 +165,8 @@ def _planes_from_settings(settings: Settings) -> ChatLLMCompositionPlanes:
         # Files workspace (chatllm-data-v14): the 17 `files.*` names, composed
         # exactly when `MY_PA_FILES_WORKSPACE_ROOT` composes the store.
         files_workspace=settings.files_workspace_is_composed(),
+        # BWFP WP6 (chatllm-data-v38, v39): the 6 `files.publication.*` names.
+        files_publication=settings.files_publication_enabled,
         # Communications intelligence WP4-S5 (chatllm-data-v17): the 3
         # `communications.*` reads, composed exactly when the read switch is on;
         # meeting context WP5-S5 (chatllm-data-v21) adds `meetings.context.read`
@@ -431,8 +433,21 @@ def _run_knowledge_profile_command(
     return 0
 
 
+_FILES_APPROVAL_COMMANDS: Final = frozenset(
+    {
+        "files-pending",
+        "files-show",
+        "files-approve",
+        "files-deny",
+        "files-reconcile",
+        "files-close-unknown",
+    }
+)
+
+
 def _run_files_approval_command(args: argparse.Namespace, settings: Settings) -> int:
-    """`files-pending`, `files-show`, `files-approve`, `files-deny` (contract section 18.5).
+    """`files-pending`, `files-show`, `files-approve`, `files-deny` (contract section 18.5),
+    and `files-reconcile` and `files-close-unknown` for bulk publications.
 
     Prints JSON. Exit 0 when the change was listed, shown, applied or denied; 1
     when an approval ended `failed` or `expired`, or could not prove its outcome
@@ -448,6 +463,15 @@ def _run_files_approval_command(args: argparse.Namespace, settings: Settings) ->
         if args.command == "files-show":
             shown = operator.show(args.workspace, args.pending_change_id)
             print(json.dumps(shown, indent=2, sort_keys=True))
+            return 0
+        if args.command == "files-reconcile":
+            operator.reconcile(args.workspace)
+            left = operator.list_pending(args.workspace)
+            print(json.dumps({"pending": left}, indent=2, sort_keys=True))
+            return 0
+        if args.command == "files-close-unknown":
+            closed = operator.close_unknown(args.workspace, args.pending_change_id, args.binding)
+            print(json.dumps(closed, indent=2, sort_keys=True))
             return 0
         if args.command == "files-deny":
             decided = operator.deny(args.workspace, args.pending_change_id)
@@ -532,8 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     files_deny = sub.add_parser("files-deny")
     files_deny.add_argument("--workspace", required=True)
     files_deny.add_argument("--pending-change-id", required=True)
+    # Bulk publications (BWFP): settle what an apply that died left behind, and give
+    # back what was kept for an outcome nobody could prove, once a person has looked.
+    files_reconcile = sub.add_parser("files-reconcile")
+    files_reconcile.add_argument("--workspace", required=True)
+    files_close = sub.add_parser("files-close-unknown")
+    files_close.add_argument("--workspace", required=True)
+    files_close.add_argument("--pending-change-id", required=True)
+    files_close.add_argument("--binding", required=True)
     args = parser.parse_args(argv)
-    if args.command in {"files-pending", "files-show", "files-approve", "files-deny"}:
+    if args.command in _FILES_APPROVAL_COMMANDS:
         return _run_files_approval_command(args, load_settings())
     if args.command == "grant":
         refusal = raw_grant_refusal(args.capability, args.purpose)

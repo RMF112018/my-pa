@@ -29,6 +29,7 @@ from tests import pins
 
 from my_pa.adapters.mcp.server import published_tools
 from my_pa.application.capabilities import build_capability_manifest, build_readiness_report
+from my_pa.application.file_publication_operations import FILE_PUBLICATION_CAPABILITIES
 from my_pa.application.file_workspace import FILE_WORKSPACE_CAPABILITIES
 from my_pa.application.service import (
     _COMMUNICATIONS_CAPABILITIES,
@@ -408,6 +409,9 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
         # Files workspace WP5: the 17 `files.*` names, served only with the
         # workspace store (`MY_PA_FILES_WORKSPACE_ROOT`, unset by default).
         or capability in FILE_WORKSPACE_CAPABILITIES
+        # BWFP WP6: the 6 `files.publication.*` names, behind
+        # `MY_PA_FILES_PUBLICATION_ENABLED` on top of that workspace (default off).
+        or capability in FILE_PUBLICATION_CAPABILITIES
         # Communications intelligence WP4-S5: the 3 `communications.*` reads,
         # behind `MY_PA_COMMUNICATIONS_ENABLED` (default off), and meeting
         # context WP5-S5's `meetings.context.read` and WP-MS3's two override
@@ -423,7 +427,7 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     default = len(frozenset(_HANDLERS) - withheld_families)
     withheld = total - default
     assert implemented == total
-    assert len(withheld_families) == 192
+    assert len(withheld_families) == 198
     assert unwired == set()
     # Phase B's additions all arrived on the withheld side; GSQS B0's pair is
     # composed by default, and `RI-ENT-WP-10`'s five record-family reads arrived
@@ -513,7 +517,7 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     # PREPLOOP WP2/WP3 +4, PREPLOOP WP4 +7, PREPLOOP WP5/WP6 +6, WP-RMNT-1 +3,
     # WP-ELR-2a +1, WP-PDI-3 +8 (no switch), WP-CITE +1 (no switch), WP-NIX-2 +2
     # (no switch).
-    assert default == 171 and withheld == 192
+    assert default == 171 and withheld == 198
 
     # Exercise the same application and MCP publication composition that owns
     # the current 91-tool measurement. GoodNotes pull is part of that measured

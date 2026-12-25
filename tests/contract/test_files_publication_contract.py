@@ -19,6 +19,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from mcp.server.streamable_http_manager import RequestBodyLimitMiddleware
 from mcp.types import JSONRPCRequest
+from tests.conftest import DEFAULT_LIMITS
 from tests.contract.files_publication.build_contract import render
 from tests.contract.files_publication.model import Model
 
@@ -27,7 +28,9 @@ from my_pa.adapters.mcp.server import _document
 from my_pa.adapters.mcp.tools import TOOLS
 from my_pa.adapters.normalization import _BUILDERS, MAX_REQUEST_BYTES
 from my_pa.application.errors import InvalidRequestError, SafeDetail
-from my_pa.application.service import _HANDLERS
+from my_pa.application.file_publication_operations import FILE_PUBLICATION_CAPABILITIES
+from my_pa.application.service import _HANDLERS, ApplicationService
+from my_pa.contracts.ports import UnitOfWork
 from my_pa.contracts.v1.errors import ErrorCode
 from my_pa.domain.files import publication as contract
 from my_pa.domain.files.publication import PublicationRefusal, decide_request_key, parse_inventory
@@ -510,20 +513,29 @@ def test_refusal_details_map_to_existing_public_codes() -> None:
     }
     assert raised <= details
     known = {detail.value for detail in SafeDetail}
-    # The additive `SafeDetail` delta, stated so that it cannot grow unnoticed.
-    assert sorted(details - known) == TABLES["errors_delta"]
+    # The additive `SafeDetail` delta is admitted (WP6), but for the denial, whose
+    # public answer says nothing beyond its code.
+    assert set(TABLES["errors_delta"]) - known == details - known == {"denied"}
 
 
-# ---- nothing is registered, and single-file behavior is unchanged ----------------------
+# ---- the names are registered, and single-file behavior is unchanged ----------------------
 
 
-def test_no_publication_name_is_registered_anywhere() -> None:
+def test_the_six_names_are_registered_and_served_only_when_composed() -> None:
     names = set(TABLES["operations"])
-    assert len(names) == 5
-    assert not names & {capability.value for capability in Capability}
-    assert not names & {tool.name for tool in TOOLS}
-    assert not names & {capability.value for capability in {*_HANDLERS, *_BUILDERS}}
-    assert not {"file_publication_authoring", "file_publication_read"} & {p.value for p in Purpose}
+    assert len(names) == 6
+    assert names == {capability.value for capability in FILE_PUBLICATION_CAPABILITIES}
+    assert names <= {tool.name for tool in TOOLS}
+    assert names <= {capability.value for capability in _HANDLERS}
+    assert names <= {capability.value for capability in _BUILDERS}
+    assert {"file_publication_authoring", "file_publication_read"} <= {p.value for p in Purpose}
+
+    def unit_of_work() -> UnitOfWork:  # never called
+        raise AssertionError
+
+    service = ApplicationService(unit_of_work=unit_of_work, limits=DEFAULT_LIMITS)
+    served = service.available_capabilities
+    assert not FILE_PUBLICATION_CAPABILITIES & served
     assert build_file_transfer_routes.__module__ == "my_pa.adapters.http.files_transfer"
 
 
@@ -556,12 +568,20 @@ def test_a_legacy_payload_is_still_admitted_and_takes_no_publication_field(
 
 
 def test_the_17_single_file_tools_are_byte_identical_to_the_baseline() -> None:
-    """The digest was computed from `5ca3547e` itself, not from this tree."""
+    """The digest was computed from `5ca3547e` itself, not from this tree.
+
+    Every tool's envelope lists every purpose, so the two WP6 added are taken out
+    of it first: they are the whole difference.
+    """
     tools = [
         tool.model_dump(mode="json", by_alias=True)
         for tool in TOOLS
-        if tool.name.startswith("files.")
+        if tool.name.startswith("files.") and not tool.name.startswith("files.publication.")
     ]
     assert len(tools) == 17
+    for tool in tools:
+        purposes = tool["inputSchema"]["$defs"]["Purpose"]["enum"]
+        assert purposes[-2:] == ["file_publication_read", "file_publication_authoring"]
+        del purposes[-2:]
     encoded = json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(encoded).hexdigest() == TABLES["baseline_files_tools_sha256"]

@@ -80,6 +80,7 @@ from my_pa.domain.common.citation import CitationEnforcement
 from my_pa.domain.extraction.text import MAX_EXTRACTED_CHARACTERS
 from my_pa.domain.files.errors import FilesDomainError
 from my_pa.domain.files.paths import parse_path
+from my_pa.domain.files.publication_observers import ObserverAssignment, parse_observers
 from my_pa.domain.files.workspaces import (
     WorkspaceConfig,
     WorkspaceConfigError,
@@ -564,6 +565,21 @@ class Settings(StrictModel):
     files_workspaces: str = ""
     #: Contract section 18.3: a pending change's lifetime, 60..86400 s.
     files_approval_ttl_seconds: int = Field(default=900, ge=60, le=86400)
+    #: BWFP WP6: env `MY_PA_FILES_PUBLICATION_ENABLED` composes the five
+    #: `files.publication.*` names over the files workspaces, and their worker
+    #: plane. Off (the default) they do not exist. Needs a files workspace.
+    files_publication_enabled: bool = False
+    #: BWFP WP6: env `MY_PA_FILES_PUBLICATION_ADMITTING` lets a new publication
+    #: begin. Off (the default), those that exist still go on, settle and can be
+    #: read: turning it off is how the feature is stopped without losing work.
+    files_publication_admitting: bool = False
+    #: BWFP WP6: how often the `publications` worker plane looks for work, 1..300 s.
+    files_publication_poll_seconds: int = Field(default=5, ge=1, le=300)
+    #: BWFP WP7: env `MY_PA_FILES_PUBLICATION_OBSERVERS`, which OAuth client may
+    #: watch what which other publishes, and under which folder
+    #: (`workspace=folder;creator=id;observers=id|id`, comma separated). Empty (the
+    #: default): only its creator sees a publication. Not a secret.
+    files_publication_observers: str = ""
     #: Contract section 18.5: `alias=path` apply mounts, read only by the
     #: operator apply command; never set on a serving process.
     files_apply_roots: str = ""
@@ -2063,6 +2079,10 @@ class Settings(StrictModel):
                     "MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE must be a relative files-workspace path"
                 ) from None
 
+    def files_publication_observer_assignments(self) -> tuple[ObserverAssignment, ...]:
+        """BWFP WP7: `MY_PA_FILES_PUBLICATION_OBSERVERS`, one observer to a row."""
+        return parse_observers(self.files_publication_observers)
+
     def _check_files_workspaces(self) -> None:
         """Contract section 18.1: one source of truth, a well-formed list, known apply aliases."""
         if self.files_workspaces.strip() and self.files_workspace_root.strip():
@@ -2086,6 +2106,26 @@ class Settings(StrictModel):
         }
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
+        if self.files_publication_enabled and not configs:
+            raise SettingsError("MY_PA_FILES_PUBLICATION_ENABLED requires a files workspace")
+        if self.files_publication_admitting and not self.files_publication_enabled:
+            raise SettingsError(
+                "MY_PA_FILES_PUBLICATION_ADMITTING requires MY_PA_FILES_PUBLICATION_ENABLED"
+            )
+        try:
+            observers = self.files_publication_observer_assignments()
+        except WorkspaceConfigError as error:
+            raise SettingsError(f"MY_PA_FILES_PUBLICATION_OBSERVERS: {error}") from None
+        clients = {config.workspace_id: config.clients for config in configs}
+        for each in observers:
+            admitted = clients.get(each.workspace_id, frozenset())
+            if admitted is not None and not (
+                {each.creator_client_id, each.observer_client_id} <= admitted
+            ):
+                raise SettingsError(
+                    "MY_PA_FILES_PUBLICATION_OBSERVERS names only configured workspaces, and "
+                    "clients they admit"
+                )
 
     @field_validator("pdi_extraction_password_file", mode="before")
     @classmethod

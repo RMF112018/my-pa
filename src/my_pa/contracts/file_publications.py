@@ -9,9 +9,10 @@ Principal's use of one disk and return numbers only.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from my_pa.domain.files.publication_ledger import Need
 
@@ -111,8 +112,82 @@ class FilePublicationReservationRecord:
     closed_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class FilePublicationSnapshotRecord:
+    """What a first status page saw, for the pages after it; the paths are in the rows."""
+
+    snapshot_id: str
+    publication_id: str
+    taken_at: datetime
+    seen: Mapping[str, Any]
+    #: The observer the answer is for; `None`: its creator.
+    observer_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedScope:
+    """One creator's publications under one folder; the empty folder is all of them."""
+
+    workspace_id: str
+    creator_ref: str
+    root: str
+
+    def covers(self, workspace_id: str, creator_ref: str, destination_root: str) -> bool:
+        return (workspace_id, creator_ref) == (self.workspace_id, self.creator_ref) and (
+            not self.root
+            or destination_root == self.root
+            or destination_root.startswith(f"{self.root}/")
+        )
+
+
 class FilePublicationRepository(ABC):
-    """The seven `file_publication*` tables, inside one transaction."""
+    """The ten `file_publication*` tables, inside one transaction."""
+
+    # ---- status pages ---------------------------------------------------------------
+
+    @abstractmethod
+    def one_moment(self) -> None:
+        """Read everything from here as it is now, and write nothing: first in its transaction."""
+
+    @abstractmethod
+    def drop_snapshots(self, principal_id: str, before: datetime) -> None:
+        """Drop every reader's from `before`: their cursors are over."""
+
+    @abstractmethod
+    def keep_snapshot(
+        self,
+        principal_id: str,
+        snapshot: FilePublicationSnapshotRecord,
+        *,
+        before: datetime,
+        most: int,
+    ) -> None:
+        """Keep it; drop this reader's from `before` and all but the newest `most`."""
+
+    @abstractmethod
+    def snapshot(
+        self, principal_id: str, publication_id: str, snapshot_id: str
+    ) -> FilePublicationSnapshotRecord | None:
+        """One that is still kept."""
+
+    # ---- observers ------------------------------------------------------------------
+
+    @abstractmethod
+    def observers(self, principal_id: str, publication_id: str) -> tuple[str, ...]:
+        """The clients made observers when it began."""
+
+    @abstractmethod
+    def observed(
+        self,
+        principal_id: str,
+        observer_ref: str,
+        scopes: Sequence[ObservedScope],
+        *,
+        settled_since: datetime,
+        before: tuple[datetime, str] | None,
+        limit: int,
+    ) -> tuple[FilePublicationRecord, ...]:
+        """Its publications within `scopes`, newest first, from after `before`."""
 
     # ---- admission ------------------------------------------------------------------
 
@@ -140,8 +215,10 @@ class FilePublicationRepository(ABC):
         parents: Sequence[FilePublicationParentRecord],
         items: Sequence[FilePublicationItemRecord],
         needs: Sequence[Need],
+        observers: Sequence[str] = (),
     ) -> None:
-        """The whole admission: header, parents (shallowest first), items, reservations."""
+        """The whole admission: header, parents (shallowest first), items, reservations,
+        and the clients that may watch it."""
 
     # ---- reads ----------------------------------------------------------------------
 
@@ -231,6 +308,10 @@ class FilePublicationRepository(ABC):
 
     @abstractmethod
     def insert_attempt(self, principal_id: str, attempt: FilePublicationAttemptRecord) -> None: ...
+
+    @abstractmethod
+    def finished(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        """Those of these attempts that were settled, other than as `indeterminate`."""
 
     @abstractmethod
     def settle_attempt(self, principal_id: str, attempt_id: str, **values: object) -> bool:

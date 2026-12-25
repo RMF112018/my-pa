@@ -57,6 +57,7 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
 from my_pa.domain.files.publication import (
+    CURSOR_TTL_SECONDS,
     MAX_STAGE_ITEMS,
     MAX_STAGE_TEXT_BYTES,
     RECEIPT_RETENTION_SECONDS,
@@ -305,18 +306,26 @@ def parent_ready(path: str | None, parents: Sequence[FilePublicationParentRecord
 _CHANGED: Final = frozenset({FilesReason.EXISTS.value, FilesReason.NOT_FOUND.value})
 
 
-def directory_outcome(store: FileWorkspaceStore, path: str) -> str:
-    """Make one directory, or find it there; what that makes of it in the ledger's terms."""
-    try:
-        store.mkdir(path)
-    except FilesRefusal as refusal:
-        if refusal.code != FilesReason.EXISTS:
-            return "externally_changed" if refusal.code in _CHANGED else "denied"
-        there = None
-        with suppress(FilesRefusal):  # it may have gone again meanwhile
-            there = store.stat(path).kind
-        return "reused" if there is EntryKind.DIRECTORY else "externally_changed"
-    return "created"
+def directory_outcome(store: FileWorkspaceStore, path: str, *, may_make: bool = True) -> str:
+    """Make one directory, or find it there; what that makes of it in the ledger's terms.
+
+    One that is there needs nobody's leave to be used, so without `may_make` only a
+    missing one is `denied`.
+    """
+    if may_make:
+        try:
+            store.mkdir(path)
+        except FilesRefusal as refusal:
+            if refusal.code != FilesReason.EXISTS:
+                return "externally_changed" if refusal.code in _CHANGED else "denied"
+        else:
+            return "created"
+    there = None
+    with suppress(FilesRefusal):  # it may have gone again meanwhile
+        there = store.stat(path).kind
+    if there is EntryKind.DIRECTORY:
+        return "reused"
+    return "externally_changed" if may_make or there is not None else "denied"
 
 
 def failed_outcome(
@@ -435,8 +444,19 @@ class FilePublicationLedger:
 
     # ---- begin ----------------------------------------------------------------------
 
-    def begin(self, creator: PublicationCreator, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Admit one inventory whole, or refuse it whole; the same key and digest replays."""
+    def begin(
+        self,
+        creator: PublicationCreator,
+        request: Mapping[str, Any],
+        *,
+        observers: Sequence[str] = (),
+        monitoring_required: bool = False,
+    ) -> dict[str, Any]:
+        """Admit one inventory whole, or refuse it whole; the same key and digest replays.
+
+        `observers` are the clients that may watch it. They are fixed here: a replay
+        answers the publication as it began.
+        """
         inventory = parse_inventory(request)
         workspace_id = str(request["workspace_id"])
         space = self._spaces.get(workspace_id)
@@ -472,6 +492,8 @@ class FilePublicationLedger:
                 return replayed
             if not self._limits.admitting:
                 raise PublicationRefusal("request", "admissions_paused")
+            if monitoring_required and not observers:
+                raise PublicationRefusal("monitoring_required", "no_observer")
             entries: list[Mapping[str, Any]] = request["entries"]
             self._preflight(space, str(request["destination_root"]), entries, inventory.parents)
             self._expire_idle(rows, creator.principal_id, now, limit=self._limits.live_global)
@@ -506,6 +528,7 @@ class FilePublicationLedger:
                 ],
                 items=[self._item(entry) for entry in entries],
                 needs=needs,
+                observers=observers,
             )
         return self._begun(publication, replayed=False)
 
@@ -1756,6 +1779,13 @@ class FilePublicationLedger:
             attempts = unit_of_work.file_publications.attempts(principal_id, publication_id)
             return tuple(each.attempt_id for each in attempts if each.item_id == item_id)
 
+    def finished_attempts(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        """Those of these attempts whose outcome is known, so that no copy of theirs is evidence."""
+        if not attempt_ids:
+            return ()
+        with self._unit_of_work() as unit_of_work:
+            return unit_of_work.file_publications.finished(principal_id, attempt_ids)
+
     def unresolved(self, lease: PublicationLease, item_id: str | None = None) -> tuple[str, ...]:
         """Attempts an earlier fence left open; nothing else may be tried for those items."""
         with self._unit_of_work() as unit_of_work:
@@ -1877,6 +1907,8 @@ class FilePublicationLedger:
     def sweep(self, principal_id: str, *, limit: int = 32) -> dict[str, int]:
         """Expire idle publications, remove settled items' staged bytes, release their space.
 
+        Status snapshots whose cursors are over go as well.
+
         The bytes go first and the rows after, so a crash between them is
         finished by the next sweep, and a second sweep finds nothing to release.
         An object a ticket's holder still writes to keeps its bytes and its space
@@ -1889,6 +1921,7 @@ class FilePublicationLedger:
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
             expired = self._expire_idle(rows, principal_id, now, limit=limit)
+            rows.drop_snapshots(principal_id, now - timedelta(seconds=CURSOR_TTL_SECONDS))
         released = 0
         for workspace_id, space in self._spaces.items():
             swept, last = 0, None

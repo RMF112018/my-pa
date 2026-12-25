@@ -36,6 +36,7 @@ from my_pa.domain.files.errors import (
     FilesRefusal,
     RangeNotSatisfiableError,
 )
+from my_pa.domain.files.publication_ledger import PUBLICATION_ID_PREFIX
 from my_pa.domain.files.vocabulary import (
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_CHUNK_BYTES,
@@ -114,6 +115,7 @@ _ID_PREFIXES: Final = frozenset(
         TRASH_ITEM_ID_PREFIX,
         RECEIPT_ID_PREFIX,
         PENDING_CHANGE_ID_PREFIX,
+        PUBLICATION_ID_PREFIX,
     }
 )
 _ID_SUFFIX: Final = re.compile(r"\A[A-Za-z0-9]{8,64}\Z")

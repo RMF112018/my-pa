@@ -317,7 +317,7 @@ class _Decisions:
     def __init__(self, world: World) -> None:
         self._world = world
 
-    def _nothing(self, *_arguments: object) -> None: ...
+    def _nothing(self, *_arguments: object, **_more: object) -> None: ...
 
     recover = tidy = confirm = ready = decline = close = settle_directory = _nothing
 

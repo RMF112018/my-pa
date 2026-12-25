@@ -1,6 +1,6 @@
-# `files.publication.*` v1: the WP1 contract package
+# `files.publication.*` v1: the contract package
 
-**Status: specified, not served.** No capability, route, grant, table or setting exists for these names. The feature is off because nothing registers it. The 17 single-file `files.*` operations are unchanged, and the tests compare their MCP definitions with the baseline.
+**Status: built, off.** The names are served only where `MY_PA_FILES_PUBLICATION_ENABLED` is set and a client is granted them. The 17 single-file `files.*` operations are unchanged, and the tests compare their MCP definitions with the baseline.
 
 Sources, later ones controlling: CAPABILITY_SPEC R01, then R02, R03 and R04.
 
@@ -22,9 +22,10 @@ The Python reference for the inventory, keys and settlement is `my_pa.domain.fil
 
 ## Requests
 
-- **begin** `{workspace_id, destination_root, schema_version: 1, request_key, entries[]}`. An entry is `{item_id, relative_path, byte_length, sha256, intent}`, with `expected_version` for a replace only. On a create that member is refused, `null` included.
+- **begin** `{workspace_id, destination_root, schema_version: 1, request_key, entries[], monitoring_required?}`. An entry is `{item_id, relative_path, byte_length, sha256, intent}`, with `expected_version` for a replace only. On a create that member is refused, `null` included.
 - **stage** `{publication_id, manifest_sha256, items[]}`. An item is `{item_id, issuance_id, expected_generation}` with either `text` or `request_ticket: true` (and an optional `ttl_seconds`).
 - **finalize** `{publication_id, manifest_sha256}`; **cancel** `{publication_id}`; **status** `{publication_id, cursor?, page_size?, states?}`.
+- **monitor** `{cursor?, page_size?}` lists what this client may watch; with `publication_id`, and then also `states?`, it answers one page of that publication.
 
 Every unknown member is refused before anything is reserved.
 
@@ -51,7 +52,7 @@ The WP1 coordinator review adopted 1 to 5. `contract.json` gives each a rational
 4. **All approvals expiring with nothing visible is `FAILED`,** each item `expired` with `approval_expired`. `EXPIRED` is the publication's own expiry. A created parent or an applied sibling makes either one `PARTIAL`, and an undecided sibling keeps it open.
 5. **At most 64 fresh ticket generations per item,** then `ROTATION_LIMIT`. The 64th ticket and its offset stay usable, and a replay is not counted. If that ticket expires, send the item as inline text if it fits, or cancel and begin again under a new request key.
 6. **Status pages hold parent rows, then item rows,** under one page size and one filter.
-7. **`status_scope: "creator"`** reports the creator-only limit R03 asks begin to state. Nothing else about observers is present.
+7. **`status_scope`** is `creator_and_observers` when someone was made an observer at the begin, else `creator`: the limit R03 asks begin to state. It names nobody.
 
 R01's 64 KiB stage metadata bound is kept but cannot be reached: 32 bounded items encode to at most 6,240 bytes.
 
@@ -73,7 +74,7 @@ This supersedes the WP2 B rule that refused every replace (coordinator decision 
 
 ## The ledger (WP2)
 
-`application/file_publication.py` keeps these rules in PostgreSQL (seven `knowledge.file_publication*` tables, revision and parent provisional until the integrator assigns them). `tests/database/test_file_publications.py` replays the transition vectors against it, except the three `tr-status-*` paging ones, which are the transport's. Nothing composes the service, and its limits admit nothing by default.
+`application/file_publication.py` keeps these rules in PostgreSQL (seven `knowledge.file_publication*` tables, revision and parent provisional until the integrator assigns them). `tests/database/test_file_publications.py` replays the transition vectors against it, except the three `tr-status-*` paging ones, which are the transport's. Its limits admit nothing by default.
 
 - **Rows are kept.** Nothing deletes one. After 30 days a settled key answers `expired_intent` by its time, so no purge can revive it.
 - **No token.** The ledger says a ticket is due; its own rows never hold one or its digest. The ticket is minted beside it, in the same transaction (WP3).
@@ -85,7 +86,7 @@ This supersedes the WP2 B rule that refused every replace (coordinator decision 
 
 ## The stage-only data plane (WP3)
 
-`application/file_publication_staging.py` puts a publication's bytes in private staging over the ledger and the existing `/files/v1/uploads/{id}` route. It installs nothing and asks for no approval. Nothing composes it: `FileTransferGate` takes it as `publications`, and without it every publication ticket is `ticket_invalid`.
+`application/file_publication_staging.py` puts a publication's bytes in private staging over the ledger and the existing `/files/v1/uploads/{id}` route. It installs nothing and asks for no approval. `FileTransferGate` takes it as `publications`; without it every publication ticket is `ticket_invalid`.
 
 - **A ticket is one row for one generation** in `file_workspace_transfers`, so there is no new table or column. Its id is the item's staging id, `g`, and two digits of generation. No staged object has that name, so `files.upload.finalize` and `files.upload.abort` find nothing under it; both refuse it by name as well. The token is in the one `ISSUED` answer, and only its digest is kept.
 - **The ledger says who may write,** on each request and every 5 s while a body streams: an open publication, a receiving item, the current unexpired generation, the same creator. The client's standing and its `files.upload.begin` grant are read again too, and completing needs `files.upload.finalize`.
@@ -95,16 +96,14 @@ This supersedes the WP2 B rule that refused every replace (coordinator decision 
 - **Completing** answers 200 with `{publication_id, item_id, disposition: "STAGED", generation, offset}`. The ticket is then used up: a repeat is 401, and the stage operation answers `STAGED`.
 - **Sharing the route.** One publication has at most 32 streams in a process (`active_streams_per_batch`), and a publication's `PATCH` never takes the last free slot.
 - **Cleanup** leaves an object that is being written, and its reservation, for a later sweep.
-- **An abandoned publication** keeps its bytes and its reservation until a `sweep`, which the direct worker (WP4) runs at the end of every pass. Nothing composes that worker yet, so something must run it before the feature is switched on.
+- **An abandoned publication** keeps its bytes and its reservation until a `sweep`, which the direct worker (WP4) runs at the end of every pass.
 - **Begin** also refuses what a single-file write would: a replaced version that is not current (`version_conflict`), and a file or new directory the placement policy does not allow (`invalid_path`).
-
-Not here: capabilities and grants for the five operations (WP6), file handles as a source (to be qualified separately), and the citation check of prose, which belongs to the seal and needs the request's authorization (WP6).
 
 ## The direct worker and its recovery (WP4)
 
-`application/file_publication_worker.py` installs a sealed publication in a **direct** workspace. `run_once` takes one under a fenced lease, settles what a dead worker left, makes the missing directories from the top down, and installs each file. Approval workspaces are not claimed: see the next section. Nothing composes it.
+`application/file_publication_worker.py` installs a sealed publication in a **direct** workspace. `run_once` takes one under a fenced lease, settles what a dead worker left, makes the missing directories from the top down, and installs each file. Approval workspaces are not claimed: see the next section.
 
-- **Before each directory and each file** it renews the lease and reads the cancel fence and the client's standing and `files.upload.finalize` grant again. A lost grant is `denied`; what is already installed stays.
+- **Before each directory and each file** it renews the lease and reads the cancel fence and the client's standing and grant again: `files.upload.finalize` for a file, `files.mkdir` for a directory that is missing. A lost grant is `denied`; what is already installed stays. A directory that is there is `reused` without a grant.
 - **Every effect is journalled before and settled after.** The outcome and the history rows of the files it preserved are one transaction.
 - **An attempt's preimage id is its own suffix** (`fwatt_x` keeps `fwver_x`), and a displaced object's id follows from that one. So a later worker finds what an attempt left without a new column.
 - **Recovery reads names, not bytes** (`recover_upload`). Which names share an object says how far the install got. *Nothing happened:* the private names are taken back and the item is tried again under the same precondition. *Installed:* the target's directory and `versions` are synced, then the leftover names are removed and the version is observed. The item is `applied_unverified` when the staging name is already gone, or when a sync or a removal failed; if the power then fails too, a created file so reported may be missing. *Another writer's object was taken out:* `conflict`, both files kept. Anything else is `indeterminate`, and an object that may be an only copy is never unlinked.
@@ -114,7 +113,7 @@ Not here: capabilities and grants for the five operations (WP6), file handles as
 - **A create proves less than a replace.** It leaves no preimage, so a death after the staged file's mode was set but before its link, or after its staging name was removed, is `indeterminate`.
 - **A worker that is only slow is left alone.** It holds the staged object until its outcome is recorded; recovery that finds it held changes nothing and comes back.
 - **Each pass ends with a `sweep`,** whether or not there was anything to install. It expires idle publications and gives back the staged bytes and reservations of settled items, in approval workspaces as well. Something that is not a file under a staged name is kept, stays counted, and holds up no other, however many there are: a sweep goes on past what gives nothing back. So does a publication whose volume does not answer or whose workspace is no longer configured.
-- **Run one worker (a requirement for WP6), or renew the lease during a store call.** The lease is renewed between files, not during one. A file that takes longer than the lease (60 s) to check and install is safe, but a second worker can take the publication over meanwhile, and the item then settles `applied_unverified` instead of `verified`, or `indeterminate` when it is a create.
+- **Run one worker.** The lease is renewed between files, not during one. A file that takes longer than the lease (60 s) to check and install is safe, but a second worker can take the publication over meanwhile, and the item then settles `applied_unverified` instead of `verified`, or `indeterminate` when it is a create.
 - **A volume that cannot answer** leaves the item `retryable_error`. The lease is kept until it runs out (60 s), which is the pause between tries. There is no limit on tries; a cancel ends them.
 - **A directory made by a worker that died before recording it** is found there by the next one and recorded `reused`. One made while a cancel arrives stays, and its row says `cancelled`.
 - **An in-place edit of the old file** in the last instant is kept in the preimage. If the worker also dies there, the item can still settle `verified`: the edit is in history and is not reported.
@@ -122,7 +121,7 @@ Not here: capabilities and grants for the five operations (WP6), file handles as
 
 ## Approval workspaces (WP5)
 
-`application/file_publication_approval.py` has two sides, and the workspace's advisory lock lets only one of them work on a workspace at a time. `FilePublicationRequester` runs beside the read-only mount and only asks. `PublicationApprovals` is the ledger's part in the operator's decisions (`FileApprovalOperator`), beside the writable mount. Nothing composes either; without the second, the operator refuses every publication change (`publications_unavailable`). No migration was needed.
+`application/file_publication_approval.py` has two sides, and the workspace's advisory lock lets only one of them work on a workspace at a time. `FilePublicationRequester` runs beside the read-only mount and only asks. `PublicationApprovals` is the ledger's part in the operator's decisions (`FileApprovalOperator`), beside the writable mount. Without the second, the operator refuses every publication change (`publications_unavailable`). No migration was needed.
 
 - **One approval for each missing directory and each file,** all asked for at once, so the operator sees the whole set first. The digest covers the target, the precondition, the strategy, the publication and item, and the directory it depends on.
 - **Nothing is applied before its approval, and no child before its directory** (`parent_not_applied`; the request stays pending). A denied directory ends what is below it, `parent_unsatisfied`. The rest keep their own results.
@@ -134,14 +133,40 @@ Not here: capabilities and grants for the five operations (WP6), file handles as
 - **An operator still at work is left alone,** also when its database session is gone: it holds the staged file until the outcome is recorded. Recovery reads the record again once it holds that file.
 - **An unproved outcome keeps its copies and its space** until a person has looked. `close_unknown` then gives both back; the target, the history and the outcome stay as they are. It settles first what the ledger knows already, and finishes a close that died. Nothing closes one by itself.
 
-Not here: the commands for `reconcile` and `close_unknown`, and what runs the requester (WP6).
+- **Expiry never retires a request that is being applied.** Only what still waits expires. An approval of the rest answers `interrupted` until recovery can say what happened.
+- **`close_unknown` never closes what it has just found.** If its own recovery settled the change, it answers `outcome_changed`, and the operator looks before asking again.
 
-**Before switch-on (WP6):**
+## Operations, composition and status (WP6)
 
-- The requester holds the workspace's lock for a whole publication, about 25 s for 256 files on a Mac. Ordinary writes in that workspace wait for it, and the statement timeout is 30 s. It must ask in bounded batches and give the lock back between them.
-- An approval, a listing and a requester pass each hold one pooled connection and open another; the pool has 5 and no overflow.
-- A private copy (`.my-pa/staging/fwupl_…` on the target's volume) can stay behind if discarding it failed, or if an operator died after a try that did nothing and the item was asked for again, or its record closed, before the next recovery. Nothing removes it and its space is not counted. The target is not affected.
+`application/file_publication_operations.py` answers the five names, `bootstrap/file_publications.py` composes them, and `apps/worker.py run --plane publications` does the work.
+
+- **Two switches, both off.** `MY_PA_FILES_PUBLICATION_ENABLED` composes the names, the plane and the operator's part; without it the names are absent and the operator refuses a publication's change. `MY_PA_FILES_PUBLICATION_ADMITTING` lets a new one begin. With only the first on, what was begun is still staged, sealed, applied, cancelled and read: that is how to drain.
+- **A publication belongs to its Principal and client.** Another client's, an unknown one and one in a workspace the client no longer sees all answer `not_found`.
+- **Grants.** Each name needs its own. A stage also needs `files.write_text` for text, and `files.upload.begin` with `files.upload.finalize` for a ticket. A finalize needs `files.upload.finalize`, and `files.mkdir` when a folder is missing.
+- **Prose is checked for bare record ids** twice: inline text when it is staged, and all staged prose before the seal. In warn mode the seal answers `citation_warnings`.
+- **Status pages of one moment.** The first page of a publication that is still going keeps what it saw for five minutes; the cursor names that. An expired cursor is refused, never answered with newer rows. A settled publication is paged from its rows for 30 days.
+- **One plane at a time.** A session advisory lock holds a second process back, so no lease is renewed inside a store call: an install longer than the lease still settles, and the next pass goes on.
+- **The workspace is given back after 16 requests** asked for or closed, because ordinary writes there wait for the same lock and give up after 30 s. All 256 at once took about 25 s on a Mac with `fsync` off and no directories; a NAS is probably slower.
+- **Publications have their own connection pool.** A gateway request already holds a connection of the other one when the ledger opens its own.
+- **Copies nobody removed** on the target's volume are taken back by the next approval or `files-reconcile`, once their attempt is settled. Until then their space is not counted.
+- **The operator's commands** are `files-reconcile` and `files-close-unknown`, beside `files-pending`, `files-show`, `files-approve` and `files-deny`.
+- **`scripts/my_pa_publish.py`** is the reference client: it prepares the request from a folder, uploads with the tickets, and compares the receipt, and the bytes when they are read back, with what it asked for.
+
+Not here: file handles as a source, which have to be qualified separately.
+
+## Observers (WP7, R03 F10)
+
+One client can follow another's publication, also when the creator never comes back. `files.publication.monitor` is the only way in. It reads; staging, sealing, cancelling and approving stay with the creator and the operator.
+
+- **The operator assigns** creator, observer, workspace and folder in `MY_PA_FILES_PUBLICATION_OBSERVERS`. There is no wildcard. Every remote client acts for the one operator Principal of this deployment, so an assignment names clients, and an observer sees only publications of its own Principal.
+- **Who may watch is fixed at the begin,** in rows of the publication's own. An assigned client becomes an observer if at that moment its registration stands, with the grants below. A later assignment, or a replayed begin, adds nobody to a publication that exists.
+- **Every page is checked again:** the row, the current assignment over the whole destination, the workspace, `files.publication.monitor` and `files.stat`. Withdrawing a grant or revoking the client ends it with the next call, between two pages as well; taking out an assignment does so when the process restarts with the new setting.
+- **One answer for all it may not see.** Unknown, another creator's, outside the folder and not assigned are all `not_found`; the list leaves them out.
+- **What it is not shown:** the manifest digest, request key, pending change, generation, offset, creator, tickets and staged bytes. It does see paths, states, reasons, counts, and the version and digest of what was verified, as it could with `files.stat`.
+- **`monitoring_required: true`** refuses the begin (`no_observer`) before anything is reserved, unless an observer could look right then. It is not part of the digest, and a replay ignores it: `status_scope` says what the publication has.
+- **The list is newest first** and goes back 30 days after the end. Its cursor names a place, not a moment: something that begins meanwhile is on a new first page. Page cursors belong to one reader, and an observer cannot use up the creator's.
+- **What nobody stages expires** as before, whoever is watching.
 
 ## What the vectors do not show
 
-They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. The WP2 tests show the ledger half of quota, concurrency and recovery; the WP3 tests show tickets on the wire and storage up to the seal; the rest needs WP4 to WP6.
+They show that the schemas, tables and two implementations agree. They do not show authorization, storage, concurrency, quota, placement, tickets on the wire, or recovery. The WP2 tests show the ledger half of quota, concurrency and recovery; the WP3 tests show tickets on the wire and storage up to the seal; the rest is in the tests of WP4 to WP6.

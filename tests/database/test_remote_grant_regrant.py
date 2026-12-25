@@ -76,6 +76,7 @@ _SETTINGS: Final = SimpleNamespace(
     schedule_enabled=False,
     schedule_scenarios_enabled=False,
     files_workspace_is_composed=lambda: False,
+    files_publication_enabled=False,
     communications_enabled=False,
     schedule_p6_enabled=False,
     project_reports_enabled=False,

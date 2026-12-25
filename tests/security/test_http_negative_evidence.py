@@ -87,6 +87,7 @@ from tests.contract.test_transport_parity import (
     staged_mention,
     staged_project_entity,
 )
+from tests.file_publication_samples import FILE_PUBLICATION_CAPABILITIES, publication_payloads
 from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES, files_payloads
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
@@ -426,6 +427,8 @@ UNCOMPOSED_HERE: frozenset[Capability] = frozenset(
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (scopeless, no workspace root).
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 6 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names (P6 switch off).
@@ -1885,6 +1888,7 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
         **scenario_payloads("wire"),
         # Files workspace WP5: synthetic plane samples.
         **files_payloads("wire"),
+        **publication_payloads("wire"),
         **communications_payloads("wire"),
         **schedule_p6_payloads("wire"),
         **project_reports_payloads("wire"),
@@ -2667,6 +2671,8 @@ SCOPED_CAPABILITIES = [
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (scopeless, no workspace root).
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 6 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names (P6 switch off).

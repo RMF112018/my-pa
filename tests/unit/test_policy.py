@@ -622,6 +622,13 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.FILES_RESTORE, Purpose.FILE_WORKSPACE_AUTHORING),
         (Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING),
         (Capability.FILES_WRITE_TEXT, Purpose.FILE_WORKSPACE_AUTHORING),
+        # BWFP WP6: one read and four writes, each under the one purpose of its own.
+        (Capability.FILES_PUBLICATION_BEGIN, Purpose.FILE_PUBLICATION_AUTHORING),
+        (Capability.FILES_PUBLICATION_STAGE, Purpose.FILE_PUBLICATION_AUTHORING),
+        (Capability.FILES_PUBLICATION_FINALIZE, Purpose.FILE_PUBLICATION_AUTHORING),
+        (Capability.FILES_PUBLICATION_STATUS, Purpose.FILE_PUBLICATION_READ),
+        (Capability.FILES_PUBLICATION_CANCEL, Purpose.FILE_PUBLICATION_AUTHORING),
+        (Capability.FILES_PUBLICATION_MONITOR, Purpose.FILE_PUBLICATION_READ),
         # Communications intelligence WP4-S5 (ruling D7): each read under its one purpose.
         (Capability.COMMUNICATIONS_SEARCH, Purpose.COMMUNICATIONS_READ),
         (Capability.COMMUNICATIONS_READ, Purpose.COMMUNICATIONS_READ),

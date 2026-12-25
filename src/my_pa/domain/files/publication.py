@@ -559,6 +559,14 @@ _PENDING_PARENTS: Final = frozenset({"waiting_parent", "pending"})
 _SETTLED_PARENTS: Final = frozenset(
     {"reused", "created", "denied", "externally_changed", "indeterminate", "cancelled"}
 )
+#: Every state a file or a folder of a publication can be in.
+ROW_STATES: Final = (
+    _PENDING_ITEMS
+    | _UNSATISFIED_ITEMS
+    | {"applied_unverified", "verified", "indeterminate"}
+    | _PENDING_PARENTS
+    | _SETTLED_PARENTS
+)
 _UNVERIFIED: Final = "INSTALLED_VERSION_UNVERIFIED"
 #: What `refused` may never say: it means nothing visible was done.
 _NOT_A_REFUSAL: Final = frozenset({None, _UNVERIFIED, "UNVERIFIED", "INDETERMINATE"})

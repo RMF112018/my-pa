@@ -787,6 +787,7 @@ class _Body:
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
     {
         "files.write_text",
+        "files.publication.stage",
         "prep.review.submit",
         "prep.gaps.report",
         "notebooks.transcription.submit",

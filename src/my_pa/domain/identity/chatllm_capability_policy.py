@@ -24,8 +24,9 @@ from my_pa.domain.identity.operation import Capability
 #: takes the next number rather than reserved v31); v35 is v34 plus WP-PDI-3's
 #: eight `project_documents.*` reads (agreed with the v35 reservation); v36 is
 #: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager); v37 is
-#: v36 plus WP-NIX-2's `project_documents.register` and `.corpus_search`.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v37"
+#: v36 plus WP-NIX-2's `project_documents.register` and `.corpus_search`;
+#: v38 is v37 plus BWFP WP6's five `files.publication.*` names.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v39"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -59,6 +60,9 @@ class ChatLLMCompositionPrerequisite(StrEnum):
     #: Files workspace (chatllm-data-v14; files-workspace contract section 12):
     #: `MY_PA_FILES_WORKSPACE_ROOT` composes the store; needs no other plane.
     FILES_WORKSPACE = "FILES_WORKSPACE"
+    #: BWFP WP6 (chatllm-data-v38): `MY_PA_FILES_PUBLICATION_ENABLED`, which
+    #: stacks on the files workspace.
+    FILES_PUBLICATION = "FILES_PUBLICATION"
     #: Communications intelligence WP4-S5 (chatllm-data-v17; communications
     #: contract section 16, ruling D7): `MY_PA_COMMUNICATIONS_ENABLED`; needs no
     #: other plane.
@@ -502,6 +506,14 @@ _DATA_CONDITIONAL: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_RESTORE,
         Capability.FILES_UPLOAD_FINALIZE,
         Capability.FILES_WRITE_TEXT,
+        # BWFP WP6 and WP7 (chatllm-data-v38, v39): the 6 `files.publication.*` names, by
+        # explicit name (`FILES_PUBLICATION_DATA_NAMES`).
+        Capability.FILES_PUBLICATION_BEGIN,
+        Capability.FILES_PUBLICATION_STAGE,
+        Capability.FILES_PUBLICATION_FINALIZE,
+        Capability.FILES_PUBLICATION_STATUS,
+        Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
         # Communications intelligence WP4-S5 (chatllm-data-v17; ruling D7): the 3
         # `communications.*` reads, conditional on `MY_PA_COMMUNICATIONS_ENABLED`
         # by explicit name (`COMMUNICATIONS_DATA_NAMES`). Derived text only, never
@@ -775,6 +787,19 @@ FILES_WORKSPACE_DATA_NAMES: Final[frozenset[Capability]] = frozenset(
     }
 )
 
+#: BWFP WP6, WP7 (chatllm-data-v38, v39): the 6 `files.publication.*` names (2 reads, 4
+#: writes), composed only when `MY_PA_FILES_PUBLICATION_ENABLED` is on as well.
+FILES_PUBLICATION_DATA_NAMES: Final[frozenset[Capability]] = frozenset(
+    {
+        Capability.FILES_PUBLICATION_BEGIN,
+        Capability.FILES_PUBLICATION_STAGE,
+        Capability.FILES_PUBLICATION_FINALIZE,
+        Capability.FILES_PUBLICATION_STATUS,
+        Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
+    }
+)
+
 #: Communications intelligence WP4-S5 (chatllm-data-v17; communications contract
 #: section 16, ruling D7): the 3 `communications.*` reads, composed only when
 #: `MY_PA_COMMUNICATIONS_ENABLED` is on. Meeting context WP5-S5
@@ -958,6 +983,8 @@ def _prerequisite_of(
         return ChatLLMCompositionPrerequisite.SCHEDULE_SCENARIOS
     if capability in FILES_WORKSPACE_DATA_NAMES:
         return ChatLLMCompositionPrerequisite.FILES_WORKSPACE
+    if capability in FILES_PUBLICATION_DATA_NAMES:
+        return ChatLLMCompositionPrerequisite.FILES_PUBLICATION
     if capability in COMMUNICATIONS_DATA_NAMES:
         return ChatLLMCompositionPrerequisite.COMMUNICATIONS
     if capability in SCHEDULE_P6_DATA_NAMES:

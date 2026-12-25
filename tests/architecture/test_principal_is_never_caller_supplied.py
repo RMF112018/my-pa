@@ -253,7 +253,9 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # hash and reads `session.principal_id` to look up the bound account. The
     # value is server-owned session state, not a request-body owner — the same
     # pattern as `webauthn_auth.py` `current.principal_id`.
-    "bootstrap/gateway.py": (("session", "principal_id"),),
+    # BWFP WP6: `files_approval_operator` acts as the fixed local operator, the
+    # Principal its publications belong to.
+    "bootstrap/gateway.py": (("local_principal", "principal_id"), ("session", "principal_id")),
     # WP-RMNB's operator CLI acts as the fixed local operator: it reads the id
     # off `local_principal()`, the server-derived binding, never off input.
     "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),),
@@ -811,7 +813,7 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # from `identity.remote_clients`, to refuse a pending change whose owner is no
     # longer the Principal that client is bound to.
     "application/file_workspace_approval.py": (("current", "principal_id"),),
-    # BWFP WP2's ledger, which nothing composes yet. `PublicationCreator` and
+    # BWFP WP2's ledger. `PublicationCreator` and
     # `PublicationLease` are constructed values, never parsed from a request:
     # the creator is the authenticated scope a transport must resolve (on the byte
     # route, WP3: the owner and client of the ticket row its token opened), the
@@ -821,6 +823,16 @@ VERIFIED_CALLER_STATEMENTS: Final = {
         *((("creator", "principal_id"),) * 25),
         *((("lease", "principal_id"),) * 16),
     ),
+    # BWFP WP6: the same `creator`, which `_file_publication` builds from the request's
+    # authorization, passed on to that ledger and to the same partitioned repository.
+    # BWFP WP7: `reader` is built the same way for whoever asks to watch, and `found` is
+    # an observer's registration, refused unless it is the same Principal's.
+    "application/file_publication_observers.py": (("found", "principal_id"),),
+    "application/file_publication_operations.py": (
+        *((("creator", "principal_id"),) * 2),
+        *((("reader", "principal_id"),) * 2),
+    ),
+    "application/file_publication_status.py": (("creator", "principal_id"),) * 2,
     "application/goodnotes.py": (
         ("page", "principal_id"),
         ("page", "principal_id"),

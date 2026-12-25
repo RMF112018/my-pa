@@ -250,7 +250,10 @@ class Standing:
     oauth_client_id: str = "client"
     write_allowed: bool = True
     capability_purposes: frozenset[Any] = frozenset(
-        {(Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING)}
+        {
+            (Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING),
+            (Capability.FILES_MKDIR, Purpose.FILE_WORKSPACE_AUTHORING),
+        }
     )
     asked: list[str] = field(default_factory=list)
     until: int = 10**6
@@ -307,6 +310,60 @@ def test_a_client_that_lost_its_grant_changes_nothing_more(bench: Bench, until: 
     assert not (bench.roots["direct"] / "d" / "b").exists()
     assert bench.rows("file_publications")[0]["state"] in {"FAILED", "PARTIAL"}
     assert set(standing.asked) == {client.client_ref}
+
+
+@pytest.mark.parametrize("granted", [Capability.FILES_UPLOAD_FINALIZE, Capability.FILES_MKDIR])
+def test_a_directory_and_a_file_each_need_their_own_grant(
+    bench: Bench, granted: Capability
+) -> None:
+    _sealed_by_a_client(bench)
+    only = frozenset({(granted, Purpose.FILE_WORKSPACE_AUTHORING)})
+    bench.worker(standing=Standing(capability_purposes=only)).run_once(PRINCIPAL)
+    assert (bench.roots["direct"] / "d").exists() is (granted is Capability.FILES_MKDIR)
+    assert not (bench.roots["direct"] / "d" / "a").exists()
+    made = granted is Capability.FILES_MKDIR
+    assert bench.rows("file_publications")[0]["state"] == ("PARTIAL" if made else "FAILED")
+
+
+@pytest.mark.parametrize(
+    ("there", "outcome", "state"),
+    [("directory", "reused", "VERIFIED"), ("file", "externally_changed", "FAILED")],
+)
+def test_a_directory_that_is_there_needs_no_grant(
+    bench: Bench, there: str, outcome: str, state: str
+) -> None:
+    root = bench.roots["direct"] / "d"
+    if there == "directory":
+        root.mkdir()
+    _sealed_by_a_client(bench)
+    if there == "file":  # one that is there from the start is refused at begin
+        root.write_bytes(OLD)
+    only = frozenset({(Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING)})
+    bench.worker(standing=Standing(capability_purposes=only)).run_once(PRINCIPAL)
+    assert [row["outcome"] for row in bench.rows("file_publication_parents")] == [outcome]
+    assert bench.rows("file_publications")[0]["state"] == state
+
+
+@pytest.mark.parametrize("done", [0, 1, 2])
+def test_a_stop_is_obeyed_before_the_next_effect_and_nothing_is_lost(
+    bench: Bench, done: int
+) -> None:
+    """One directory and two files; the next process goes on where this one stopped."""
+    publication = _sealed(bench, [entry("d/a"), entry("d/b")])
+    looked: list[int] = []
+
+    def stopping() -> bool:
+        looked.append(1)
+        return len(looked) > done
+
+    root = bench.roots["direct"] / "d"
+    bench.worker(stopping=stopping).run_once(PRINCIPAL)
+    assert [each.exists() for each in (root, root / "a", root / "b")].count(True) == done
+    assert bench.rows("file_publication_attempts", publication, "settled_at IS NULL") == []
+    assert bench.worker("worker-2").run_once(PRINCIPAL) is None  # until the lease runs out
+    bench.at += 61
+    assert bench.worker("worker-2").run_once(PRINCIPAL) == publication
+    assert _states(bench, publication)[0] == "VERIFIED"
 
 
 def test_a_volume_that_fails_for_now_is_tried_again_after_the_lease(
@@ -645,3 +702,25 @@ def test_an_approval_apply_that_died_is_never_tried_again_from_the_staged_file(
     bench.at += 61
     bench.ledger.reconcile(bench.claim("worker-2"), attempt)
     assert _states(bench, publication)[1]["a"][0] == "indeterminate"
+
+
+def test_a_file_that_takes_longer_than_the_lease_is_recorded_and_the_next_pass_goes_on(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No lease is renewed inside the store: it may settle late, but begins nothing late."""
+    publication = _sealed(bench, [entry("a"), entry("b")])
+    store = bench.stores["direct"]
+    real = store.publish_upload
+
+    def slow(*arguments: Any, **more: Any) -> Any:  # noqa: ANN401 - the store's own signature
+        bench.at += 600
+        return real(*arguments, **more)
+
+    with monkeypatch.context() as slowly:
+        slowly.setattr(store, "publish_upload", slow)
+        bench.worker().run_once(PRINCIPAL)
+    states = _states(bench, publication)[1]
+    assert (states["a"], states["b"][0]) == (("verified", None), "staged")
+    bench.worker("worker-2").run_once(PRINCIPAL)
+    assert _states(bench, publication)[0] == "VERIFIED"
+    assert len(bench.rows("file_publication_attempts")) == 2

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine
 
+from my_pa.application import file_publication_approval as approval_module
 from my_pa.application.file_publication import InstallOutcome, StalePublicationLease
 from my_pa.application.file_publication_approval import PublicationApprovals
 from my_pa.application.file_workspace import pending_binding
@@ -23,13 +24,16 @@ from my_pa.application.file_workspace_approval import (
     _Context,
 )
 from my_pa.contracts.ports import FilePendingStatus, FileWorkspaceUnavailableError
+from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import (
     ExternalChangeDisplaced,
     UncertainInstall,
     attempt_preimage_id,
+    attempt_upload_id,
 )
 from my_pa.domain.files.publication_ledger import AttemptOutcome
 from my_pa.infrastructure.file_workspace import store as store_module
+from my_pa.infrastructure.persistence.file_workspace import SqlFileWorkspaceRepository
 from tests.database.file_publication_harness import (
     CREATOR,
     PRINCIPAL,
@@ -460,6 +464,27 @@ def test_a_client_that_lost_its_grant_changes_nothing(
     _given_back(bench)
 
 
+def test_a_directory_that_is_there_is_used_without_a_grant(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, entry("p/x"))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    (bench.roots["work"] / "p").mkdir()
+    monkeypatch.setattr(bench.operator, "_standing_allows", lambda *_a: False)
+
+    def away(_path: str) -> Any:
+        raise FileWorkspaceUnavailableError
+
+    with monkeypatch.context() as gone:
+        gone.setattr(bench.stores["work"], "stat", away)
+        assert _refused(lambda: bench.approve(asked["p"])) == "unavailable"
+    assert _parents(bench) == {"p": "pending"} and _asked(bench) == asked
+    assert bench.approve(asked["p"])["status"] == "applied"
+    assert _parents(bench) == {"p": "reused"}
+    assert bench.approve(asked["p/x"])["reason"] == "denied"
+
+
 def test_a_file_that_changed_before_the_approval_is_kept(bench: Bench) -> None:
     publication = _sealed(bench, _replacing(bench))
     bench.requester().run_once(PRINCIPAL)
@@ -854,6 +879,8 @@ def test_a_close_says_what_the_ledger_knows_already(bench: Bench) -> None:
     bench.pending.replace(
         replace(change, status=FilePendingStatus.APPLYING, result={COPY_VERSION: "fv1_" + "0" * 64})
     )
+    assert _refused(lambda: _close(bench, change.pending_change_id)) == "outcome_changed"
+    assert "retained" in bench.space()
     closed = _close(bench, change.pending_change_id)
     assert (closed["status"], set(closed["result"])) == ("applied", {"observation"})
     assert _states(bench, publication)[1]["a"][0] == "applied_unverified"
@@ -905,3 +932,210 @@ def test_a_cancel_between_requests_ends_the_pass_quietly(
     bench.requester().run_once(PRINCIPAL)
     assert _asked(bench) == {}
     _given_back(bench)
+
+
+def test_the_workspace_is_given_back_between_batches(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every other write there waits for that lock, and gives up after 30 s."""
+    monkeypatch.setattr(approval_module, "_BATCH", 2)
+    _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    seen: list[str] = []
+    lock, link = SqlFileWorkspaceRepository.lock_workspace, bench.ledger.link_pending
+
+    def locked(rows: Any, workspace_id: str) -> None:
+        lock(rows, workspace_id)
+        seen.append("|")
+
+    def linked(*arguments: Any, **more: Any) -> Any:
+        seen.append("a")
+        return link(*arguments, **more)
+
+    monkeypatch.setattr(SqlFileWorkspaceRepository, "lock_workspace", locked)
+    monkeypatch.setattr(bench.ledger, "link_pending", linked)
+    assert bench.requester().run_once(PRINCIPAL) == 5
+    assert "".join(seen).rstrip("|") == "|aa|aa|a"
+    assert len(_asked(bench)) == 5
+
+
+@pytest.mark.parametrize("why", ["expired", "cancelled"])
+@pytest.mark.parametrize("who", ["requester", "list", "reconcile"])
+def test_requests_that_end_together_are_closed_in_batches(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, who: str, why: str
+) -> None:
+    """The lock is given back between batches, and each reads the publication, not each file."""
+    monkeypatch.setattr(approval_module, "_BATCH", 2)
+    publication = _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    bench.requester().run_once(PRINCIPAL)
+    if why == "expired":
+        bench.at += 901
+    else:
+        bench.ledger.cancel(CREATOR, publication)
+    seen: list[str] = []
+    lock, decide = SqlFileWorkspaceRepository.lock_workspace, approval_module.decide_change
+
+    def locked(rows: Any, workspace_id: str) -> None:
+        lock(rows, workspace_id)
+        seen.append("|")
+
+    def decided(*arguments: Any, **more: Any) -> Any:
+        seen.append("c")
+        return decide(*arguments, **more)
+
+    monkeypatch.setattr(SqlFileWorkspaceRepository, "lock_workspace", locked)
+    monkeypatch.setattr(approval_module, "decide_change", decided)
+    if who == "requester":
+        bench.requester().run_once(PRINCIPAL)
+    elif who == "list":
+        assert bench.operator.list_pending("work") == []
+    else:
+        bench.operator.reconcile("work")
+    assert "".join(seen).strip("|") == "cc|cc|c"
+    assert _asked(bench) == {}
+    assert _states(bench, publication)[0] == ("FAILED" if why == "expired" else "CANCELLED")
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_the_request_that_is_decided_is_never_left_to_a_later_batch(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    monkeypatch.setattr(approval_module, "_BATCH", 1)
+    publication = _sealed(bench, *(entry(f"f{number}") for number in range(4)))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    bench.at += 901
+    for change_id in reversed(asked.values()):
+        if _record(bench, change_id)[0] != "pending":
+            continue
+        if decision == "approve":
+            assert bench.approve(change_id)["status"] == "expired"
+        else:
+            assert bench.operator.deny("work", change_id)["status"] == "expired"
+    # Ended by its time, not by a decision that came too late.
+    assert set(_states(bench, publication)[1].values()) == {("expired", "approval_expired")}
+    assert _visible(bench) == {}
+
+
+def test_waiting_requests_cost_one_look_at_their_publication(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    bench.requester().run_once(PRINCIPAL)
+    looks: list[Any] = []
+    look = bench.ledger.look
+    monkeypatch.setattr(bench.ledger, "look", lambda *names: looks.append(names) or look(*names))
+    assert len(bench.operator.list_pending("work")) == 5
+    assert len(looks) == 1
+
+
+def test_the_requester_obeys_a_stop_between_batches(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(approval_module, "_BATCH", 2)
+    _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    looked: list[int] = []
+
+    def stopping() -> bool:
+        looked.append(1)
+        return len(looked) > 1
+
+    assert bench.requester(stopping=stopping).run_once(PRINCIPAL) == 2
+    assert bench.requester().run_once(PRINCIPAL) == 3
+
+
+def test_a_copy_that_was_not_removed_goes_with_the_next_recovery(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its record is closed, so only the volume still tells of it. An unproved one stays."""
+    publication = _sealed(bench, entry("a"), entry("b"))
+    bench.requester().run_once(PRINCIPAL)
+    asked, store = _asked(bench), bench.stores["work"]
+    refused = {"a": FileWorkspaceUnavailableError(), "b": UncertainInstall("INDETERMINATE")}
+
+    def fails(_upload: str, path: str, **_more: Any) -> Any:
+        raise refused[path]
+
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "publish_upload", fails)
+        broken.setattr(store, "discard_upload", lambda _upload: False)
+        bench.approve(asked["a"])
+        bench.approve(asked["b"])
+    assert _states(bench, publication)[1]["a"][0] == "retryable_error"
+    assert len(bench.staged("work")) == 2
+    (bench.roots["work"] / ".my-pa/staging" / ("fwupl_" + "0" * 32)).write_bytes(b"not ours")
+    bench.operator.reconcile("work")
+    unproved = bench.rows("file_publication_attempts", where="item_id = 'b'")[0]["attempt_id"]
+    left = {name.removesuffix(".publication") for name in bench.staged("work")}
+    assert left == {attempt_upload_id(unproved), "fwupl_" + "0" * 32}
+
+
+@pytest.mark.parametrize("status", [FilePendingStatus.PENDING, FilePendingStatus.APPLYING])
+def test_a_request_that_runs_out_while_it_is_applied_keeps_its_record(
+    bench: Bench, status: FilePendingStatus
+) -> None:
+    """Without the record nothing would lead back to the item, and it would never settle."""
+    publication = _sealed(bench, entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    change_id = _asked(bench)["a"]
+    change = bench.pending.get(change_id)
+    assert change is not None and change.staged_upload_id is not None
+    begun = PublicationApprovals(ledger=bench.ledger, clock=bench.now).start(change)
+    assert begun.start.attempt_id is not None
+    copy = attempt_upload_id(begun.start.attempt_id)
+    staging = bench.roots["work"] / ".my-pa/staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / copy).write_bytes(b"half of it")
+    bench.pending.replace(replace(change, status=status))
+    other = _restarted(bench)
+    other.at += 901
+    with bench.stores["state"].exclusive_upload(change.staged_upload_id):
+        assert _refused(lambda: other.approve(change_id)) in {"interrupted", "not_pending"}
+        assert _record(other, change_id) == (status.value, None)
+        assert other.staged("work") == [copy]  # it is still being written
+    other.operator.reconcile("work")
+    # The record that names no copy, though it says one was made, proves nothing.
+    settled = "retryable_error" if status is FilePendingStatus.PENDING else "indeterminate"
+    assert _states(other, publication)[1]["a"][0] == settled
+
+
+def test_an_approved_directory_that_cannot_be_made_yet_outlives_its_request(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, entry("p/x"))
+    bench.requester().run_once(PRINCIPAL)
+    change_id = _asked(bench)["p"]
+    killed("approve", _child(bench, change=change_id, point="ledger-approved-directory"))
+    other = _restarted(bench)
+    other.at += 901
+
+    def away(*_arguments: Any, **_more: Any) -> Any:
+        raise FileWorkspaceUnavailableError
+
+    with monkeypatch.context() as broken:
+        broken.setattr(other.stores["work"], "mkdir", away)
+        assert _refused(lambda: other.approve(change_id)) == "interrupted"
+    other.operator.reconcile("work")
+    assert _parents(other) == {"p": "created"}
+
+
+def test_a_close_never_ends_what_it_has_just_found(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whoever closes an unproved outcome has seen it first."""
+    publication = _sealed(bench, entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    change_id = _asked(bench)["a"]
+    killed("approve", _child(bench, change=change_id, point="recorded"))
+
+    def unknown(*_arguments: Any, **_more: Any) -> Any:
+        raise UncertainInstall(UncertainInstall.INDETERMINATE)
+
+    with monkeypatch.context() as unproved:
+        unproved.setattr(bench.stores["work"], "recover_upload", unknown)
+        unproved.setattr(bench.stores["work"], "upload_digest", unknown)
+        unproved.setattr(approval_module, "FilesRefusal", (FilesRefusal, UncertainInstall))
+        assert _refused(lambda: _close(bench, change_id)) == "outcome_changed"
+    assert _states(bench, publication)[1]["a"][0] == "indeterminate"
+    assert bench.staged("work") != [] and "retained" in bench.space()
+    assert _close(bench, change_id)["status"] == "failed"
+    assert bench.staged("work") == []

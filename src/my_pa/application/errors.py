@@ -1084,6 +1084,43 @@ class SafeDetail(StrEnum):
     #: WP-CITE corrective cycle 1 (M3): submitted free text held a bare record id
     #: under `MY_PA_CITATION_ENFORCEMENT=refuse`.
     BARE_RECORD_ID = "bare_record_id"
+    #: Bulk file publication (BWFP WP6, contract `errors_delta`): what was refused,
+    #: then the member of the request it is about.
+    CURSOR_EXPIRED = "cursor_expired"
+    DUPLICATE_ITEM_ID = "duplicate_item_id"
+    DUPLICATE_PATH = "duplicate_path"
+    EMPTY_MANIFEST = "empty_manifest"
+    EXPIRED_INTENT = "expired_intent"
+    INTENT_CONFLICT = "intent_conflict"
+    INVALID_CURSOR = "invalid_cursor"
+    INVALID_VALUE = "invalid_value"
+    MANIFEST_TOO_LARGE = "manifest_too_large"
+    MISSING_FIELD = "missing_field"
+    NONCANONICAL_NAME = "noncanonical_name"
+    PATH_COLLISION = "path_collision"
+    REQUEST_KEY_IN_FUTURE = "request_key_in_future"
+    STAGES_INCOMPLETE = "stages_incomplete"
+    TOO_MANY_PARENTS = "too_many_parents"
+    TOTAL_TOO_LARGE = "total_too_large"
+    UNEXPECTED_FIELD = "unexpected_field"
+    UNKNOWN_FIELD = "unknown_field"
+    UNSUPPORTED_MOUNT_PROFILE = "unsupported_mount_profile"
+    UNSUPPORTED_REPLACEMENT_STRATEGY = "unsupported_replacement_strategy"
+    UNSUPPORTED_SCHEMA_VERSION = "unsupported_schema_version"
+    UNSUPPORTED_TRANSPORT = "unsupported_transport"
+    #: New publications are not taken now; those that exist go on.
+    ADMISSIONS_PAUSED = "admissions_paused"
+    BYTE_LENGTH = "byte_length"
+    DESTINATION_ROOT = "destination_root"
+    EXPECTED_GENERATION = "expected_generation"
+    INTENT = "intent"
+    ISSUANCE_ID = "issuance_id"
+    MANIFEST_SHA256 = "manifest_sha256"
+    MONITORING_REQUIRED = "monitoring_required"
+    #: No assigned client could watch the publication now.
+    NO_OBSERVER = "no_observer"
+    RELATIVE_PATH = "relative_path"
+    REQUEST_KEY = "request_key"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a
@@ -1123,6 +1160,8 @@ class ApplicationError(Exception):
     ) -> None:
         super().__init__(self.code.value)
         self.safe_details: tuple[SafeDetail, ...] = details
+        #: Which submitted entry was refused, set by a raise site that knows it.
+        self.entry_index: int | None = None
         explicit: dict[SafeDetail, tuple[str, ...]] = {}
         for detail, values in (allowed_values or {}).items():
             # A bare string is a Sequence[str] of its characters; listing those
@@ -1286,4 +1325,5 @@ def problem_detail(error: ApplicationError, *, correlation_id: str) -> ProblemDe
             if isinstance(error, BareRecordIdError)
             else None
         ),
+        entry_index=error.entry_index,
     )

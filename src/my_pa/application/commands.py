@@ -322,6 +322,9 @@ from my_pa.domain.documents.managed import (
 )
 from my_pa.domain.files.errors import FilesDomainError
 from my_pa.domain.files.paths import parse_path, validate_name
+from my_pa.domain.files.publication import MAX_FILES as MAX_PUBLICATION_FILES
+from my_pa.domain.files.publication import MAX_STAGE_ITEMS
+from my_pa.domain.files.publication_ledger import PUBLICATION_ID_PREFIX, PUBLICATION_ROW_STATES
 from my_pa.domain.files.transfer import (
     PENDING_CHANGE_ID_PREFIX,
     parse_file_id,
@@ -768,12 +771,14 @@ __all__ = [
     "ArchiveManagedDocumentCommand",
     "AttachMeetingTranscript",
     "BeginFileDownload",
+    "BeginFilePublication",
     "BeginFileUpload",
     "BeginIntelligenceCycle",
     "BindEntityIdentifier",
     "BindMeetingProvider",
     "BulkConfirmTasks",
     "BulkPreviewTasks",
+    "CancelFilePublication",
     "CiteRecords",
     "ClearCommunicationStatusOverride",
     "CloseCommitment",
@@ -798,12 +803,14 @@ __all__ = [
     "EnrollSource",
     "EnterFrameCommand",
     "FetchSource",
+    "FinalizeFilePublication",
     "FinalizeFileUpload",
     "GetCanvasWorkspace",
     "GetCapabilities",
     "GetCommitmentHistory",
     "GetCorpusCoverage",
     "GetFileHistory",
+    "GetFilePublicationStatus",
     "GetGoodNotesContent",
     "GetGoodNotesPullStatus",
     "GetGoodNotesWork",
@@ -843,6 +850,7 @@ __all__ = [
     "ListTaskComments",
     "ListTasks",
     "MakeFileDirectory",
+    "MonitorFilePublications",
     "MoveFile",
     "OpenSituationCommand",
     "PrepareContext",
@@ -912,6 +920,7 @@ __all__ = [
     "SearchTasks",
     "SemanticSearch",
     "SetCommunicationStatusOverride",
+    "StageFilePublication",
     "StartGsqsB0",
     "StatFile",
     "SubmitGoodNotesProposal",
@@ -23492,6 +23501,298 @@ class CiteRecords:
                 raise InvalidRequestError(SafeDetail.RECORD_IDS) from None
 
 
+# --- Bulk file publication (BWFP WP6) ----------------------------------------------
+#
+# These carry the request as sent. `domain.files.publication` and the ledger check
+# it, because a refusal there names the entry that was wrong, which a constructor's
+# cannot.
+
+_PUBLICATION_SHA256_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+)
+_PUBLICATION_ID_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "pattern": "^fwpub_[A-Za-z0-9]{8,64}$",
+        "description": "The `publication_id` that `files.publication.begin` answered.",
+    }
+)
+_PUBLICATION_ITEM_ID_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+)
+
+
+def _publication(publication_id: object) -> None:
+    if (
+        type(publication_id) is not str
+        or parse_file_id(publication_id, PUBLICATION_ID_PREFIX) is None
+    ):
+        raise InvalidRequestError(SafeDetail.PUBLICATION_ID)
+
+
+def _publication_cursor(cursor: object) -> None:
+    if cursor is not None and (type(cursor) is not str or not 1 <= len(cursor) <= 512):
+        raise InvalidRequestError(SafeDetail.INVALID_CURSOR)
+
+
+def _publication_page(page_size: object, states: object) -> None:
+    _files_page_size(page_size)
+    if states is not None and (
+        not isinstance(states, tuple)
+        or not states
+        or not all(isinstance(state, str) for state in states)
+        or len(set(states)) != len(states)
+        or not set(states) <= PUBLICATION_ROW_STATES
+    ):
+        raise InvalidRequestError(SafeDetail.STATES)
+
+
+@dataclass(frozen=True, slots=True)
+class BeginFilePublication:
+    """Declare up to 256 files to publish together; nothing is written to the workspace yet.
+
+    Next: `files.publication.stage` the bytes, `files.publication.finalize`, then
+    read `files.publication.status` until it is terminal. The same `request_key`
+    and entries again answer the same publication (`replayed`), so a lost answer
+    is recovered by repeating the call. Files appear one by one, not all at once.
+    `status_scope` says whether an assigned observer can follow it as well.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_BEGIN
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "destination_root": {
+                "maxLength": 4096,
+                "description": "The workspace folder every `relative_path` is under.",
+            },
+            "schema_version": {"const": 1},
+            "request_key": {
+                "pattern": "^fpk1_[0-9]{10}_[0-9a-f]{32}$",
+                "description": (
+                    "Yours: `fpk1_<unix seconds now>_<32 random hex>`. Keep it to repeat the call."
+                ),
+            },
+            "entries": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_PUBLICATION_FILES,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["item_id", "relative_path", "byte_length", "sha256", "intent"],
+                    "properties": {
+                        "item_id": dict(_PUBLICATION_ITEM_ID_SCHEMA),
+                        "relative_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "byte_length": {"type": "integer", "minimum": 0},
+                        "sha256": dict(_PUBLICATION_SHA256_SCHEMA),
+                        "intent": {"type": "string", "enum": ["create", "replace"]},
+                        "expected_version": {
+                            "type": "string",
+                            "description": "Only with `replace`: the file's current `version`.",
+                        },
+                    },
+                },
+            },
+        }
+    )
+
+    workspace_id: str
+    destination_root: str
+    schema_version: int
+    request_key: str
+    entries: tuple[dict[str, object], ...] = field(repr=False)
+    monitoring_required: bool = False
+
+    def __post_init__(self) -> None:
+        _files_workspace(self.workspace_id)
+        _files_flag(self.monitoring_required, SafeDetail.MONITORING_REQUIRED)
+
+    def request(self) -> dict[str, object]:
+        """The request `parse_inventory` reads."""
+        entries: object = self.entries
+        return {
+            "workspace_id": self.workspace_id,
+            "destination_root": self.destination_root,
+            "schema_version": self.schema_version,
+            "request_key": self.request_key,
+            "entries": list(entries) if isinstance(entries, tuple) else entries,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StageFilePublication:
+    """Send 1 to 32 declared files' bytes: inline `text`, or a ticket to upload them with.
+
+    Each item answers on its own. `issuance_id` is yours, 16 to 64 characters, new
+    per attempt; `expected_generation` is the generation last answered (0 at first).
+    Repeating an item with the same `issuance_id` answers what it did.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_STAGE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "publication_id": dict(_PUBLICATION_ID_SCHEMA),
+            "manifest_sha256": dict(_PUBLICATION_SHA256_SCHEMA),
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_STAGE_ITEMS,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["item_id", "issuance_id", "expected_generation"],
+                    "properties": {
+                        "item_id": dict(_PUBLICATION_ITEM_ID_SCHEMA),
+                        "issuance_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{16,64}$"},
+                        "expected_generation": {"type": "integer", "minimum": 0, "maximum": 64},
+                        "text": {
+                            "type": "string",
+                            "description": "The whole file as text; not with `request_ticket`.",
+                        },
+                        "request_ticket": {
+                            "const": True,
+                            "description": "Ask for an upload ticket instead of sending `text`.",
+                        },
+                        "ttl_seconds": {"type": "integer", "minimum": 300, "maximum": 86400},
+                    },
+                },
+            },
+        }
+    )
+
+    publication_id: str
+    manifest_sha256: str
+    items: tuple[dict[str, object], ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _publication(self.publication_id)
+        _files_sha256(self.manifest_sha256)
+        items: object = self.items
+        if not isinstance(items, tuple) or not all(isinstance(item, dict) for item in items):
+            raise InvalidRequestError(SafeDetail.ITEMS)
+
+    def entries(self) -> list[dict[str, object]]:
+        return list(self.items)
+
+
+@dataclass(frozen=True, slots=True)
+class FinalizeFilePublication:
+    """Seal a publication whose files are all staged; My PA then applies them by itself.
+
+    The answer is not the outcome: read `files.publication.status` until its state
+    is terminal. In an approval workspace each change first waits for the operator.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_FINALIZE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "publication_id": dict(_PUBLICATION_ID_SCHEMA),
+            "manifest_sha256": dict(_PUBLICATION_SHA256_SCHEMA),
+        }
+    )
+
+    publication_id: str
+    manifest_sha256: str
+
+    def __post_init__(self) -> None:
+        _publication(self.publication_id)
+        _files_sha256(self.manifest_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class GetFilePublicationStatus:
+    """Read your publication: its state, counts and one page of its folders and files.
+
+    Follow `next_cursor` for the rest, within five minutes while it is still going.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_STATUS
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "publication_id": dict(_PUBLICATION_ID_SCHEMA),
+            "cursor": {"minLength": 1, "maxLength": 512},
+            "page_size": {"minimum": 1, "maximum": FILES_PAGE_SIZE},
+            "states": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": sorted(PUBLICATION_ROW_STATES)},
+                "description": "Only rows in these states.",
+            },
+        }
+    )
+
+    publication_id: str
+    cursor: str | None = None
+    page_size: int | None = None
+    states: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _publication(self.publication_id)
+        _publication_cursor(self.cursor)
+        _publication_page(self.page_size, self.states)
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorFilePublications:
+    """Watch the publications of other clients that the operator assigned to you.
+
+    Without `publication_id`: a list, newest first. With it: its state, counts and one
+    page of its folders and files. It is read only; nobody but the creator can stage,
+    finalize or cancel.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_MONITOR
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "publication_id": dict(_PUBLICATION_ID_SCHEMA),
+            "cursor": {"minLength": 1, "maxLength": 512},
+            "page_size": {"minimum": 1, "maximum": FILES_PAGE_SIZE},
+            "states": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": sorted(PUBLICATION_ROW_STATES)},
+                "description": "Only rows in these states; only with `publication_id`.",
+            },
+        }
+    )
+
+    publication_id: str | None = None
+    cursor: str | None = None
+    page_size: int | None = None
+    states: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.publication_id is not None:
+            _publication(self.publication_id)
+        elif self.states is not None:
+            raise InvalidRequestError(SafeDetail.STATES)
+        _publication_cursor(self.cursor)
+        _publication_page(self.page_size, self.states)
+
+
+@dataclass(frozen=True, slots=True)
+class CancelFilePublication:
+    """Stop a publication; files already published stay, and one being installed settles."""
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_CANCEL
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {"publication_id": dict(_PUBLICATION_ID_SCHEMA)}
+    )
+
+    publication_id: str
+
+    def __post_init__(self) -> None:
+        _publication(self.publication_id)
+
+
 type Command = (
     GetCapabilities
     | ListSources
@@ -23856,6 +24157,12 @@ type Command = (
     | RestoreFile
     | FinalizeFileUpload
     | WriteFileText
+    | BeginFilePublication
+    | StageFilePublication
+    | FinalizeFilePublication
+    | GetFilePublicationStatus
+    | MonitorFilePublications
+    | CancelFilePublication
 )
 
 

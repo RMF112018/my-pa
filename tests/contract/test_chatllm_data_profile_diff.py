@@ -1,5 +1,6 @@
 """Desired ChatLLM profile diffs distinguish grant gaps from unimplemented names."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from my_pa.application.chatllm_data_profile import (
     plan_chatllm_grant_actions,
 )
 from my_pa.application.errors import UnsupportedError
+from my_pa.application.file_publication_operations import FILE_PUBLICATION_CAPABILITIES
 from my_pa.application.service import _HANDLERS
 from my_pa.domain.identity.chatllm_capability_policy import (
     CHATLLM_CAPABILITY_POLICY,
@@ -1603,9 +1605,13 @@ ENTITY_LINKS_PROFILE = "chatllm-data-v34"
 PROJECT_DOCUMENTS_PROFILE = "chatllm-data-v35"
 #: WP-CITE: v35 + `records.cite`.
 RECORDS_CITE_PROFILE = "chatllm-data-v36"
-#: WP-NIX-2: the current profile, v36 + the native register and corpus search.
+#: WP-NIX-2: v36 + the native register and corpus search.
 NATIVE_REGISTER_PROFILE = "chatllm-data-v37"
-CURRENT_PROFILE = NATIVE_REGISTER_PROFILE
+#: BWFP WP6: v37 + five `files.publication.*`.
+FILE_PUBLICATION_PROFILE = "chatllm-data-v38"
+#: BWFP WP7: the current profile, v38 + `files.publication.monitor`.
+OBSERVER_PROFILE = "chatllm-data-v39"
+CURRENT_PROFILE = OBSERVER_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2337,7 +2343,7 @@ def test_v37_adds_exactly_the_two_native_register_reads_on_every_composition() -
     serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here,
     applied by the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == NATIVE_REGISTER_PROFILE == CURRENT_PROFILE
+    assert NATIVE_REGISTER_PROFILE < CHATLLM_DATA_PROFILE_VERSION == CURRENT_PROFILE
     for capability in _NATIVE_REGISTER:
         policy = CHATLLM_CAPABILITY_POLICY[capability]
         assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -2368,7 +2374,7 @@ def test_a_v36_converged_client_plans_exactly_the_two_native_register_adds() -> 
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == NATIVE_REGISTER_PROFILE
+    assert diff.profile_version == CURRENT_PROFILE
     assert diff.add == _NATIVE_REGISTER
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -2377,3 +2383,35 @@ def test_a_v36_converged_client_plans_exactly_the_two_native_register_adds() -> 
         capability: (action.kind, action.purpose, action.is_write)
         for capability, action in added.items()
     } == dict.fromkeys(_NATIVE_REGISTER, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))
+
+
+# ---- BWFP WP6 and WP7 (chatllm-data-v38, v39 = v37 + the six `files.publication.*` names) ----
+
+
+def test_v38_and_v39_add_exactly_the_six_publication_names_only_with_both_switches() -> None:
+    """Withheld without the publication switch, and without a files workspace."""
+    assert FILE_PUBLICATION_PROFILE < CHATLLM_DATA_PROFILE_VERSION == OBSERVER_PROFILE
+    assert len(FILE_PUBLICATION_CAPABILITIES) == 6
+    for capability in FILE_PUBLICATION_CAPABILITIES:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is not ChatLLMCapabilityClass.CONTROL_PLANE_EXCLUDED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.FILES_PUBLICATION
+        purpose = (
+            Purpose.FILE_PUBLICATION_AUTHORING
+            if is_write_capability(capability)
+            else Purpose.FILE_PUBLICATION_READ
+        )
+        assert chatllm_grant_purpose(capability) is purpose
+        assert resolve_remote_purpose(capability, None) is purpose
+
+    def desired(*, workspace: bool, publication: bool) -> frozenset[Capability]:
+        planes = replace(_DEFAULT_PLANES, files_workspace=workspace, files_publication=publication)
+        return desired_effective_capabilities(composed_capabilities(IMPLEMENTED, planes))
+
+    assert (
+        desired(workspace=True, publication=True) - desired(workspace=True, publication=False)
+        == FILE_PUBLICATION_CAPABILITIES
+    )
+    for workspace, publication in ((True, False), (False, True), (False, False)):
+        seen = desired(workspace=workspace, publication=publication)
+        assert not seen & FILE_PUBLICATION_CAPABILITIES

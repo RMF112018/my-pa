@@ -64,6 +64,7 @@ class FilePublicationWorker:
         standing: RemoteClientStandingReader | None,
         remote_writes_enabled: bool,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        stopping: Callable[[], bool] = lambda: False,
     ) -> None:
         self._name: Final = name
         self._ledger: Final = ledger
@@ -75,13 +76,14 @@ class FilePublicationWorker:
         self._standing = standing
         self._remote_writes_enabled: Final = remote_writes_enabled
         self._clock = clock
+        self._stopping = stopping
 
     def run_once(self, principal_id: str) -> str | None:
         """Work on one publication until it settles or cannot go on now.
 
         Answers its id, or `None` when there is none to take. One that could not
         go on keeps its lease until that runs out, which is the pause before the
-        next try.
+        next try. So does one left between two files because the process is to stop.
         """
         lease = self._ledger.claim(principal_id, self._name, workspaces=tuple(self._spaces))
         if lease is not None:
@@ -106,20 +108,24 @@ class FilePublicationWorker:
             self._ledger.reconcile(lease, attempt_id)
         plan = self._ledger.plan(lease)
         for parent in plan.parents:  # by path, so what is above comes first
+            if self._stopping():
+                return
             if parent.outcome == "waiting_parent":
                 lease = self._ledger.renew(lease)
                 self._make_directory(lease, parent.path)
         for item in self._ledger.plan(lease).items:
+            if self._stopping():
+                return
             if item.state in _READY:
                 lease = self._ledger.renew(lease)
                 self._install(lease, plan.publication, item)
 
-    def _allowed(self, publication: FilePublicationRecord) -> bool:
+    def _allowed(self, publication: FilePublicationRecord, capability: Capability) -> bool:
         return client_may_write(
             self._spaces[publication.workspace_id],
             publication.client_ref,
             publication.owner_principal_id,
-            Capability.FILES_UPLOAD_FINALIZE,
+            capability,
             standing=self._standing,
             remote_writes_enabled=self._remote_writes_enabled,
             now=self._clock(),
@@ -133,12 +139,11 @@ class FilePublicationWorker:
         found = {parent.path: parent.outcome for parent in plan.parents}
         if found[relative] != "waiting_parent":
             return  # one above it was refused, or a cancel ended it
-        if not self._allowed(publication):
-            self._ledger.settle_parent(lease, relative, "denied")
-            return
+        may_make = self._allowed(publication, Capability.FILES_MKDIR)
         store = self._spaces[publication.workspace_id].store
         path = full_path(publication.destination_root, relative)
-        self._ledger.settle_parent(lease, relative, directory_outcome(store, path))
+        found_or_made = directory_outcome(store, path, may_make=may_make)
+        self._ledger.settle_parent(lease, relative, found_or_made)
 
     # ---- files --------------------------------------------------------------------------
 
@@ -160,7 +165,7 @@ class FilePublicationWorker:
             start = self._ledger.start_attempt(lease, item.item_id)
             if start.attempt_id is None:
                 return
-            if self._allowed(publication):
+            if self._allowed(publication, Capability.FILES_UPLOAD_FINALIZE):
                 found = self._installed(publication, item, start, start.attempt_id)
             else:
                 found = InstallOutcome(AttemptOutcome.REFUSED, "denied")

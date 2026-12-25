@@ -8,7 +8,8 @@ disk and answer counts and sums only (`_everyone`).
 Admissions and growth take one advisory lock, so two of them never both see the
 same free space. Everything else takes the publication's row lock first, then
 the admission lock if it needs it, so the two cannot wait on each other.
-Nothing is deleted; the row triggers refuse what these statements never ask.
+Nothing but an old status snapshot is deleted; the row triggers refuse what these
+statements never ask.
 """
 
 from __future__ import annotations
@@ -19,7 +20,21 @@ from dataclasses import asdict, fields
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Connection, Select, Table, and_, exists, func, or_, select, tuple_, update
+from sqlalchemy import (
+    Connection,
+    Select,
+    Table,
+    and_,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.file_publications import (
@@ -29,8 +44,10 @@ from my_pa.contracts.file_publications import (
     FilePublicationRecord,
     FilePublicationRepository,
     FilePublicationReservationRecord,
+    FilePublicationSnapshotRecord,
+    ObservedScope,
 )
-from my_pa.domain.files.publication_ledger import Need
+from my_pa.domain.files.publication_ledger import AttemptOutcome, Need
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -41,9 +58,11 @@ from my_pa.infrastructure.persistence.tables import (
     file_publication_attempts,
     file_publication_issuances,
     file_publication_items,
+    file_publication_observers,
     file_publication_outbox,
     file_publication_parents,
     file_publication_reservations,
+    file_publication_snapshots,
     file_publications,
 )
 
@@ -79,6 +98,122 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             context = capture_context(principal_id)
             bound = [principal_bound_values(row, table, context) for row in rows]
             self._connection.execute(pg_insert(table), bound)
+
+    # ---- status pages ---------------------------------------------------------------
+
+    def one_moment(self) -> None:
+        self._connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+
+    def drop_snapshots(self, principal_id: str, before: datetime) -> None:
+        table = file_publication_snapshots
+        self._connection.execute(
+            delete(table).where(_mine(table, principal_id, table.c.taken_at < before))
+        )
+
+    def keep_snapshot(
+        self,
+        principal_id: str,
+        snapshot: FilePublicationSnapshotRecord,
+        *,
+        before: datetime,
+        most: int,
+    ) -> None:
+        table = file_publication_snapshots
+        own = _mine(
+            table,
+            principal_id,
+            table.c.publication_id == snapshot.publication_id,
+            table.c.observer_ref.is_not_distinct_from(snapshot.observer_ref),
+        )
+        self._insert(
+            table,
+            principal_id,
+            [
+                {
+                    "snapshot_id": snapshot.snapshot_id,
+                    "publication_id": snapshot.publication_id,
+                    "taken_at": snapshot.taken_at,
+                    "seen": dict(snapshot.seen),
+                    "observer_ref": snapshot.observer_ref,
+                }
+            ],
+        )
+        newest = (
+            select(table.c.snapshot_id)
+            .where(own)
+            .order_by(table.c.taken_at.desc(), table.c.snapshot_id)
+            .limit(most)
+        )
+        self._connection.execute(
+            delete(table).where(
+                own, or_(table.c.taken_at < before, table.c.snapshot_id.not_in(newest))
+            )
+        )
+
+    def snapshot(
+        self, principal_id: str, publication_id: str, snapshot_id: str
+    ) -> FilePublicationSnapshotRecord | None:
+        table = file_publication_snapshots
+        rows = self._all(
+            self._children(table, principal_id, publication_id).where(
+                table.c.snapshot_id == snapshot_id
+            )
+        )
+        return _record(FilePublicationSnapshotRecord, rows[0]) if rows else None
+
+    # ---- observers ------------------------------------------------------------------
+
+    def observers(self, principal_id: str, publication_id: str) -> tuple[str, ...]:
+        rows = self._all(self._children(file_publication_observers, principal_id, publication_id))
+        return tuple(sorted(row["observer_ref"] for row in rows))
+
+    def observed(
+        self,
+        principal_id: str,
+        observer_ref: str,
+        scopes: Sequence[ObservedScope],
+        *,
+        settled_since: datetime,
+        before: tuple[datetime, str] | None,
+        limit: int,
+    ) -> tuple[FilePublicationRecord, ...]:
+        table, watched = file_publications, file_publication_observers
+        within = [
+            and_(
+                table.c.workspace_id == scope.workspace_id,
+                table.c.client_ref == scope.creator_ref,
+                or_(
+                    literal(scope.root) == "",
+                    table.c.destination_root == scope.root,
+                    func.starts_with(table.c.destination_root, f"{scope.root}/"),
+                ),
+            )
+            for scope in scopes
+        ]
+        if not within:
+            return ()
+        order = tuple_(watched.c.began_at, watched.c.publication_id)
+        criteria = [
+            watched.c.observer_ref == observer_ref,
+            or_(*within),
+            or_(table.c.settled_at.is_(None), table.c.settled_at >= settled_since),
+        ]
+        if before is not None:
+            criteria.append(order < tuple_(literal(before[0]), literal(before[1])))
+        rows = self._all(
+            select(table)
+            .join(
+                watched,
+                and_(
+                    watched.c.publication_id == table.c.publication_id,
+                    matching_partition_criterion(watched, table),
+                ),
+            )
+            .where(_mine(table, principal_id, *criteria))
+            .order_by(watched.c.began_at.desc(), watched.c.publication_id.desc())
+            .limit(limit)
+        )
+        return tuple(_record(FilePublicationRecord, row) for row in rows)
 
     # ---- admission ------------------------------------------------------------------
 
@@ -129,6 +264,7 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         parents: Sequence[FilePublicationParentRecord],
         items: Sequence[FilePublicationItemRecord],
         needs: Sequence[Need],
+        observers: Sequence[str] = (),
     ) -> None:
         header = asdict(publication)
         principal_id = header.pop("owner_principal_id")
@@ -143,6 +279,14 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             file_publication_reservations,
             principal_id,
             [self._reservation(publication, need) for need in needs],
+        )
+        self._insert(
+            file_publication_observers,
+            principal_id,
+            [
+                {**key, "observer_ref": observer, "began_at": publication.created_at}
+                for observer in observers
+            ],
         )
 
     @staticmethod
@@ -346,6 +490,21 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         table = file_publication_attempts
         open_attempt = (table.c.attempt_id == attempt_id, table.c.outcome.is_(None))
         return self._change(table, principal_id, *open_attempt, **values) == 1
+
+    def finished(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        table = file_publication_attempts
+        rows = self._all(
+            select(table).where(
+                _mine(
+                    table,
+                    principal_id,
+                    table.c.attempt_id.in_(attempt_ids),
+                    # An open attempt has none, which is not unequal either.
+                    table.c.outcome != AttemptOutcome.INDETERMINATE.value,
+                )
+            )
+        )
+        return tuple(row["attempt_id"] for row in rows)
 
     def write_outbox(
         self, principal_id: str, publication_id: str, topic: str, now: datetime

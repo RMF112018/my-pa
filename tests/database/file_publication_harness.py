@@ -169,7 +169,9 @@ class Bench:
             remote_writes_enabled=True,
             apply_stores={"work": self.stores["work"]},
             clock=self.now,
-            publications=PublicationApprovals(ledger=self.ledger, clock=self.now),
+            publications=PublicationApprovals(
+                ledger=self.ledger, principal_id=PRINCIPAL, clock=self.now
+            ),
         )
 
     # ---- the disks: read for real, then what a case says is different ------------------------

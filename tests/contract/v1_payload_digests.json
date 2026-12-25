@@ -536,9 +536,38 @@
         "project_documents.register"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-25",
+      "kind": "added",
+      "names": [
+        "files.publication.begin",
+        "files.publication.cancel",
+        "files.publication.finalize",
+        "files.publication.stage",
+        "files.publication.status"
+      ],
+      "section": "tools"
+    },
+    {
+      "date": "2026-12-25",
+      "kind": "added",
+      "names": [
+        "files.publication.monitor"
+      ],
+      "section": "tools"
+    },
+    {
+      "date": "2026-12-25",
+      "from": "372e28f156378b7673ea2b1b2c5fd6e25731dc68528e83f5d3e8dee9f35aeb59",
+      "kind": "changed",
+      "name": "files.publication.begin",
+      "reason": "BWFP WP7 (R03 F10): optional monitoring_required, before the name was ever served",
+      "section": "tools",
+      "to": "c347498908cd11b7a93486814e2fe348e4fa7eeb65f3c2041c68810aed010de2"
     }
   ],
-  "seal": "f7d3e662084cfbe360ee7c26dc5bd7ed8c23f0a9bc68bc0abb1284dfeeb915a4",
+  "seal": "1e44696529372119fda9d0995a0934758c328ff0b94236a8c50a2b9ad8cfc78b",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -681,6 +710,12 @@
     "files.mkdir": "d4abc0e7e6bce8ef69b5a80cd71b3d3cadef59954ded5ec2d096f939d41350a0",
     "files.move": "2b9b28bff9c6777fdef50e3cd0f38131dfdc89a11521de652ca8bc41b729a52f",
     "files.preview": "1aecb4fe1e5380e7ff0348d5bfc3a84f64c7333254053025d1cf898300387327",
+    "files.publication.begin": "c347498908cd11b7a93486814e2fe348e4fa7eeb65f3c2041c68810aed010de2",
+    "files.publication.cancel": "afb4dbaf245fe06e5c5188b66eb957375c8429c1267489bfbf815ae040d961a6",
+    "files.publication.finalize": "d49e9dd607b50feec4ef5eb0fb0a41a9bfcdedd22b1c5d3e787c91114065b5fb",
+    "files.publication.monitor": "9cedb4c618a76e1c786cc987a3a4faf77e4e8cc16003066da12e867382b3b271",
+    "files.publication.stage": "7dde298c412ebae800bd9ad054389985f8a9a81894919157a13af10efea4a4ed",
+    "files.publication.status": "c9be54e90d586d691f1e6482339354b810b5cd90ca207c8fd4cc3ac4657d5ead",
     "files.rename": "10f308e6fb2ee3905752adc956871305636e42f48f29735d6f26526b5e4bcf5c",
     "files.restore": "6299c8c8d159f0f029792783f26b7b3ebe14aec9f9c0f35edf69ec9efc5fc60a",
     "files.search": "ee636eedd92c05e4ae6aca3a14086a22d4124137968369a942e172dd103a7aaa",

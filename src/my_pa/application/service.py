@@ -615,6 +615,10 @@ from my_pa.application.errors import (
     UnsupportedError,
     problem_detail,
 )
+from my_pa.application.file_publication_operations import (
+    FILE_PUBLICATION_CAPABILITIES,
+    FilePublicationOperations,
+)
 from my_pa.application.file_workspace import (
     FILE_WORKSPACE_CAPABILITIES,
     FileWorkspaceApplication,
@@ -5381,6 +5385,7 @@ class ApplicationService:
         report_preservation_store: ReportContentStore | None = None,
         report_transfer_staging: ReportTransferStaging | None = None,
         file_workspace: FileWorkspaceApplication | None = None,
+        file_publications: FilePublicationOperations | None = None,
         communications_enabled: bool = False,
         communications_identifier_version: str | None = None,
         communications_automated_senders: Sequence[str] = (),
@@ -5500,6 +5505,7 @@ class ApplicationService:
         #: `MY_PA_FILES_WORKSPACE_ROOT` composes -- which withholds the 17
         #: `files.*` names here and answers each `unsupported` (`_files`).
         self._file_workspace = file_workspace
+        self._file_publications = file_publications
         #: WP05 C3: the report content store and the inline threshold. `None`
         #: -- what an unset `MY_PA_REPORT_CONTENT_ROOT` composes -- keeps every
         #: report content inline and refuses decoded content above the
@@ -5782,6 +5788,9 @@ class ApplicationService:
         # Files workspace (contract section 9): no composed store, no `files.*` name.
         if self._file_workspace is None:
             served -= FILE_WORKSPACE_CAPABILITIES
+        # BWFP WP6: off unless composed, which needs the files workspaces too.
+        if self._file_publications is None:
+            served -= FILE_PUBLICATION_CAPABILITIES
         # Communications intelligence WP4-S5 (ruling D7): the read switch withholds
         # the 3 `communications.*` reads -- and, WP5-S5 (ruling D2),
         # `meetings.context.read` -- from `capabilities.get`, readiness, the MCP
@@ -20103,6 +20112,27 @@ class ApplicationService:
         )
         return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
+    def _file_publication(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+    ) -> _Result:
+        """Every `files.publication.*` capability (BWFP WP6): bound here, served there.
+
+        `unsupported` when the publications are not composed, as `_files` is. They
+        keep their own transactions: a begin or a stage has happened even if this
+        request's own transaction is then lost, and repeating it answers the same.
+        """
+        publications = self._file_publications
+        if publications is None:
+            raise UnsupportedError()
+        payload = publications.handle(
+            authorization,
+            command,
+            content_check=lambda capability, texts: self._enforce_citations(
+                unit_of_work, authorization, capability, lambda: texts
+            ),
+        )
+        return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
+
     def _communications(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -22378,6 +22408,13 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.FILES_RESTORE: ApplicationService._files,
         Capability.FILES_UPLOAD_FINALIZE: ApplicationService._files,
         Capability.FILES_WRITE_TEXT: ApplicationService._files,
+        # BWFP WP6: one binding for all 5.
+        Capability.FILES_PUBLICATION_BEGIN: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_STAGE: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_FINALIZE: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_STATUS: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_MONITOR: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_CANCEL: ApplicationService._file_publication,
         Capability.MEETINGS_NOTES_VERSIONS: ApplicationService._meetings_notes_versions,
         Capability.MEETINGS_NOTES_READ_VERSION: ApplicationService._meetings_notes_read_version,
         Capability.RECORD_EVENTS_LIST: ApplicationService._record_events_list,

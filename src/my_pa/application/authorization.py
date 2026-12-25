@@ -69,6 +69,7 @@ from my_pa.application.commands import (
     AssertRecordAssociation,
     AttachMeetingTranscript,
     BeginFileDownload,
+    BeginFilePublication,
     BeginFileUpload,
     BeginIntelligenceCycle,
     BeginReportTransfer,
@@ -77,6 +78,7 @@ from my_pa.application.commands import (
     BindMeetingProvider,
     BulkConfirmTasks,
     BulkPreviewTasks,
+    CancelFilePublication,
     CheckpointKnowledgeDiscovery,
     CiteRecords,
     ClearCommunicationStatusOverride,
@@ -139,6 +141,7 @@ from my_pa.application.commands import (
     EndRecordAssociation,
     EnrollSource,
     FetchSource,
+    FinalizeFilePublication,
     FinalizeFileUpload,
     FinalizeReportTransfer,
     GetCanvasWorkspace,
@@ -152,6 +155,7 @@ from my_pa.application.commands import (
     GetEntityProfile,
     GetEntityRelationships,
     GetFileHistory,
+    GetFilePublicationStatus,
     GetGeneralReportHistory,
     GetGoodNotesContent,
     GetGoodNotesPullStatus,
@@ -234,6 +238,7 @@ from my_pa.application.commands import (
     ListUnresolvedMentions,
     MakeFileDirectory,
     MergeEntities,
+    MonitorFilePublications,
     MoveFile,
     ObserveEntityMention,
     PackStandupSignals,
@@ -383,6 +388,7 @@ from my_pa.application.commands import (
     SetReportRetention,
     SetScheduleP6CapturedFields,
     SplitEntity,
+    StageFilePublication,
     StartGsqsB0,
     StatFile,
     SubmitGoodNotesProposal,
@@ -1079,6 +1085,12 @@ def _requested_scope(
             | RestoreFile()
             | FinalizeFileUpload()
             | WriteFileText()
+            | BeginFilePublication()
+            | StageFilePublication()
+            | FinalizeFilePublication()
+            | GetFilePublicationStatus()
+            | MonitorFilePublications()
+            | CancelFilePublication()
         ):
             return frozenset()
         case CreateCapture():

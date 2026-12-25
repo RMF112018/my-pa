@@ -2300,10 +2300,12 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
     # PREPLOOP WP4 N-2: the submit request carries topic and reason texts.
     # PREPLOOP WP5: a gap report's finds carry the reported document titles.
     # WP-RMNT-1: a notebook submit carries the transcribed handwriting.
+    # BWFP WP6: a stage carries whole files as `text`.
     assert (
         frozenset(
             {
                 "files.write_text",
+                "files.publication.stage",
                 "prep.review.submit",
                 "prep.gaps.report",
                 "notebooks.transcription.submit",

@@ -22,12 +22,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final
 
-from my_pa.domain.files.publication import MAX_GENERATIONS
+from my_pa.domain.files.publication import MAX_GENERATIONS, ROW_STATES
 
 __all__ = [
     "ATTEMPT_ID_PREFIX",
     "LIBERAL_BUDGET",
     "PUBLICATION_ID_PREFIX",
+    "PUBLICATION_ROW_STATES",
     "TERMINAL_STATES",
     "AttemptOutcome",
     "Need",
@@ -37,6 +38,7 @@ __all__ = [
     "StageDecision",
     "StageSubject",
     "StorageObservation",
+    "attempt_id_of_upload",
     "decide_stage",
     "fenced_stage",
     "fits",
@@ -47,7 +49,14 @@ __all__ = [
 
 PUBLICATION_ID_PREFIX: Final = "fwpub"
 ATTEMPT_ID_PREFIX: Final = "fwatt"
+#: What one status row, a file or a folder, can say.
+PUBLICATION_ROW_STATES: Final = ROW_STATES
 TERMINAL_STATES: Final = frozenset({"VERIFIED", "PARTIAL", "FAILED", "CANCELLED", "EXPIRED"})
+
+
+def attempt_id_of_upload(upload_id: str) -> str:
+    """The attempt whose copy would have this staging id; it may never have existed."""
+    return f"{ATTEMPT_ID_PREFIX}_{upload_id.rpartition('_')[2]}"
 
 
 @dataclass(frozen=True, slots=True)

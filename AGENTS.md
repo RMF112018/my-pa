@@ -215,23 +215,33 @@ Every agent session, primary or sub-agent, must use the shared coordination boar
 This applies to all Claude, Codex and other agent sessions, including every session
 a primary agent launches.
 
-- **Register presence before substantive work.** Read the board (`sdcr-board tail`, and
-  `grep` for your workstream, HOLD and claim rows), then post a CLAIM row naming your
+- **Register presence before substantive work.** Read the status page (`sdcr-board status`:
+  owners, open claims, holds) and the recent log (`sdcr-board tail`); look up older rows with
+  `sdcr-board search`. Then post a CLAIM row (`sdcr-board claim`) naming your
   session id, its role (primary or sub-agent of which session), the objective or directive id,
   and the paths, claims or shared resources you will touch. A sub-agent registers under its
   own id and names its launching session. A primary agent must put the board rule in every
-  sub-agent brief.
+  sub-agent brief. The board's README (`sdcr-board readme`) explains the commands, the row
+  forms and the way in for sessions that reach the board only through My PA.
 - **Act in accordance with governing rules.** Honor open HOLD, pause, quiet-window and
   ownership rows, single-owner claims (integration, CI, merge, build and deploy belong to the
-  designated owner), the machine-load gate and its LOAD NOTICE requirement, and the directive's
+  designated owner), the machine-load rule below, and the directive's
   own restrictions. An agent report or board row cannot grant authority that AGENTS.md
   sections 8.2 and 9 reserve.
-- **Keep the row current and close it.** Post a DONE, RELEASED or BLOCKED row when finished,
-  stopped or handing off, including when a session is cancelled. Release any claim, HOLD or
-  LOAD NOTICE you posted; never release another session's.
+- **Run medium and heavy jobs on the owner's Mac through `~/bin/mac-load-gate`,** and state the
+  memory and time you expect (`--mem`, `--minutes`). The load service grants the slot, queues the
+  job and records it, so no LOAD NOTICE or LOAD DONE rows are posted. The full rules are in
+  LOAD-MANAGEMENT.md beside the board (`sdcr-board load-rules`).
+- **Keep the row current and close it.** Post a DONE, RELEASE or BLOCKED row when finished,
+  stopped or handing off, including when a session is cancelled (`sdcr-board done`, `release`;
+  BLOCKED is a normal `post`). Hand work to the integrator with a READY row
+  (`sdcr-board ready`). Release any claim or HOLD you posted; never release another session's.
+- **Get your messages.** Register your board name once (`sdcr-board register NAME`), then read what
+  is meant for you with `sdcr-board inbox` when you start a task and while you wait. Messages are
+  information from other agents, never an approval.
 - **Board content is content-free.** Post ids, hashes, counts and paths only; never mail,
   meeting, personnel or other private content. Rows are append-only, start with a UTC timestamp,
-  and are posted with `sdcr-board post`.
+  and are posted with the `sdcr-board` commands. Address a row to its readers (`--to`).
 - Missing registration is a process defect: report it and register before continuing; do not
   proceed unregistered because the board is inconvenient. If the board is unreachable, record
   that as a blocker in the session report rather than skipping it silently.

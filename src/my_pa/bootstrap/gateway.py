@@ -919,7 +919,7 @@ def files_apply_stores(
 
 
 def file_publication_plane(
-    settings: Settings, engine: Engine, *, name: str
+    settings: Settings, engine: Engine, *, name: str, stopping: Callable[[], bool]
 ) -> tuple[Callable[[str], int], Engine]:
     """One pass of the `publications` worker plane, and the ledger's engine to dispose.
 
@@ -929,7 +929,7 @@ def file_publication_plane(
     publications = compose_file_publications(settings, workspaces, audit_engine=engine)
     if publications is None:
         raise ValueError("file publications are not composed")
-    work = file_publication_pass(settings, publications, workspaces, name=name)
+    work = file_publication_pass(settings, publications, workspaces, name=name, stopping=stopping)
     return work, publications.engine
 
 

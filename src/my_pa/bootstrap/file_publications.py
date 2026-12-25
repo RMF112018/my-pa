@@ -147,11 +147,13 @@ def file_publication_pass(
     workspaces: Sequence[ComposedFileWorkspace],
     *,
     name: str,
+    stopping: Callable[[], bool] = lambda: False,
 ) -> Callable[[str], int]:
     """One pass of the `publications` plane: how many publications or requests it moved.
 
     It installs into the `direct` workspaces, and asks the operator for what the
-    `approval` ones need; it can write to none of those.
+    `approval` ones need; it can write to none of those. Between two files or two
+    batches it ends early once `stopping` says so.
     """
     worker = FilePublicationWorker(
         name=name,
@@ -159,6 +161,7 @@ def file_publication_pass(
         workspaces=workspaces,
         standing=_standing(settings, publications.engine),
         remote_writes_enabled=settings.remote_writes_enabled,
+        stopping=stopping,
     )
     requester = FilePublicationRequester(
         ledger=publications.ledger,
@@ -166,6 +169,7 @@ def file_publication_pass(
         unit_of_work=publications.unit_of_work,
         ttl=timedelta(seconds=settings.files_approval_ttl_seconds),
         name=f"{name}-requester",
+        stopping=stopping,
     )
 
     def run_once(principal_id: str) -> int:

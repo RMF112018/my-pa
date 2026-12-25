@@ -123,11 +123,17 @@ class BoundAttempt:
 class PublicationDecisions(Protocol):
     """The publication ledger's part in a decision. Every call is under the workspace's lock."""
 
-    def recover(self, space: ComposedFileWorkspace, apply: FileWorkspaceStore) -> None:
-        """Settle what an operator that died left, from what it left on the volume."""
+    def recover(
+        self, space: ComposedFileWorkspace, apply: FileWorkspaceStore, *, first: str | None = None
+    ) -> None:
+        """Settle what an operator that died left, from what it left on the volume; `tidy` once."""
 
-    def tidy(self, space: ComposedFileWorkspace) -> None:
-        """Close the requests that their publication no longer waits for, and the due ones."""
+    def tidy(self, space: ComposedFileWorkspace, *, first: str | None = None) -> bool:
+        """Close some requests that are due or that their publication no longer waits for.
+
+        `first` is among them if it is one. True: there may be more, after the lock
+        was given back.
+        """
 
     def confirm(self, change: FilePendingChange) -> None:
         """Refuse (`ApprovalRefused`) a request the ledger does not hold as this one, waiting."""
@@ -239,11 +245,10 @@ class FileApprovalOperator:
         """
         space = self._space(workspace_id)
         assert space.pending is not None  # noqa: S101 - checked by `_space`
+        self._tidy(space)
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(workspace_id)
             now = self._clock()
-            if self._publications is not None:
-                self._publications.tidy(space)
             listed: list[dict[str, Any]] = []
             for change in space.pending.list_changes(limit=ALL_PENDING_CHANGES):
                 due = change.status is FilePendingStatus.PENDING and change.expires_at <= now
@@ -276,6 +281,14 @@ class FileApprovalOperator:
 
     # ---- deny -------------------------------------------------------------------------
 
+    def _tidy(self, space: ComposedFileWorkspace) -> None:
+        """Every publication's record brought up to date, the lock given back in between."""
+        more = self._publications is not None
+        while more:
+            with self._unit_of_work() as unit_of_work:
+                unit_of_work.file_workspace.lock_workspace(space.workspace_id)
+                more = self._ledger().tidy(space)
+
     def deny(self, workspace_id: str, pending_change_id: str) -> dict[str, Any]:
         space = self._space(workspace_id)
         with self._unit_of_work() as unit_of_work:
@@ -283,7 +296,7 @@ class FileApprovalOperator:
             now = self._clock()
             if self._publications is not None:
                 was = space.pending.get(pending_change_id) if space.pending else None
-                self._publications.tidy(space)
+                self._publications.tidy(space, first=pending_change_id)
                 if (ended := self._ended(space, was)) is not None:
                     return pending_item(ended, now=now)
             change = self._live(space, pending_change_id)
@@ -321,7 +334,7 @@ class FileApprovalOperator:
             now = self._clock()
             if self._publications is not None:
                 was = space.pending.get(pending_change_id) if space.pending else None
-                self._publications.recover(space, apply)
+                self._publications.recover(space, apply, first=pending_change_id)
                 if (ended := self._ended(space, was)) is not None:
                     return pending_item(ended, now=now)
             change = self._live(space, pending_change_id)
@@ -414,6 +427,7 @@ class FileApprovalOperator:
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(workspace_id)
             self._ledger().recover(space, apply)
+        self._tidy(space)
 
     def close_unknown(
         self, workspace_id: str, pending_change_id: str, binding: str
@@ -434,7 +448,7 @@ class FileApprovalOperator:
             # First what the ledger knows already: a record that a death left behind
             # would be closed with an outcome that is not its own.
             was = space.pending.get(pending_change_id) if space.pending else None
-            publications.recover(space, apply)
+            publications.recover(space, apply, first=pending_change_id)
             change = space.pending.get(pending_change_id) if space.pending else None
             if was is None or change is None or change.workspace_id != space.workspace_id:
                 raise ApprovalRefused("not_found")

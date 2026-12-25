@@ -79,11 +79,13 @@ __all__ = ["FilePublicationRequester", "PublicationApprovals"]
 
 _LOG: Final = logging.getLogger(__name__)
 _REQUESTABLE: Final = frozenset({"staged", "waiting_parent", "retryable_error"})
-# How many approvals are asked for before the workspace's lock is given back: every
-# other write there waits for it, and gives up after the statement timeout (30 s).
+# How many approvals are asked for, or records closed, before the workspace's lock is
+# given back: every other write there waits for it, and gives up after the statement
+# timeout (30 s).
 _BATCH: Final = 16
 
 type _Subject = FilePublicationItemRecord | FilePublicationParentRecord
+type _Plans = dict[tuple[str, str], PublicationPlan | None]
 
 
 def _arguments(publication: FilePublicationRecord, subject: _Subject) -> dict[str, Any]:
@@ -220,20 +222,28 @@ class PublicationApprovals:
 
     # ---- what the ledger holds --------------------------------------------------------
 
-    def _look(self, change: FilePendingChange) -> _Held:
+    def _look(self, change: FilePendingChange, plans: _Plans | None = None) -> _Held:
+        """`plans` has what was read before and still holds; what is read now is added."""
         named = change.arguments.get("publication")
         named = named if isinstance(named, dict) else {}
-        plan = self._ledger.look(change.owner_principal_id, str(named.get("publication_id", "")))
+        key = (change.owner_principal_id, str(named.get("publication_id", "")))
+        plans = {} if plans is None else plans
+        if key not in plans:
+            plans[key] = self._ledger.look(*key)
+        plan = plans[key]
         subjects: tuple[_Subject, ...] = () if plan is None else (*plan.parents, *plan.items)
         linked = (each for each in subjects if each.pending_change_id == change.pending_change_id)
         return _Held(change, plan, next(linked, None))
 
-    def _publications(self, space: ComposedFileWorkspace) -> Iterator[_Held]:
-        """This workspace's live requests that a publication made."""
+    def _publications(
+        self, space: ComposedFileWorkspace, plans: _Plans, first: str | None = None
+    ) -> Iterator[_Held]:
+        """This workspace's live requests that a publication made, the one named `first` first."""
         assert space.pending is not None  # noqa: S101 - an approval workspace has one
-        for change in space.pending.list_changes(limit=ALL_PENDING_CHANGES):
+        changes = space.pending.list_changes(limit=ALL_PENDING_CHANGES)
+        for change in sorted(changes, key=lambda each: each.pending_change_id != first):
             if is_publication_change(change):
-                yield self._look(change)
+                yield self._look(change, plans)
 
     def _take(self, held: _Held) -> PublicationLease:
         change, plan = held.change, held.plan
@@ -363,14 +373,19 @@ class PublicationApprovals:
 
     # ---- the records that say less than the ledger --------------------------------------
 
-    def tidy(self, space: ComposedFileWorkspace) -> None:
+    def tidy(self, space: ComposedFileWorkspace, *, first: str | None = None) -> bool:
         """Close the requests that nothing waits for any more, and those past their time.
 
-        One that is being applied is left: only `recover` can say what it did.
+        At most `_BATCH`, beginning with the one named `first`; answers whether there
+        may be more, for the caller to give the lock back and ask again. One that is
+        being applied is left: only `recover` can say what it did.
         """
-        now = self._clock()
+        now, closed = self._clock(), 0
         cancelled: dict[str, _Held] = {}
-        for held in self._publications(space):
+        plans: _Plans = {}
+        for held in self._publications(space, plans, first):
+            if closed == _BATCH:
+                break
             change = held.change
             if held.plan is not None and held.plan.publication.fence is not None:
                 cancelled[held.plan.publication.publication_id] = held
@@ -383,13 +398,17 @@ class PublicationApprovals:
                     self._decline(held, "approval_expired")
                 except ApprovalRefused:
                     continue  # the next pass closes it, as the cancel left it
+                finally:
+                    plans.clear()  # one that ends can end others
                 decide_change(
                     space, change, status=FilePendingStatus.EXPIRED, now=now, decision="expired"
                 )
-                continue
-            self._close(space, held)
+            else:
+                self._close(space, held)
+            closed += 1
         for held in cancelled.values():
             self._end_cancelled(held)
+        return closed == _BATCH
 
     def _end_cancelled(self, held: _Held) -> None:
         """Only whoever holds a lease ends a publication that was cancelled under one."""
@@ -398,20 +417,22 @@ class PublicationApprovals:
 
     # ---- an apply that died ------------------------------------------------------------
 
-    def recover(self, space: ComposedFileWorkspace, apply: FileWorkspaceStore) -> None:
-        """Settle every apply that an operator that died left open, then `tidy`.
+    def recover(
+        self, space: ComposedFileWorkspace, apply: FileWorkspaceStore, *, first: str | None = None
+    ) -> None:
+        """Settle every apply that an operator that died left open, then `tidy` once.
 
         One whose evidence cannot be read now stays for the next time. Last go the
         private copies of attempts that are over: a record that was closed, or an
         item asked for again, leads to its copy no more.
         """
-        for held in list(self._publications(space)):
+        for held in list(self._publications(space, {})):
             change = held.change
             if change.status is FilePendingStatus.APPLYING:
                 if change.reason is not None:
                     continue  # recorded as unproved: that is for a person (`close_unknown`)
-            elif held.waiting:
-                continue
+            elif held.state != "applying":
+                continue  # it waits, or `tidy` closes it
             try:
                 self._recover(space, apply, held)
             except FileWorkspaceUnavailableError:
@@ -420,7 +441,7 @@ class PublicationApprovals:
                     "or its operator is still at work",
                     change.pending_change_id,
                 )
-        self.tidy(space)
+        self.tidy(space, first=first)
         if self._principal_id is not None:
             copies = {
                 attempt_id_of_upload(upload_id): upload_id for upload_id in apply.staged_uploads()
@@ -524,6 +545,7 @@ class FilePublicationRequester:
         ttl: timedelta,
         name: str = "requester",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        stopping: Callable[[], bool] = lambda: False,
     ) -> None:
         self._ledger: Final = ledger
         self._spaces: Final = tuple(
@@ -533,24 +555,28 @@ class FilePublicationRequester:
         self._ttl: Final = ttl
         self._name: Final = name
         self._clock = clock
+        self._stopping = stopping
         self._approvals: Final = PublicationApprovals(ledger=ledger, name=name, clock=clock)
 
     def run_once(self, principal_id: str) -> int:
         """One pass over every approval workspace; how many approvals it asked for.
 
         A publication or a workspace that cannot be worked on now holds up no other.
+        Between batches it looks whether the process is to stop.
         """
         asked = 0
         for space in self._spaces:
             try:
                 for publication_id in self._ledger.sealed_in(principal_id, space.workspace_id):
-                    while batch := self._work_on(space, principal_id, publication_id):
+                    batch = _BATCH
+                    while batch == _BATCH and not self._stopping():
+                        batch = self._work_on(space, principal_id, publication_id)
                         asked += batch
-                        if batch < _BATCH:
-                            break
-                with self._unit_of_work() as unit_of_work:
-                    unit_of_work.file_workspace.lock_workspace(space.workspace_id)
-                    self._approvals.tidy(space)
+                more = True
+                while more and not self._stopping():
+                    with self._unit_of_work() as unit_of_work:
+                        unit_of_work.file_workspace.lock_workspace(space.workspace_id)
+                        more = self._approvals.tidy(space)
             except FileWorkspaceUnavailableError:
                 _LOG.warning("no approvals asked for in %s: it did not answer", space.workspace_id)
         return asked

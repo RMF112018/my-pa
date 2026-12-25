@@ -57,6 +57,7 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
 from my_pa.domain.files.publication import (
+    CURSOR_TTL_SECONDS,
     MAX_STAGE_ITEMS,
     MAX_STAGE_TEXT_BYTES,
     RECEIPT_RETENTION_SECONDS,
@@ -1898,6 +1899,8 @@ class FilePublicationLedger:
     def sweep(self, principal_id: str, *, limit: int = 32) -> dict[str, int]:
         """Expire idle publications, remove settled items' staged bytes, release their space.
 
+        Status snapshots whose cursors are over go as well.
+
         The bytes go first and the rows after, so a crash between them is
         finished by the next sweep, and a second sweep finds nothing to release.
         An object a ticket's holder still writes to keeps its bytes and its space
@@ -1910,6 +1913,7 @@ class FilePublicationLedger:
         with self._unit_of_work() as unit_of_work:
             rows = unit_of_work.file_publications
             expired = self._expire_idle(rows, principal_id, now, limit=limit)
+            rows.drop_snapshots(principal_id, now - timedelta(seconds=CURSOR_TTL_SECONDS))
         released = 0
         for workspace_id, space in self._spaces.items():
             swept, last = 0, None

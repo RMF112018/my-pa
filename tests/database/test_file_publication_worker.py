@@ -250,7 +250,10 @@ class Standing:
     oauth_client_id: str = "client"
     write_allowed: bool = True
     capability_purposes: frozenset[Any] = frozenset(
-        {(Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING)}
+        {
+            (Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING),
+            (Capability.FILES_MKDIR, Purpose.FILE_WORKSPACE_AUTHORING),
+        }
     )
     asked: list[str] = field(default_factory=list)
     until: int = 10**6
@@ -307,6 +310,41 @@ def test_a_client_that_lost_its_grant_changes_nothing_more(bench: Bench, until: 
     assert not (bench.roots["direct"] / "d" / "b").exists()
     assert bench.rows("file_publications")[0]["state"] in {"FAILED", "PARTIAL"}
     assert set(standing.asked) == {client.client_ref}
+
+
+@pytest.mark.parametrize("granted", [Capability.FILES_UPLOAD_FINALIZE, Capability.FILES_MKDIR])
+def test_a_directory_and_a_file_each_need_their_own_grant(
+    bench: Bench, granted: Capability
+) -> None:
+    _sealed_by_a_client(bench)
+    only = frozenset({(granted, Purpose.FILE_WORKSPACE_AUTHORING)})
+    bench.worker(standing=Standing(capability_purposes=only)).run_once(PRINCIPAL)
+    assert (bench.roots["direct"] / "d").exists() is (granted is Capability.FILES_MKDIR)
+    assert not (bench.roots["direct"] / "d" / "a").exists()
+    made = granted is Capability.FILES_MKDIR
+    assert bench.rows("file_publications")[0]["state"] == ("PARTIAL" if made else "FAILED")
+
+
+@pytest.mark.parametrize("done", [0, 1, 2])
+def test_a_stop_is_obeyed_before_the_next_effect_and_nothing_is_lost(
+    bench: Bench, done: int
+) -> None:
+    """One directory and two files; the next process goes on where this one stopped."""
+    publication = _sealed(bench, [entry("d/a"), entry("d/b")])
+    looked: list[int] = []
+
+    def stopping() -> bool:
+        looked.append(1)
+        return len(looked) > done
+
+    root = bench.roots["direct"] / "d"
+    bench.worker(stopping=stopping).run_once(PRINCIPAL)
+    assert [each.exists() for each in (root, root / "a", root / "b")].count(True) == done
+    assert bench.rows("file_publication_attempts", publication, "settled_at IS NULL") == []
+    assert bench.worker("worker-2").run_once(PRINCIPAL) is None  # until the lease runs out
+    bench.at += 61
+    assert bench.worker("worker-2").run_once(PRINCIPAL) == publication
+    assert _states(bench, publication)[0] == "VERIFIED"
 
 
 def test_a_volume_that_fails_for_now_is_tried_again_after_the_lease(

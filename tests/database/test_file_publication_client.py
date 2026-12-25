@@ -166,6 +166,38 @@ def test_a_folder_that_cannot_be_published_whole_is_refused(
         client.prepare(folder, "mcp", "")
 
 
+def test_a_folder_that_cannot_be_read_is_not_left_out(
+    client: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = _folder(tmp_path / "local", {"a": b"a", "closed/b": b"b"})
+    (folder / "closed").chmod(0)
+    try:
+        assert client.main(["prepare", str(folder), "--workspace", "mcp"]) == client.EXIT_INPUT
+    finally:
+        (folder / "closed").chmod(0o700)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_file_that_became_a_link_is_not_sent(
+    client: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _folder(tmp_path / "local", {"a": b"a"})
+    asked = client.prepare(folder, "mcp", "")
+    (tmp_path / "secret").write_bytes(b"secret")
+    (folder / "a").unlink()
+    (folder / "a").symlink_to(tmp_path / "secret")
+    sent: list[object] = []
+    files = client._files_client()
+    monkeypatch.setattr(files, "upload_handle", lambda *a, **_more: sent.append(a) or {})
+    monkeypatch.setattr(client, "_files_client", lambda: files)
+    item = asked["entries"][0]["item_id"]
+    url = "https://files.invalid/files/v1/uploads/fwupl_" + "0" * 32
+    answers = [{"results": [{"item_id": item, "ticket": {"url": url, "token": "synthetic"}}]}]
+    ended = client.upload_all(folder, asked, answers, "https://files.invalid")
+    assert ended == {item: "the local file is not one that can be read"}
+    assert sent == []
+
+
 def test_what_it_prepares_is_a_valid_request(client: ModuleType, tmp_path: Path) -> None:
     folder = _folder(tmp_path / "local", FOLDER)
     version = "fv1_" + "a" * 64

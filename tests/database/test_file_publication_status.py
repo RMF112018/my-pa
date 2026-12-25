@@ -16,6 +16,7 @@ from my_pa.application.file_publication import PublicationCreator
 from my_pa.application.file_publication_status import FilePublicationStatus
 from my_pa.domain.files.publication import PublicationRefusal
 from my_pa.domain.files.publication_ledger import PublicationLimits
+from my_pa.infrastructure.persistence.file_publications import SqlFilePublicationRepository
 from tests.database.file_publication_harness import (
     CREATOR,
     LOCAL,
@@ -132,6 +133,43 @@ def test_every_row_is_shown_once_while_the_work_goes_on(bench: Bench) -> None:
     assert [row["receipt"] for row in again["rows"] if row["row"] == "item"] == receipts
 
 
+@pytest.mark.parametrize("read", ["parents", "items", "attempts"])
+def test_a_first_page_is_one_moment_although_the_work_ends_while_it_is_read(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    publication = bench.sealed(["a", "d/b"])
+    real, worked = getattr(SqlFilePublicationRepository, read), []
+
+    def after_the_work(*arguments: Any, **more: Any) -> Any:
+        if not worked:
+            worked.append(True)
+            assert bench.worker().run_once(PRINCIPAL) == publication
+        return real(*arguments, **more)
+
+    monkeypatch.setattr(SqlFilePublicationRepository, read, after_the_work)
+    page = _page(bench, publication, page_size=1)
+    assert worked and page["next_cursor"] is not None
+    assert (page["state"], page["verified_bytes"]) == ("SEALED", 0)
+    assert page["item_counts"] == {"staged": 2} and page["parent_counts"] == {"waiting_parent": 1}
+    summary = FilePublicationStatus(
+        unit_of_work=bench.unit_of_work, limits=PublicationLimits(), clock=bench.now
+    ).summary(CREATOR, publication)
+    assert (summary["state"], summary["item_counts"]) == ("VERIFIED", {"verified": 2})
+
+
+def test_what_was_kept_for_a_page_goes_once_its_cursor_is_over(bench: Bench) -> None:
+    publication = bench.begin([entry("a"), entry("b")])
+    cursor = _page(bench, publication, page_size=1)["next_cursor"]
+    bench.at += 300
+    bench.ledger.sweep(PRINCIPAL)
+    assert _page(bench, publication, page_size=1, cursor=cursor)["rows"]
+    bench.at += 1
+    bench.ledger.sweep(OTHER_PRINCIPAL)
+    assert len(bench.rows("file_publication_snapshots")) == 1
+    bench.ledger.sweep(PRINCIPAL)
+    assert bench.rows("file_publication_snapshots") == []
+
+
 def test_settled_pages_need_nothing_kept_and_open_ones_keep_a_bounded_number(
     bench: Bench,
 ) -> None:
@@ -149,7 +187,7 @@ def test_settled_pages_need_nothing_kept_and_open_ones_keep_a_bounded_number(
     bench.at += 1
     bench.worker().run_once(PRINCIPAL)
     settled = _page(bench, publication, page_size=1)["next_cursor"]
-    assert len(bench.rows("file_publication_snapshots")) == 1
+    assert len(bench.rows("file_publication_snapshots")) == 1  # the one from before
     bench.at += 24 * 3600
     assert _page(bench, publication, page_size=1, cursor=settled)["rows"][0]["item_id"] == "b"
 

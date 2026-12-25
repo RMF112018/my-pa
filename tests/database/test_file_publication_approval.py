@@ -937,6 +937,91 @@ def test_the_workspace_is_given_back_between_batches(
     assert len(_asked(bench)) == 5
 
 
+@pytest.mark.parametrize("why", ["expired", "cancelled"])
+@pytest.mark.parametrize("who", ["requester", "list", "reconcile"])
+def test_requests_that_end_together_are_closed_in_batches(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, who: str, why: str
+) -> None:
+    """The lock is given back between batches, and each reads the publication, not each file."""
+    monkeypatch.setattr(approval_module, "_BATCH", 2)
+    publication = _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    bench.requester().run_once(PRINCIPAL)
+    if why == "expired":
+        bench.at += 901
+    else:
+        bench.ledger.cancel(CREATOR, publication)
+    seen: list[str] = []
+    lock, decide = SqlFileWorkspaceRepository.lock_workspace, approval_module.decide_change
+
+    def locked(rows: Any, workspace_id: str) -> None:
+        lock(rows, workspace_id)
+        seen.append("|")
+
+    def decided(*arguments: Any, **more: Any) -> Any:
+        seen.append("c")
+        return decide(*arguments, **more)
+
+    monkeypatch.setattr(SqlFileWorkspaceRepository, "lock_workspace", locked)
+    monkeypatch.setattr(approval_module, "decide_change", decided)
+    if who == "requester":
+        bench.requester().run_once(PRINCIPAL)
+    elif who == "list":
+        assert bench.operator.list_pending("work") == []
+    else:
+        bench.operator.reconcile("work")
+    assert "".join(seen).strip("|") == "cc|cc|c"
+    assert _asked(bench) == {}
+    assert _states(bench, publication)[0] == ("FAILED" if why == "expired" else "CANCELLED")
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_the_request_that_is_decided_is_never_left_to_a_later_batch(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    monkeypatch.setattr(approval_module, "_BATCH", 1)
+    publication = _sealed(bench, *(entry(f"f{number}") for number in range(4)))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    bench.at += 901
+    for change_id in reversed(asked.values()):
+        if _record(bench, change_id)[0] != "pending":
+            continue
+        if decision == "approve":
+            assert bench.approve(change_id)["status"] == "expired"
+        else:
+            assert bench.operator.deny("work", change_id)["status"] == "expired"
+    # Ended by its time, not by a decision that came too late.
+    assert set(_states(bench, publication)[1].values()) == {("expired", "approval_expired")}
+    assert _visible(bench) == {}
+
+
+def test_waiting_requests_cost_one_look_at_their_publication(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    bench.requester().run_once(PRINCIPAL)
+    looks: list[Any] = []
+    look = bench.ledger.look
+    monkeypatch.setattr(bench.ledger, "look", lambda *names: looks.append(names) or look(*names))
+    assert len(bench.operator.list_pending("work")) == 5
+    assert len(looks) == 1
+
+
+def test_the_requester_obeys_a_stop_between_batches(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(approval_module, "_BATCH", 2)
+    _sealed(bench, *(entry(f"f{number}") for number in range(5)))
+    looked: list[int] = []
+
+    def stopping() -> bool:
+        looked.append(1)
+        return len(looked) > 1
+
+    assert bench.requester(stopping=stopping).run_once(PRINCIPAL) == 2
+    assert bench.requester().run_once(PRINCIPAL) == 3
+
+
 def test_a_copy_that_was_not_removed_goes_with_the_next_recovery(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:

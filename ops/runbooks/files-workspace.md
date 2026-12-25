@@ -555,6 +555,12 @@ and My PA installs them by itself. What it promises, and what it does not, is in
    `files.mkdir` where folders are missing.
 3. Set `ADMITTING` true and recreate the app.
 
+**Before a restart or an upgrade of the worker,** set `ADMITTING` false, recreate the
+app and wait until the worker logs nothing more. The worker obeys a stop only between
+two files. If one large file takes longer than the stop grace period (60 s), the
+worker is killed, and that file can end as `indeterminate`. What was left between
+files goes on by itself about a minute after the restart.
+
 **To stop without losing work,** set `ADMITTING` false and leave the rest: what was
 begun can still be sealed, applied, cancelled and read. Set `ENABLED` false only once
 nothing is open, sealed, being applied or waiting for approval. Otherwise those rows

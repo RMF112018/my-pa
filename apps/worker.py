@@ -2145,7 +2145,8 @@ def _run_publications(args: argparse.Namespace) -> int:
     A plane of its own because one large file can keep it for minutes, which would
     hold up every other step of `cycles`. The scheduler's session lock makes the
     second process of a restart or a rollout wait instead of working beside the
-    first. The log has counts only, never a path or a publication's id.
+    first. The log has counts and an error's type, never a path or a publication's id.
+    A stop is obeyed between two files.
     """
     settings = load_settings()
     if not (settings.files_publication_enabled and settings.files_workspace_is_composed()):
@@ -2153,9 +2154,12 @@ def _run_publications(args: argparse.Namespace) -> int:
         return 2
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     engines = [engine]
+    stop = threading.Event()
     try:
         try:
-            work, own = file_publication_plane(settings, engine, name=issue_worker_owner())
+            work, own = file_publication_plane(
+                settings, engine, name=issue_worker_owner(), stopping=stop.is_set
+            )
         except FileWorkspaceRootError:
             print("plane publications workspace_misconfigured")
             return 2
@@ -2165,14 +2169,19 @@ def _run_publications(args: argparse.Namespace) -> int:
         def run_once() -> bool:
             try:
                 moved = work(principal_id)
-            except Exception:
-                _log_line({"event": "file_publications.run", "counts": {"run_failed": 1}})
+            except Exception as exc:
+                _log_line(
+                    {
+                        "event": "file_publications.run",
+                        "counts": {"run_failed": 1},
+                        "error": type(exc).__name__,
+                    }
+                )
                 return False
             if moved:
                 _log_line({"event": "file_publications.run", "counts": {"moved": moved}})
             return True
 
-        stop = threading.Event()
         _install_stop_handlers(stop)
         run_scheduler_steps(
             engine,

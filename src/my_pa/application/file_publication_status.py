@@ -1,6 +1,7 @@
 """BWFP WP6: the status of a publication, page by page.
 
-Every page of one answer shows the same moment. The first page keeps what it saw
+Every page of one answer shows the same moment: a page is read in one database
+snapshot, however much is done meanwhile. The first page keeps what it saw
 if more pages follow, and the cursor names that for five minutes from the first
 page; then the client starts again. A settled publication no longer changes, so
 its pages are read from its rows and its cursors last as long as its receipts.
@@ -19,7 +20,8 @@ import json
 import re
 import secrets
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -133,10 +135,13 @@ class FilePublicationStatus:
     ) -> dict[str, Any]:
         """One page, for the client that began it and is allowed to read it now."""
         now = self._clock()
-        with self._unit_of_work() as unit_of_work:
-            repository = unit_of_work.file_publications
+        with self._moment() as repository:
             publication = self._readable(repository, creator, publication_id, now)
-            return self._answer(repository, publication, now, None, cursor, page_size, states)
+            answer, kept = self._answer(
+                repository, publication, now, None, cursor, page_size, states
+            )
+        self._keep(publication.owner_principal_id, kept)
+        return answer
 
     def observed_page(
         self,
@@ -151,8 +156,7 @@ class FilePublicationStatus:
     ) -> dict[str, Any]:
         """One page for an assigned observer; anything else is one `not_found`."""
         now = self._clock()
-        with self._unit_of_work() as unit_of_work:
-            repository = unit_of_work.file_publications
+        with self._moment() as repository:
             publication = repository.get(principal_id, publication_id)
             if (
                 publication is None
@@ -168,9 +172,10 @@ class FilePublicationStatus:
             ):
                 raise PublicationRefusal("publication_id", "not_found")
             self._retained(publication, now)
-            answer = self._answer(
+            answer, kept = self._answer(
                 repository, publication, now, observer_ref, cursor, page_size, states
             )
+        self._keep(principal_id, kept)
         rows = [
             {name: value for name, value in row.items() if name not in _CREATORS_ROW}
             for row in answer["rows"]
@@ -240,7 +245,8 @@ class FilePublicationStatus:
         cursor: str | None,
         page_size: int,
         states: Sequence[str] | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], FilePublicationSnapshotRecord | None]:
+        """The page, and the snapshot its cursor names if that is new."""
         owner, publication_id = publication.owner_principal_id, publication.publication_id
         fits = _derived(
             "", observer_ref or "", publication_id, str(page_size), *sorted(states or ())
@@ -271,7 +277,7 @@ class FilePublicationStatus:
             )
             if states is None or state in states
         ]
-        following = None
+        following = fresh = None
         if start and start >= len(shown):
             raise PublicationRefusal("cursor", "invalid_cursor")
         if start + page_size < len(shown):
@@ -279,24 +285,38 @@ class FilePublicationStatus:
                 pinned = "settled"
             elif not pinned:
                 pinned = secrets.token_hex(16)
-                repository.keep_snapshot(
-                    owner,
-                    FilePublicationSnapshotRecord(pinned, publication_id, now, seen, observer_ref),
-                    before=now - timedelta(seconds=CURSOR_TTL_SECONDS),
-                    most=_MOST_SNAPSHOTS,
+                fresh = FilePublicationSnapshotRecord(
+                    pinned, publication_id, now, seen, observer_ref
                 )
             following = f"{pinned}.{start + page_size}.{fits}"
-        return {
+        answer = {
             **self._header(rows, seen),
             "rows": [self._row(rows, seen, n) for n, _ in shown[start : start + page_size]],
             "next_cursor": following,
         }
+        return answer, fresh
+
+    @contextmanager
+    def _moment(self) -> Iterator[FilePublicationRepository]:
+        """The rows of one moment, to read only."""
+        with self._unit_of_work() as unit_of_work:
+            unit_of_work.file_publications.one_moment()
+            yield unit_of_work.file_publications
+
+    def _keep(self, principal_id: str, snapshot: FilePublicationSnapshotRecord | None) -> None:
+        if snapshot is not None:
+            with self._unit_of_work() as unit_of_work:
+                unit_of_work.file_publications.keep_snapshot(
+                    principal_id,
+                    snapshot,
+                    before=snapshot.taken_at - timedelta(seconds=CURSOR_TTL_SECONDS),
+                    most=_MOST_SNAPSHOTS,
+                )
 
     def summary(self, creator: PublicationCreator, publication_id: str) -> dict[str, Any]:
         """A status answer without its rows: what the other operations report as well."""
         now = self._clock()
-        with self._unit_of_work() as unit_of_work:
-            repository = unit_of_work.file_publications
+        with self._moment() as repository:
             publication = self._readable(repository, creator, publication_id, now)
             rows = self._rows(repository, publication)
         return self._header(rows, _seen(rows, {}, now))

@@ -3,7 +3,7 @@
 
     my_pa_publish.py prepare DIR --workspace mcp --root some/folder > begin.json
     my_pa_publish.py stage DIR --request begin.json --publication fwpub_... > calls.json
-    my_pa_publish.py upload DIR --request begin.json --origin https://HOST < answers.json
+    CALLER | my_pa_publish.py upload DIR --request begin.json --origin https://HOST
     my_pa_publish.py check --request begin.json [--bytes COPY] < pages.json
 
 Standard library only, beside `my_pa_files.py`, whose upload it uses. It does **not**
@@ -18,7 +18,8 @@ gives the answers back. Nothing here writes a file.
   small UTF-8 and a ticket where it is not. With `--pages` (status pages) it leaves
   out what is staged and asks for the next generation of the rest.
 * `upload` reads a JSON list of stage answers and sends each file a ticket was issued
-  for. The tickets are read from standard input only and are never printed.
+  for. The tickets are read from standard input only and are never printed. Pipe the
+  answers in and keep no copy: a ticket works for whoever has it.
 * `check` reads a JSON list of status pages and compares them with the request: every
   file once, `verified`, with the declared path, length and SHA-256. `--bytes` names
   a folder of files downloaded again; each is hashed, which is the one proof that
@@ -39,10 +40,11 @@ import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Final
+from typing import Any, BinaryIO, Final
 
 MAX_FILES: Final = 256
 STAGE_ITEMS: Final = 32
@@ -57,20 +59,23 @@ class InputError(Exception):
     """What was given cannot be used; the message names no ticket."""
 
 
-def _read(path: Path) -> bytes:
-    """A regular file's bytes, never through a symlink at its last name."""
+@contextmanager
+def _opened(path: Path) -> Iterator[BinaryIO]:
+    """A regular file, never through a symlink at its last name."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise InputError(f"not a regular file: {path.name}")
+        yield handle
+
+
+def _read(path: Path) -> bytes:
+    with _opened(path) as handle:
         return handle.read()
 
 
 def _digest(path: Path) -> tuple[int, str]:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise InputError(f"not a regular file: {path.name}")
+    with _opened(path) as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
         return handle.tell(), digest
 
@@ -78,7 +83,11 @@ def _digest(path: Path) -> tuple[int, str]:
 def inventory(folder: Path) -> list[str]:
     """Every file under `folder`, relative and sorted; anything else is refused, not skipped."""
     found: list[str] = []
-    for directory, names, files in os.walk(folder):
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for directory, names, files in os.walk(folder, onerror=unreadable):
         for name in (*names, *files):
             path = Path(directory, name)
             relative = path.relative_to(folder).as_posix()
@@ -201,8 +210,11 @@ def upload_all(
             continue
         try:
             target = client.Target(origin, ticket["url"], client.UPLOADS_PREFIX, 60.0)
-            done = client.upload(folder / paths[result["item_id"]], target, ticket["token"])
+            with _opened(folder / paths[result["item_id"]]) as handle:
+                done = client.upload_handle(handle, target, ticket["token"])
             ended[result["item_id"]] = str(done.get("disposition", "unknown"))
+        except (OSError, InputError):
+            ended[result["item_id"]] = "the local file is not one that can be read"
         except client.ClientError as error:
             ended[result["item_id"]] = str(error)
     return ended

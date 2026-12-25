@@ -31,6 +31,7 @@ from sqlalchemy import (
     literal,
     or_,
     select,
+    text,
     tuple_,
     update,
 )
@@ -99,6 +100,15 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             self._connection.execute(pg_insert(table), bound)
 
     # ---- status pages ---------------------------------------------------------------
+
+    def one_moment(self) -> None:
+        self._connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+
+    def drop_snapshots(self, principal_id: str, before: datetime) -> None:
+        table = file_publication_snapshots
+        self._connection.execute(
+            delete(table).where(_mine(table, principal_id, table.c.taken_at < before))
+        )
 
     def keep_snapshot(
         self,

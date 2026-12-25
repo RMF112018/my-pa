@@ -146,6 +146,14 @@ class FilePublicationRepository(ABC):
     # ---- status pages ---------------------------------------------------------------
 
     @abstractmethod
+    def one_moment(self) -> None:
+        """Read everything from here as it is now, and write nothing: first in its transaction."""
+
+    @abstractmethod
+    def drop_snapshots(self, principal_id: str, before: datetime) -> None:
+        """Drop every reader's from `before`: their cursors are over."""
+
+    @abstractmethod
     def keep_snapshot(
         self,
         principal_id: str,

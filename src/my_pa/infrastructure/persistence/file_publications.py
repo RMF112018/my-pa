@@ -373,9 +373,10 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         *,
         subject: str | None = None,
         kinds: Sequence[str] = (),
+        was: str = "held",
     ) -> int:
         table = file_publication_reservations
-        chosen = [table.c.publication_id == publication_id, table.c.state == "held"]
+        chosen = [table.c.publication_id == publication_id, table.c.state == was]
         if subject is not None:
             chosen.append(table.c.subject == subject)
         if kinds:
@@ -423,6 +424,22 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             lock="skip",
         )
         return found[0] if found else None
+
+    def unsettled(self, principal_id: str, workspace_id: str) -> tuple[str, ...]:
+        table = file_publications
+        rows = self._all(
+            select(table)
+            .where(
+                _mine(
+                    table,
+                    principal_id,
+                    table.c.workspace_id == workspace_id,
+                    table.c.state.in_(("SEALED", "APPLYING", "AWAITING_APPROVAL")),
+                )
+            )
+            .order_by(table.c.touched_at, table.c.publication_id)
+        )
+        return tuple(row["publication_id"] for row in rows)
 
     def lock_idle(
         self, principal_id: str, before: datetime, limit: int

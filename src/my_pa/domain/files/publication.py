@@ -54,6 +54,7 @@ __all__ = [
     "StrategyRefusal",
     "UncertainInstall",
     "attempt_preimage_id",
+    "attempt_upload_id",
     "canonical_bytes",
     "decide_request_key",
     "displaced_version_id",
@@ -249,6 +250,14 @@ def attempt_preimage_id(attempt_id: str) -> str:
     can find what it left. The attempt's own suffix is random and names nothing.
     """
     return f"{IdKind.FILE_VERSION.value}_{attempt_id.rpartition('_')[2]}"
+
+
+def attempt_upload_id(attempt_id: str) -> str:
+    """The staging id of the copy an approved apply makes on the target's own volume.
+
+    Known before the copy is made, as `attempt_preimage_id` is and for the same reason.
+    """
+    return f"{IdKind.FILE_UPLOAD.value}_{attempt_id.rpartition('_')[2]}"
 
 
 def displaced_version_id(preimage_version_id: str) -> str:

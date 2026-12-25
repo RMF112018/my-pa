@@ -132,11 +132,13 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "composition-root constructor with every overlap root, and never a managed or "
         "source root."
     ),
-    "src/my_pa/application/file_publication_worker.py": (
-        "BWFP WP4: the publication worker holds no root and opens no path. The matched "
-        "call is the `FileWorkspaceStore` port's own `mkdir`, on the direct workspace a "
-        "sealed publication named; that store enforces containment, and the ledger "
-        "settles each directory. Nothing composes the worker yet."
+    "src/my_pa/application/file_publication.py": (
+        "BWFP WP4 and WP5: `directory_outcome` holds no root and opens no path. The "
+        "matched call is the `FileWorkspaceStore` port's own `mkdir`, on the store its "
+        "caller passes: the direct workspace a sealed publication named, or the "
+        "operator's apply store for an approved directory. That store enforces "
+        "containment, and the ledger settles each directory. Nothing composes either "
+        "caller with a publication ledger yet."
     ),
     "src/my_pa/infrastructure/file_workspace/pending.py": (
         "ADR-019 Amendment 2 (files-workspace contract section 18.2-18.3): pending "

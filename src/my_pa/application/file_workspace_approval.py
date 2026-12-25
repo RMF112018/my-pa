@@ -19,28 +19,46 @@ pending writes:
   verified against the bound length and SHA-256 before it is published;
 - version and trash rows are written for the requesting Principal exactly as
   a `direct` write writes them.
+
+A change that a bulk publication asked for is decided with its ledger
+(`PublicationDecisions`), and refused where none is composed: the ledger says
+whether the item still waits for it, journals the attempt before the target is
+touched, and records the outcome and the history rows together.
 """
 
 from __future__ import annotations
 
 import hmac
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
+from my_pa.application.file_publication import (
+    AttemptStart,
+    InstallOutcome,
+    KeptVersion,
+    ObservedInstall,
+    PublicationLease,
+    StalePublicationLease,
+    directory_outcome,
+    failed_outcome,
+)
 from my_pa.application.file_workspace import (
+    ALL_PENDING_CHANGES,
     ComposedFileWorkspace,
     decide_change,
     entry_shape,
     expire_change,
+    is_publication_change,
     pending_binding,
     pending_item,
 )
 from my_pa.contracts.ports import (
     FilePendingChange,
     FilePendingStatus,
+    FileWorkspaceBusyError,
     FileWorkspaceRepository,
     FileWorkspaceStore,
     FileWorkspaceUnavailableError,
@@ -54,7 +72,10 @@ from my_pa.domain.files.publication import (
     PublicationBinding,
     StrategyRefusal,
     UncertainInstall,
+    attempt_preimage_id,
+    attempt_upload_id,
 )
+from my_pa.domain.files.publication_ledger import AttemptOutcome
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.files.workspaces import WriteMode
@@ -63,10 +84,18 @@ from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.reports.creator import CreatorKind
 from my_pa.domain.source.registry import issue_identifier
 
-__all__ = ["ApprovalRefused", "FileApprovalOperator", "client_may_write"]
+__all__ = [
+    "COPY_VERSION",
+    "ApprovalRefused",
+    "BoundAttempt",
+    "FileApprovalOperator",
+    "PublicationDecisions",
+    "client_may_write",
+]
 
 _REMOTE_CLIENT_REF: Final = f"{CreatorKind.REMOTE_CLIENT.value}:"
-_LIST_LIMIT: Final = 512
+#: In a publication's record while it is applied: its copy's token, before the install.
+COPY_VERSION: Final = "copy_version"
 #: The preimage cause recorded for each content operation (the WP4 closed set).
 _VERSION_CAUSE: Final[Mapping[Capability, str]] = {
     Capability.FILES_WRITE_TEXT: Capability.FILES_WRITE_TEXT.value,
@@ -81,6 +110,57 @@ class ApprovalRefused(Exception):  # noqa: N818 - an operator refusal, not a fau
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class BoundAttempt:
+    """A publication item's journalled attempt, and the lease that may settle it."""
+
+    start: AttemptStart
+    lease: PublicationLease | None
+
+
+class PublicationDecisions(Protocol):
+    """The publication ledger's part in a decision. Every call is under the workspace's lock."""
+
+    def recover(self, space: ComposedFileWorkspace, apply: FileWorkspaceStore) -> None:
+        """Settle what an operator that died left, from what it left on the volume."""
+
+    def tidy(self, space: ComposedFileWorkspace) -> None:
+        """Close the requests that their publication no longer waits for, and the due ones."""
+
+    def confirm(self, change: FilePendingChange) -> None:
+        """Refuse (`ApprovalRefused`) a request the ledger does not hold as this one, waiting."""
+
+    def ready(self, change: FilePendingChange) -> None:
+        """Refuse one whose directory is not there yet; it stays pending."""
+
+    def decline(self, change: FilePendingChange) -> None:
+        """The operator said no."""
+
+    def start(self, change: FilePendingChange) -> BoundAttempt:
+        """Journal the attempt to install one file, before anything is touched."""
+
+    def settle(
+        self, change: FilePendingChange, attempt: BoundAttempt, outcome: InstallOutcome
+    ) -> None:
+        """Record what the attempt did, with its history rows."""
+
+    def close(self, change: FilePendingChange, apply: FileWorkspaceStore) -> None:
+        """Give back the copies and the space of a file whose outcome was not proved."""
+
+    def settle_directory(self, change: FilePendingChange, outcome: str) -> None:
+        """Record what became of one directory; an unsatisfied one ends what is below it."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Ended:
+    """What applying one publication file came to, for its record and for its ledger."""
+
+    status: FilePendingStatus
+    outcome: InstallOutcome
+    reason: str | None = None
+    result: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +211,9 @@ class FileApprovalOperator:
         remote_writes_enabled: bool,
         apply_stores: Mapping[str, FileWorkspaceStore] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        publications: PublicationDecisions | None = None,
     ) -> None:
+        self._publications: Final = publications
         self._spaces: Final = {space.workspace_id: space for space in workspaces}
         self._apply: Final = dict(apply_stores or {})
         self._unit_of_work = unit_of_work
@@ -157,9 +239,12 @@ class FileApprovalOperator:
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(workspace_id)
             now = self._clock()
+            if self._publications is not None:
+                self._publications.tidy(space)
             listed: list[dict[str, Any]] = []
-            for change in space.pending.list_changes(limit=_LIST_LIMIT):
-                if change.status is FilePendingStatus.PENDING and change.expires_at <= now:
+            for change in space.pending.list_changes(limit=ALL_PENDING_CHANGES):
+                due = change.status is FilePendingStatus.PENDING and change.expires_at <= now
+                if due and not is_publication_change(change):
                     expire_change(space, change, now=now)
                     continue
                 item = pending_item(change, now=now)
@@ -193,13 +278,24 @@ class FileApprovalOperator:
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(workspace_id)
             now = self._clock()
+            if self._publications is not None:
+                was = space.pending.get(pending_change_id) if space.pending else None
+                self._publications.tidy(space)
+                if (ended := self._ended(space, was)) is not None:
+                    return pending_item(ended, now=now)
             change = self._live(space, pending_change_id)
+            if is_publication_change(change):
+                publications = self._ledger()
+                publications.confirm(change)
+                publications.decline(change)
             if change.expires_at <= now:
                 decided = expire_change(space, change, now=now)
             else:
                 decided = decide_change(
                     space, change, status=FilePendingStatus.DENIED, now=now, decision="denied"
                 )
+            if self._publications is not None:
+                self._publications.tidy(space)  # what was below a directory ends with it
         return pending_item(decided, now=now)
 
     # ---- approve ----------------------------------------------------------------------
@@ -220,12 +316,20 @@ class FileApprovalOperator:
             rows = unit_of_work.file_workspace
             rows.lock_workspace(workspace_id)
             now = self._clock()
+            if self._publications is not None:
+                was = space.pending.get(pending_change_id) if space.pending else None
+                self._publications.recover(space, apply)
+                if (ended := self._ended(space, was)) is not None:
+                    return pending_item(ended, now=now)
             change = self._live(space, pending_change_id)
             if change.expires_at <= now:
                 decided = expire_change(space, change, now=now)
                 return pending_item(decided, now=now)
             if not hmac.compare_digest(binding.encode(), pending_binding(change).encode()):
                 raise ApprovalRefused("binding_mismatch")
+            if is_publication_change(change):
+                decided = self._approve_bound(_Context(space, rows, now), apply, change)
+                return pending_item(decided, now=now)
             if not self._standing_allows(space, change, now):
                 decided = decide_change(
                     space,
@@ -292,7 +396,214 @@ class FileApprovalOperator:
                 )
         return pending_item(decided, now=now)
 
+    def reconcile(self, workspace_id: str) -> None:
+        """Settle what an operator that died left in this workspace's publications.
+
+        Every approval does this first; this is for when there is nothing to approve.
+        """
+        space, apply = self._space(workspace_id), self._apply.get(workspace_id)
+        if apply is None:
+            raise ApprovalRefused("no_apply_root")
+        if apply.root_identity != space.store.root_identity:
+            raise ApprovalRefused("apply_root_mismatch")
+        with self._unit_of_work() as unit_of_work:
+            unit_of_work.file_workspace.lock_workspace(workspace_id)
+            self._ledger().recover(space, apply)
+
+    def close_unknown(
+        self, workspace_id: str, pending_change_id: str, binding: str
+    ) -> dict[str, Any]:
+        """A person looked at what an unproved install left: give back what was kept for that.
+
+        It changes neither the target nor its history, and no outcome: the
+        publication goes on saying that it does not know.
+        """
+        space, apply = self._space(workspace_id), self._apply.get(workspace_id)
+        if apply is None:
+            raise ApprovalRefused("no_apply_root")
+        if apply.root_identity != space.store.root_identity:
+            raise ApprovalRefused("apply_root_mismatch")
+        with self._unit_of_work() as unit_of_work:
+            unit_of_work.file_workspace.lock_workspace(workspace_id)
+            now, publications = self._clock(), self._ledger()
+            change = space.pending.get(pending_change_id) if space.pending else None
+            if change is None or change.workspace_id != space.workspace_id:
+                raise ApprovalRefused("not_found")
+            if not hmac.compare_digest(binding.encode(), pending_binding(change).encode()):
+                raise ApprovalRefused("binding_mismatch")
+            if not is_publication_change(change) or change.staged_upload_id is None:
+                raise ApprovalRefused("not_unknown")
+            publications.close(change, apply)
+            if change.status is FilePendingStatus.APPLYING:
+                change = decide_change(
+                    space,
+                    change,
+                    status=FilePendingStatus.FAILED,
+                    now=now,
+                    decision="closed",
+                    result=change.result,
+                    reason=change.reason,
+                )
+        return pending_item(change, now=now)
+
+    # ---- a publication's change -------------------------------------------------------
+
+    def _ledger(self) -> PublicationDecisions:
+        if self._publications is None:
+            raise ApprovalRefused("publications_unavailable")
+        return self._publications
+
+    def _approve_bound(
+        self, context: _Context, apply: FileWorkspaceStore, change: FilePendingChange
+    ) -> FilePendingChange:
+        """Apply one change of a bulk publication: the ledger first and last, around the store.
+
+        The workspace's lock is held throughout, and the ledger commits in its
+        own transactions. A death in between leaves the attempt open, and the
+        record says how far it had come; `recover` settles it.
+        """
+        publications = self._ledger()
+        publications.confirm(change)
+        publications.ready(change)
+        allowed = self._standing_allows(context.space, change, context.now)
+        if Capability(change.operation) is Capability.FILES_MKDIR:
+            return self._make_directory(context, apply, change, allowed=allowed)
+        staging, staged_id = context.space.staging, change.staged_upload_id
+        assert staging is not None and staged_id is not None  # noqa: S101 - `confirm` compared them
+        with ExitStack() as stack:
+            try:
+                with suppress(FilesRefusal):  # without its bytes it is refused below
+                    # Whoever recovers leaves the attempt alone while this is held.
+                    stack.enter_context(staging.exclusive_upload(staged_id))
+            except FileWorkspaceBusyError:
+                raise ApprovalRefused("busy") from None
+            attempt = publications.start(change)
+            attempt_id = attempt.start.attempt_id
+            if attempt_id is None:  # its strategy was refused, and settled
+                return self._decided(
+                    context, change, FilePendingStatus.FAILED, attempt.start.reason
+                )
+            if allowed:
+                ended = self._apply_bound(context, apply, change, attempt.start)
+            else:
+                ended = _Ended(
+                    FilePendingStatus.FAILED,
+                    InstallOutcome(AttemptOutcome.REFUSED, "denied"),
+                    "denied",
+                )
+            ended.outcome.report(attempt_id)
+            try:
+                publications.settle(change, attempt, ended.outcome)
+            except StalePublicationLease:
+                # Someone took it for dead. The evidence stays, and `recover` reads it.
+                assert context.space.pending is not None  # noqa: S101 - an approval workspace
+                return context.space.pending.get(change.pending_change_id) or change
+            # Only now: until the ledger knows, the copy's name is evidence, and
+            # after an unknown outcome it stays until someone has looked (`close_unknown`).
+            if ended.outcome.outcome is AttemptOutcome.INDETERMINATE:
+                return self._decided(context, change, ended.status, ended.reason, ended.result)
+            with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+                apply.discard_upload(attempt_upload_id(attempt_id))
+            return self._decided(context, change, ended.status, ended.reason, ended.result)
+
+    @staticmethod
+    def _decided(
+        context: _Context,
+        change: FilePendingChange,
+        status: FilePendingStatus,
+        reason: str | None = None,
+        result: Mapping[str, Any] | None = None,
+    ) -> FilePendingChange:
+        return decide_change(
+            context.space,
+            change,
+            status=status,
+            now=context.now,
+            decision="approved",
+            result=result,
+            reason=reason,
+        )
+
+    def _make_directory(
+        self,
+        context: _Context,
+        apply: FileWorkspaceStore,
+        change: FilePendingChange,
+        *,
+        allowed: bool,
+    ) -> FilePendingChange:
+        publications, outcome = self._ledger(), "denied"
+        if allowed:
+            self._decided(context, change, FilePendingStatus.APPLYING)
+            try:
+                outcome = directory_outcome(apply, change.arguments["path"])
+            except FileWorkspaceUnavailableError:
+                # Approved, and not known to be done: `recover` finishes it.
+                return self._decided(context, change, FilePendingStatus.APPLYING)
+        publications.settle_directory(change, outcome)
+        there = outcome in {"created", "reused"}
+        decided = self._decided(
+            context,
+            change,
+            FilePendingStatus.APPLIED if there else FilePendingStatus.FAILED,
+            None if there else outcome,
+            {"directory": outcome} if there else None,
+        )
+        publications.tidy(context.space)  # what was below one that is not there
+        return decided
+
+    def _apply_bound(
+        self,
+        context: _Context,
+        apply: FileWorkspaceStore,
+        change: FilePendingChange,
+        start: AttemptStart,
+    ) -> _Ended:
+        """Copy and install one file, and say what that proved."""
+        kept: list[KeptVersion] = []
+        try:
+            result = self._publish(
+                context, apply, change, _VERSION_CAUSE[Capability(change.operation)], start, kept
+            )
+        except (FilesRefusal, StrategyRefusal) as refusal:
+            return _Ended(FilePendingStatus.FAILED, failed_outcome(refusal), refusal.code)
+        except FileWorkspaceUnavailableError as away:
+            return _Ended(FilePendingStatus.FAILED, failed_outcome(away), "unavailable")
+        except ExternalChangeDisplaced as displaced:
+            return _Ended(
+                FilePendingStatus.FAILED,
+                failed_outcome(displaced),
+                displaced.code,
+                _displaced_result(displaced),
+            )
+        except UncertainInstall as uncertain:
+            return _Ended(
+                FilePendingStatus.APPLYING,
+                failed_outcome(uncertain),
+                uncertain.code,
+                _uncertain_result(uncertain),
+            )
+        entry = result["entry"]
+        if entry is None:
+            outcome = InstallOutcome(AttemptOutcome.UNVERIFIED, kept=tuple(kept))
+        else:
+            seen = ObservedInstall(
+                entry["version"], change.size or 0, change.sha256 or "", self._clock()
+            )
+            outcome = InstallOutcome(AttemptOutcome.VERIFIED, observed=seen, kept=tuple(kept))
+        return _Ended(FilePendingStatus.APPLIED, outcome, None, result)
+
     # ---- checks -----------------------------------------------------------------------
+
+    @staticmethod
+    def _ended(
+        space: ComposedFileWorkspace, was: FilePendingChange | None
+    ) -> FilePendingChange | None:
+        """The change as its publication's ledger has just decided it, if it has."""
+        if was is None or was.workspace_id != space.workspace_id or space.pending is None:
+            return None
+        now = space.pending.get(was.pending_change_id)
+        return now if now is not None and now.status is not was.status else None
 
     @staticmethod
     def _live(space: ComposedFileWorkspace, pending_change_id: str) -> FilePendingChange:
@@ -403,9 +714,20 @@ class FileApprovalOperator:
 
     @staticmethod
     def _publish(
-        context: _Context, apply: FileWorkspaceStore, change: FilePendingChange, cause: str
+        context: _Context,
+        apply: FileWorkspaceStore,
+        change: FilePendingChange,
+        cause: str,
+        start: AttemptStart | None = None,
+        kept: list[KeptVersion] | None = None,
     ) -> dict[str, Any]:
-        """Copy the staged content into the apply mount, verify it, publish it."""
+        """Copy the staged content into the apply mount, verify it, publish it.
+
+        With `start`, a publication's attempt: the ids of its copy and its preimage
+        follow from the attempt's, so that they can be found after a death, the copy
+        is the caller's to discard, and the history rows go to `kept`.
+        """
+        attempt_id = None if start is None else start.attempt_id
         staging = context.space.staging
         size, sha256, staged_id = change.size, change.sha256, change.staged_upload_id
         if staging is None or size is None or sha256 is None or staged_id is None:
@@ -423,8 +745,14 @@ class FileApprovalOperator:
             # Before the copy: a refused replacement writes nothing to the mount.
             binding.require(replace=expected is not None)
             bound["publication"] = binding
+            if attempt_id is not None:
+                bound["publication"] = replace(binding, attempt_id=attempt_id)
         apply.ensure_free_space(size)
-        upload_id = issue_identifier(IdKind.FILE_UPLOAD)
+        upload_id = (
+            issue_identifier(IdKind.FILE_UPLOAD)
+            if attempt_id is None
+            else attempt_upload_id(attempt_id)
+        )
         apply.begin_upload(upload_id, publication=origin)
         try:
             reader = staging.open_staged_upload(staged_id)
@@ -445,11 +773,18 @@ class FileApprovalOperator:
                     raise FilesRefusal("path", FilesReason.UNSUPPORTED_ENTRY)
                 if current.version != expected:
                     raise FilesRefusal("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
-                version_id = issue_identifier(IdKind.FILE_VERSION)
+                version_id = (
+                    issue_identifier(IdKind.FILE_VERSION)
+                    if attempt_id is None
+                    else attempt_preimage_id(attempt_id)
+                )
                 replacing = {"expected_version": expected, "preimage_version_id": version_id}
             unverified: dict[str, Any] = {}
 
             def record(kept_id: str, version: str, size: int) -> None:
+                if kept is not None:
+                    kept.append(KeptVersion(kept_id, version, size))
+                    return
                 context.rows.record_version(
                     version_id=kept_id,
                     principal_id=change.owner_principal_id,
@@ -462,6 +797,14 @@ class FileApprovalOperator:
                     captured_at=context.now,
                 )
 
+            if attempt_id is not None:
+                # From here the target may change. The copy as it is now tells whether it did.
+                FileApprovalOperator._decided(
+                    context,
+                    change,
+                    FilePendingStatus.APPLYING,
+                    result={COPY_VERSION: staged_version},
+                )
             try:
                 published = apply.publish_upload(
                     upload_id,
@@ -513,8 +856,9 @@ class FileApprovalOperator:
         finally:
             # Published bytes were renamed out of the apply staging; anything
             # left belongs to a refused apply and is never needed.
-            with suppress(FilesRefusal, FileWorkspaceUnavailableError):
-                apply.discard_upload(upload_id)
+            if attempt_id is None:
+                with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+                    apply.discard_upload(upload_id)
 
 
 def _displaced_result(displaced: ExternalChangeDisplaced) -> dict[str, Any]:

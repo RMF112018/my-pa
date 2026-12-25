@@ -281,6 +281,8 @@ def _modified_at(mtime_ns: int) -> str:
 APPROVAL_TTL_DEFAULT_SECONDS: Final = 900
 #: Contract section 18.3: at most this many pending changes per workspace at once.
 MAX_LIVE_PENDING_CHANGES: Final = 256
+#: Past any number of live records: a publication's are bounded by its own ledger.
+ALL_PENDING_CHANGES: Final = 2**31
 #: The pending changes one write expires at most (as trim T6's reap bound).
 _PENDING_REAP_LIMIT: Final = 64
 #: Contract section 18.3: the writes a pending change can carry.
@@ -351,6 +353,11 @@ def entry_shape(
     if sha256:
         shaped["sha256"] = entry.sha256
     return shaped
+
+
+def is_publication_change(change: FilePendingChange) -> bool:
+    """Whether a bulk publication asked for it (BWFP WP5): then its ledger decides with it."""
+    return "publication" in change.arguments
 
 
 def pending_binding(change: FilePendingChange) -> str:
@@ -1692,7 +1699,9 @@ class PendingWrites:
         store = self._pending_store(call)
         live: list[FilePendingChange] = []
         reaped = 0
-        for change in store.list_changes(limit=MAX_LIVE_PENDING_CHANGES * 2):
+        for change in store.list_changes(limit=ALL_PENDING_CHANGES):
+            if is_publication_change(change):
+                continue  # its publication reserved its space and ends it
             if (
                 change.status is FilePendingStatus.PENDING
                 and change.expires_at <= call.at
@@ -1784,7 +1793,10 @@ def pending_item(change: FilePendingChange, *, now: datetime) -> dict[str, Any]:
         "expires_at": format_rfc3339(change.expires_at),
         "decided_at": None if change.decided_at is None else format_rfc3339(change.decided_at),
     }
-    if change.result is not None:
+    if change.result is not None and not (
+        # An apply that is under way keeps its evidence there, not a result.
+        status is FilePendingStatus.APPLYING and change.reason is None
+    ):
         item["result"] = dict(change.result)
     if change.reason is not None:
         item["reason"] = change.reason
@@ -1817,6 +1829,7 @@ def decide_change(
         status is not FilePendingStatus.APPLYING
         and change.staged_upload_id is not None
         and space.staging is not None
+        and not is_publication_change(change)  # the ledger's `sweep` gives those back
     ):
         with suppress(FilesRefusal, FileWorkspaceUnavailableError):
             space.staging.discard_upload(change.staged_upload_id)

@@ -784,17 +784,17 @@ def test_a_replace_installs_through_the_ledger_and_keeps_its_preimage(
     else:
         bench.stores["work"].mkdir("d", parents=False)
         bench.ledger.settle_parent(lease, "d", "created")
-        change = bench.request_approval(lease, "d.new")
+        change = bench.request_approval(publication_id, "d.new")
         bench.at += 30
-        assert bench.approve(lease, "d.new", change)["status"] == "applied"
+        assert bench.approve(change)["status"] == "applied"
     bench.at += 61
     lease = Bench(bench.engine, bench.base, at=bench.at).claim("worker-2")
     if workspace == "direct":
         bench.apply_direct(lease, "f")
     else:
-        change = bench.request_approval(lease, "f")
+        change = bench.request_approval(publication_id, "f")
         bench.at += 30
-        assert bench.approve(lease, "f", change)["status"] == "applied"
+        assert bench.approve(change)["status"] == "applied"
         assert bench.scalar("SELECT count(*) FROM knowledge.file_workspace_versions") == 1
     assert target.read_bytes() == body("f")
     row = bench.item(publication_id, "f")
@@ -836,9 +836,9 @@ def test_a_writer_in_the_window_makes_the_item_a_conflict_and_loses_nothing(
     if workspace == "direct":
         bench.apply_direct(lease, "f")
     else:
-        change = bench.request_approval(lease, "f")
+        change = bench.request_approval(publication_id, "f")
         bench.at += 30
-        answer = bench.approve(lease, "f", change)
+        answer = bench.approve(change)
         assert (answer["status"], answer["reason"]) == ("failed", DISPLACED)
     monkeypatch.undo()
     assert fired and target.read_bytes() == body("f")
@@ -860,7 +860,7 @@ def test_a_replace_that_skipped_the_ledger_is_refused_by_the_store_and_the_opera
         store_module.FilesystemFileWorkspaceStore, "_can_exchange", lambda *_a: False
     )
     before, token = identity(target), bench.stores[area].stat("f").version
-    lease = bench.claim()
+    bench.claim()
     item = bench.item(publication_id, "f")
     if workspace == "direct":
         length, sha256, staged = bench.stores["direct"].upload_digest(item["staged_upload_id"])
@@ -872,7 +872,7 @@ def test_a_replace_that_skipped_the_ledger_is_refused_by_the_store_and_the_opera
                 staged_version=staged, publication=binding,
             )  # fmt: skip
     else:
-        change_id = bench.request_approval(lease, "f")
+        change_id = bench.request_approval(publication_id, "f")
         bench.at += 600
         change = bench.pending.get(change_id)
         assert change is not None
@@ -900,9 +900,9 @@ def test_creates_apply_in_both_modes_and_history_stays_empty(bench: Bench) -> No
     assert bench.apply_direct(lease, "b") == "VERIFIED"
     work = bench.sealed(["c"], workspace="work", request_key=key(1))
     lease = bench.claim()
-    change = bench.request_approval(lease, "c")
+    change = bench.request_approval(work, "c")
     bench.at += 30
-    assert bench.approve(lease, "c", change)["status"] == "applied"
+    assert bench.approve(change)["status"] == "applied"
     for publication_id, area, paths in ((direct, "direct", ["d/a", "b"]), (work, "work", ["c"])):
         assert bench.rows("file_publications", publication_id)[0]["state"] == "VERIFIED"
         for path in paths:
@@ -939,8 +939,8 @@ def test_an_unsatisfied_parent_ends_what_is_below_it(bench: Bench) -> None:
 
 def test_the_ledger_tells_a_publication_from_a_standalone_record(bench: Bench) -> None:
     publication_id = bench.sealed(["c"], workspace="work")
-    lease = bench.claim()
-    change = bench.request_approval(lease, "c")
+    bench.claim()
+    change = bench.request_approval(publication_id, "c")
     upload = bench.item(publication_id, "c")["staged_upload_id"]
     with bench.unit_of_work() as unit_of_work:
         rows = unit_of_work.file_publications

@@ -6,9 +6,12 @@ for it and nothing below them is replaced:
 * `World.direct` performs the store and history calls of
   `FileWorkspaceApplication._finalize_open` with a `PublicationBinding`;
   it stages with the publication origin, as a WP3 stage would have to;
-* `World.pend` writes the pending change `PendingWrites.pend_upload` writes, with
+* `World.pend` writes the pending change a publication's requester writes, with
   the binding inside its digest-bound `arguments`; the real
   `FileApprovalOperator` then applies it through the real store.
+
+`_Decisions` is the operator's ledger here: it admits every request, so that the
+layers below it are what refuses. The real one is tested in `tests/database`.
 
 The rows are in memory: no result here is evidence about a ledger, a worker, a
 reservation or their recovery.
@@ -25,6 +28,7 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -38,12 +42,13 @@ from typing import Any
 
 from tests.unit.test_file_workspace_application import NOW, PRINCIPAL, _Rows
 
+from my_pa.application.file_publication import AttemptStart, InstallOutcome
 from my_pa.application.file_workspace import (
     ComposedFileWorkspace,
     FileWorkspaceApplication,
     pending_binding,
 )
-from my_pa.application.file_workspace_approval import FileApprovalOperator
+from my_pa.application.file_workspace_approval import BoundAttempt, FileApprovalOperator
 from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
@@ -306,6 +311,27 @@ class Watcher:
 # ---- the world -----------------------------------------------------------------------
 
 
+class _Decisions:
+    """`PublicationDecisions` without a ledger (see the module docstring)."""
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+
+    def _nothing(self, *_arguments: object) -> None: ...
+
+    recover = tidy = confirm = ready = decline = close = settle_directory = _nothing
+
+    def start(self, change: FilePendingChange) -> BoundAttempt:
+        return BoundAttempt(AttemptStart(f"fwatt_{secrets.token_hex(16)}", None), None)
+
+    def settle(
+        self, change: FilePendingChange, attempt: BoundAttempt, outcome: InstallOutcome
+    ) -> None:
+        for kept in outcome.kept:
+            row = SimpleNamespace(version=kept.version, size=kept.size)
+            self._world._history(kept.version_id, change.arguments["path"], row)
+
+
 class World:
     """One root holding `f`, a direct store over it, and an approval workspace over it."""
 
@@ -339,6 +365,7 @@ class World:
             remote_writes_enabled=True,
             apply_stores={"work": self.store},
             clock=lambda: self.at,
+            publications=_Decisions(self),
         )
 
     def original(self) -> str:

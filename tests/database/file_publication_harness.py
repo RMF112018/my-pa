@@ -36,11 +36,14 @@ from my_pa.application.file_publication import (
     PublicationLease,
     StalePublicationLease,
 )
+from my_pa.application.file_publication_approval import (
+    FilePublicationRequester,
+    PublicationApprovals,
+)
 from my_pa.application.file_publication_worker import FilePublicationWorker
 from my_pa.application.file_workspace import ComposedFileWorkspace, pending_binding
 from my_pa.application.file_workspace_approval import FileApprovalOperator
-from my_pa.contracts.ports import FilePendingChange, FileWorkspaceUnavailableError
-from my_pa.domain.common.identifiers import IdKind
+from my_pa.contracts.ports import FileWorkspaceUnavailableError
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import (
     ExternalChangeDisplaced,
@@ -56,7 +59,6 @@ from my_pa.domain.files.publication_ledger import (
     StorageObservation,
 )
 from my_pa.domain.files.workspaces import WriteMode
-from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace.pending import FilesystemPendingChanges
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
@@ -167,6 +169,7 @@ class Bench:
             remote_writes_enabled=True,
             apply_stores={"work": self.stores["work"]},
             clock=self.now,
+            publications=PublicationApprovals(ledger=self.ledger, clock=self.now),
         )
 
     # ---- the disks: read for real, then what a case says is different ------------------------
@@ -319,62 +322,28 @@ class Bench:
             name=name, ledger=self.ledger, workspaces=self.spaces, clock=self.now, **options
         )
 
-    def request_approval(self, lease: PublicationLease, item_id: str) -> str:
-        """The bound pending change `pend_upload` writes, linked before it can be decided."""
-        item = self.item(lease.publication_id, item_id)
-        change_id = issue_identifier(IdKind.FILE_PENDING_CHANGE)
-        self.ledger.link_pending(lease, change_id, item_id=item_id)
-        self.pending.create(
-            FilePendingChange(
-                pending_change_id=change_id,
-                workspace_id="work",
-                owner_principal_id=PRINCIPAL,
-                client_ref=LOCAL,
-                operation="files.upload.finalize",
-                arguments={
-                    "path": item["relative_path"],
-                    "expected_version": item["expected_version"],
-                    "publication": {
-                        "publication_id": lease.publication_id,
-                        "item_id": item_id,
-                        "attempt_id": "",
-                        "replacement_strategy": item["replacement_strategy"],
-                    },
-                },
-                size=item["byte_length"],
-                sha256=item["sha256"],
-                staged_upload_id=item["staged_upload_id"],
-                created_at=self.now(),
-                expires_at=self.now() + timedelta(seconds=900),
-            )
+    def requester(self, name: str = "requester", **more: Any) -> FilePublicationRequester:
+        """The real one (WP5): asks for every approval a sealed set needs."""
+        options = {"ttl": timedelta(seconds=900), **more}
+        return FilePublicationRequester(
+            name=name,
+            ledger=self.ledger,
+            workspaces=self.spaces,
+            unit_of_work=self.unit_of_work,
+            clock=self.now,
+            **options,
         )
-        return change_id
 
-    def approve(self, lease: PublicationLease, item_id: str, change_id: str) -> dict[str, Any]:
-        """The real operator applies the change; the ledger records what it answered."""
-        start = self.ledger.start_attempt(lease, item_id)
-        assert start.attempt_id is not None
+    def request_approval(self, publication_id: str, item_id: str) -> str:
+        """The change the requester makes for one file, with those of the whole set."""
+        self.requester().run_once(PRINCIPAL)
+        return str(self.item(publication_id, item_id)["pending_change_id"])
+
+    def approve(self, change_id: str) -> dict[str, Any]:
+        """The real operator, by the digest of the change as it is recorded now."""
         change = self.pending.get(change_id)
         assert change is not None
-        answer = self.operator.approve("work", change_id, pending_binding(change))
-        if answer["status"] == "applied":
-            item = self.item(lease.publication_id, item_id)
-            seen = answer["result"]["entry"]
-            self.ledger.settle_attempt(
-                lease,
-                start.attempt_id,
-                AttemptOutcome.VERIFIED,
-                observed=ObservedInstall(seen["version"], seen["size"], item["sha256"], self.now()),
-            )
-        elif answer["reason"] == ExternalChangeDisplaced.CODE:
-            self.ledger.settle_attempt(
-                lease, start.attempt_id, AttemptOutcome.UNVERIFIED, reason=answer["reason"]
-            )
-        else:
-            self.ledger.settle_attempt(
-                lease, start.attempt_id, AttemptOutcome.REFUSED, reason=answer["reason"]
-            )
-        return answer
+        return self.operator.approve("work", change_id, pending_binding(change))
 
     # ---- independent looks at the rows and the disk ------------------------------------------
 
@@ -538,6 +507,9 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
 
                 os.unlink = unlinked  # type: ignore[assignment]
             return bench.worker(options["worker"]).run_once(PRINCIPAL)
+        if job == "approve":
+            _die_in_approval(bench, options["point"])
+            return bench.approve(options["change"])
         if job == "apply":
             lease = bench.claim(options["worker"])
             start = bench.ledger.start_attempt(lease, options["item"])
@@ -576,6 +548,50 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
     except StalePublicationLease:
         return {"error": "stale"}
     raise ValueError(job)
+
+
+def _die_in_approval(bench: Bench, point: str) -> None:
+    """Make this process end as the operator reaches `point`."""
+
+    def at(owner: Any, name: str, *, after: bool = False, when: Any = None) -> None:
+        real = getattr(owner, name)
+
+        def reached(*arguments: Any, **more: Any) -> Any:
+            here = when is None or when(*arguments, **more)
+            if here and not after:
+                os._exit(9)
+            answer = real(*arguments, **more)
+            if here:
+                os._exit(9)
+            return answer
+
+        setattr(owner, name, reached)
+
+    apply = bench.stores["work"]
+    if point == "journalled":  # no byte of the copy is written
+        at(apply, "begin_upload")
+    elif point == "copied":  # the copy is whole; its token is not recorded
+        at(apply, "upload_digest", after=True)
+    elif point == "recorded":  # its token is; the target is untouched
+        at(apply, "publish_upload")
+    elif point == "linked":  # the copy has its second name
+        at(os, "link", after=True)
+    elif point == "kept":  # so has the old file
+        at(os, "link", after=True, when=lambda _from, to, **_more: str(to).startswith("fwver_"))
+    elif point == "installed":  # the ledger does not know
+        at(apply, "publish_upload", after=True)
+    elif point == "settled":  # the ledger knows, the record does not
+        at(bench.ledger, "settle_attempt", after=True)
+    elif point == "ledger-approved-directory":  # the record still says pending
+        at(bench.ledger, "approve_parent", after=True)
+    elif point == "approved-directory":
+        at(apply, "mkdir")
+    elif point == "made":
+        at(apply, "mkdir", after=True)
+    elif point == "settled-directory":
+        at(bench.ledger, "settle_parent", after=True)
+    else:
+        raise ValueError(point)
 
 
 def spawn(job: str, options: Mapping[str, Any]) -> subprocess.Popen[str]:

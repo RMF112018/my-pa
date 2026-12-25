@@ -257,6 +257,7 @@ class FilePublicationRepository(ABC):
         *,
         subject: str | None = None,
         kinds: Sequence[str] = (),
+        was: str = "held",
     ) -> int:
         """Move matching `held` reservations to `state`, once each; how many moved."""
 
@@ -274,6 +275,10 @@ class FilePublicationRepository(ABC):
 
         `workspaces` limits it to those a worker can apply; `None` takes any.
         """
+
+    @abstractmethod
+    def unsettled(self, principal_id: str, workspace_id: str) -> tuple[str, ...]:
+        """One workspace's sealed publications that have not settled, oldest first."""
 
     @abstractmethod
     def lock_idle(

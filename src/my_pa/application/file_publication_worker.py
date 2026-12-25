@@ -6,7 +6,8 @@ guarded call. Every effect is journalled before it and settled after it, so a
 worker may die anywhere: the next pass finds out what happened from the names
 that are left, and tries again only what provably did nothing.
 
-An approval workspace is not claimed here: its changes are the operator's (WP5).
+An approval workspace is not claimed here: its changes are the operator's
+(`file_publication_approval`).
 Nothing composes this module.
 """
 
@@ -25,6 +26,7 @@ from my_pa.application.file_publication import (
     PublicationLease,
     PublicationPlan,
     StalePublicationLease,
+    directory_outcome,
     full_path,
     install_outcome,
 )
@@ -48,8 +50,6 @@ __all__ = ["FilePublicationWorker"]
 
 _READY: Final = frozenset({"staged", "waiting_parent", "retryable_error"})
 _THERE: Final = frozenset({"created", "reused"})
-#: A directory that cannot be made because of what someone else did there.
-_CHANGED: Final = frozenset({FilesReason.EXISTS.value, FilesReason.NOT_FOUND.value})
 
 
 class FilePublicationWorker:
@@ -138,18 +138,7 @@ class FilePublicationWorker:
             return
         store = self._spaces[publication.workspace_id].store
         path = full_path(publication.destination_root, relative)
-        outcome = "created"
-        try:
-            store.mkdir(path)
-        except FilesRefusal as refusal:
-            if refusal.code == FilesReason.EXISTS:
-                there = None
-                with suppress(FilesRefusal):  # it may have gone again meanwhile
-                    there = store.stat(path).kind
-                outcome = "reused" if there is EntryKind.DIRECTORY else "externally_changed"
-            else:
-                outcome = "externally_changed" if refusal.code in _CHANGED else "denied"
-        self._ledger.settle_parent(lease, relative, outcome)
+        self._ledger.settle_parent(lease, relative, directory_outcome(store, path))
 
     # ---- files --------------------------------------------------------------------------
 

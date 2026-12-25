@@ -1716,7 +1716,9 @@ def test_g2_death_before_the_result_is_saved_credits_nothing(
     for _restart in range(2):
         again = World(world.root.parent, world.state.parent)
         change = again.pending.get(change_id)
-        assert change is not None and (change.status.value, change.result) == ("applying", None)
+        assert change is not None and change.status.value == "applying"
+        assert set(change.result or {}) == {"copy_version"}  # evidence for a recovery, and
+        assert again.operator.show("work", change_id).get("result") is None  # shown to nobody
         with pytest.raises(ApprovalRefused):
             again.approve(change_id)
     evidence(world, "natural+killed", mode="approval", outcome="no result, unsettled")

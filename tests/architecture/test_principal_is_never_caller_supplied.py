@@ -819,7 +819,7 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # read goes to the repository, which composes `partition_criterion`.
     "application/file_publication.py": (
         *((("creator", "principal_id"),) * 25),
-        *((("lease", "principal_id"),) * 14),
+        *((("lease", "principal_id"),) * 16),
     ),
     "application/goodnotes.py": (
         ("page", "principal_id"),

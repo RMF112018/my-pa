@@ -1741,7 +1741,8 @@ class FilePublicationLedger:
         An object a ticket's holder still writes to keeps its bytes and its space
         until a sweep after that request ends. So does everything in a workspace
         that cannot answer or is not configured, and it holds up no other: each
-        workspace has its own `limit`, and each publication is on its own.
+        workspace has its own `limit`, each publication is on its own, and one that
+        gives nothing back does not count towards the limit.
         """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
@@ -1749,10 +1750,18 @@ class FilePublicationLedger:
             expired = self._expire_idle(rows, principal_id, now, limit=limit)
         released = 0
         for workspace_id, space in self._spaces.items():
-            with self._unit_of_work() as unit_of_work:
-                rows = unit_of_work.file_publications
-                for publication in rows.lock_unreleased(principal_id, workspace_id, limit):
-                    released += self._release(rows, space.staging_store, publication, now)
+            swept, last = 0, None
+            while swept < limit:
+                with self._unit_of_work() as unit_of_work:
+                    rows = unit_of_work.file_publications
+                    due = rows.lock_unreleased(principal_id, workspace_id, limit, after=last)
+                    for publication in due:
+                        given = self._release(rows, space.staging_store, publication, now)
+                        released += given
+                        swept += given > 0
+                if len(due) < limit:
+                    break
+                last = due[-1]
         return {"expired": expired, "released": released}
 
     def _release(

@@ -501,9 +501,60 @@ def test_our_own_bytes_in_the_slot_are_not_another_writers(cases: Callable[..., 
     assert linked
 
 
+def test_another_writers_equal_bytes_survive_an_old_file_that_is_back(
+    cases: Callable[..., Case],
+) -> None:
+    """They came out of an exchange; that the old file has its name again does not undo that."""
+    met = 0
+    for step in range(STEPS):
+        case = cases(replaces=True, foreign=NEW)
+        assert case.preimage is not None
+        died = case.dies_before(step, intrude="exchanging")
+        control = case.root / ".my-pa"
+        staged = control / "staging" / f"{case.upload}.publication"
+        exchanged = staged.exists() and staged.samefile(case.target)
+        if exchanged and f".install-{case.preimage}" in case.names("versions"):
+            met += 1
+            back = case.root / "back"
+            os.link(control / "versions" / case.preimage, back)
+            back.replace(case.target)
+            with pytest.raises(ExternalChangeDisplaced) as caught:
+                case.store.recover_upload(
+                    case.upload, "f", sha256=SHA, preimage_version_id=case.preimage
+                )
+            assert case.kept(caught.value.displaced_version_id) == NEW
+            assert case.target.read_bytes() == OLD
+        if not died:
+            break
+    assert met
+
+
+@pytest.mark.parametrize("change", ["edited", "linked"])
+def test_a_created_file_changed_after_the_death_is_not_verified(
+    cases: Callable[..., Case], change: str
+) -> None:
+    """It is this attempt's object, but no longer as it was installed."""
+    met = 0
+    for step in range(STEPS):
+        case = cases(replaces=False)
+        died = case.dies_before(step)
+        if case.target.exists() and case.names("staging"):
+            met += 1
+            if change == "edited":
+                case.target.write_bytes(FOREIGN)
+            else:
+                os.link(case.target, case.root / "second")
+            assert case.recover() == UncertainInstall.UNVERIFIED
+            assert case.target.read_bytes() == (FOREIGN if change == "edited" else NEW)
+        if not died:
+            break
+    assert met
+
+
 def test_unknown_bytes_in_the_slot_are_kept_beside_an_untouched_file(
     cases: Callable[..., Case],
 ) -> None:
+    """The staged file was removed by hand, so nothing says whose bytes they are."""
     case = cases(replaces=True)
     assert case.preimage is not None
     versions = case.root / ".my-pa" / "versions"
@@ -511,6 +562,7 @@ def test_unknown_bytes_in_the_slot_are_kept_beside_an_untouched_file(
     slot = f".install-{case.preimage}"
     os.link(case.target, versions / case.preimage)
     (versions / slot).write_bytes(FOREIGN)
+    (case.root / ".my-pa" / "staging" / f"{case.upload}.publication").unlink()
     with pytest.raises(UncertainInstall) as caught:
         case.store.recover_upload(case.upload, "f", sha256=SHA, preimage_version_id=case.preimage)
     assert caught.value.code == UncertainInstall.INDETERMINATE

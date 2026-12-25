@@ -19,7 +19,7 @@ from dataclasses import asdict, fields
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Connection, Select, Table, and_, exists, func, or_, select, update
+from sqlalchemy import Connection, Select, Table, and_, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.file_publications import (
@@ -432,7 +432,12 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         return self._publications(principal_id, *idle, limit=limit, lock="skip")
 
     def lock_unreleased(
-        self, principal_id: str, workspace_id: str, limit: int
+        self,
+        principal_id: str,
+        workspace_id: str,
+        limit: int,
+        *,
+        after: FilePublicationRecord | None = None,
     ) -> tuple[FilePublicationRecord, ...]:
         table, held, items = (
             file_publications,
@@ -451,5 +456,8 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             held.c.state == "held",
             or_(table.c.settled_at.is_not(None), settled_item),
         )
-        here = table.c.workspace_id == workspace_id
-        return self._publications(principal_id, here, due, limit=limit, lock="skip")
+        criteria = [table.c.workspace_id == workspace_id, due]
+        if after is not None:
+            place = tuple_(table.c.touched_at, table.c.publication_id)
+            criteria.append(place > (after.touched_at, after.publication_id))
+        return self._publications(principal_id, *criteria, limit=limit, lock="skip")

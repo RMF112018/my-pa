@@ -1776,14 +1776,16 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         untouched = kept is not None and named is not None and _same_inode(kept, named)
         if (
             untouched
+            and staged is None
             and foreign is None
             and kept is not None
             and placed is not None
-            and not (ours or _same_inode(placed, kept))
+            and not _same_inode(placed, kept)
         ):
             # The path still has the old file, so nothing was exchanged and the slot
             # holds what was staged, whose own name someone removed. Its bytes are
-            # looked at only to be sure that nothing else is unlinked.
+            # looked at only to be sure that nothing else is unlinked. With the staged
+            # object still there, another object in the slot came out of an exchange.
             if not self._holds(versions, slot, placed, sha256):
                 self._dropped(versions, preimage)
                 raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=(slot,))

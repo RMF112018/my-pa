@@ -521,3 +521,60 @@ Recreate `my-pa-mcp-remote` without the Work overlay (the `mcp` overlay alone).
 Pending changes then simply expire; the state directory can be kept for audit.
 Nothing in Work was changed except by approved applies, whose preimages and
 trash are in `Work/.my-pa/`.
+
+## 10. Bulk publication (`files.publication.*`)
+
+Off as shipped. A client declares up to 256 files, sends their bytes, seals them,
+and My PA installs them by itself. What it promises, and what it does not, is in
+`tests/contract/files_publication/README.md`.
+
+| Setting | Meaning |
+| --- | --- |
+| `MY_PA_FILES_PUBLICATION_ENABLED` | The five names, the worker plane and the operator's part exist. Set it on the app, the worker and `my-pa-files-apply` together. |
+| `MY_PA_FILES_PUBLICATION_ADMITTING` | A new publication may begin. App only. |
+| `MY_PA_FILES_PUBLICATION_POLL_SECONDS` | How often the worker looks for work; default 5. |
+
+### 10.1 Before switching on
+
+1. The migrations of the feature are applied.
+2. §9.4.1 has been rehearsed on a scratch folder of the same volume.
+3. The volume can exchange two names and make hard links; without that every replace
+   is refused (`UNSUPPORTED_REPLACEMENT_STRATEGY`), and creates still work.
+4. `ops/nas/remote/compose.files-publication.remote.example.yml` is appended to the
+   **live** overlay list (§3), with its `clients=` list equal to the app's.
+
+### 10.2 Switching on, and stopping
+
+1. Recreate the app and the worker with `ENABLED` true and `ADMITTING` false. The
+   worker logs `file_publications.run` with counts, only when it did something.
+2. Grant the five names (`files.publication.status` with `file_publication_read`,
+   the other four with `file_publication_authoring --write`), or apply profile
+   `chatllm-data-v38`. A client also needs the single-file grants its use implies:
+   `files.write_text` for inline text, `files.upload.begin` and `.finalize`, and
+   `files.mkdir` where folders are missing.
+3. Set `ADMITTING` true and recreate the app.
+
+**To stop without losing work,** set `ADMITTING` false and leave the rest: what was
+begun can still be sealed, applied, cancelled and read. Set `ENABLED` false only once
+nothing is open, sealed, being applied or waiting for approval. Otherwise those rows
+and their staged bytes stay as they are until it is on again, and the operator can
+neither approve nor deny their changes (`publications_unavailable`).
+
+### 10.3 Approving a publication
+
+Each missing folder and each file is its own change in `files-pending`, all asked for
+at once. A file under a new folder is refused with `parent_not_applied` until that
+folder is approved. Two more commands belong to publications:
+
+```sh
+$DC files-reconcile     --workspace work
+$DC files-close-unknown --workspace work --pending-change-id fwpnd_… --binding <binding>
+```
+
+- `files-reconcile` settles what an apply that died left behind and removes private
+  copies nothing needs. Every approval does it first, so this is for when there is
+  nothing to approve. It then prints the list.
+- `files-close-unknown` is for a change whose outcome could not be proved, **after**
+  the steps of §9.4.1. It gives back the copies and the space kept as evidence; the
+  file, its history and the outcome stay as they are. `outcome_changed` means that the
+  command has just found that outcome itself: look at it, then ask again.

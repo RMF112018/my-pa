@@ -194,6 +194,9 @@ Zero-byte files are valid everywhere. There is no MIME-type or extension allowli
 | `MY_PA_FILES_WORKSPACES` | The explicit workspace list (§18.1). Unset (the default) composes the one workspace of `MY_PA_FILES_WORKSPACE_ROOT`/`_ID` in `direct` mode, exactly as before; set, `MY_PA_FILES_WORKSPACE_ROOT` must be empty. |
 | `MY_PA_FILES_APPROVAL_TTL_SECONDS` | A pending change's lifetime; default 900, 60..86400 (§18.3). |
 | `MY_PA_FILES_APPLY_ROOTS` | `alias=path` pairs read **only** by the operator apply command (§18.5); never set on the gateway or remote MCP process. |
+| `MY_PA_FILES_PUBLICATION_ENABLED` | Composes `files.publication.*`, its worker plane and the operator's part. Default false; needs a files workspace. Contract: `tests/contract/files_publication/README.md`. |
+| `MY_PA_FILES_PUBLICATION_ADMITTING` | Lets a new publication begin. Default false; needs the setting above. |
+| `MY_PA_FILES_PUBLICATION_POLL_SECONDS` | How often the `publications` worker plane looks for work; default 5, 1..300. |
 
 At composition the store refuses to start unless the root exists, is a directory, and is not a symlink. It also refuses unless the root equals, contains and lies inside none of the configured source, managed-document or report-content roots. The production mount is that one NAS subtree, never `/volume1`, `/volume1/homes` or a whole home; `ops/nas/remote/live-gate.py` requires the remote MCP container's workspace bind source to be exactly `/volume1/homes/bfetting/MCP` (`WORKSPACE_SOURCE`, pinned to the overlay's `source:`).
 

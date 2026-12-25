@@ -297,6 +297,12 @@ def test_capability_names_match_the_published_contract() -> None:
         "project_documents.status",
         "project_documents.register",
         "project_documents.corpus_search",
+        # BWFP WP6.
+        "files.publication.begin",
+        "files.publication.stage",
+        "files.publication.finalize",
+        "files.publication.status",
+        "files.publication.cancel",
         # WP-CITE: record citations.
         "records.cite",
         "meetings.create",

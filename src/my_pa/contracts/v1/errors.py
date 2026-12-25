@@ -165,6 +165,8 @@ class AllowedValues(StrictModel):
 BARE_RECORD_ID_DETAIL: Final = "bare_record_id"
 #: Most offending ids one `bare_record_id` refusal lists.
 MAX_BARE_RECORD_IDS: Final = 10
+#: The last position an `entry_index` can name (a publication has 256 entries).
+MAX_ENTRY_INDEX: Final = 255
 
 
 class BareRecordId(StrictModel):
@@ -226,6 +228,10 @@ class ProblemDetail(StrictModel):
     names `bare_record_id`, it lists the first `MAX_BARE_RECORD_IDS` record ids
     a refused submission held bare, each with its caller-resolved citation.
     Absent (not serialized) everywhere else.
+
+    `entry_index` (BWFP WP6) is additive in the same way: a refused bulk file
+    publication names which of the submitted entries was wrong, by its position
+    in the request. Absent (not serialized) everywhere else.
     """
 
     code: ErrorCode
@@ -239,6 +245,7 @@ class ProblemDetail(StrictModel):
     bare_record_ids: tuple[BareRecordId, ...] | None = Field(
         default=None, max_length=MAX_BARE_RECORD_IDS
     )
+    entry_index: int | None = Field(default=None, ge=0, le=MAX_ENTRY_INDEX)
 
     @model_validator(mode="after")
     def _check(self) -> ProblemDetail:
@@ -274,4 +281,6 @@ class ProblemDetail(StrictModel):
                 serialized.pop("allowed_values", None)
             if self.bare_record_ids is None:
                 serialized.pop("bare_record_ids", None)
+            if self.entry_index is None:
+                serialized.pop("entry_index", None)
         return serialized

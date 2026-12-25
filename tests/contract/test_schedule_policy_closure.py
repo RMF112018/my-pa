@@ -551,7 +551,8 @@ def test_v11_targets() -> None:
     # communications WP4-S5's `communications` flag again, 2,048 -> 4,096.
     # P6 XER import S7-4a: the 13th plane flag (`schedule_p6`), 4,096 -> 8,192,
     # and project-report reads WP4P-S4's `project_reports` flag, 8,192 -> 16,384.
-    assert len(_every_composition()) == 16384
+    # BWFP WP6 (chatllm-data-v38): `files_publication`, 16,384 -> 32,768.
+    assert len(_every_composition()) == 32768
 
 
 def test_planner_desires_schedule_reads_only_with_the_switch() -> None:

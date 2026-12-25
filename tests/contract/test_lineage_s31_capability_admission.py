@@ -703,9 +703,13 @@ def test_existing_non_lineage_v1_shapes_are_unchanged_by_s31() -> None:
     # `meeting_prep_planning` after those; the history below is checked on what precedes them.
     # PREPLOOP WP4 appends `meeting_prep_review` and
     # `meeting_prep_review_authoring` after `meeting_prep_planning`, and WP-PDI-3
-    # `project_documents_read` after those.
-    assert published[-1] == "project_documents_read"
-    published = published[:-1]
+    # `project_documents_read` after those, and BWFP WP6 its two after that.
+    assert list(published[-3:]) == [
+        "project_documents_read",
+        "file_publication_read",
+        "file_publication_authoring",
+    ]
+    published = published[:-3]
     assert list(published[-7:]) == [
         "meeting_record_read",
         "semantic_search_read",

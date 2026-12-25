@@ -27827,6 +27827,30 @@ file_publication_outbox = Table(
     _file_publication_parent_fk("a_file_publication_outbox_row_belongs_to_it"),
 )
 
+#: What the first page of a status answer saw (BWFP WP6), for as long as its cursor
+#: lives. States, counters and tokens only, no path: those are in the rows and never
+#: change. A row here is dropped once its cursor is over, so nothing depends on it.
+file_publication_snapshots = Table(
+    "file_publication_snapshots",
+    METADATA,
+    Column("snapshot_id", Text, nullable=False),
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("taken_at", DateTime(timezone=True), nullable=False),
+    Column("seen", JSONB, nullable=False),
+    PrimaryKeyConstraint("snapshot_id", name="file_publication_snapshots_pkey"),
+    CheckConstraint(
+        "snapshot_id ~ '^[0-9a-f]{32}$'", name="a_file_publication_snapshot_id_is_opaque"
+    ),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "jsonb_typeof(seen) = 'object' AND pg_column_size(seen) <= 524288",
+        name="a_file_publication_snapshot_is_bounded",
+    ),
+    _file_publication_parent_fk("a_file_publication_snapshot_belongs_to_it"),
+    Index("file_publication_snapshots_kept", "publication_id", "taken_at"),
+)
+
 #: Space one item or parent may use in one storage pool, held from begin.
 #: `held` and `retained` count against the pool. `transferred` is space the
 #: installed file or its history now owns; `released` was given back after the

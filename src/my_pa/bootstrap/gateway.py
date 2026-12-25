@@ -212,6 +212,11 @@ from my_pa.application.session_service_auth import (
 )
 from my_pa.application.webauthn_bff_attestation import verify_webauthn_attestation
 from my_pa.bootstrap.apple_machine_control import SqlAppleMachineControl
+from my_pa.bootstrap.file_publications import (
+    compose_file_publications,
+    file_publication_approvals,
+    file_publication_pass,
+)
 from my_pa.bootstrap.goodnotes_rollout import allowed_activation_steps
 from my_pa.bootstrap.local_model import index_reader, local_model, pdi_semantic_composed
 from my_pa.bootstrap.settings import AuthMode, Settings
@@ -323,6 +328,7 @@ __all__ = [
     "RemoteClientAuthenticator",
     "build_gateway_runtime",
     "entra_authenticator",
+    "file_publication_plane",
     "files_apply_stores",
     "files_approval_operator",
     "files_workspace_store",
@@ -912,6 +918,21 @@ def files_apply_stores(
     return stores
 
 
+def file_publication_plane(
+    settings: Settings, engine: Engine, *, name: str
+) -> tuple[Callable[[str], int], Engine]:
+    """One pass of the `publications` worker plane, and the ledger's engine to dispose.
+
+    For `apps/worker.py` alone, once it has seen that the switch is on.
+    """
+    workspaces = files_workspaces(settings, engine)
+    publications = compose_file_publications(settings, workspaces, audit_engine=engine)
+    if publications is None:
+        raise ValueError("file publications are not composed")
+    work = file_publication_pass(settings, publications, workspaces, name=name)
+    return work, publications.engine
+
+
 def files_approval_operator(settings: Settings) -> tuple[FileApprovalOperator, Engine]:
     """The operator's approval service (contract section 18.5) and its engine to dispose.
 
@@ -930,9 +951,16 @@ def files_approval_operator(settings: Settings) -> tuple[FileApprovalOperator, E
         if settings.oauth_audience.strip()
         else None
     )
+
+    def unit_of_work() -> UnitOfWork:
+        return SqlAlchemyUnitOfWork(engine, audit=audit)
+
     operator = FileApprovalOperator(
         workspaces=workspaces,
-        unit_of_work=lambda: SqlAlchemyUnitOfWork(engine, audit=audit),
+        unit_of_work=unit_of_work,
+        publications=file_publication_approvals(
+            settings, workspaces, unit_of_work, principal_id=local_principal().principal_id
+        ),
         standing=standing,
         remote_writes_enabled=settings.remote_writes_enabled,
         apply_stores=files_apply_stores(settings, workspaces),
@@ -1426,6 +1454,8 @@ class GatewayRuntime:
     #: Record lineage S4 (contract section 6.3): the Program read engine, built
     #: only while `MY_PA_PROGRAM_REPORTING_ENABLED` is on; `None` otherwise.
     program_read_engine: Engine | None = None
+    #: BWFP WP6: the publications' own pool (`bootstrap.file_publications`).
+    file_publication_engine: Engine | None = None
     #: HTTP WebAuthn ceremony handler. Composed here so `apps/gateway.py` only
     #: selects the runtime and never maps attested tenant/object identifiers.
     #: Default `None` keeps test constructions that omit ceremony safe.
@@ -1442,6 +1472,8 @@ class GatewayRuntime:
         self.audit_engine.dispose()
         if self.program_read_engine is not None:
             self.program_read_engine.dispose()
+        if self.file_publication_engine is not None:
+            self.file_publication_engine.dispose()
         # Schedule Scenarios S6-3 (contract section 15.8): the CPM lease engines.
         dispose_lease_engines()
 
@@ -1750,6 +1782,14 @@ def build_gateway_runtime(
     file_workspace = (
         _file_workspace_application(settings, work_engine) if data_engine is None else None
     )
+    # BWFP WP6: `None` while its switch is off.
+    file_publications = (
+        None
+        if file_workspace is None
+        else compose_file_publications(
+            settings, file_workspace.workspaces, audit_engine=audit_engine
+        )
+    )
     runtime = GatewayRuntime(
         service=ApplicationService(
             unit_of_work=unit_of_work,
@@ -1855,6 +1895,7 @@ def build_gateway_runtime(
             report_transfer_staging=report_transfer_staging(settings, work_engine),
             # Files workspace (contract section 9): composed above.
             file_workspace=file_workspace,
+            file_publications=None if file_publications is None else file_publications.operations,
             # Communications intelligence WP4-S5 (contract section 16, ruling
             # D7): the read switch, never in a restricted composition -- an
             # injected `data_engine` is a fixed MCP database role holding no
@@ -1951,6 +1992,7 @@ def build_gateway_runtime(
         work_engine=work_engine,
         audit_engine=audit_engine,
         program_read_engine=program_read_engine,
+        file_publication_engine=None if file_publications is None else file_publications.engine,
         webauthn=_compose_webauthn_handler(settings, control_engine),
     )
     if file_workspace is None or not settings.oauth_audience.strip():
@@ -1970,5 +2012,6 @@ def build_gateway_runtime(
             ),
             remote_writes_enabled=settings.remote_writes_enabled,
             browser_client_ids=files_browser_download_client_ids(settings),
+            publications=None if file_publications is None else file_publications.staging,
         ),
     )

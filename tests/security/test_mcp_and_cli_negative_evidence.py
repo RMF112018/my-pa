@@ -91,6 +91,7 @@ from tests.contract.test_transport_parity import (
 from tests.contract.test_transport_parity import (
     payloads_for as transport_payloads_for,
 )
+from tests.file_publication_samples import FILE_PUBLICATION_CAPABILITIES
 from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
@@ -670,6 +671,8 @@ SCOPED_CAPABILITIES = [
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (scopeless, no workspace root).
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names (P6 switch off).

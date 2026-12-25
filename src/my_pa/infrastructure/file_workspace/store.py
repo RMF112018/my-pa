@@ -2386,6 +2386,17 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             os.fsync(staging)
             return True
 
+    def staged_uploads(self) -> tuple[str, ...]:
+        with ExitStack() as stack, _translated():
+            staging = self._control(stack, STAGING, create=False)
+            if staging is None:
+                return ()
+            names = os.listdir(staging)  # noqa: PTH208 - a descriptor
+        found = {name.removesuffix(_PUBLICATION_SUFFIX) for name in names}
+        return tuple(
+            sorted(name for name in found if parse_file_id(name, UPLOAD_ID_PREFIX) is not None)
+        )
+
     def reap_uploads(self, upload_ids: Iterable[str]) -> int:
         return sum(1 for upload_id in upload_ids if self.discard_upload(upload_id))
 

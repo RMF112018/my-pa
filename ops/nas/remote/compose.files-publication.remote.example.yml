@@ -1,0 +1,60 @@
+# Bulk file publication (`files.publication.*`, BWFP) for the remote MCP process, its worker
+# plane and the operator's apply command. Used WITH ops/nas/remote/compose.yml, the files
+# overlays (compose.files-workspace..., compose.files-work...) and the live overlays already in
+# the app container's com.docker.compose.project.config_files label, project my-pa-remote-mcp.
+# Runbook: ops/runbooks/files-workspace.md section 10. Not a secret.
+# Off as shipped: with ENABLED "true" and ADMITTING "false" the names exist and begin nothing.
+# The worker installs into `mcp` (writable here) and only ASKS for `work`, which it sees
+# read-only; an approved change is applied by my-pa-files-apply alone. One worker is enough and
+# a second waits (a session advisory lock). No network but data-plane, and nothing published.
+services:
+  my-pa-mcp-remote:
+    environment:
+      MY_PA_FILES_PUBLICATION_ENABLED: "true"
+      MY_PA_FILES_PUBLICATION_ADMITTING: "false"
+  my-pa-files-apply:
+    environment:
+      MY_PA_FILES_PUBLICATION_ENABLED: "true"
+  my-pa-files-publication:
+    profiles: [remote-mcp, remote-edge]
+    image: "${MY_PA_APP_IMAGE_ID:?exact my-pa image id required}"
+    platform: linux/amd64
+    user: "${MY_PA_REMOTE_UID:?dedicated non-root uid required}:${MY_PA_REMOTE_GID:?dedicated non-root gid required}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    command: [python, apps/worker.py, run, --plane, publications]
+    env_file:
+      - "${MY_PA_REMOTE_ENV_FILE:?owner-only remote MCP env file required}"
+    environment:
+      MY_PA_GATEWAY_BIND_MODE: container
+      MY_PA_MANAGED_DOCUMENT_ROOT: /srv/my-pa/managed-documents
+      MY_PA_FILES_WORKSPACE_ROOT: ""
+      MY_PA_FILES_WORKSPACES: "mcp=/srv/my-pa/workspaces/mcp,work=/srv/my-pa/workspaces/work;mode=approval;state=/srv/my-pa/workspace-state/work;clients=${MY_PA_FILES_WORK_CLIENT_IDS:?the |-separated OAuth client ids that may see Work required}"
+      MY_PA_FILES_APPROVAL_TTL_SECONDS: "900"
+      MY_PA_FILES_DISK_RESERVE_BYTES: "21474836480"
+      MY_PA_FILES_PUBLICATION_ENABLED: "true"
+      MY_PA_FILES_PUBLICATION_POLL_SECONDS: "5"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    volumes:
+      - type: bind
+        source: /volume1/homes/bfetting/MCP
+        target: /srv/my-pa/workspaces/mcp
+        read_only: false
+      - type: bind
+        source: /volume1/homes/bfetting/Work
+        target: /srv/my-pa/workspaces/work
+        read_only: true
+      - type: bind
+        source: "${MY_PA_NAS_FILES_WORK_STATE_ROOT:?exact NAS state directory for the work workspace required}"
+        target: /srv/my-pa/workspace-state/work
+        read_only: false
+    networks: [data-plane]
+    labels:
+      io.my-pa.runtime-role: files-publication
+      io.my-pa.background-worker: "true"

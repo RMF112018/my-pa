@@ -433,6 +433,8 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "file_publication_attempts",
         "file_publication_outbox",
         "file_publication_reservations",
+        # BWFP WP6 stacks what a status cursor still shows.
+        "file_publication_snapshots",
         # ADR-020 stacks the Meeting prep brief version chain.
         "meeting_prep_versions",
         # Communications intelligence WP2 stacks the Meeting provider bindings.

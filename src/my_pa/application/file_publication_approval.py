@@ -70,7 +70,7 @@ from my_pa.domain.files.publication import (
     attempt_preimage_id,
     attempt_upload_id,
 )
-from my_pa.domain.files.publication_ledger import AttemptOutcome
+from my_pa.domain.files.publication_ledger import AttemptOutcome, attempt_id_of_upload
 from my_pa.domain.files.workspaces import WriteMode
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.source.registry import issue_identifier
@@ -79,6 +79,9 @@ __all__ = ["FilePublicationRequester", "PublicationApprovals"]
 
 _LOG: Final = logging.getLogger(__name__)
 _REQUESTABLE: Final = frozenset({"staged", "waiting_parent", "retryable_error"})
+# How many approvals are asked for before the workspace's lock is given back: every
+# other write there waits for it, and gives up after the statement timeout (30 s).
+_BATCH: Final = 16
 
 type _Subject = FilePublicationItemRecord | FilePublicationParentRecord
 
@@ -206,10 +209,12 @@ class PublicationApprovals:
         self,
         *,
         ledger: FilePublicationLedger,
+        principal_id: str | None = None,
         name: str = "operator",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._ledger: Final = ledger
+        self._principal_id: Final = principal_id
         self._name: Final = name
         self._clock = clock
 
@@ -396,7 +401,9 @@ class PublicationApprovals:
     def recover(self, space: ComposedFileWorkspace, apply: FileWorkspaceStore) -> None:
         """Settle every apply that an operator that died left open, then `tidy`.
 
-        One whose evidence cannot be read now stays for the next time.
+        One whose evidence cannot be read now stays for the next time. Last go the
+        private copies of attempts that are over: a record that was closed, or an
+        item asked for again, leads to its copy no more.
         """
         for held in list(self._publications(space)):
             change = held.change
@@ -414,6 +421,13 @@ class PublicationApprovals:
                     change.pending_change_id,
                 )
         self.tidy(space)
+        if self._principal_id is not None:
+            copies = {
+                attempt_id_of_upload(upload_id): upload_id for upload_id in apply.staged_uploads()
+            }
+            for attempt_id in self._ledger.finished_attempts(self._principal_id, tuple(copies)):
+                with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+                    apply.discard_upload(copies[attempt_id])
 
     def _recover(
         self, space: ComposedFileWorkspace, apply: FileWorkspaceStore, held: _Held
@@ -530,7 +544,10 @@ class FilePublicationRequester:
         for space in self._spaces:
             try:
                 for publication_id in self._ledger.sealed_in(principal_id, space.workspace_id):
-                    asked += self._work_on(space, principal_id, publication_id)
+                    while batch := self._work_on(space, principal_id, publication_id):
+                        asked += batch
+                        if batch < _BATCH:
+                            break
                 with self._unit_of_work() as unit_of_work:
                     unit_of_work.file_workspace.lock_workspace(space.workspace_id)
                     self._approvals.tidy(space)
@@ -539,7 +556,7 @@ class FilePublicationRequester:
         return asked
 
     def _work_on(self, space: ComposedFileWorkspace, principal_id: str, name: str) -> int:
-        """One publication, under the workspace's lock, which is given back between them."""
+        """One batch of one publication, under the workspace's lock, given back after it."""
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(space.workspace_id)
             plan = self._ledger.look(principal_id, name)
@@ -596,7 +613,7 @@ class FilePublicationRequester:
             return 0
         wanted: list[_Subject] = [each for each in plan.parents if each.outcome == "waiting_parent"]
         wanted += [each for each in plan.items if each.state in _REQUESTABLE]
-        for subject in wanted:
+        for subject in wanted[:_BATCH]:
             lease = self._ledger.renew(lease)
             change = _request(plan.publication, subject, now=self._clock(), ttl=self._ttl)
             space.pending.create(change)

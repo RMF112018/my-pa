@@ -79,6 +79,10 @@ _COMPOSED_DEPENDENCY_ATTRIBUTES: Final[frozenset[str]] = frozenset(
         # the store `bootstrap/gateway.py` composes from `MY_PA_FILES_WORKSPACE_ROOT`
         # (a root, not a switch).
         "_file_workspace",
+        # BWFP WP6: the publications `bootstrap/file_publications.py` composes over
+        # those workspaces, only with one (`MY_PA_FILES_PUBLICATION_ENABLED` is
+        # refused without a workspace, which the audited child does not have).
+        "_file_publications",
         # P6 XER import S7-4a (schedule XER import contract section 10.2): the P6
         # factory, composed by `bootstrap/gateway.py` with the Schedule factory.
         "_schedule_p6_unit_of_work",

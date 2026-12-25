@@ -870,3 +870,31 @@ def test_the_work_overlay_binds_work_read_only_and_only_the_apply_service_writes
     assert gate.WORK_DESTINATION == "/srv/my-pa/workspaces/work"
     assert gate.WORK_APPLY_DESTINATION == "/srv/my-pa/workspaces-apply/work"
     assert "ops/runbooks/files-workspace.md" in text
+
+
+def test_the_publication_overlay_is_off_and_its_worker_cannot_write_work() -> None:
+    """BWFP WP6: it installs into `mcp`; what `work` needs it can only ask for."""
+    name = "ops/nas/remote/compose.files-publication.remote.example.yml"
+    text = (ROOT / name).read_text(encoding="utf-8")
+    app, rest = text.split("\n  my-pa-files-apply:\n", 1)
+    apply, worker = rest.split("\n  my-pa-files-publication:\n", 1)
+    assert '      MY_PA_FILES_PUBLICATION_ADMITTING: "false"' in app
+    assert "ADMITTING" not in apply + worker
+    assert all('MY_PA_FILES_PUBLICATION_ENABLED: "true"' in part for part in (app, apply, worker))
+    assert "command: [python, apps/worker.py, run, --plane, publications]" in worker
+    assert (
+        "        source: /volume1/homes/bfetting/Work\n"
+        "        target: /srv/my-pa/workspaces/work\n"
+        "        read_only: true"
+    ) in worker
+    assert worker.count("/volume1/homes/bfetting/Work") == 1
+    assert "APPLY" not in worker and "ports:" not in worker
+    assert "    networks: [data-plane]" in worker
+    configured = "MY_PA_FILES_WORKSPACES: "
+    served = (ROOT / "ops/nas/remote/compose.files-work.remote.example.yml").read_text(
+        encoding="utf-8"
+    )
+    lines = [line for line in (served + text).splitlines() if configured in line]
+    # The app and the worker agree about who may see what.
+    assert lines[0] == lines[-1]
+    assert "ops/runbooks/files-workspace.md" in text

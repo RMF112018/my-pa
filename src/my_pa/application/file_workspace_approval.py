@@ -325,7 +325,9 @@ class FileApprovalOperator:
                 if (ended := self._ended(space, was)) is not None:
                     return pending_item(ended, now=now)
             change = self._live(space, pending_change_id)
-            if change.expires_at <= now:
+            # `recover` expired a publication's change if it still waited. One that did
+            # not is being applied: retired here, nothing would ever settle its item.
+            if change.expires_at <= now and not is_publication_change(change):
                 decided = expire_change(space, change, now=now)
                 return pending_item(decided, now=now)
             if not hmac.compare_digest(binding.encode(), pending_binding(change).encode()):
@@ -431,10 +433,14 @@ class FileApprovalOperator:
             now, publications = self._clock(), self._ledger()
             # First what the ledger knows already: a record that a death left behind
             # would be closed with an outcome that is not its own.
+            was = space.pending.get(pending_change_id) if space.pending else None
             publications.recover(space, apply)
             change = space.pending.get(pending_change_id) if space.pending else None
-            if change is None or change.workspace_id != space.workspace_id:
+            if was is None or change is None or change.workspace_id != space.workspace_id:
                 raise ApprovalRefused("not_found")
+            if (was.status, was.reason) != (change.status, change.reason):
+                # Settled just now: nobody has seen this outcome, so nobody has looked.
+                raise ApprovalRefused("outcome_changed")
             if not hmac.compare_digest(binding.encode(), pending_binding(change).encode()):
                 raise ApprovalRefused("binding_mismatch")
             if not is_publication_change(change) or change.staged_upload_id is None:

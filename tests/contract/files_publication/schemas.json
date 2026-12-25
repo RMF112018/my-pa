@@ -1,7 +1,7 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "urn:my-pa:files-publication:1",
- "title": "files.publication.* v1 payloads (specified; not implemented by any server)",
+ "title": "files.publication.* v1 payloads",
  "$defs": {
   "entry": {
    "oneOf": [
@@ -580,6 +580,27 @@
     },
     "joined": {
      "type": "boolean"
+    },
+    "citation_warnings": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "item_id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?![\\s\\S])"
+       },
+       "citation_warning": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "item_id",
+       "citation_warning"
+      ]
+     }
     }
    },
    "required": [

@@ -95,6 +95,7 @@ from tests.conftest import (
     staged_search,
     staged_task,
 )
+from tests.file_publication_samples import FILE_PUBLICATION_CAPABILITIES, publication_payloads
 from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES, files_payloads
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
@@ -2409,6 +2410,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **scenario_payloads("parity"),
         # Files workspace WP5: synthetic plane samples.
         **files_payloads("parity"),
+        **publication_payloads("parity"),
         **communications_payloads("parity"),
         **schedule_p6_payloads("parity"),
         **project_reports_payloads("parity"),
@@ -2993,6 +2995,8 @@ UNCOMPOSED_HERE: frozenset[Capability] = frozenset(
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (no workspace root here).
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names (scopeless, P6 switch off).

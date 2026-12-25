@@ -6,6 +6,7 @@
     .venv/bin/python apps/worker.py run --plane reenrichment
     .venv/bin/python apps/worker.py run --plane schedule
     .venv/bin/python apps/worker.py run --plane cycles
+    .venv/bin/python apps/worker.py run --plane publications
     .venv/bin/python apps/worker.py run --max-iterations 20 --lease-seconds 60
 
 This is the only place in the worker that chooses an implementation
@@ -421,7 +422,8 @@ from my_pa.bootstrap.entity_proposals import (
     entity_proposal_apply_pass,
     entity_proposal_pass,
 )
-from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.file_publications import FILE_PUBLICATIONS_LOCK_KEY
+from my_pa.bootstrap.gateway import file_publication_plane, local_principal
 from my_pa.bootstrap.local_model import (
     gated_purge,
     index_sweep,
@@ -552,7 +554,7 @@ _JOB_PLANES: Mapping[str, tuple[JobPlane, JobHandler]] = MappingProxyType(
 #: that mapping would have required a `JobPlane` for a table that deliberately
 #: is not one. `sorted(_PLANES)` is still the single source of `--plane`'s
 #: choices, so the two cannot disagree.
-_PLANES: frozenset[str] = frozenset({*_JOB_PLANES, "reenrichment", "cycles"})
+_PLANES: frozenset[str] = frozenset({*_JOB_PLANES, "reenrichment", "cycles", "publications"})
 
 #: The signals an operator stops this process with. `SIGHUP` is deliberately
 #: absent: it has no defined meaning for this process, and claiming one would be
@@ -2137,6 +2139,65 @@ def _run_cycles(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_publications(args: argparse.Namespace) -> int:
+    """Apply sealed file publications (BWFP WP6), one worker at a time.
+
+    A plane of its own because one large file can keep it for minutes, which would
+    hold up every other step of `cycles`. The scheduler's session lock makes the
+    second process of a restart or a rollout wait instead of working beside the
+    first. The log has counts only, never a path or a publication's id.
+    """
+    settings = load_settings()
+    if not (settings.files_publication_enabled and settings.files_workspace_is_composed()):
+        print("plane publications disabled")
+        return 2
+    engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
+    engines = [engine]
+    try:
+        try:
+            work, own = file_publication_plane(settings, engine, name=issue_worker_owner())
+        except FileWorkspaceRootError:
+            print("plane publications workspace_misconfigured")
+            return 2
+        engines.append(own)
+        principal_id = local_principal().principal_id
+
+        def run_once() -> bool:
+            try:
+                moved = work(principal_id)
+            except Exception:
+                _log_line({"event": "file_publications.run", "counts": {"run_failed": 1}})
+                return False
+            if moved:
+                _log_line({"event": "file_publications.run", "counts": {"moved": moved}})
+            return True
+
+        stop = threading.Event()
+        _install_stop_handlers(stop)
+        run_scheduler_steps(
+            engine,
+            steps=[
+                IntervalStep(
+                    name="file_publications",
+                    event="file_publications",
+                    lock_key=FILE_PUBLICATIONS_LOCK_KEY,
+                    interval_seconds=settings.files_publication_poll_seconds,
+                    run_once=run_once,
+                )
+            ],
+            stop=stop,
+            clock=utc_now,
+            log=_log_line,
+            poll_seconds=float(settings.files_publication_poll_seconds),
+            max_iterations=1 if args.once else args.max_iterations,
+        )
+    finally:
+        for built in engines:
+            built.dispose()
+    print("plane        publications")
+    return 0
+
+
 def _schedule_refusal(args: argparse.Namespace, *, schedule_enabled: bool) -> str | None:
     """Why the `schedule` plane may not run in this process, or `None`.
 
@@ -2160,6 +2221,8 @@ def _run(args: argparse.Namespace) -> int:
         return _run_reenrichment(args)
     if args.plane == "cycles":
         return _run_cycles(args)
+    if args.plane == "publications":
+        return _run_publications(args)
     settings = load_settings()
     refusal = _schedule_refusal(args, schedule_enabled=settings.schedule_enabled)
     if refusal is not None:

@@ -9,9 +9,10 @@ Principal's use of one disk and return numbers only.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from my_pa.domain.files.publication_ledger import Need
 
@@ -111,8 +112,37 @@ class FilePublicationReservationRecord:
     closed_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class FilePublicationSnapshotRecord:
+    """What a first status page saw, for the pages after it; the paths are in the rows."""
+
+    snapshot_id: str
+    publication_id: str
+    taken_at: datetime
+    seen: Mapping[str, Any]
+
+
 class FilePublicationRepository(ABC):
-    """The seven `file_publication*` tables, inside one transaction."""
+    """The eight `file_publication*` tables, inside one transaction."""
+
+    # ---- status pages ---------------------------------------------------------------
+
+    @abstractmethod
+    def keep_snapshot(
+        self,
+        principal_id: str,
+        snapshot: FilePublicationSnapshotRecord,
+        *,
+        before: datetime,
+        most: int,
+    ) -> None:
+        """Keep it; drop this publication's from `before` and all but the newest `most`."""
+
+    @abstractmethod
+    def snapshot(
+        self, principal_id: str, publication_id: str, snapshot_id: str
+    ) -> FilePublicationSnapshotRecord | None:
+        """One that is still kept."""
 
     # ---- admission ------------------------------------------------------------------
 
@@ -231,6 +261,10 @@ class FilePublicationRepository(ABC):
 
     @abstractmethod
     def insert_attempt(self, principal_id: str, attempt: FilePublicationAttemptRecord) -> None: ...
+
+    @abstractmethod
+    def finished(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        """Those of these attempts that were settled, other than as `indeterminate`."""
 
     @abstractmethod
     def settle_attempt(self, principal_id: str, attempt_id: str, **values: object) -> bool:

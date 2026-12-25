@@ -138,6 +138,8 @@ _WRITE_PURPOSES: Final = frozenset(
         # writes are disabled and routed to `my_pa.read`. `file_workspace_read`
         # (and so `files.download.begin`) stays out.
         Purpose.FILE_WORKSPACE_AUTHORING,
+        # BWFP WP6: the 4 publication writes; `file_publication_read` stays out.
+        Purpose.FILE_PUBLICATION_AUTHORING,
         # PREPLOOP WP3: `prep.plan.read` and `prep.plan.refine` persist plan
         # versions (additive writes, the `entities.merge.preview` precedent), so
         # they are remote writes: write-gated and routed to `my_pa.write`.

@@ -2768,7 +2768,7 @@ amend a v2.1 key.
    the gateway and the cycles plane. Update the MCP mode-description digest
    (PDI-4 deferral).
 9. Relations: `run-once --dry-run`, `run-once`, switch 7; `ANALYZE`.
-10. Grants: apply the same profile, `chatllm-data-v37` (the current
+10. Grants: apply the same profile, `chatllm-data-v38` (the current
     `CHATLLM_DATA_PROFILE_VERSION`, carrying the eight reads; `profile-diff`
     first; v36 is v35 plus `records.cite`, WP-CITE) to **ChatLLM, ChatGPT, Grok and Claude**
     identically (`profile-diff` each, then apply). No client gets a read the

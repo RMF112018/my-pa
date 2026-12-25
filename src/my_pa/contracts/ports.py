@@ -15775,6 +15775,10 @@ class FileWorkspaceStore(ABC):
         """Remove one staging file; whether there was one."""
 
     @abstractmethod
+    def staged_uploads(self) -> tuple[str, ...]:
+        """The upload ids that have a file in this volume's staging directory."""
+
+    @abstractmethod
     def reap_uploads(self, upload_ids: Iterable[str]) -> int:
         """Remove the staging files of these (expired) uploads; how many were removed."""
 

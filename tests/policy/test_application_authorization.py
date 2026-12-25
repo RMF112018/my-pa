@@ -59,6 +59,7 @@ from tests.conftest import (
     staged_general_report,
     staged_search,
 )
+from tests.file_publication_samples import FILE_PUBLICATION_CAPABILITIES, publication_commands
 from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES, files_commands
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
@@ -1845,6 +1846,7 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         **scenario_commands("policy"),
         # Files workspace WP5: synthetic plane commands.
         **files_commands("policy"),
+        **publication_commands("policy"),
         **communications_commands("policy"),
         **schedule_p6_commands("policy"),
         **project_reports_commands("policy"),
@@ -2373,6 +2375,8 @@ SCOPED_CAPABILITIES = [
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names, also in `_SCOPELESS`.
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names.
@@ -2795,6 +2799,8 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names, also in `_SCOPELESS`.
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names.

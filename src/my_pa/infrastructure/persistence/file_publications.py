@@ -8,7 +8,8 @@ disk and answer counts and sums only (`_everyone`).
 Admissions and growth take one advisory lock, so two of them never both see the
 same free space. Everything else takes the publication's row lock first, then
 the admission lock if it needs it, so the two cannot wait on each other.
-Nothing is deleted; the row triggers refuse what these statements never ask.
+Nothing but an old status snapshot is deleted; the row triggers refuse what these
+statements never ask.
 """
 
 from __future__ import annotations
@@ -19,7 +20,19 @@ from dataclasses import asdict, fields
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Connection, Select, Table, and_, exists, func, or_, select, tuple_, update
+from sqlalchemy import (
+    Connection,
+    Select,
+    Table,
+    and_,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.file_publications import (
@@ -29,8 +42,9 @@ from my_pa.contracts.file_publications import (
     FilePublicationRecord,
     FilePublicationRepository,
     FilePublicationReservationRecord,
+    FilePublicationSnapshotRecord,
 )
-from my_pa.domain.files.publication_ledger import Need
+from my_pa.domain.files.publication_ledger import AttemptOutcome, Need
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -44,6 +58,7 @@ from my_pa.infrastructure.persistence.tables import (
     file_publication_outbox,
     file_publication_parents,
     file_publication_reservations,
+    file_publication_snapshots,
     file_publications,
 )
 
@@ -79,6 +94,53 @@ class SqlFilePublicationRepository(FilePublicationRepository):
             context = capture_context(principal_id)
             bound = [principal_bound_values(row, table, context) for row in rows]
             self._connection.execute(pg_insert(table), bound)
+
+    # ---- status pages ---------------------------------------------------------------
+
+    def keep_snapshot(
+        self,
+        principal_id: str,
+        snapshot: FilePublicationSnapshotRecord,
+        *,
+        before: datetime,
+        most: int,
+    ) -> None:
+        table = file_publication_snapshots
+        own = _mine(table, principal_id, table.c.publication_id == snapshot.publication_id)
+        self._insert(
+            table,
+            principal_id,
+            [
+                {
+                    "snapshot_id": snapshot.snapshot_id,
+                    "publication_id": snapshot.publication_id,
+                    "taken_at": snapshot.taken_at,
+                    "seen": dict(snapshot.seen),
+                }
+            ],
+        )
+        newest = (
+            select(table.c.snapshot_id)
+            .where(own)
+            .order_by(table.c.taken_at.desc(), table.c.snapshot_id)
+            .limit(most)
+        )
+        self._connection.execute(
+            delete(table).where(
+                own, or_(table.c.taken_at < before, table.c.snapshot_id.not_in(newest))
+            )
+        )
+
+    def snapshot(
+        self, principal_id: str, publication_id: str, snapshot_id: str
+    ) -> FilePublicationSnapshotRecord | None:
+        table = file_publication_snapshots
+        rows = self._all(
+            self._children(table, principal_id, publication_id).where(
+                table.c.snapshot_id == snapshot_id
+            )
+        )
+        return _record(FilePublicationSnapshotRecord, rows[0]) if rows else None
 
     # ---- admission ------------------------------------------------------------------
 
@@ -346,6 +408,21 @@ class SqlFilePublicationRepository(FilePublicationRepository):
         table = file_publication_attempts
         open_attempt = (table.c.attempt_id == attempt_id, table.c.outcome.is_(None))
         return self._change(table, principal_id, *open_attempt, **values) == 1
+
+    def finished(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        table = file_publication_attempts
+        rows = self._all(
+            select(table).where(
+                _mine(
+                    table,
+                    principal_id,
+                    table.c.attempt_id.in_(attempt_ids),
+                    # An open attempt has none, which is not unequal either.
+                    table.c.outcome != AttemptOutcome.INDETERMINATE.value,
+                )
+            )
+        )
+        return tuple(row["attempt_id"] for row in rows)
 
     def write_outbox(
         self, principal_id: str, publication_id: str, topic: str, now: datetime

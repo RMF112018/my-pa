@@ -49,6 +49,7 @@ from tests.conftest import (
     staged_search,
 )
 from tests.contract.test_transport_parity import a_permitted_purpose, document, payloads_for
+from tests.file_publication_samples import FILE_PUBLICATION_CAPABILITIES
 from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
@@ -162,6 +163,7 @@ def test_tools_list_publishes_exactly_the_local_capability_set(
         and capability not in _TRANSFER_UPLOADS
         and capability not in SCHEDULE_SCENARIO_CAPABILITIES
         and capability not in FILES_WORKSPACE_CAPABILITIES
+        and capability not in FILE_PUBLICATION_CAPABILITIES
         and capability not in COMMUNICATIONS_READ_CAPABILITIES
         and capability not in SCHEDULE_P6_CAPABILITIES
         and capability not in PROJECT_REPORTS_READ_CAPABILITIES
@@ -656,6 +658,8 @@ _COMPOSED_CAPABILITIES: Final = (
     # Files workspace WP5: the 17 `files.*` names, composed only with the
     # workspace store (`MY_PA_FILES_WORKSPACE_ROOT`).
     | FILES_WORKSPACE_CAPABILITIES
+    # BWFP WP6: the 5 publication names, composed only with their own switch.
+    | FILE_PUBLICATION_CAPABILITIES
     # Communications intelligence WP4-S5: the 3 reads, composed only with
     # `MY_PA_COMMUNICATIONS_ENABLED`.
     | COMMUNICATIONS_READ_CAPABILITIES

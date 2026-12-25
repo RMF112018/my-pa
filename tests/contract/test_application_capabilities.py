@@ -73,6 +73,7 @@ from my_pa.application.commands import (
     SubmitGoodNotesProposal,
 )
 from my_pa.application.disclosure import Limitation
+from my_pa.application.file_publication_operations import FILE_PUBLICATION_CAPABILITIES
 from my_pa.application.file_workspace import FILE_WORKSPACE_CAPABILITIES
 from my_pa.application.service import (
     _COMMUNICATIONS_CAPABILITIES,
@@ -679,6 +680,8 @@ def test_capabilities_get_reports_phase_a_pull_contracts_as_not_implemented(
         | _REPORT_TRANSFER_UPLOAD_CAPABILITIES
         # Files workspace WP5: served only with a workspace root, none here.
         | FILE_WORKSPACE_CAPABILITIES
+        # BWFP WP6: behind the default-off publication switch.
+        | FILE_PUBLICATION_CAPABILITIES
         # Communications intelligence WP4-S5: behind the default-off read switch.
         | _COMMUNICATIONS_CAPABILITIES
         # P6 XER import S7-4a: behind the default-off P6 switch.
@@ -730,6 +733,8 @@ def test_readiness_stops_reporting_contracts_only_because_the_manifest_is_derive
         - _REPORT_TRANSFER_UPLOAD_CAPABILITIES
         # Files workspace WP5: no workspace root here.
         - FILE_WORKSPACE_CAPABILITIES
+        # BWFP WP6: the publication switch is off here.
+        - FILE_PUBLICATION_CAPABILITIES
         # Communications intelligence WP4-S5: the read switch is off here.
         - _COMMUNICATIONS_CAPABILITIES
         # P6 XER import S7-4a: the P6 switch is off here.

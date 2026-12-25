@@ -412,6 +412,10 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
                 ("files.write_text", "path"),
             )
         ),
+        # BWFP WP6: the same workspace-relative paths, for many files at once. The
+        # same parser reads them, and the same contained store opens them.
+        ("files.publication.begin", "destination_root"),
+        ("files.publication.begin", "relative_path"),
         # ADR-019 Amendment 1 (files-workspace contract section 17.2): a native
         # file handle on `files.upload.begin`. Its names are the client
         # platform's file-object shape, fixed by its file-param scan, not ours.
@@ -911,7 +915,8 @@ def test_the_location_scan_would_catch_one() -> None:
     # `project_documents.*` reads and the relation `direction` on the related read.
     # Plus WP-PDI-6's same `drive_id` in the prep run submit's document evidence.
     # Plus WP-NIX-2's `drive_id` and `path_prefix` filters on its 2 reads.
-    assert len(EXEMPT_PROPERTIES) == 115
+    # Plus BWFP WP6's `destination_root` and `relative_path` on the begin.
+    assert len(EXEMPT_PROPERTIES) == 117
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

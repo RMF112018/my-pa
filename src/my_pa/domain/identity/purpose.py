@@ -592,3 +592,10 @@ class Purpose(StrEnum):
     # read purpose of its own, implied by no other, for exactly the 8
     # `project_documents.*` reads.
     PROJECT_DOCUMENTS_READ = "project_documents_read"
+    # BWFP WP6 (R02 clause 8), on `D-91`: would reuse widen the grant? Both would.
+    # `file_workspace_read` and `file_workspace_authoring` are already granted for
+    # the single-file names; a publication grant must be given on its own. The
+    # first is for `files.publication.status` alone, the second for the 4 writes.
+    # Neither implies the single-file authority a publication also needs.
+    FILE_PUBLICATION_READ = "file_publication_read"
+    FILE_PUBLICATION_AUTHORING = "file_publication_authoring"

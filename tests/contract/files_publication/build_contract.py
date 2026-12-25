@@ -171,7 +171,7 @@ def schemas() -> dict[str, Any]:
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "urn:my-pa:files-publication:1",
-        "title": "files.publication.* v1 payloads (specified; not implemented by any server)",
+        "title": "files.publication.* v1 payloads",
         "$defs": {
             "entry": {
                 "oneOf": [
@@ -291,7 +291,14 @@ def schemas() -> dict[str, Any]:
                     "state": {"enum": STATES},
                     "revision": COUNT,
                     "joined": {"type": "boolean"},
-                }
+                    # WP6: what the citation check of the staged prose warned of.
+                    "citation_warnings": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": obj({"item_id": ITEM, "citation_warning": {"type": "object"}}),
+                    },
+                },
+                "citation_warnings",
             ),
             "status.request": obj(
                 {

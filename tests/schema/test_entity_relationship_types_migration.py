@@ -410,6 +410,8 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "file_publication_attempts",
         "file_publication_outbox",
         "file_publication_reservations",
+        # BWFP WP6 stacks what a status cursor still shows.
+        "file_publication_snapshots",
         "meeting_prep_versions",
         "meeting_series_provider_bindings",
         "meeting_provider_bindings",

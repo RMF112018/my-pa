@@ -204,6 +204,19 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "9d4e1b6a2c70",
             frozenset({"project_documents.register", "project_documents.corpus_search"}),
         ),
+        # BWFP WP6: the bulk file publication revision.
+        "file_publication": (
+            "4e8d21b7c06f",
+            frozenset(
+                {
+                    "files.publication.begin",
+                    "files.publication.stage",
+                    "files.publication.finalize",
+                    "files.publication.status",
+                    "files.publication.cancel",
+                }
+            ),
+        ),
     }
 )
 
@@ -244,6 +257,11 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
         ),
         # WP-PDI-3: the project-document reads revision.
         "project_documents_read": ("f7c3a9d1e2b4", frozenset({"project_documents_read"})),
+        # BWFP WP6: the bulk file publication revision.
+        "file_publication": (
+            "4e8d21b7c06f",
+            frozenset({"file_publication_read", "file_publication_authoring"}),
+        ),
     }
 )
 

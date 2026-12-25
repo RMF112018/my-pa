@@ -645,3 +645,25 @@ def test_an_approval_apply_that_died_is_never_tried_again_from_the_staged_file(
     bench.at += 61
     bench.ledger.reconcile(bench.claim("worker-2"), attempt)
     assert _states(bench, publication)[1]["a"][0] == "indeterminate"
+
+
+def test_a_file_that_takes_longer_than_the_lease_is_recorded_and_the_next_pass_goes_on(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No lease is renewed inside the store: it may settle late, but begins nothing late."""
+    publication = _sealed(bench, [entry("a"), entry("b")])
+    store = bench.stores["direct"]
+    real = store.publish_upload
+
+    def slow(*arguments: Any, **more: Any) -> Any:  # noqa: ANN401 - the store's own signature
+        bench.at += 600
+        return real(*arguments, **more)
+
+    with monkeypatch.context() as slowly:
+        slowly.setattr(store, "publish_upload", slow)
+        bench.worker().run_once(PRINCIPAL)
+    states = _states(bench, publication)[1]
+    assert (states["a"], states["b"][0]) == (("verified", None), "staged")
+    bench.worker("worker-2").run_once(PRINCIPAL)
+    assert _states(bench, publication)[0] == "VERIFIED"
+    assert len(bench.rows("file_publication_attempts")) == 2

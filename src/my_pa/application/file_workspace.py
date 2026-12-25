@@ -254,7 +254,7 @@ def _refusal(reason: FilesReason) -> ApplicationError:
 
 
 @contextmanager
-def _translated() -> Iterator[None]:
+def translated_refusals() -> Iterator[None]:
     """Map the domain's and the store's refusals to public errors, naming no value."""
     failure: ApplicationError | None = None
     try:
@@ -490,7 +490,7 @@ class FileWorkspaceApplication:
         if writes and space.write_mode is WriteMode.READ_ONLY:
             raise UnsupportedError(SafeDetail.WORKSPACE_READ_ONLY)
         context = _Call(unit_of_work.file_workspace, authorization, space, content_check)
-        with _translated():
+        with translated_refusals():
             if writes and space.write_mode is WriteMode.APPROVAL:
                 proposed = self._approvals.propose(context, command)
                 if proposed is not None:
@@ -2002,11 +2002,11 @@ class _Call:
         self.workspace_id = space.workspace_id
         self.authorization = authorization
         self.owner = authorization.principal.principal_id
-        self.client_ref = _client_ref(authorization)
+        self.client_ref = client_ref_of_caller(authorization)
         self.at = authorization.at
 
 
-def _client_ref(authorization: Authorization) -> str:
+def client_ref_of_caller(authorization: Authorization) -> str:
     """The server-derived client binding (`reports.transfer` T4's), never a request field.
 
     A remote client is its authenticated OAuth client id, a local caller its

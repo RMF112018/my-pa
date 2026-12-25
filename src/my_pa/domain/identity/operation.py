@@ -1492,6 +1492,15 @@ class Capability(StrEnum):
     #: the caller's own); not operator-only; no switch. Each record kind is
     #: further admitted only under the caller's grant on that kind's own read.
     RECORDS_CITE = "records.cite"
+    #: BWFP WP6: publish up to 256 files as one prepared, receipted batch. The
+    #: status is a read under `Purpose.FILE_PUBLICATION_READ`, the other four are
+    #: writes under `Purpose.FILE_PUBLICATION_AUTHORING`; scopeless; none is
+    #: operator-only. Served only where the publications are composed.
+    FILES_PUBLICATION_BEGIN = "files.publication.begin"
+    FILES_PUBLICATION_STAGE = "files.publication.stage"
+    FILES_PUBLICATION_FINALIZE = "files.publication.finalize"
+    FILES_PUBLICATION_STATUS = "files.publication.status"
+    FILES_PUBLICATION_CANCEL = "files.publication.cancel"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2326,6 +2335,11 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         # WP-CITE: record citations, under the record read purpose `records.*`
         # reads already use.
         Capability.RECORDS_CITE: frozenset({Purpose.RECORD_LINEAGE_READ}),
+        Capability.FILES_PUBLICATION_BEGIN: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
+        Capability.FILES_PUBLICATION_STAGE: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
+        Capability.FILES_PUBLICATION_FINALIZE: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
+        Capability.FILES_PUBLICATION_STATUS: frozenset({Purpose.FILE_PUBLICATION_READ}),
+        Capability.FILES_PUBLICATION_CANCEL: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2594,6 +2608,11 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_RESTORE,
         Capability.FILES_UPLOAD_FINALIZE,
         Capability.FILES_WRITE_TEXT,
+        # BWFP WP6: all but `files.publication.status`.
+        Capability.FILES_PUBLICATION_BEGIN,
+        Capability.FILES_PUBLICATION_STAGE,
+        Capability.FILES_PUBLICATION_FINALIZE,
+        Capability.FILES_PUBLICATION_CANCEL,
         # P6 XER import S7-4a (contract section 10.1): the import inserts a
         # publication and queues its job; the selection appends one event.
         Capability.SCHEDULE_PUBLICATIONS_IMPORT_P6,
@@ -2767,6 +2786,11 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_COPY,
         Capability.FILES_UPLOAD_BEGIN,
         Capability.FILES_UPLOAD_ABORT,
+        # BWFP WP6: begin and stage change no workspace file and a cancel only
+        # stops what is undecided. The seal can replace files: destructive.
+        Capability.FILES_PUBLICATION_BEGIN,
+        Capability.FILES_PUBLICATION_STAGE,
+        Capability.FILES_PUBLICATION_CANCEL,
         # P6 XER import S7-4a (contract section 10.1): the import inserts a
         # publication (and at most a Series and a snapshot) and one job and
         # never rewrites one; the selection appends one immutable event to the

@@ -92,6 +92,11 @@ from tests.contract.test_transport_parity import (
     staged_participation,
     staged_project_entity,
 )
+from tests.file_publication_samples import (
+    FILE_PUBLICATION_CAPABILITIES,
+    publication_commands,
+    publication_payloads,
+)
 from tests.files_workspace_samples import (
     FILES_WORKSPACE_CAPABILITIES,
     files_commands,
@@ -628,6 +633,8 @@ _UNCOMPOSED_CAPABILITIES = frozenset(
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (no workspace root here).
         *FILES_WORKSPACE_CAPABILITIES,
+        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,
         # P6 XER import S7-4a: the 7 P6 names (scopeless, P6 switch off).
@@ -2159,6 +2166,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **scenario_payloads("http"),
         # Files workspace WP5: synthetic plane samples.
         **files_payloads("http"),
+        **publication_payloads("http"),
         **communications_payloads("http"),
         **schedule_p6_payloads("http"),
         **project_reports_payloads("http"),
@@ -3592,6 +3600,7 @@ def commands_for(
         **scenario_commands("http"),
         # Files workspace WP5: synthetic plane samples.
         **files_commands("http"),
+        **publication_commands("http"),
         **communications_commands("http"),
         **schedule_p6_commands("http"),
         **project_reports_commands("http"),

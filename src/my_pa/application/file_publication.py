@@ -1756,6 +1756,13 @@ class FilePublicationLedger:
             attempts = unit_of_work.file_publications.attempts(principal_id, publication_id)
             return tuple(each.attempt_id for each in attempts if each.item_id == item_id)
 
+    def finished_attempts(self, principal_id: str, attempt_ids: Sequence[str]) -> tuple[str, ...]:
+        """Those of these attempts whose outcome is known, so that no copy of theirs is evidence."""
+        if not attempt_ids:
+            return ()
+        with self._unit_of_work() as unit_of_work:
+            return unit_of_work.file_publications.finished(principal_id, attempt_ids)
+
     def unresolved(self, lease: PublicationLease, item_id: str | None = None) -> tuple[str, ...]:
         """Attempts an earlier fence left open; nothing else may be tried for those items."""
         with self._unit_of_work() as unit_of_work:

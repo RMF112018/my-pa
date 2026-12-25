@@ -91,6 +91,7 @@ from my_pa.application.commands import (
     AssertRecordAssociation,
     AttachMeetingTranscript,
     BeginFileDownload,
+    BeginFilePublication,
     BeginFileUpload,
     BeginIntelligenceCycle,
     BeginReportTransfer,
@@ -99,6 +100,7 @@ from my_pa.application.commands import (
     BindMeetingProvider,
     BulkConfirmTasks,
     BulkPreviewTasks,
+    CancelFilePublication,
     CheckpointKnowledgeDiscovery,
     CiteRecords,
     ClearCommunicationStatusOverride,
@@ -162,6 +164,7 @@ from my_pa.application.commands import (
     EndRecordAssociation,
     EnrollSource,
     FetchSource,
+    FinalizeFilePublication,
     FinalizeFileUpload,
     FinalizeReportTransfer,
     GetCanvasWorkspace,
@@ -175,6 +178,7 @@ from my_pa.application.commands import (
     GetEntityProfile,
     GetEntityRelationships,
     GetFileHistory,
+    GetFilePublicationStatus,
     GetGeneralReportHistory,
     GetGoodNotesContent,
     GetGoodNotesPullStatus,
@@ -407,6 +411,7 @@ from my_pa.application.commands import (
     SetReportRetention,
     SetScheduleP6CapturedFields,
     SplitEntity,
+    StageFilePublication,
     StartGsqsB0,
     StatFile,
     SubmitGoodNotesProposal,
@@ -3783,6 +3788,17 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.FILES_RESTORE: lambda payload: RestoreFile(**payload),
         Capability.FILES_UPLOAD_FINALIZE: lambda payload: FinalizeFileUpload(**payload),
         Capability.FILES_WRITE_TEXT: lambda payload: WriteFileText(**payload),
+        Capability.FILES_PUBLICATION_BEGIN: lambda payload: BeginFilePublication(
+            **_tupled(payload, "entries")
+        ),
+        Capability.FILES_PUBLICATION_STAGE: lambda payload: StageFilePublication(
+            **_tupled(payload, "items")
+        ),
+        Capability.FILES_PUBLICATION_FINALIZE: lambda payload: FinalizeFilePublication(**payload),
+        Capability.FILES_PUBLICATION_STATUS: lambda payload: GetFilePublicationStatus(
+            **_tupled(payload, "states")
+        ),
+        Capability.FILES_PUBLICATION_CANCEL: lambda payload: CancelFilePublication(**payload),
     }
 )
 

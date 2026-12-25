@@ -56,6 +56,7 @@ from my_pa.contracts.file_publications import (
 from my_pa.contracts.ports import (
     FilePendingChange,
     FilePendingStatus,
+    FileWorkspaceBusyError,
     FileWorkspaceStore,
     FileWorkspaceUnavailableError,
     UnitOfWork,
@@ -156,6 +157,9 @@ class _Held:
     def state(self) -> str | None:
         subject = self.subject
         if isinstance(subject, FilePublicationParentRecord):
+            assert self.plan is not None  # noqa: S101 - the subject is one of its rows
+            if subject.outcome == "pending" and subject.path in self.plan.approved:
+                return "applying"  # approved, and not recorded as done
             return subject.outcome
         return None if subject is None else subject.state
 
@@ -307,6 +311,14 @@ class PublicationApprovals:
             kept=outcome.kept,
         )
 
+    def approve_directory(self, change: FilePendingChange) -> None:
+        held = self._look(change)
+        assert isinstance(held.subject, FilePublicationParentRecord)  # noqa: S101 - `confirm`
+        try:
+            self._ledger.approve_parent(self._take(held), held.subject.path)
+        except StalePublicationLease:  # a cancel came first
+            raise ApprovalRefused("not_pending") from None
+
     def settle_directory(self, change: FilePendingChange, outcome: str) -> None:
         held = self._look(change)
         assert isinstance(held.subject, FilePublicationParentRecord)  # noqa: S101 - `confirm`
@@ -324,7 +336,11 @@ class PublicationApprovals:
             raise ApprovalRefused("not_unknown")
         name = held.plan.publication.publication_id
         self._discard_copies(change, name, item, apply)
-        if not self._ledger.close_retained(change.owner_principal_id, name, item.item_id):
+        try:
+            closed = self._ledger.close_retained(change.owner_principal_id, name, item.item_id)
+        except FileWorkspaceBusyError:
+            raise ApprovalRefused("busy") from None
+        if not closed:
             raise ApprovalRefused("nothing_kept")
 
     def _discard_copies(
@@ -402,17 +418,24 @@ class PublicationApprovals:
     def _recover(
         self, space: ComposedFileWorkspace, apply: FileWorkspaceStore, held: _Held
     ) -> None:
-        change, subject = held.change, held.subject
-        if isinstance(subject, FilePublicationParentRecord):
-            if held.waiting:
-                # It was approved; whether it was made does not matter, only that it is there.
-                outcome = directory_outcome(apply, change.arguments["path"])
-                self.settle_directory(change, outcome)
-        elif subject is not None and held.plan is not None and subject.state == "applying":
+        change, subject, plan = held.change, held.subject, held.plan
+        if held.waiting:
+            # The record says that it was begun and the ledger, which is written first,
+            # knows of no approval. Nothing is applied on the word of a file.
+            with suppress(ApprovalRefused):  # a cancel came first
+                self._decline(held, "approval_denied")
+        elif subject is None or plan is None or held.state != "applying":
+            pass
+        elif isinstance(subject, FilePublicationParentRecord):
+            # Whether it was made already does not matter, only that it is there.
+            path = full_path(plan.publication.destination_root, subject.path)
+            self.settle_directory(change, directory_outcome(apply, path))
+        else:
             lease = self._take(held)
+            path = full_path(plan.publication.destination_root, subject.relative_path)
             for attempt_id in self._ledger.unresolved(lease, subject.item_id):
                 self._ledger.reconcile(
-                    lease, attempt_id, lambda a, i: self._left_by(space, apply, change, a, i)
+                    lease, attempt_id, lambda a, i: self._left_by(space, apply, change, path, a, i)
                 )
         # The ledger knows, so the copies are evidence no more, unless it knows nothing.
         held = self._look(change)
@@ -432,24 +455,31 @@ class PublicationApprovals:
         space: ComposedFileWorkspace,
         apply: FileWorkspaceStore,
         change: FilePendingChange,
+        path: str,
         attempt: FilePublicationAttemptRecord,
         item: FilePublicationItemRecord,
     ) -> InstallOutcome:
-        """What a dead operator's attempt did, by its record and the names it left."""
+        """What a dead operator's attempt did, by its record and the names it left.
+
+        `path` is the ledger's. The record is read here, once the staged file is
+        held: until then its operator may still have been at work, and gone further
+        than the record said when it was listed.
+        """
         nothing = InstallOutcome(AttemptOutcome.RETRYABLE, "unavailable")
-        assert space.staging is not None  # noqa: S101 - an approval workspace has one
+        assert space.staging is not None and space.pending is not None  # noqa: S101 - approval
         copy = attempt_upload_id(attempt.attempt_id)
         with ExitStack() as stack:
             # The operator holds it until the outcome is recorded, whatever became
             # of the connection its lock was on.
             with suppress(FilesRefusal):
                 stack.enter_context(space.staging.exclusive_upload(item.staged_upload_id))
-            if change.status is FilePendingStatus.PENDING:
+            record = space.pending.get(change.pending_change_id)
+            if record is not None and record.status is FilePendingStatus.PENDING:
                 return nothing  # its copy was not complete, so the target was never named
             found = install_outcome(
                 lambda: apply.recover_upload(
                     copy,
-                    change.arguments["path"],
+                    path,
                     sha256=item.sha256,
                     preimage_version_id=attempt_preimage_id(attempt.attempt_id)
                     if item.intent == "replace"
@@ -461,9 +491,9 @@ class PublicationApprovals:
             )
             # A create that did not get as far as its link leaves no name to tell. Its
             # copy does: the store vouches for none that ever had a second name.
-            if found.outcome is AttemptOutcome.INDETERMINATE:
+            if found.outcome is AttemptOutcome.INDETERMINATE and record is not None:
                 with suppress(FilesRefusal):
-                    if apply.upload_digest(copy)[2] == (change.result or {}).get(COPY_VERSION):
+                    if apply.upload_digest(copy)[2] == (record.result or {}).get(COPY_VERSION):
                         return nothing
             return found
 

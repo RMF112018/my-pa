@@ -185,6 +185,8 @@ class PublicationPlan:
     publication: FilePublicationRecord
     parents: tuple[FilePublicationParentRecord, ...]
     items: tuple[FilePublicationItemRecord, ...]
+    #: Directories the operator has approved (`approve_parent`); only `look` reads them.
+    approved: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1292,6 +1294,13 @@ class FilePublicationLedger:
                 publication,
                 rows.parents(principal_id, publication_id),
                 rows.items(principal_id, publication_id),
+                frozenset(
+                    each.subject.removeprefix("parent:")
+                    for each in rows.reservations(principal_id, publication_id)
+                    if each.kind == ReservationKind.PENDING.value
+                    and each.subject.startswith("parent:")
+                    and each.closed_at is not None
+                ),
             )
 
     def sealed_in(self, principal_id: str, workspace_id: str) -> tuple[str, ...]:
@@ -1375,6 +1384,28 @@ class FilePublicationLedger:
             return self._aggregate(rows, self._leased(rows, lease, now, settling=True), now)
 
     # ---- parents and pending changes ----------------------------------------------------
+
+    def approve_parent(self, lease: PublicationLease, path: str) -> None:
+        """The operator's yes to one directory, kept before the directory is made.
+
+        What waits for a decision holds a place among the pending ones. Giving that
+        place back while the directory is still `pending` is the durable record that
+        it was decided: every other end of the wait settles the row as well.
+        """
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            rows = unit_of_work.file_publications
+            self._leased(rows, lease, now)
+            # A cancel gave the place back as well, so it is not there to be used.
+            if not rows.close_reservations(
+                lease.principal_id,
+                lease.publication_id,
+                "released",
+                now,
+                subject=f"parent:{path}",
+                kinds=[ReservationKind.PENDING.value],
+            ):
+                raise StalePublicationLease
 
     def settle_parent(self, lease: PublicationLease, path: str, outcome: str) -> str:
         """Record one directory's outcome; an unsatisfied one ends what is below it."""
@@ -1910,7 +1941,8 @@ class FilePublicationLedger:
 
         Only on a person's decision, after they looked at what is there: nothing
         calls it by itself. The item keeps its outcome. Answers how many
-        reservations it closed; none, while its staged bytes cannot be removed.
+        reservations it closed. `FileWorkspaceBusyError`, and nothing given back,
+        while its staged bytes cannot be removed.
         """
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
@@ -1923,7 +1955,7 @@ class FilePublicationLedger:
             if item.settled_at is None:
                 raise FilesRefusal("item_id", FilesReason.UNSUPPORTED_ENTRY)
             if not self._discarded(self._space_of(publication).staging_store, item):
-                return 0
+                raise FileWorkspaceBusyError
             return rows.close_reservations(
                 principal_id, publication_id, "released", now, subject=f"item:{item_id}",
                 was="retained",

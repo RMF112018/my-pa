@@ -582,6 +582,8 @@ def _die_in_approval(bench: Bench, point: str) -> None:
         at(apply, "publish_upload", after=True)
     elif point == "settled":  # the ledger knows, the record does not
         at(bench.ledger, "settle_attempt", after=True)
+    elif point == "ledger-approved-directory":  # the record still says pending
+        at(bench.ledger, "approve_parent", after=True)
     elif point == "approved-directory":
         at(apply, "mkdir")
     elif point == "made":

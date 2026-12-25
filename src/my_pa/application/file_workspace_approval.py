@@ -149,6 +149,9 @@ class PublicationDecisions(Protocol):
     def close(self, change: FilePendingChange, apply: FileWorkspaceStore) -> None:
         """Give back the copies and the space of a file whose outcome was not proved."""
 
+    def approve_directory(self, change: FilePendingChange) -> None:
+        """Keep the operator's yes to one directory, before it is made."""
+
     def settle_directory(self, change: FilePendingChange, outcome: str) -> None:
         """Record what became of one directory; an unsatisfied one ends what is below it."""
 
@@ -426,6 +429,9 @@ class FileApprovalOperator:
         with self._unit_of_work() as unit_of_work:
             unit_of_work.file_workspace.lock_workspace(workspace_id)
             now, publications = self._clock(), self._ledger()
+            # First what the ledger knows already: a record that a death left behind
+            # would be closed with an outcome that is not its own.
+            publications.recover(space, apply)
             change = space.pending.get(pending_change_id) if space.pending else None
             if change is None or change.workspace_id != space.workspace_id:
                 raise ApprovalRefused("not_found")
@@ -433,7 +439,15 @@ class FileApprovalOperator:
                 raise ApprovalRefused("binding_mismatch")
             if not is_publication_change(change) or change.staged_upload_id is None:
                 raise ApprovalRefused("not_unknown")
-            publications.close(change, apply)
+            try:
+                publications.close(change, apply)
+            except ApprovalRefused as refused:
+                # An earlier close that died here gave everything back; its record is left.
+                if (
+                    refused.reason != "nothing_kept"
+                    or change.status is not FilePendingStatus.APPLYING
+                ):
+                    raise
             if change.status is FilePendingStatus.APPLYING:
                 change = decide_change(
                     space,
@@ -534,6 +548,7 @@ class FileApprovalOperator:
     ) -> FilePendingChange:
         publications, outcome = self._ledger(), "denied"
         if allowed:
+            publications.approve_directory(change)
             self._decided(context, change, FilePendingStatus.APPLYING)
             try:
                 outcome = directory_outcome(apply, change.arguments["path"])

@@ -13,15 +13,22 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine
 
+from my_pa.application.file_publication import InstallOutcome, StalePublicationLease
 from my_pa.application.file_publication_approval import PublicationApprovals
 from my_pa.application.file_workspace import pending_binding
-from my_pa.application.file_workspace_approval import ApprovalRefused, FileApprovalOperator
+from my_pa.application.file_workspace_approval import (
+    COPY_VERSION,
+    ApprovalRefused,
+    FileApprovalOperator,
+    _Context,
+)
 from my_pa.contracts.ports import FilePendingStatus, FileWorkspaceUnavailableError
 from my_pa.domain.files.publication import (
     ExternalChangeDisplaced,
     UncertainInstall,
     attempt_preimage_id,
 )
+from my_pa.domain.files.publication_ledger import AttemptOutcome
 from my_pa.infrastructure.file_workspace import store as store_module
 from tests.database.file_publication_harness import (
     CREATOR,
@@ -320,6 +327,27 @@ def test_a_cancel_just_before_the_attempt_wins(
     assert _visible(bench) == {}
 
 
+def test_a_cancel_just_before_a_directory_is_made_wins(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publication = _sealed(bench, entry("p/x"))
+    bench.requester().run_once(PRINCIPAL)
+    change = _asked(bench)["p"]
+    real = bench.ledger.approve_parent
+
+    def cancelled_first(*arguments: Any) -> Any:
+        bench.ledger.cancel(CREATOR, publication)
+        return real(*arguments)
+
+    monkeypatch.setattr(bench.ledger, "approve_parent", cancelled_first)
+    assert _refused(lambda: bench.approve(change)) == "not_pending"
+    monkeypatch.undo()
+    assert _visible(bench) == {}
+    bench.operator.reconcile("work")
+    assert _states(bench, publication)[0] == "CANCELLED"
+    _given_back(bench)
+
+
 @pytest.mark.parametrize("field", ["path", "expected_version", "sha256", "parent_path"])
 def test_a_record_that_is_not_what_the_ledger_asked_for_is_refused(
     bench: Bench, field: str
@@ -580,7 +608,9 @@ def test_an_old_file_that_only_history_still_has_is_not_taken_back(bench: Bench)
     assert OLD in _versions(bench).values()
 
 
-@pytest.mark.parametrize("point", ["approved-directory", "made", "settled-directory"])
+@pytest.mark.parametrize(
+    "point", ["ledger-approved-directory", "approved-directory", "made", "settled-directory"]
+)
 def test_a_directory_approval_that_died_is_finished(bench: Bench, point: str) -> None:
     publication = _sealed(bench, entry("p/x"))
     bench.requester().run_once(PRINCIPAL)
@@ -614,6 +644,96 @@ def test_an_operator_still_at_work_is_left_alone(bench: Bench, status: FilePendi
         assert _refused(lambda: other.approve(change_id)) in {"interrupted", "not_pending"}
     other.operator.reconcile("work")
     assert _states(bench, publication)[1]["a"][0] != "applying"
+
+
+@pytest.mark.parametrize("replaces", [False, True], ids=["create", "replace"])
+def test_an_operator_that_finished_after_its_record_was_listed_is_believed(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, replaces: bool
+) -> None:
+    """The record is read again under the staged file: `pending` was true when it was listed."""
+    publication = _sealed(bench, _replacing(bench) if replaces else entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    change = bench.pending.get(_asked(bench)["a"])
+    assert change is not None and change.staged_upload_id is not None
+    first = PublicationApprovals(ledger=bench.ledger, clock=bench.now)
+    attempt = first.start(change)  # its session, and with it the workspace's lock, is gone
+    other = _restarted(bench)
+    real, late = other.ledger.unresolved, []
+
+    def meanwhile(*arguments: Any, **more: Any) -> Any:
+        (space,) = [each for each in bench.spaces if each.workspace_id == "work"]
+        context: Any = _Context(space, None, bench.now())  # type: ignore[arg-type]
+        with bench.stores["state"].exclusive_upload(str(change.staged_upload_id)):
+            ended = bench.operator._apply_bound(
+                context, bench.stores["work"], change, attempt.start
+            )
+            with pytest.raises(StalePublicationLease):
+                first.settle(change, attempt, ended.outcome)
+        late.append(ended.outcome.outcome)
+        return real(*arguments, **more)
+
+    monkeypatch.setattr(other.ledger, "unresolved", meanwhile)
+    other.operator.reconcile("work")
+    assert late == [AttemptOutcome.VERIFIED]
+    assert _visible(bench) == {"a": body("a")}
+    state, record = _states(bench, publication)[1]["a"][0], _record(bench, change.pending_change_id)
+    if replaces:
+        assert state in {"verified", "applied_unverified"} and record == ("applied", None)
+    else:  # a finished create leaves no name that says whose file it is
+        assert (state, record) == ("indeterminate", ("applying", UncertainInstall.INDETERMINATE))
+    assert other.requester().run_once(PRINCIPAL) == 0
+    if replaces:
+        assert set(_versions(bench)) == {
+            row["version_id"] for row in bench.rows("file_workspace_versions")
+        }
+
+
+@pytest.mark.parametrize("path", ["p", "forged"])
+def test_a_record_that_says_applying_approves_nothing(bench: Bench, path: str) -> None:
+    """Only the ledger, which an approval writes first, says that there was one."""
+    publication = _sealed(bench, entry("p/x"), entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    for name, to in (("p", path), ("a", "a")):
+        change = bench.pending.get(asked[name])
+        assert change is not None
+        bench.pending.replace(
+            replace(
+                change,
+                status=FilePendingStatus.APPLYING,
+                arguments={**change.arguments, "path": to},
+            )
+        )
+    for _again in range(2):
+        bench.operator.reconcile("work")
+        assert _visible(bench) == {}
+    assert _parents(bench) == {"p": "denied"}
+    state, items = _states(bench, publication)
+    assert (state, items["a"]) == ("FAILED", ("denied", "approval_denied"))
+    assert items["p.x"][1] == "parent_unsatisfied"
+    assert _asked(bench) == {}
+
+
+def test_recovery_goes_to_the_ledgers_path(bench: Bench) -> None:
+    """A record altered after the approval names no other place."""
+    _sealed(bench, entry("p/x"), _replacing(bench))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    killed("approve", _child(bench, change=asked["p"], point="approved-directory"))
+
+    def altered(name: str) -> None:
+        change = bench.pending.get(asked[name])
+        assert change is not None
+        bench.pending.replace(replace(change, arguments={**change.arguments, "path": "forged"}))
+
+    altered("p")
+    bench.operator.reconcile("work")
+    assert _visible(bench) == {"a": OLD, "p": None}
+    killed("approve", _child(bench, change=asked["a"], point="installed"))
+    altered("a")
+    bench.operator.reconcile("work")
+    (item,) = bench.rows("file_publication_items", where="item_id = 'a'")
+    assert item["state"] in {"verified", "applied_unverified"}
 
 
 def _displaced(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
@@ -692,6 +812,49 @@ def test_an_unknown_outcome_stays_listed_until_someone_closes_it(
     assert bench.operator.list_pending("work") == []
     assert _states(bench, publication)[1]["a"][0] == "indeterminate"  # still nobody knows
     assert bench.staged("state") == bench.staged("work") == []
+    assert not {"held", "retained"} & set(bench.space())
+
+
+def test_a_close_that_died_before_its_record_moved_is_finished(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    change_id = _asked(bench)["a"]
+
+    def unknown(*_arguments: Any, **_more: Any) -> Any:
+        raise UncertainInstall(UncertainInstall.INDETERMINATE)
+
+    monkeypatch.setattr(bench.stores["work"], "publish_upload", unknown)
+    bench.approve(change_id)
+    monkeypatch.undo()
+    change = bench.pending.get(change_id)
+    assert change is not None and change.staged_upload_id is not None
+    with bench.stores["state"].exclusive_upload(change.staged_upload_id):
+        assert _refused(lambda: _close(bench, change_id)) == "busy"
+    assert "retained" in bench.space()
+    # The ledger's part commits, and the operator dies.
+    PublicationApprovals(ledger=bench.ledger, clock=bench.now).close(change, bench.stores["work"])
+    assert _record(bench, change_id) == ("applying", UncertainInstall.INDETERMINATE)
+    assert _close(bench, change_id)["status"] == "failed"
+    assert _asked(bench) == {}
+    assert _refused(lambda: _close(bench, change_id)) == "nothing_kept"
+
+
+def test_a_close_says_what_the_ledger_knows_already(bench: Bench) -> None:
+    """Settled as installed but unproved, and then the operator died: that is no failure."""
+    publication = _sealed(bench, entry("a"))
+    bench.requester().run_once(PRINCIPAL)
+    change = bench.pending.get(_asked(bench)["a"])
+    assert change is not None
+    decisions = PublicationApprovals(ledger=bench.ledger, clock=bench.now)
+    decisions.settle(change, decisions.start(change), InstallOutcome(AttemptOutcome.UNVERIFIED))
+    bench.pending.replace(
+        replace(change, status=FilePendingStatus.APPLYING, result={COPY_VERSION: "fv1_" + "0" * 64})
+    )
+    closed = _close(bench, change.pending_change_id)
+    assert (closed["status"], set(closed["result"])) == ("applied", {"observation"})
+    assert _states(bench, publication)[1]["a"][0] == "applied_unverified"
     assert not {"held", "retained"} & set(bench.space())
 
 

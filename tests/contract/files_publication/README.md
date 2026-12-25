@@ -130,11 +130,17 @@ Not here: capabilities and grants for the five operations (WP6), file handles as
 - **The ledger is written first and the record after it,** because a file cannot join a transaction. A record without a row is closed as `superseded`; a row whose record is gone is ended as denied.
 - **Standing, grant and expected version are checked again at the apply.** A lost grant is `denied`, a changed file `conflict`; neither touches the target.
 - **A try that did nothing needs a new approval.** The item is `retryable_error`, and the requester asks again.
-- **An operator that died** is settled by the next approval, or by `reconcile` when there is none. The ids of its copy and its preimage follow from the attempt's id, and the record holds the copy's version from just before the install. The names decide, as for the direct worker. Where they cannot, for a create, a copy unchanged since then shows that it never got as far as its link, and the item is asked for again. An approved directory is made or found, not asked for twice.
-- **An operator still at work is left alone,** also when its database session is gone: it holds the staged file until the outcome is recorded.
-- **An unproved outcome keeps its copies and its space** until a person has looked. `close_unknown` then gives both back; the target, the history and the outcome stay as they are. Nothing closes one by itself.
+- **An operator that died** is settled by the next approval, or by `reconcile` when there is none. The ids of its copy and its preimage follow from the attempt's id, and the record holds the copy's version from just before the install. The names decide, as for the direct worker. Where they cannot, for a create, a copy unchanged since then shows that it never got as far as its link, and the item is asked for again. An approved directory is made or found, not asked for twice. Its approval is in the ledger before it is made, so a record that merely says `applying` approves nothing: that request ends as denied. The path is always the ledger's.
+- **An operator still at work is left alone,** also when its database session is gone: it holds the staged file until the outcome is recorded. Recovery reads the record again once it holds that file.
+- **An unproved outcome keeps its copies and its space** until a person has looked. `close_unknown` then gives both back; the target, the history and the outcome stay as they are. It settles first what the ledger knows already, and finishes a close that died. Nothing closes one by itself.
 
 Not here: the commands for `reconcile` and `close_unknown`, and what runs the requester (WP6).
+
+**Before switch-on (WP6):**
+
+- The requester holds the workspace's lock for a whole publication, about 25 s for 256 files on a Mac. Ordinary writes in that workspace wait for it, and the statement timeout is 30 s. It must ask in bounded batches and give the lock back between them.
+- An approval, a listing and a requester pass each hold one pooled connection and open another; the pool has 5 and no overflow.
+- A private copy (`.my-pa/staging/fwupl_…` on the target's volume) can stay behind if discarding it failed, or if an operator died after a try that did nothing and the item was asked for again, or its record closed, before the next recovery. Nothing removes it and its space is not counted. The target is not affected.
 
 ## What the vectors do not show
 

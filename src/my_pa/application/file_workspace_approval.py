@@ -566,8 +566,13 @@ class FileApprovalOperator:
         *,
         allowed: bool,
     ) -> FilePendingChange:
-        publications, outcome = self._ledger(), "denied"
-        if allowed:
+        publications = self._ledger()
+        if not allowed:
+            try:
+                outcome = directory_outcome(apply, change.arguments["path"], may_make=False)
+            except FileWorkspaceUnavailableError:
+                raise ApprovalRefused("unavailable") from None  # nothing was decided
+        else:
             publications.approve_directory(change)
             self._decided(context, change, FilePendingStatus.APPLYING)
             try:

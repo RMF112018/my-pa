@@ -464,6 +464,27 @@ def test_a_client_that_lost_its_grant_changes_nothing(
     _given_back(bench)
 
 
+def test_a_directory_that_is_there_is_used_without_a_grant(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sealed(bench, entry("p/x"))
+    bench.requester().run_once(PRINCIPAL)
+    asked = _asked(bench)
+    (bench.roots["work"] / "p").mkdir()
+    monkeypatch.setattr(bench.operator, "_standing_allows", lambda *_a: False)
+
+    def away(_path: str) -> Any:
+        raise FileWorkspaceUnavailableError
+
+    with monkeypatch.context() as gone:
+        gone.setattr(bench.stores["work"], "stat", away)
+        assert _refused(lambda: bench.approve(asked["p"])) == "unavailable"
+    assert _parents(bench) == {"p": "pending"} and _asked(bench) == asked
+    assert bench.approve(asked["p"])["status"] == "applied"
+    assert _parents(bench) == {"p": "reused"}
+    assert bench.approve(asked["p/x"])["reason"] == "denied"
+
+
 def test_a_file_that_changed_before_the_approval_is_kept(bench: Bench) -> None:
     publication = _sealed(bench, _replacing(bench))
     bench.requester().run_once(PRINCIPAL)

@@ -325,6 +325,25 @@ def test_a_directory_and_a_file_each_need_their_own_grant(
     assert bench.rows("file_publications")[0]["state"] == ("PARTIAL" if made else "FAILED")
 
 
+@pytest.mark.parametrize(
+    ("there", "outcome", "state"),
+    [("directory", "reused", "VERIFIED"), ("file", "externally_changed", "FAILED")],
+)
+def test_a_directory_that_is_there_needs_no_grant(
+    bench: Bench, there: str, outcome: str, state: str
+) -> None:
+    root = bench.roots["direct"] / "d"
+    if there == "directory":
+        root.mkdir()
+    _sealed_by_a_client(bench)
+    if there == "file":  # one that is there from the start is refused at begin
+        root.write_bytes(OLD)
+    only = frozenset({(Capability.FILES_UPLOAD_FINALIZE, Purpose.FILE_WORKSPACE_AUTHORING)})
+    bench.worker(standing=Standing(capability_purposes=only)).run_once(PRINCIPAL)
+    assert [row["outcome"] for row in bench.rows("file_publication_parents")] == [outcome]
+    assert bench.rows("file_publications")[0]["state"] == state
+
+
 @pytest.mark.parametrize("done", [0, 1, 2])
 def test_a_stop_is_obeyed_before_the_next_effect_and_nothing_is_lost(
     bench: Bench, done: int

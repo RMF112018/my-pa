@@ -306,18 +306,26 @@ def parent_ready(path: str | None, parents: Sequence[FilePublicationParentRecord
 _CHANGED: Final = frozenset({FilesReason.EXISTS.value, FilesReason.NOT_FOUND.value})
 
 
-def directory_outcome(store: FileWorkspaceStore, path: str) -> str:
-    """Make one directory, or find it there; what that makes of it in the ledger's terms."""
-    try:
-        store.mkdir(path)
-    except FilesRefusal as refusal:
-        if refusal.code != FilesReason.EXISTS:
-            return "externally_changed" if refusal.code in _CHANGED else "denied"
-        there = None
-        with suppress(FilesRefusal):  # it may have gone again meanwhile
-            there = store.stat(path).kind
-        return "reused" if there is EntryKind.DIRECTORY else "externally_changed"
-    return "created"
+def directory_outcome(store: FileWorkspaceStore, path: str, *, may_make: bool = True) -> str:
+    """Make one directory, or find it there; what that makes of it in the ledger's terms.
+
+    One that is there needs nobody's leave to be used, so without `may_make` only a
+    missing one is `denied`.
+    """
+    if may_make:
+        try:
+            store.mkdir(path)
+        except FilesRefusal as refusal:
+            if refusal.code != FilesReason.EXISTS:
+                return "externally_changed" if refusal.code in _CHANGED else "denied"
+        else:
+            return "created"
+    there = None
+    with suppress(FilesRefusal):  # it may have gone again meanwhile
+        there = store.stat(path).kind
+    if there is EntryKind.DIRECTORY:
+        return "reused"
+    return "externally_changed" if may_make or there is not None else "denied"
 
 
 def failed_outcome(

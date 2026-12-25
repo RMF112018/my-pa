@@ -283,6 +283,8 @@ def test_profile_apply_installs_the_create_grant_with_its_purpose(
         schedule_scenarios_enabled=False,
         # Files workspace WP5 (chatllm-data-v14): no workspace root, its default.
         files_workspace_is_composed=lambda: False,
+        # BWFP WP6 (chatllm-data-v38): the publication switch off, its default.
+        files_publication_enabled=False,
         # Communications intelligence WP4-S5 (chatllm-data-v17): the read switch
         # off, its default.
         communications_enabled=False,

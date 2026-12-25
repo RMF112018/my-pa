@@ -812,6 +812,8 @@ def test_a_child_with_a_managed_root_publishes_every_locally_available_capabilit
         # Files workspace WP5: the workspace root, which composes the store the
         # 17 `files.*` names need. A synthetic `tmp_path` directory, never read.
         MY_PA_FILES_WORKSPACE_ROOT=str(workspace),
+        # BWFP WP6: the publication switch, which needs that root.
+        MY_PA_FILES_PUBLICATION_ENABLED="true",
     )
     expected = [
         capability.value

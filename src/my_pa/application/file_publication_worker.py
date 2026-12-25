@@ -139,12 +139,11 @@ class FilePublicationWorker:
         found = {parent.path: parent.outcome for parent in plan.parents}
         if found[relative] != "waiting_parent":
             return  # one above it was refused, or a cancel ended it
-        if not self._allowed(publication, Capability.FILES_MKDIR):
-            self._ledger.settle_parent(lease, relative, "denied")
-            return
+        may_make = self._allowed(publication, Capability.FILES_MKDIR)
         store = self._spaces[publication.workspace_id].store
         path = full_path(publication.destination_root, relative)
-        self._ledger.settle_parent(lease, relative, directory_outcome(store, path))
+        found_or_made = directory_outcome(store, path, may_make=may_make)
+        self._ledger.settle_parent(lease, relative, found_or_made)
 
     # ---- files --------------------------------------------------------------------------
 

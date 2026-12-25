@@ -261,6 +261,7 @@ from my_pa.application.commands import (
     ListUnresolvedMentions,
     MakeFileDirectory,
     MergeEntities,
+    MonitorFilePublications,
     MoveFile,
     ObserveEntityMention,
     PackStandupSignals,
@@ -3796,6 +3797,9 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         ),
         Capability.FILES_PUBLICATION_FINALIZE: lambda payload: FinalizeFilePublication(**payload),
         Capability.FILES_PUBLICATION_STATUS: lambda payload: GetFilePublicationStatus(
+            **_tupled(payload, "states")
+        ),
+        Capability.FILES_PUBLICATION_MONITOR: lambda payload: MonitorFilePublications(
             **_tupled(payload, "states")
         ),
         Capability.FILES_PUBLICATION_CANCEL: lambda payload: CancelFilePublication(**payload),

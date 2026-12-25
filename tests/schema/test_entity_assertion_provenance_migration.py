@@ -344,6 +344,8 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "file_publication_reservations",
         # BWFP WP6 stacks what a status cursor still shows.
         "file_publication_snapshots",
+        # BWFP WP7 stacks who may watch one.
+        "file_publication_observers",
         "meeting_prep_versions",
         "meeting_series_provider_bindings",
         "meeting_provider_bindings",

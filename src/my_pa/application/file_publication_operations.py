@@ -28,6 +28,7 @@ from my_pa.application.commands import (
     Command,
     FinalizeFilePublication,
     GetFilePublicationStatus,
+    MonitorFilePublications,
     StageFilePublication,
 )
 from my_pa.application.errors import (
@@ -47,6 +48,7 @@ from my_pa.application.file_publication import (
     PublicationPlan,
     full_path,
 )
+from my_pa.application.file_publication_observers import OBSERVER_GRANTS, PublicationObservers
 from my_pa.application.file_publication_staging import FilePublicationStaging
 from my_pa.application.file_publication_status import FilePublicationStatus
 from my_pa.application.file_workspace import (
@@ -83,6 +85,7 @@ FILE_PUBLICATION_CAPABILITIES: Final = frozenset(
         Capability.FILES_PUBLICATION_FINALIZE,
         Capability.FILES_PUBLICATION_STATUS,
         Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
     }
 )
 
@@ -99,6 +102,7 @@ _REFUSALS: Final[Mapping[str, type[ApplicationError]]] = {
     "unsupported_entry": UnsupportedError,
     "workspace_read_only": UnsupportedError,
     "quota": UnavailableError,
+    "no_observer": UnsupportedError,
     "admissions_paused": UnavailableError,
     "not_found": NotFoundError,
 }
@@ -141,7 +145,9 @@ class FilePublicationOperations:
         status: FilePublicationStatus,
         workspaces: Sequence[ComposedFileWorkspace],
         limits: PublicationLimits,
+        observers: PublicationObservers | None = None,
     ) -> None:
+        self._observers: Final = observers or PublicationObservers()
         self._ledger: Final = ledger
         self._staging: Final = staging
         self._status: Final = status
@@ -170,9 +176,11 @@ class FilePublicationOperations:
                 return self._finalize(authorization, command, content_check)
             if isinstance(command, GetFilePublicationStatus):
                 return self._page(authorization, command)
+            if isinstance(command, MonitorFilePublications):
+                return self._monitor(authorization, command)
             if isinstance(command, CancelFilePublication):
                 return self._cancel(authorization, command)
-        raise InternalError()  # pragma: no cover - bound to exactly these five
+        raise InternalError()  # pragma: no cover - bound to exactly these six
 
     # ---- who may ask --------------------------------------------------------------------
 
@@ -219,7 +227,18 @@ class FilePublicationOperations:
         space = self._spaces.get(command.workspace_id)
         if space is None or not space.admits(authorization):
             raise PublicationRefusal("workspace_id", "not_found")
-        begun = self._ledger.begin(creator, command.request())
+        begun = self._ledger.begin(
+            creator,
+            command.request(),
+            observers=self._observers.eligible(
+                creator.principal_id,
+                creator.client_ref,
+                command.workspace_id,
+                command.destination_root,
+            ),
+            monitoring_required=command.monitoring_required,
+        )
+        watched = self._status.watched(creator, begun["publication_id"])
         now = self._status.summary(creator, begun["publication_id"])
         return {
             "publication_id": begun["publication_id"],
@@ -244,7 +263,7 @@ class FilePublicationOperations:
                 "idle_expiry_seconds": self._limits.idle_expiry_seconds,
                 "retention_seconds": RECEIPT_RETENTION_SECONDS,
             },
-            "status_scope": "creator",
+            "status_scope": "creator_and_observers" if watched else "creator",
         }
 
     def _stage(
@@ -364,6 +383,32 @@ class FilePublicationOperations:
             command.publication_id,
             cursor=command.cursor,
             page_size=PAGE_SIZE if command.page_size is None else command.page_size,
+            states=command.states,
+        )
+
+    def _monitor(
+        self, authorization: Authorization, command: MonitorFilePublications
+    ) -> dict[str, Any]:
+        """What the operator assigned to this client; it is told of nothing else."""
+        self._authorized(authorization, *OBSERVER_GRANTS)
+        reader = self._creator(authorization)
+        scopes = self._observers.scopes(reader.client_ref)
+        size = PAGE_SIZE if command.page_size is None else command.page_size
+        if command.publication_id is None:
+            return self._status.observed_list(
+                reader.principal_id,
+                reader.client_ref,
+                scopes,
+                cursor=command.cursor,
+                page_size=size,
+            )
+        return self._status.observed_page(
+            reader.principal_id,
+            reader.client_ref,
+            scopes,
+            command.publication_id,
+            cursor=command.cursor,
+            page_size=size,
             states=command.states,
         )
 

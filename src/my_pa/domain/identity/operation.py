@@ -1501,6 +1501,9 @@ class Capability(StrEnum):
     FILES_PUBLICATION_FINALIZE = "files.publication.finalize"
     FILES_PUBLICATION_STATUS = "files.publication.status"
     FILES_PUBLICATION_CANCEL = "files.publication.cancel"
+    #: BWFP WP7: read another client's publication, where the operator assigned it. A
+    #: read under `Purpose.FILE_PUBLICATION_READ`, granted on its own.
+    FILES_PUBLICATION_MONITOR = "files.publication.monitor"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2340,6 +2343,7 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.FILES_PUBLICATION_FINALIZE: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
         Capability.FILES_PUBLICATION_STATUS: frozenset({Purpose.FILE_PUBLICATION_READ}),
         Capability.FILES_PUBLICATION_CANCEL: frozenset({Purpose.FILE_PUBLICATION_AUTHORING}),
+        Capability.FILES_PUBLICATION_MONITOR: frozenset({Purpose.FILE_PUBLICATION_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2608,7 +2612,7 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_RESTORE,
         Capability.FILES_UPLOAD_FINALIZE,
         Capability.FILES_WRITE_TEXT,
-        # BWFP WP6: all but `files.publication.status`.
+        # BWFP WP6: all but the two reads, `status` and `monitor`.
         Capability.FILES_PUBLICATION_BEGIN,
         Capability.FILES_PUBLICATION_STAGE,
         Capability.FILES_PUBLICATION_FINALIZE,

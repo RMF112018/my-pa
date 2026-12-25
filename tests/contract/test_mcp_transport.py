@@ -658,7 +658,7 @@ _COMPOSED_CAPABILITIES: Final = (
     # Files workspace WP5: the 17 `files.*` names, composed only with the
     # workspace store (`MY_PA_FILES_WORKSPACE_ROOT`).
     | FILES_WORKSPACE_CAPABILITIES
-    # BWFP WP6: the 5 publication names, composed only with their own switch.
+    # BWFP WP6: the 6 publication names, composed only with their own switch.
     | FILE_PUBLICATION_CAPABILITIES
     # Communications intelligence WP4-S5: the 3 reads, composed only with
     # `MY_PA_COMMUNICATIONS_ENABLED`.

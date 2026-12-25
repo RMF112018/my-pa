@@ -556,6 +556,7 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.FILES_PUBLICATION_FINALIZE,
         Capability.FILES_PUBLICATION_STATUS,
         Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
         # Communications intelligence WP4-S5 (ruling D7): the three reads name the
         # caller's own communications rows, never a configured source or an
         # enrollment (a `source` filter is checked against the caller's own

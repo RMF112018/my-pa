@@ -757,7 +757,9 @@
       "intent": "create"
      }
     ],
-    "monitoring_required": true
+    "observers": [
+     "client-two"
+    ]
    },
    "schema": "invalid",
    "expect": {

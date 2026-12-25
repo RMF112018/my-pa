@@ -26,7 +26,7 @@ from my_pa.domain.identity.operation import Capability
 #: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager); v37 is
 #: v36 plus WP-NIX-2's `project_documents.register` and `.corpus_search`;
 #: v38 is v37 plus BWFP WP6's five `files.publication.*` names.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v38"
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v39"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -506,13 +506,14 @@ _DATA_CONDITIONAL: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_RESTORE,
         Capability.FILES_UPLOAD_FINALIZE,
         Capability.FILES_WRITE_TEXT,
-        # BWFP WP6 (chatllm-data-v38): the 5 `files.publication.*` names, by
+        # BWFP WP6 and WP7 (chatllm-data-v38, v39): the 6 `files.publication.*` names, by
         # explicit name (`FILES_PUBLICATION_DATA_NAMES`).
         Capability.FILES_PUBLICATION_BEGIN,
         Capability.FILES_PUBLICATION_STAGE,
         Capability.FILES_PUBLICATION_FINALIZE,
         Capability.FILES_PUBLICATION_STATUS,
         Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
         # Communications intelligence WP4-S5 (chatllm-data-v17; ruling D7): the 3
         # `communications.*` reads, conditional on `MY_PA_COMMUNICATIONS_ENABLED`
         # by explicit name (`COMMUNICATIONS_DATA_NAMES`). Derived text only, never
@@ -786,7 +787,7 @@ FILES_WORKSPACE_DATA_NAMES: Final[frozenset[Capability]] = frozenset(
     }
 )
 
-#: BWFP WP6 (chatllm-data-v38): the 5 `files.publication.*` names (1 read, 4
+#: BWFP WP6, WP7 (chatllm-data-v38, v39): the 6 `files.publication.*` names (2 reads, 4
 #: writes), composed only when `MY_PA_FILES_PUBLICATION_ENABLED` is on as well.
 FILES_PUBLICATION_DATA_NAMES: Final[frozenset[Capability]] = frozenset(
     {
@@ -795,6 +796,7 @@ FILES_PUBLICATION_DATA_NAMES: Final[frozenset[Capability]] = frozenset(
         Capability.FILES_PUBLICATION_FINALIZE,
         Capability.FILES_PUBLICATION_STATUS,
         Capability.FILES_PUBLICATION_CANCEL,
+        Capability.FILES_PUBLICATION_MONITOR,
     }
 )
 

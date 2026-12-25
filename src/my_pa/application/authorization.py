@@ -238,6 +238,7 @@ from my_pa.application.commands import (
     ListUnresolvedMentions,
     MakeFileDirectory,
     MergeEntities,
+    MonitorFilePublications,
     MoveFile,
     ObserveEntityMention,
     PackStandupSignals,
@@ -1088,6 +1089,7 @@ def _requested_scope(
             | StageFilePublication()
             | FinalizeFilePublication()
             | GetFilePublicationStatus()
+            | MonitorFilePublications()
             | CancelFilePublication()
         ):
             return frozenset()

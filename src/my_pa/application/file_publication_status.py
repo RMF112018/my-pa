@@ -5,6 +5,9 @@ if more pages follow, and the cursor names that for five minutes from the first
 page; then the client starts again. A settled publication no longer changes, so
 its pages are read from its rows and its cursors last as long as its receipts.
 
+An assigned observer (WP7) gets the same moment without what only its creator can
+use: no pending request, generation, offset or manifest digest.
+
 A cursor carries no authority. Whoever sends one is checked as for a first page,
 and it only fits the publication, page size and filter it was given for.
 """
@@ -28,6 +31,7 @@ from my_pa.contracts.file_publications import (
     FilePublicationRecord,
     FilePublicationRepository,
     FilePublicationSnapshotRecord,
+    ObservedScope,
 )
 from my_pa.contracts.ports import UnitOfWork
 from my_pa.domain.files.publication import (
@@ -40,11 +44,18 @@ from my_pa.domain.files.vocabulary import PAGE_SIZE
 
 __all__ = ["FilePublicationStatus"]
 
-#: Answers of one publication that can be paged through at the same time. A client
+#: Answers of one publication one client can page through at the same time. One
 #: that starts more gets `cursor_expired` on the oldest, and starts that one again.
 _MOST_SNAPSHOTS: Final = 16
 #: `<snapshot, or "settled">.<first row of the page>.<what it fits>`
 _CURSOR: Final = re.compile(r"\A(settled|[0-9a-f]{32})\.([1-9][0-9]{0,3})\.([0-9a-f]{16})\Z")
+
+#: `<microseconds since 1970 when it began>.<publication>`: the last one listed.
+_LIST_CURSOR: Final = re.compile(r"\A([1-9][0-9]{0,15})\.(fwpub_[A-Za-z0-9]{8,64})\Z")
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+#: What an observer is not shown: it could only serve to act on the publication.
+_CREATORS_HEADER: Final = frozenset({"manifest_sha256"})
+_CREATORS_ROW: Final = frozenset({"pending_change_id", "generation", "offset", "retryable"})
 
 
 def _derived(prefix: str, *parts: str) -> str:
@@ -124,48 +135,157 @@ class FilePublicationStatus:
         now = self._clock()
         with self._unit_of_work() as unit_of_work:
             repository = unit_of_work.file_publications
-            owner = creator.principal_id
             publication = self._readable(repository, creator, publication_id, now)
-            fits = _derived("", publication_id, str(page_size), *sorted(states or ()))[1:17]
-            pinned, start = ("", 0) if cursor is None else self._opened(cursor, fits)
-            rows = self._rows(repository, publication)
-            if pinned and pinned != "settled":
-                kept = repository.snapshot(owner, publication_id, pinned)
-                if kept is None or now - kept.taken_at > timedelta(seconds=CURSOR_TTL_SECONDS):
-                    raise PublicationRefusal("cursor", "cursor_expired")
-                seen = kept.seen
-            else:
-                if pinned and publication.state not in TERMINAL_STATES:
-                    raise PublicationRefusal("cursor", "invalid_cursor")
-                installed = {
-                    each.item_id: each.attempt_id if each.outcome == "verified" else None
-                    for each in repository.attempts(owner, publication_id)
-                    if each.installed
-                }
-                seen = _seen(rows, installed, now)
-            shown = [
-                (number, state)
-                for number, state in enumerate(
-                    [outcome for outcome, _change in seen["parents"]]
-                    + [item["state"] for item in seen["items"]]
-                )
-                if states is None or state in states
-            ]
-            following = None
-            if start and start >= len(shown):
-                raise PublicationRefusal("cursor", "invalid_cursor")
-            if start + page_size < len(shown):
-                if publication.state in TERMINAL_STATES and pinned in {"", "settled"}:
-                    pinned = "settled"
-                elif not pinned:
-                    pinned = secrets.token_hex(16)
-                    repository.keep_snapshot(
-                        owner,
-                        FilePublicationSnapshotRecord(pinned, publication_id, now, seen),
-                        before=now - timedelta(seconds=CURSOR_TTL_SECONDS),
-                        most=_MOST_SNAPSHOTS,
+            return self._answer(repository, publication, now, None, cursor, page_size, states)
+
+    def observed_page(
+        self,
+        principal_id: str,
+        observer_ref: str,
+        scopes: Sequence[ObservedScope],
+        publication_id: str,
+        *,
+        cursor: str | None = None,
+        page_size: int = PAGE_SIZE,
+        states: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """One page for an assigned observer; anything else is one `not_found`."""
+        now = self._clock()
+        with self._unit_of_work() as unit_of_work:
+            repository = unit_of_work.file_publications
+            publication = repository.get(principal_id, publication_id)
+            if (
+                publication is None
+                or observer_ref not in repository.observers(principal_id, publication_id)
+                or not any(
+                    scope.covers(
+                        publication.workspace_id,
+                        publication.client_ref,
+                        publication.destination_root,
                     )
-                following = f"{pinned}.{start + page_size}.{fits}"
+                    for scope in scopes
+                )
+            ):
+                raise PublicationRefusal("publication_id", "not_found")
+            self._retained(publication, now)
+            answer = self._answer(
+                repository, publication, now, observer_ref, cursor, page_size, states
+            )
+        rows = [
+            {name: value for name, value in row.items() if name not in _CREATORS_ROW}
+            for row in answer["rows"]
+        ]
+        shown = {name: value for name, value in answer.items() if name not in _CREATORS_HEADER}
+        return {**shown, "rows": rows}
+
+    def observed_list(
+        self,
+        principal_id: str,
+        observer_ref: str,
+        scopes: Sequence[ObservedScope],
+        *,
+        cursor: str | None = None,
+        page_size: int = PAGE_SIZE,
+    ) -> dict[str, Any]:
+        """The publications this observer may read now, newest first, without any path."""
+        now = self._clock()
+        before = None
+        if cursor is not None:
+            match = _LIST_CURSOR.match(cursor)
+            if match is None:
+                raise PublicationRefusal("cursor", "invalid_cursor")
+            before = (_EPOCH + timedelta(microseconds=int(match[1])), match[2])
+        with self._unit_of_work() as unit_of_work:
+            found = unit_of_work.file_publications.observed(
+                principal_id,
+                observer_ref,
+                scopes,
+                settled_since=now - timedelta(seconds=RECEIPT_RETENTION_SECONDS),
+                before=before,
+                limit=page_size + 1,
+            )
+        shown = found[:page_size]
+        following = None
+        if len(found) > page_size:
+            began = (shown[-1].created_at - _EPOCH) // timedelta(microseconds=1)
+            following = f"{began}.{shown[-1].publication_id}"
+        return {
+            "observed_at": _instant(now),
+            "publications": [
+                {
+                    "publication_id": each.publication_id,
+                    "workspace_id": each.workspace_id,
+                    "state": each.state,
+                    "terminal": each.state in TERMINAL_STATES,
+                    "began_at": _instant(each.created_at),
+                    "files": each.files,
+                }
+                for each in shown
+            ],
+            "next_cursor": following,
+        }
+
+    def watched(self, creator: PublicationCreator, publication_id: str) -> bool:
+        """Whether anyone was made an observer of it when it began."""
+        with self._unit_of_work() as unit_of_work:
+            repository = unit_of_work.file_publications
+            return bool(repository.observers(creator.principal_id, publication_id))
+
+    def _answer(
+        self,
+        repository: FilePublicationRepository,
+        publication: FilePublicationRecord,
+        now: datetime,
+        observer_ref: str | None,
+        cursor: str | None,
+        page_size: int,
+        states: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        owner, publication_id = publication.owner_principal_id, publication.publication_id
+        fits = _derived(
+            "", observer_ref or "", publication_id, str(page_size), *sorted(states or ())
+        )[1:17]
+        pinned, start = ("", 0) if cursor is None else self._opened(cursor, fits)
+        rows = self._rows(repository, publication)
+        if pinned and pinned != "settled":
+            kept = repository.snapshot(owner, publication_id, pinned)
+            if kept is None or now - kept.taken_at > timedelta(seconds=CURSOR_TTL_SECONDS):
+                raise PublicationRefusal("cursor", "cursor_expired")
+            if kept.observer_ref != observer_ref:
+                raise PublicationRefusal("cursor", "invalid_cursor")
+            seen = kept.seen
+        else:
+            if pinned and publication.state not in TERMINAL_STATES:
+                raise PublicationRefusal("cursor", "invalid_cursor")
+            installed = {
+                each.item_id: each.attempt_id if each.outcome == "verified" else None
+                for each in repository.attempts(owner, publication_id)
+                if each.installed
+            }
+            seen = _seen(rows, installed, now)
+        shown = [
+            (number, state)
+            for number, state in enumerate(
+                [outcome for outcome, _change in seen["parents"]]
+                + [item["state"] for item in seen["items"]]
+            )
+            if states is None or state in states
+        ]
+        following = None
+        if start and start >= len(shown):
+            raise PublicationRefusal("cursor", "invalid_cursor")
+        if start + page_size < len(shown):
+            if publication.state in TERMINAL_STATES and pinned in {"", "settled"}:
+                pinned = "settled"
+            elif not pinned:
+                pinned = secrets.token_hex(16)
+                repository.keep_snapshot(
+                    owner,
+                    FilePublicationSnapshotRecord(pinned, publication_id, now, seen, observer_ref),
+                    before=now - timedelta(seconds=CURSOR_TTL_SECONDS),
+                    most=_MOST_SNAPSHOTS,
+                )
+            following = f"{pinned}.{start + page_size}.{fits}"
         return {
             **self._header(rows, seen),
             "rows": [self._row(rows, seen, n) for n, _ in shown[start : start + page_size]],
@@ -191,10 +311,14 @@ class FilePublicationStatus:
         publication = repository.get(creator.principal_id, publication_id)
         if publication is None or publication.client_ref != creator.client_ref:
             raise PublicationRefusal("publication_id", "not_found")
+        FilePublicationStatus._retained(publication, now)
+        return publication
+
+    @staticmethod
+    def _retained(publication: FilePublicationRecord, now: datetime) -> None:
         settled = publication.settled_at
         if settled is not None and now - settled > timedelta(seconds=RECEIPT_RETENTION_SECONDS):
             raise PublicationRefusal("publication_id", "expired_intent")
-        return publication
 
     @staticmethod
     def _rows(repository: FilePublicationRepository, publication: FilePublicationRecord) -> _Rows:

@@ -825,6 +825,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     ),
     # BWFP WP6: what a status cursor still shows.
     "4e8d21b7c06f": frozenset({"file_publication_snapshots"}),
+    # BWFP WP7: who may watch a publication.
+    "3013c0589d52": frozenset({"file_publication_observers"}),
     # WP-NIX-5: the MasterFormat CSI reference catalog (global, operator-loaded).
     "ec898bdc44f6": frozenset({"masterformat_editions", "masterformat_codes"}),
 }

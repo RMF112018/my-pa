@@ -132,7 +132,62 @@ def nullable(schema: dict[str, Any]) -> dict[str, Any]:
     return {"anyOf": [schema, {"type": "null"}]}
 
 
+def _without(schema: dict[str, Any], *names: str) -> dict[str, Any]:
+    kept = {name: value for name, value in schema["properties"].items() if name not in names}
+    return {
+        **schema,
+        "properties": kept,
+        "required": [name for name in schema["required"] if name not in names],
+    }
+
+
 def schemas() -> dict[str, Any]:
+    """The payloads; an observer's page is the creator's without what serves to act on it."""
+    found = _creators_schemas()
+    defs = found["$defs"]
+    listing = obj(
+        {
+            "cursor": defs["status.request"]["properties"]["cursor"],
+            "page_size": defs["status.request"]["properties"]["page_size"],
+        },
+        "cursor",
+        "page_size",
+    )
+    listed = obj(
+        {
+            "publication_id": PUBLICATION,
+            "workspace_id": WORKSPACE,
+            "state": {"enum": STATES},
+            "terminal": {"type": "boolean"},
+            "began_at": TIME,
+            "files": COUNT,
+        }
+    )
+    page = _without(defs["status.response"], "manifest_sha256")
+    page["properties"]["rows"] = {**page["properties"]["rows"], "items": ref("monitor.row")}
+    defs["monitor.request"] = {"oneOf": [listing, ref("status.request")]}
+    defs["monitor.row"] = {
+        "oneOf": [
+            _without(row, "pending_change_id", "generation", "offset", "retryable")
+            for row in defs["status.row"]["oneOf"]
+        ]
+    }
+    defs["monitor.response"] = {
+        "oneOf": [
+            obj(
+                {
+                    "observed_at": TIME,
+                    "publications": {"type": "array", "items": listed, "maxItems": 200},
+                    "next_cursor": defs["status.response"]["properties"]["next_cursor"],
+                }
+            ),
+            page,
+        ]
+    }
+    return found
+
+
+def _creators_schemas() -> dict[str, Any]:
     entry = {
         "item_id": ITEM,
         "relative_path": {**PATH, "minLength": 1},
@@ -194,7 +249,9 @@ def schemas() -> dict[str, Any]:
                         "minItems": 1,
                         "maxItems": p.MAX_FILES,
                     },
-                }
+                    "monitoring_required": {"type": "boolean"},
+                },
+                "monitoring_required",
             ),
             "begin.response": obj(
                 {
@@ -209,7 +266,7 @@ def schemas() -> dict[str, Any]:
                     "parents": COUNT,
                     "total_bytes": BYTES,
                     "effective_limits": obj(limits),
-                    "status_scope": {"const": "creator"},
+                    "status_scope": {"enum": ["creator", "creator_and_observers"]},
                 }
             ),
             "stage.request": obj(
@@ -493,6 +550,11 @@ ERRORS: dict[str, tuple[str, str, str]] = {
     "invalid_cursor": ("invalid_request", "status", "not this publication, filter or page size"),
     "cursor_expired": ("conflict", "status", "pinned over five minutes; restart without it"),
     "not_found": ("not_found", "all", "unknown, another creator's, or not visible: one answer"),
+    "no_observer": (
+        "unsupported",
+        "begin",
+        "monitoring_required, and no assigned client could watch it now",
+    ),
     "denied": ("denied", "all", "grant or standing refuses"),
 }
 
@@ -541,6 +603,14 @@ def contract() -> dict[str, Any]:
                     "read",
                     "file_publication_read",
                     "current workspace read standing, rechecked per page",
+                    "none",
+                    "none",
+                ),
+                (
+                    "files.publication.monitor",
+                    "read",
+                    "file_publication_read",
+                    "files.stat, and the operator's assignment now and at begin, rechecked per page",
                     "none",
                     "none",
                 ),
@@ -826,7 +896,7 @@ def contract() -> dict[str, Any]:
                 ),
             ]
         ],
-        "deferred": ["observer discovery, ACLs, grants and status variants (F10, WP7)"],
+        "deferred": [],
     }
 
 

@@ -22413,6 +22413,7 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.FILES_PUBLICATION_STAGE: ApplicationService._file_publication,
         Capability.FILES_PUBLICATION_FINALIZE: ApplicationService._file_publication,
         Capability.FILES_PUBLICATION_STATUS: ApplicationService._file_publication,
+        Capability.FILES_PUBLICATION_MONITOR: ApplicationService._file_publication,
         Capability.FILES_PUBLICATION_CANCEL: ApplicationService._file_publication,
         Capability.MEETINGS_NOTES_VERSIONS: ApplicationService._meetings_notes_versions,
         Capability.MEETINGS_NOTES_READ_VERSION: ApplicationService._meetings_notes_read_version,

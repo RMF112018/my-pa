@@ -19,6 +19,7 @@ from sqlalchemy import Engine
 from my_pa.adapters.normalization import _BUILDERS
 from my_pa.application.citations import CitationEnforcement
 from my_pa.application.file_publication import FilePublicationLedger
+from my_pa.application.file_publication_observers import PublicationObservers
 from my_pa.application.file_publication_operations import (
     FILE_PUBLICATION_CAPABILITIES,
     FilePublicationOperations,
@@ -75,6 +76,7 @@ class Remote:
         limits: PublicationLimits | None = None,
         enforcement: CitationEnforcement = CitationEnforcement.OFF,
         spaces: tuple[ComposedFileWorkspace, ...] | None = None,
+        observers: PublicationObservers | None = None,
     ) -> None:
         self.bench = bench
         limits = limits or PublicationLimits(admitting=True)
@@ -99,6 +101,7 @@ class Remote:
                 ),
                 workspaces=spaces,
                 limits=limits,
+                observers=observers,
             ),
         )
 
@@ -145,6 +148,7 @@ class Remote:
         root = more.pop("root", "pub")
         workspace = more.pop("workspace", "direct")
         number = more.pop("number", 0)
+        asked = {"monitoring_required": True} if more.pop("monitored", False) else {}
         return self.call(
             "begin",
             {
@@ -153,6 +157,7 @@ class Remote:
                 "schema_version": 1,
                 "request_key": key(number),
                 "entries": entries,
+                **asked,
             },
             **more,
         )
@@ -268,6 +273,7 @@ def test_each_operation_needs_its_own_grant(bench: Bench, name: str) -> None:
         "finalize": named,
         "status": {"publication_id": named["publication_id"]},
         "cancel": {"publication_id": named["publication_id"]},
+        "monitor": {},
     }
     without = ALL - {capability}
     if short == "begin":

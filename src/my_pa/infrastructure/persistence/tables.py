@@ -27838,6 +27838,7 @@ file_publication_snapshots = Table(
     Column("owner_principal_id", Text, nullable=False),
     Column("taken_at", DateTime(timezone=True), nullable=False),
     Column("seen", JSONB, nullable=False),
+    Column("observer_ref", Text),
     PrimaryKeyConstraint("snapshot_id", name="file_publication_snapshots_pkey"),
     CheckConstraint(
         "snapshot_id ~ '^[0-9a-f]{32}$'", name="a_file_publication_snapshot_id_is_opaque"
@@ -27847,8 +27848,37 @@ file_publication_snapshots = Table(
         "jsonb_typeof(seen) = 'object' AND pg_column_size(seen) <= 524288",
         name="a_file_publication_snapshot_is_bounded",
     ),
+    CheckConstraint(
+        f"observer_ref IS NULL OR observer_ref ~ '{_REPORT_TRANSFER_CLIENT_REF_PATTERN}'",
+        name="a_file_publication_snapshot_is_for_a_client",
+    ),
     _file_publication_parent_fk("a_file_publication_snapshot_belongs_to_it"),
     Index("file_publication_snapshots_kept", "publication_id", "taken_at"),
+)
+
+#: BWFP WP7: a client that was allowed to watch the publication when it began. The
+#: row alone shows nothing: the current assignment and grants are checked each time.
+file_publication_observers = Table(
+    "file_publication_observers",
+    METADATA,
+    Column("publication_id", Text, nullable=False),
+    Column("owner_principal_id", Text, nullable=False),
+    Column("observer_ref", Text, nullable=False),
+    Column("began_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("publication_id", "observer_ref", name="file_publication_observers_pkey"),
+    _is_identifier("owner_principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        f"observer_ref ~ '{_REPORT_TRANSFER_CLIENT_REF_PATTERN}'",
+        name="a_file_publication_observer_is_a_client",
+    ),
+    _file_publication_parent_fk("a_file_publication_observer_belongs_to_it"),
+    Index(
+        "file_publication_observers_newest",
+        "owner_principal_id",
+        "observer_ref",
+        "began_at",
+        "publication_id",
+    ),
 )
 
 #: Space one item or parent may use in one storage pool, held from begin.

@@ -9,12 +9,14 @@ from typing import Any
 
 import pytest
 from apps import worker as worker_app
+from sqlalchemy import update
 
 from my_pa.application.commands import (
     BeginFilePublication,
     Command,
     FinalizeFilePublication,
     GetFilePublicationStatus,
+    MonitorFilePublications,
     StageFilePublication,
 )
 from my_pa.application.service import ApplicationService
@@ -24,8 +26,13 @@ from my_pa.bootstrap.settings import load_settings
 from my_pa.contracts.v1.envelope import RequestMetadata
 from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
-from my_pa.domain.identity.operation import permitted_purposes
+from my_pa.domain.identity.operation import Capability, permitted_purposes
+from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.persistence.remote_identity import (
+    RemoteIdentityRepository,
+    remote_security_controls,
+)
 from tests.database.file_publication_harness import body, entry
 from tests.database.test_files_work_approval import LIMITS, _Deployment
 
@@ -171,3 +178,113 @@ def test_with_the_switch_off_nothing_is_composed(
     assert bulk.cli("files-approve", *named, "--binding", item["binding"]) == refused
     assert bulk.cli("files-deny", *named) == refused
     assert bulk.cli("files-reconcile", "--workspace", "work") == refused
+
+
+RESOURCE = "https://files.example/mcp"
+SCOPE = "my-pa.read"
+
+
+def _registered(bulk: _Bulk, client: str, *names: Capability) -> None:
+    now = datetime.now(UTC)
+    with bulk.engine.begin() as connection:
+        repository = RemoteIdentityRepository(connection)
+        row = repository.register_client(
+            oauth_client_id=client,
+            client_name=f"synthetic {client}",
+            redirect_uris='["https://client.invalid/callback"]',
+            registered_scopes=SCOPE,
+            now=now,
+        )
+        for name in names:
+            repository.grant(
+                remote_client_id=row,
+                external_scope=SCOPE,
+                capability=name,
+                now=now,
+                is_write=False,
+                resource=RESOURCE,
+                purpose=next(iter(permitted_purposes(name))),
+            )
+        connection.execute(
+            update(remote_security_controls).values(remote_enabled=True, updated_at=now)
+        )
+
+
+def test_the_settings_let_one_registered_client_watch_another(
+    bulk: _Bulk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BWFP WP7: assignment, registration, grants and revocation, as deployed."""
+    for name, value in {
+        "MY_PA_FILES_PUBLICATION_OBSERVERS": "mcp=;creator=client-one;observers=client-two",
+        "MY_PA_OAUTH_AUDIENCE": RESOURCE,
+        "MY_PA_OAUTH_SCOPES": SCOPE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    settings = load_settings()
+    spaces = gateway.files_workspaces(settings, bulk.engine)
+    composed = compose_file_publications(settings, spaces, audit_engine=bulk.engine)
+    assert composed is not None
+    service = ApplicationService(
+        unit_of_work=composed.unit_of_work, limits=LIMITS, file_publications=composed.operations
+    )
+    writes = {Capability.FILES_PUBLICATION_BEGIN: Purpose.FILE_PUBLICATION_AUTHORING}
+
+    def ask(client: str, command: Command) -> dict[str, Any]:
+        with composed.engine.begin() as connection:
+            known = RemoteIdentityRepository(connection).authenticate(
+                oauth_client_id=client,
+                token_scopes=frozenset({SCOPE}),
+                resource=RESOURCE,
+                now=datetime.now(UTC),
+            )
+        if known is None:
+            return {"error": "unauthenticated"}
+        grants = set(known.capability_purposes)
+        if client == "client-one":
+            grants |= set(writes.items())
+        envelope = service.invoke(
+            RequestMetadata(
+                request_id=issue_identifier(IdKind.CORRELATION),
+                capability=command.capability,
+                purpose=next(iter(permitted_purposes(command.capability))),
+                principal_id=bulk.principal.principal_id,
+                requested_at=datetime.now(UTC),
+            ),
+            command,
+            principal=bulk.principal,
+            transport=CaptureTransport.REMOTE_CLIENT,
+            authenticated_client_id=client,
+            capability_grants=frozenset(grants),
+        )
+        said = envelope.to_canonical_dict()
+        return dict(said["result"] or {"error": said["error"]["code"]})
+
+    def begin(number: int) -> BeginFilePublication:
+        now = int(datetime.now(UTC).timestamp())
+        return BeginFilePublication(
+            workspace_id="mcp",
+            destination_root="",
+            schema_version=1,
+            request_key=f"fpk1_{now}_{number:032x}",
+            entries=(entry("a"),),
+            monitoring_required=True,
+        )
+
+    try:
+        _registered(bulk, "client-one")
+        assert ask("client-one", begin(1)) == {"error": "unsupported"}
+        _registered(bulk, "client-two", Capability.FILES_PUBLICATION_MONITOR, Capability.FILES_STAT)
+        begun = ask("client-one", begin(2))
+        assert begun["status_scope"] == "creator_and_observers"
+        (listed,) = ask("client-two", MonitorFilePublications())["publications"]
+        assert listed["publication_id"] == begun["publication_id"]
+        look = MonitorFilePublications(publication_id=listed["publication_id"])
+        assert ask("client-two", look)["state"] == "OPEN"
+        with bulk.engine.begin() as connection:
+            RemoteIdentityRepository(connection).revoke_client(
+                oauth_client_id="client-two", now=datetime.now(UTC)
+            )
+        assert ask("client-two", look) == {"error": "unauthenticated"}
+        assert ask("client-one", begin(3)) == {"error": "unsupported"}
+    finally:
+        composed.engine.dispose()

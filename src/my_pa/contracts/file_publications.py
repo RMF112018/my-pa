@@ -120,10 +120,28 @@ class FilePublicationSnapshotRecord:
     publication_id: str
     taken_at: datetime
     seen: Mapping[str, Any]
+    #: The observer the answer is for; `None`: its creator.
+    observer_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedScope:
+    """One creator's publications under one folder; the empty folder is all of them."""
+
+    workspace_id: str
+    creator_ref: str
+    root: str
+
+    def covers(self, workspace_id: str, creator_ref: str, destination_root: str) -> bool:
+        return (workspace_id, creator_ref) == (self.workspace_id, self.creator_ref) and (
+            not self.root
+            or destination_root == self.root
+            or destination_root.startswith(f"{self.root}/")
+        )
 
 
 class FilePublicationRepository(ABC):
-    """The eight `file_publication*` tables, inside one transaction."""
+    """The ten `file_publication*` tables, inside one transaction."""
 
     # ---- status pages ---------------------------------------------------------------
 
@@ -136,13 +154,32 @@ class FilePublicationRepository(ABC):
         before: datetime,
         most: int,
     ) -> None:
-        """Keep it; drop this publication's from `before` and all but the newest `most`."""
+        """Keep it; drop this reader's from `before` and all but the newest `most`."""
 
     @abstractmethod
     def snapshot(
         self, principal_id: str, publication_id: str, snapshot_id: str
     ) -> FilePublicationSnapshotRecord | None:
         """One that is still kept."""
+
+    # ---- observers ------------------------------------------------------------------
+
+    @abstractmethod
+    def observers(self, principal_id: str, publication_id: str) -> tuple[str, ...]:
+        """The clients made observers when it began."""
+
+    @abstractmethod
+    def observed(
+        self,
+        principal_id: str,
+        observer_ref: str,
+        scopes: Sequence[ObservedScope],
+        *,
+        settled_since: datetime,
+        before: tuple[datetime, str] | None,
+        limit: int,
+    ) -> tuple[FilePublicationRecord, ...]:
+        """Its publications within `scopes`, newest first, from after `before`."""
 
     # ---- admission ------------------------------------------------------------------
 
@@ -170,8 +207,10 @@ class FilePublicationRepository(ABC):
         parents: Sequence[FilePublicationParentRecord],
         items: Sequence[FilePublicationItemRecord],
         needs: Sequence[Need],
+        observers: Sequence[str] = (),
     ) -> None:
-        """The whole admission: header, parents (shallowest first), items, reservations."""
+        """The whole admission: header, parents (shallowest first), items, reservations,
+        and the clients that may watch it."""
 
     # ---- reads ----------------------------------------------------------------------
 

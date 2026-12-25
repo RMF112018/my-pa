@@ -1,4 +1,4 @@
-"""Synthetic sample payloads for the 5 `files.publication.*` capabilities (BWFP WP6).
+"""Synthetic sample payloads for the 6 `files.publication.*` capabilities (BWFP WP6, WP7).
 
 Used as `tests.files_workspace_samples` is: each payload passes its command's own
 validation, so a transport reaches authorization and the composition check.
@@ -13,6 +13,7 @@ from my_pa.application.commands import (
     CancelFilePublication,
     FinalizeFilePublication,
     GetFilePublicationStatus,
+    MonitorFilePublications,
     StageFilePublication,
 )
 from my_pa.domain.identity.operation import Capability
@@ -30,6 +31,7 @@ FILE_PUBLICATION_COMMAND_TYPES: Final[dict[Capability, type[Any]]] = {
     Capability.FILES_PUBLICATION_FINALIZE: FinalizeFilePublication,
     Capability.FILES_PUBLICATION_STATUS: GetFilePublicationStatus,
     Capability.FILES_PUBLICATION_CANCEL: CancelFilePublication,
+    Capability.FILES_PUBLICATION_MONITOR: MonitorFilePublications,
 }
 FILE_PUBLICATION_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     FILE_PUBLICATION_COMMAND_TYPES
@@ -72,6 +74,7 @@ def publication_payloads(tag: str) -> dict[Capability, dict[str, Any]]:
         Capability.FILES_PUBLICATION_FINALIZE: {**named, "manifest_sha256": _SHA256},
         Capability.FILES_PUBLICATION_STATUS: dict(named),
         Capability.FILES_PUBLICATION_CANCEL: dict(named),
+        Capability.FILES_PUBLICATION_MONITOR: dict(named),
     }
 
 

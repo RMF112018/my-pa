@@ -187,7 +187,8 @@ ok(
 
 bad("inv-not-an-object", "AC-02", [], "request", "type")
 bad("inv-unknown-envelope-field", "AC-02", r(*two, dry_run=True), "request", "unknown_field")
-bad("inv-observer-field", "AC-02", r(*two, monitoring_required=True), "request", "unknown_field")
+# Who may watch is the operator's to say, never the creator's.
+bad("inv-observer-field", "AC-02", r(*two, observers=["client-two"]), "request", "unknown_field")
 bad("inv-missing-key", "AC-02", r(*two, request_key="<absent>"), "request", "missing_field")
 bad(
     "inv-schema-version-2",

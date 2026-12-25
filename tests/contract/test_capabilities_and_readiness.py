@@ -303,6 +303,8 @@ def test_capability_names_match_the_published_contract() -> None:
         "files.publication.finalize",
         "files.publication.status",
         "files.publication.cancel",
+        # BWFP WP7.
+        "files.publication.monitor",
         # WP-CITE: record citations.
         "records.cite",
         "meetings.create",

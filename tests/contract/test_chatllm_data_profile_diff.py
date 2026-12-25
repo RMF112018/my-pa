@@ -1607,9 +1607,11 @@ PROJECT_DOCUMENTS_PROFILE = "chatllm-data-v35"
 RECORDS_CITE_PROFILE = "chatllm-data-v36"
 #: WP-NIX-2: v36 + the native register and corpus search.
 NATIVE_REGISTER_PROFILE = "chatllm-data-v37"
-#: BWFP WP6: the current profile, v37 + the five `files.publication.*`.
+#: BWFP WP6: v37 + five `files.publication.*`.
 FILE_PUBLICATION_PROFILE = "chatllm-data-v38"
-CURRENT_PROFILE = FILE_PUBLICATION_PROFILE
+#: BWFP WP7: the current profile, v38 + `files.publication.monitor`.
+OBSERVER_PROFILE = "chatllm-data-v39"
+CURRENT_PROFILE = OBSERVER_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2383,12 +2385,13 @@ def test_a_v36_converged_client_plans_exactly_the_two_native_register_adds() -> 
     } == dict.fromkeys(_NATIVE_REGISTER, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))
 
 
-# ---- BWFP WP6 (chatllm-data-v38 = v37 + the five `files.publication.*` names) ----
+# ---- BWFP WP6 and WP7 (chatllm-data-v38, v39 = v37 + the six `files.publication.*` names) ----
 
 
-def test_v38_adds_exactly_the_five_publication_names_only_with_both_switches() -> None:
+def test_v38_and_v39_add_exactly_the_six_publication_names_only_with_both_switches() -> None:
     """Withheld without the publication switch, and without a files workspace."""
-    assert CHATLLM_DATA_PROFILE_VERSION == FILE_PUBLICATION_PROFILE == CURRENT_PROFILE
+    assert FILE_PUBLICATION_PROFILE < CHATLLM_DATA_PROFILE_VERSION == OBSERVER_PROFILE
+    assert len(FILE_PUBLICATION_CAPABILITIES) == 6
     for capability in FILE_PUBLICATION_CAPABILITIES:
         policy = CHATLLM_CAPABILITY_POLICY[capability]
         assert policy.classification is not ChatLLMCapabilityClass.CONTROL_PLANE_EXCLUDED

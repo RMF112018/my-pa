@@ -12,6 +12,8 @@ services:
     environment:
       MY_PA_FILES_PUBLICATION_ENABLED: "true"
       MY_PA_FILES_PUBLICATION_ADMITTING: "false"
+      # workspace=folder;creator=<client id>;observers=<client id>|<client id>, comma separated
+      MY_PA_FILES_PUBLICATION_OBSERVERS: ""
   my-pa-files-apply:
     environment:
       MY_PA_FILES_PUBLICATION_ENABLED: "true"

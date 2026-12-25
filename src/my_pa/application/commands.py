@@ -850,6 +850,7 @@ __all__ = [
     "ListTaskComments",
     "ListTasks",
     "MakeFileDirectory",
+    "MonitorFilePublications",
     "MoveFile",
     "OpenSituationCommand",
     "PrepareContext",
@@ -23529,6 +23530,23 @@ def _publication(publication_id: object) -> None:
         raise InvalidRequestError(SafeDetail.PUBLICATION_ID)
 
 
+def _publication_cursor(cursor: object) -> None:
+    if cursor is not None and (type(cursor) is not str or not 1 <= len(cursor) <= 512):
+        raise InvalidRequestError(SafeDetail.INVALID_CURSOR)
+
+
+def _publication_page(page_size: object, states: object) -> None:
+    _files_page_size(page_size)
+    if states is not None and (
+        not isinstance(states, tuple)
+        or not states
+        or not all(isinstance(state, str) for state in states)
+        or len(set(states)) != len(states)
+        or not set(states) <= PUBLICATION_ROW_STATES
+    ):
+        raise InvalidRequestError(SafeDetail.STATES)
+
+
 @dataclass(frozen=True, slots=True)
 class BeginFilePublication:
     """Declare up to 256 files to publish together; nothing is written to the workspace yet.
@@ -23537,6 +23555,7 @@ class BeginFilePublication:
     read `files.publication.status` until it is terminal. The same `request_key`
     and entries again answer the same publication (`replayed`), so a lost answer
     is recovered by repeating the call. Files appear one by one, not all at once.
+    `status_scope` says whether an assigned observer can follow it as well.
     """
 
     capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_BEGIN
@@ -23583,9 +23602,11 @@ class BeginFilePublication:
     schema_version: int
     request_key: str
     entries: tuple[dict[str, object], ...] = field(repr=False)
+    monitoring_required: bool = False
 
     def __post_init__(self) -> None:
         _files_workspace(self.workspace_id)
+        _files_flag(self.monitoring_required, SafeDetail.MONITORING_REQUIRED)
 
     def request(self) -> dict[str, object]:
         """The request `parse_inventory` reads."""
@@ -23712,19 +23733,48 @@ class GetFilePublicationStatus:
 
     def __post_init__(self) -> None:
         _publication(self.publication_id)
-        _files_page_size(self.page_size)
-        cursor: object = self.cursor
-        if cursor is not None and (type(cursor) is not str or not 1 <= len(cursor) <= 512):
-            raise InvalidRequestError(SafeDetail.INVALID_CURSOR)
-        states: object = self.states
-        if states is not None and (
-            not isinstance(states, tuple)
-            or not states
-            or not all(isinstance(state, str) for state in states)
-            or len(set(states)) != len(states)
-            or not set(states) <= PUBLICATION_ROW_STATES
-        ):
+        _publication_cursor(self.cursor)
+        _publication_page(self.page_size, self.states)
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorFilePublications:
+    """Watch the publications of other clients that the operator assigned to you.
+
+    Without `publication_id`: a list, newest first. With it: its state, counts and one
+    page of its folders and files. It is read only; nobody but the creator can stage,
+    finalize or cancel.
+    """
+
+    capability: ClassVar[Capability] = Capability.FILES_PUBLICATION_MONITOR
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "publication_id": dict(_PUBLICATION_ID_SCHEMA),
+            "cursor": {"minLength": 1, "maxLength": 512},
+            "page_size": {"minimum": 1, "maximum": FILES_PAGE_SIZE},
+            "states": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": sorted(PUBLICATION_ROW_STATES)},
+                "description": "Only rows in these states; only with `publication_id`.",
+            },
+        }
+    )
+
+    publication_id: str | None = None
+    cursor: str | None = None
+    page_size: int | None = None
+    states: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.publication_id is not None:
+            _publication(self.publication_id)
+        elif self.states is not None:
             raise InvalidRequestError(SafeDetail.STATES)
+        _publication_cursor(self.cursor)
+        _publication_page(self.page_size, self.states)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24111,6 +24161,7 @@ type Command = (
     | StageFilePublication
     | FinalizeFilePublication
     | GetFilePublicationStatus
+    | MonitorFilePublications
     | CancelFilePublication
 )
 

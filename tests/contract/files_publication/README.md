@@ -22,9 +22,10 @@ The Python reference for the inventory, keys and settlement is `my_pa.domain.fil
 
 ## Requests
 
-- **begin** `{workspace_id, destination_root, schema_version: 1, request_key, entries[]}`. An entry is `{item_id, relative_path, byte_length, sha256, intent}`, with `expected_version` for a replace only. On a create that member is refused, `null` included.
+- **begin** `{workspace_id, destination_root, schema_version: 1, request_key, entries[], monitoring_required?}`. An entry is `{item_id, relative_path, byte_length, sha256, intent}`, with `expected_version` for a replace only. On a create that member is refused, `null` included.
 - **stage** `{publication_id, manifest_sha256, items[]}`. An item is `{item_id, issuance_id, expected_generation}` with either `text` or `request_ticket: true` (and an optional `ttl_seconds`).
 - **finalize** `{publication_id, manifest_sha256}`; **cancel** `{publication_id}`; **status** `{publication_id, cursor?, page_size?, states?}`.
+- **monitor** `{cursor?, page_size?}` lists what this client may watch; with `publication_id`, and then also `states?`, it answers one page of that publication.
 
 Every unknown member is refused before anything is reserved.
 
@@ -51,7 +52,7 @@ The WP1 coordinator review adopted 1 to 5. `contract.json` gives each a rational
 4. **All approvals expiring with nothing visible is `FAILED`,** each item `expired` with `approval_expired`. `EXPIRED` is the publication's own expiry. A created parent or an applied sibling makes either one `PARTIAL`, and an undecided sibling keeps it open.
 5. **At most 64 fresh ticket generations per item,** then `ROTATION_LIMIT`. The 64th ticket and its offset stay usable, and a replay is not counted. If that ticket expires, send the item as inline text if it fits, or cancel and begin again under a new request key.
 6. **Status pages hold parent rows, then item rows,** under one page size and one filter.
-7. **`status_scope: "creator"`** reports the creator-only limit R03 asks begin to state. Nothing else about observers is present.
+7. **`status_scope`** is `creator_and_observers` when someone was made an observer at the begin, else `creator`: the limit R03 asks begin to state. It names nobody.
 
 R01's 64 KiB stage metadata bound is kept but cannot be reached: 32 bounded items encode to at most 6,240 bytes.
 
@@ -151,7 +152,20 @@ This supersedes the WP2 B rule that refused every replace (coordinator decision 
 - **The operator's commands** are `files-reconcile` and `files-close-unknown`, beside `files-pending`, `files-show`, `files-approve` and `files-deny`.
 - **`scripts/my_pa_publish.py`** is the reference client: it prepares the request from a folder, uploads with the tickets, and compares the receipt, and the bytes when they are read back, with what it asked for.
 
-Not here: observers (WP7), and file handles as a source, which have to be qualified separately.
+Not here: file handles as a source, which have to be qualified separately.
+
+## Observers (WP7, R03 F10)
+
+One client can follow another's publication, also when the creator never comes back. `files.publication.monitor` is the only way in. It reads; staging, sealing, cancelling and approving stay with the creator and the operator.
+
+- **The operator assigns** creator, observer, workspace and folder in `MY_PA_FILES_PUBLICATION_OBSERVERS`. There is no wildcard. Every remote client acts for the one operator Principal of this deployment, so an assignment names clients, and an observer sees only publications of its own Principal.
+- **Who may watch is fixed at the begin,** in rows of the publication's own. An assigned client becomes an observer if at that moment its registration stands, with the grants below. A later assignment, or a replayed begin, adds nobody to a publication that exists.
+- **Every page is checked again:** the row, the current assignment over the whole destination, the workspace, `files.publication.monitor` and `files.stat`. Withdrawing a grant or revoking the client ends it with the next call, between two pages as well; taking out an assignment does so when the process restarts with the new setting.
+- **One answer for all it may not see.** Unknown, another creator's, outside the folder and not assigned are all `not_found`; the list leaves them out.
+- **What it is not shown:** the manifest digest, request key, pending change, generation, offset, creator, tickets and staged bytes. It does see paths, states, reasons, counts, and the version and digest of what was verified, as it could with `files.stat`.
+- **`monitoring_required: true`** refuses the begin (`no_observer`) before anything is reserved, unless an observer could look right then. It is not part of the digest, and a replay ignores it: `status_scope` says what the publication has.
+- **The list is newest first** and goes back 30 days after the end. Its cursor names a place, not a moment: something that begins meanwhile is on a new first page. Page cursors belong to one reader, and an observer cannot use up the creator's.
+- **What nobody stages expires** as before, whoever is watching.
 
 ## What the vectors do not show
 

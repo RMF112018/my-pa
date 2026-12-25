@@ -879,7 +879,8 @@ def test_the_publication_overlay_is_off_and_its_worker_cannot_write_work() -> No
     app, rest = text.split("\n  my-pa-files-apply:\n", 1)
     apply, worker = rest.split("\n  my-pa-files-publication:\n", 1)
     assert '      MY_PA_FILES_PUBLICATION_ADMITTING: "false"' in app
-    assert "ADMITTING" not in apply + worker
+    assert "ADMITTING" not in apply + worker and "OBSERVERS" not in apply + worker
+    assert '      MY_PA_FILES_PUBLICATION_OBSERVERS: ""' in app
     assert all('MY_PA_FILES_PUBLICATION_ENABLED: "true"' in part for part in (app, apply, worker))
     assert "command: [python, apps/worker.py, run, --plane, publications]" in worker
     assert (

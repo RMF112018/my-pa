@@ -217,6 +217,11 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
+        # BWFP WP7: the observers' revision.
+        "file_publication_observers": (
+            "3013c0589d52",
+            frozenset({"files.publication.monitor"}),
+        ),
     }
 )
 

@@ -530,9 +530,10 @@ and My PA installs them by itself. What it promises, and what it does not, is in
 
 | Setting | Meaning |
 | --- | --- |
-| `MY_PA_FILES_PUBLICATION_ENABLED` | The five names, the worker plane and the operator's part exist. Set it on the app, the worker and `my-pa-files-apply` together. |
+| `MY_PA_FILES_PUBLICATION_ENABLED` | The six names, the worker plane and the operator's part exist. Set it on the app, the worker and `my-pa-files-apply` together. |
 | `MY_PA_FILES_PUBLICATION_ADMITTING` | A new publication may begin. App only. |
 | `MY_PA_FILES_PUBLICATION_POLL_SECONDS` | How often the worker looks for work; default 5. |
+| `MY_PA_FILES_PUBLICATION_OBSERVERS` | Who may watch whose publications (§10.4). App only; empty as shipped. |
 
 ### 10.1 Before switching on
 
@@ -547,9 +548,9 @@ and My PA installs them by itself. What it promises, and what it does not, is in
 
 1. Recreate the app and the worker with `ENABLED` true and `ADMITTING` false. The
    worker logs `file_publications.run` with counts, only when it did something.
-2. Grant the five names (`files.publication.status` with `file_publication_read`,
-   the other four with `file_publication_authoring --write`), or apply profile
-   `chatllm-data-v38`. A client also needs the single-file grants its use implies:
+2. Grant the names (`files.publication.status` with `file_publication_read`, the
+   four writes with `file_publication_authoring --write`), or apply profile
+   `chatllm-data-v39`. A client also needs the single-file grants its use implies:
    `files.write_text` for inline text, `files.upload.begin` and `.finalize`, and
    `files.mkdir` where folders are missing.
 3. Set `ADMITTING` true and recreate the app.
@@ -578,3 +579,20 @@ $DC files-close-unknown --workspace work --pending-change-id fwpnd_… --binding
   the steps of §9.4.1. It gives back the copies and the space kept as evidence; the
   file, its history and the outcome stay as they are. `outcome_changed` means that the
   command has just found that outcome itself: look at it, then ask again.
+
+### 10.4 Letting one client watch another's
+
+```
+MY_PA_FILES_PUBLICATION_OBSERVERS=mcp=SDCR;creator=<client A>;observers=<client B>|<client C>
+```
+
+- The folder is relative to the workspace, and must be over the publication's whole
+  `destination_root`. An empty one (`mcp=;creator=…`) is the whole workspace.
+- Both directions need two entries. A workspace with a `clients=` list must admit both.
+  A wrong entry stops the app at its start.
+- Each observer needs the grants `files.publication.monitor` (`file_publication_read`)
+  and `files.stat`. It can change nothing.
+- Only publications begun after that can be watched; `begin` answers
+  `status_scope: creator_and_observers`.
+- **To end it at once,** revoke the observer's `files.publication.monitor` grant. Then
+  take out the assignment and recreate the app.

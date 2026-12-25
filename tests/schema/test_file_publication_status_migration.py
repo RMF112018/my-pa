@@ -29,11 +29,13 @@ TABLE: Final = "file_publication_snapshots"
 (MIGRATION,) = (ROOT / "migrations" / "versions").glob(f"*_{REVISION}_*.py")
 _NAMESPACE: dict[str, object] = {}
 exec(compile(MIGRATION.read_text(), str(MIGRATION), "exec"), _NAMESPACE)  # noqa: S102
+#: The next revision's (WP7): its name, and what it adds to this table.
+LATER: Final = "files.publication.monitor"
 PREVIOUS: Final = str(_NAMESPACE["down_revision"])
 NEW: Final = {
     *(name.value for name in Capability if name.value.startswith("files.publication.")),
     *(name.value for name in Purpose if name.value.startswith("file_publication_")),
-}
+} - {LATER}
 
 
 def test_the_revision_is_frozen_and_grants_nothing() -> None:
@@ -115,7 +117,7 @@ def test_the_vocabulary_and_the_table_come_and_go_together(engine: Engine) -> No
     assert _there(engine)
     assert {name for each in after for name in after[each] - before[each]} == NEW
     assert all(before[each] <= after[each] for each in before)
-    assert after["capability_is_known"] >= {name.value for name in Capability}
+    assert after["capability_is_known"] >= {name.value for name in Capability} - {LATER}
     assert after["purpose_is_known"] >= {name.value for name in Purpose}
 
     command.downgrade(_config(), PREVIOUS)
@@ -144,7 +146,7 @@ def test_the_downgrade_refuses_while_an_audit_event_names_one(
 
 @pytest.mark.database
 def test_the_table_equals_its_declaration(engine: Engine) -> None:
-    command.upgrade(_config(), REVISION)
+    command.upgrade(_config(), "head")
     scratch = MetaData(schema="declared")
     for name in ("file_publications", TABLE):
         tables.METADATA.tables[f"knowledge.{name}"].to_metadata(

@@ -1116,6 +1116,9 @@ class SafeDetail(StrEnum):
     INTENT = "intent"
     ISSUANCE_ID = "issuance_id"
     MANIFEST_SHA256 = "manifest_sha256"
+    MONITORING_REQUIRED = "monitoring_required"
+    #: No assigned client could watch the publication now.
+    NO_OBSERVER = "no_observer"
     RELATIVE_PATH = "relative_path"
     REQUEST_KEY = "request_key"
 

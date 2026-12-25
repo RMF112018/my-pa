@@ -194,12 +194,13 @@
       "ec898bdc44f6",
       "be18c51d7e0f",
       "f2d04ef568b7",
-      "4e8d21b7c06f"
+      "4e8d21b7c06f",
+      "3013c0589d52"
     ],
     "heads": [
-      "4e8d21b7c06f"
+      "3013c0589d52"
     ],
-    "revision_files": 194
+    "revision_files": 195
   },
   "census": {
     "architecture": 13422,
@@ -215,21 +216,21 @@
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 35,
-      "CHATLLM_DATA_CONDITIONAL": 205,
+      "CHATLLM_DATA_CONDITIONAL": 206,
       "CHATLLM_DATA_REQUIRED": 124,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "7050a91efe14af054943364e7bd8562d6c7af29d8bf9a3cbab2cf26f29b220f7",
-    "version": "chatllm-data-v38"
+    "policy_sha256": "f45061394267117cc2ca49862094d35ad68b826699db8ac0542d85b316ab41fe",
+    "version": "chatllm-data-v39"
   },
   "counts": {
-    "alembic_revisions": 194,
-    "capability": 368,
-    "chatllm_policy_entries": 368,
+    "alembic_revisions": 195,
+    "capability": 369,
+    "chatllm_policy_entries": 369,
     "id_kind": 222,
     "purpose": 85,
-    "safe_detail": 601
+    "safe_detail": 603
   },
   "vocabulary": {
     "capability": [
@@ -377,6 +378,7 @@
       "files.publication.begin",
       "files.publication.cancel",
       "files.publication.finalize",
+      "files.publication.monitor",
       "files.publication.stage",
       "files.publication.status",
       "files.rename",
@@ -1252,6 +1254,7 @@
       "mode",
       "modified_from",
       "modified_to",
+      "monitoring_required",
       "multiple_enrollments_cover_the_scope",
       "mutations",
       "name",
@@ -1259,6 +1262,7 @@
       "namespace",
       "namespaces",
       "new_name",
+      "no_observer",
       "noncanonical_name",
       "not_disputed",
       "not_due",

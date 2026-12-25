@@ -22,6 +22,7 @@ from my_pa.application.file_publication_approval import (
     FilePublicationRequester,
     PublicationApprovals,
 )
+from my_pa.application.file_publication_observers import PublicationObservers
 from my_pa.application.file_publication_operations import FilePublicationOperations
 from my_pa.application.file_publication_staging import FilePublicationStaging, PublicationTickets
 from my_pa.application.file_publication_status import FilePublicationStatus
@@ -83,8 +84,24 @@ def compose_file_publications(
             status=FilePublicationStatus(unit_of_work=unit_of_work, limits=limits),
             workspaces=workspaces,
             limits=limits,
+            observers=PublicationObservers(
+                settings.files_publication_observer_assignments(),
+                workspaces=workspaces,
+                standing=_standing(settings, engine),
+            ),
         ),
         unit_of_work=unit_of_work,
+    )
+
+
+def _standing(settings: Settings, engine: Engine) -> DurableRemoteClientStanding | None:
+    """What a remote client may do now, read from its registration."""
+    if not settings.oauth_audience.strip():
+        return None
+    return DurableRemoteClientStanding(
+        connections=engine.begin,
+        resource=settings.oauth_audience,
+        scopes=frozenset(settings.oauth_scopes.split()),
     )
 
 
@@ -136,20 +153,11 @@ def file_publication_pass(
     It installs into the `direct` workspaces, and asks the operator for what the
     `approval` ones need; it can write to none of those.
     """
-    standing = (
-        DurableRemoteClientStanding(
-            connections=publications.engine.begin,
-            resource=settings.oauth_audience,
-            scopes=frozenset(settings.oauth_scopes.split()),
-        )
-        if settings.oauth_audience.strip()
-        else None
-    )
     worker = FilePublicationWorker(
         name=name,
         ledger=publications.ledger,
         workspaces=workspaces,
-        standing=standing,
+        standing=_standing(settings, publications.engine),
         remote_writes_enabled=settings.remote_writes_enabled,
     )
     requester = FilePublicationRequester(

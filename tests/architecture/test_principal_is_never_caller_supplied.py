@@ -825,7 +825,13 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     ),
     # BWFP WP6: the same `creator`, which `_file_publication` builds from the request's
     # authorization, passed on to that ledger and to the same partitioned repository.
-    "application/file_publication_operations.py": (("creator", "principal_id"),),
+    # BWFP WP7: `reader` is built the same way for whoever asks to watch, and `found` is
+    # an observer's registration, refused unless it is the same Principal's.
+    "application/file_publication_observers.py": (("found", "principal_id"),),
+    "application/file_publication_operations.py": (
+        *((("creator", "principal_id"),) * 2),
+        *((("reader", "principal_id"),) * 2),
+    ),
     "application/file_publication_status.py": (("creator", "principal_id"),) * 2,
     "application/goodnotes.py": (
         ("page", "principal_id"),

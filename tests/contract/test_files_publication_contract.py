@@ -521,9 +521,9 @@ def test_refusal_details_map_to_existing_public_codes() -> None:
 # ---- the names are registered, and single-file behavior is unchanged ----------------------
 
 
-def test_the_five_names_are_registered_and_served_only_when_composed() -> None:
+def test_the_six_names_are_registered_and_served_only_when_composed() -> None:
     names = set(TABLES["operations"])
-    assert len(names) == 5
+    assert len(names) == 6
     assert names == {capability.value for capability in FILE_PUBLICATION_CAPABILITIES}
     assert names <= {tool.name for tool in TOOLS}
     assert names <= {capability.value for capability in _HANDLERS}

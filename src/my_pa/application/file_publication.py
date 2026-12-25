@@ -435,8 +435,19 @@ class FilePublicationLedger:
 
     # ---- begin ----------------------------------------------------------------------
 
-    def begin(self, creator: PublicationCreator, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Admit one inventory whole, or refuse it whole; the same key and digest replays."""
+    def begin(
+        self,
+        creator: PublicationCreator,
+        request: Mapping[str, Any],
+        *,
+        observers: Sequence[str] = (),
+        monitoring_required: bool = False,
+    ) -> dict[str, Any]:
+        """Admit one inventory whole, or refuse it whole; the same key and digest replays.
+
+        `observers` are the clients that may watch it. They are fixed here: a replay
+        answers the publication as it began.
+        """
         inventory = parse_inventory(request)
         workspace_id = str(request["workspace_id"])
         space = self._spaces.get(workspace_id)
@@ -472,6 +483,8 @@ class FilePublicationLedger:
                 return replayed
             if not self._limits.admitting:
                 raise PublicationRefusal("request", "admissions_paused")
+            if monitoring_required and not observers:
+                raise PublicationRefusal("monitoring_required", "no_observer")
             entries: list[Mapping[str, Any]] = request["entries"]
             self._preflight(space, str(request["destination_root"]), entries, inventory.parents)
             self._expire_idle(rows, creator.principal_id, now, limit=self._limits.live_global)
@@ -506,6 +519,7 @@ class FilePublicationLedger:
                 ],
                 items=[self._item(entry) for entry in entries],
                 needs=needs,
+                observers=observers,
             )
         return self._begun(publication, replayed=False)
 

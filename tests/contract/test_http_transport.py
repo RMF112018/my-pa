@@ -633,7 +633,7 @@ _UNCOMPOSED_CAPABILITIES = frozenset(
         *SCHEDULE_SCENARIO_CAPABILITIES,
         # Files workspace WP5: the 17 `files.*` names (no workspace root here).
         *FILES_WORKSPACE_CAPABILITIES,
-        # BWFP WP6: the 5 publication names (scopeless, switch off).
+        # BWFP WP6: the 6 publication names (scopeless, switch off).
         *FILE_PUBLICATION_CAPABILITIES,
         # Communications intelligence WP4-S5: the 3 reads (scopeless, read switch off).
         *COMMUNICATIONS_READ_CAPABILITIES,

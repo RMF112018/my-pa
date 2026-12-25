@@ -31,6 +31,13 @@
    "replay_scope": "none",
    "remote_key": "none"
   },
+  "files.publication.monitor": {
+   "effect": "read",
+   "proposed_purpose": "file_publication_read",
+   "additional_authority": "files.stat, and the operator's assignment now and at begin, rechecked per page",
+   "replay_scope": "none",
+   "remote_key": "none"
+  },
   "files.publication.cancel": {
    "effect": "write",
    "proposed_purpose": "file_publication_authoring",
@@ -452,6 +459,11 @@
    "operations": "all",
    "meaning": "unknown, another creator's, or not visible: one answer"
   },
+  "no_observer": {
+   "code": "unsupported",
+   "operations": "begin",
+   "meaning": "monitoring_required, and no assigned client could watch it now"
+  },
   "denied": {
    "code": "denied",
    "operations": "all",
@@ -561,7 +573,5 @@
    "note": "one decision per mutation; grouping needs its own binding"
   }
  ],
- "deferred": [
-  "observer discovery, ACLs, grants and status variants (F10, WP7)"
- ]
+ "deferred": []
 }

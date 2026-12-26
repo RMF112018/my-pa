@@ -1197,3 +1197,58 @@ def test_a_root_under_an_acl_shares_nothing_by_its_mode(
 
     monkeypatch.setattr(store_module.os, "getxattr", ask, raising=False)
     assert _modes(_written(root)) == ({0o644}, {0o755})
+
+
+def test_a_folder_under_an_acl_is_not_opened_to_the_group_of_the_root(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root.chmod(0o775)
+    governed = root / "d"
+    governed.mkdir()
+    there = governed.stat().st_ino
+
+    def ask(descriptor: int, _name: str) -> bytes:
+        if os.fstat(descriptor).st_ino == there:
+            return b"entries"
+        raise OSError(errno.EOPNOTSUPP, "none")
+
+    monkeypatch.setattr(store_module.os, "getxattr", ask, raising=False)
+    store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+    store.write_text("d/t.txt", "text")
+    store.mkdir("d/sub")
+    store.write_text("beside.txt", "text")
+    assert not (governed / "t.txt").stat().st_mode & 0o020
+    assert not (governed / "sub").stat().st_mode & 0o020
+    assert (root / "beside.txt").stat().st_mode & 0o020
+
+
+@pytest.mark.parametrize(
+    ("mode", "member", "read_only", "warned"),
+    [
+        (0o775, False, False, True),
+        (0o775, True, False, False),
+        (0o755, False, False, False),
+        (0o775, False, True, False),
+    ],
+)
+def test_a_service_outside_the_group_of_a_shared_root_says_so_once(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: int,
+    member: bool,
+    read_only: bool,
+    warned: bool,
+) -> None:
+    root.chmod(mode)
+    group = root.stat().st_gid
+    monkeypatch.setattr(store_module.os, "geteuid", lambda: 10001)
+    monkeypatch.setattr(store_module.os, "getegid", lambda: group + 1)
+    monkeypatch.setattr(store_module.os, "getgroups", lambda: [group] if member else [])
+    with caplog.at_level("WARNING", logger="my_pa.files.store"):
+        FilesystemFileWorkspaceStore(
+            root, require_read_only_mount=read_only, read_only_probe=lambda _fd: True
+        )
+    messages = [each.getMessage() for each in caplog.records]
+    assert len(messages) == (1 if warned else 0)
+    assert not any(str(root) in each for each in messages)

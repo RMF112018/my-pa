@@ -148,6 +148,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import logging
 import os
 import secrets
 import shutil
@@ -297,6 +298,8 @@ def _platform_supported() -> bool:
         and hasattr(os, "pwrite")
     )
 
+
+_LOG: Final = logging.getLogger("my_pa.files.store")
 
 #: Linux reports the umask here (`Umask:`, since 4.7) without changing it.
 _PROC_STATUS: Final = Path("/proc/self/status")
@@ -747,6 +750,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         self._identity: Final = (status.st_dev, status.st_ino)
         self._reserve: Final = _bounded_int(disk_reserve_bytes, "disk_reserve_bytes", 0)
         self._umask: Final = _process_umask()
+        if (
+            not require_read_only_mount
+            and status.st_mode & _GROUP_WRITE
+            and os.geteuid() != 0
+            and status.st_gid not in (os.getegid(), *os.getgroups())
+        ):
+            # Not refused: everything works, but nobody else can edit what is made here.
+            _LOG.warning(
+                "a file workspace root is shared with group %d, which this service is not in: "
+                "new files are writable by the service alone",
+                status.st_gid,
+            )
         # Optional SDCR-specific closed-world rule, configured outside this
         # writable workspace. No policy is imposed on other workspaces.
         self._sdcr_placement_gate: Final = sdcr_placement_gate
@@ -794,14 +809,16 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         """What a new object in `directory` gets. The workspace root says who shares it.
 
         Files here belong to the service; the root's group is how a person edits
-        them. Not where the root has an ACL (its mode bits say nothing then), nor
-        where the umask keeps the group from reading.
+        them. Not where the root or `directory` has an ACL (it says who may write
+        then, not the mode bits), nor where the umask keeps the group from reading.
         """
+        under_acl = _has_folder_acl(directory)
         with ExitStack() as stack:
             root = self._open_root(stack)
             status = os.fstat(root)
             shared = (
-                status.st_mode & _GROUP_WRITE
+                not under_acl
+                and status.st_mode & _GROUP_WRITE
                 and not self._umask & _GROUP_READ
                 and not _has_folder_acl(root)
             )
@@ -809,7 +826,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             file_mode=_FILE_MODE & ~self._umask,
             directory_mode=_DIRECTORY_MODE & ~self._umask,
             group=status.st_gid if shared else None,
-            under_acl=_has_folder_acl(directory),
+            under_acl=under_acl,
         )
 
     @staticmethod

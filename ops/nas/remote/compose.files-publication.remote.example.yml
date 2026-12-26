@@ -22,6 +22,7 @@ services:
     image: "${MY_PA_APP_IMAGE_ID:?exact my-pa image id required}"
     platform: linux/amd64
     user: "${MY_PA_REMOTE_UID:?dedicated non-root uid required}:${MY_PA_REMOTE_GID:?dedicated non-root gid required}"
+    group_add: ["100"]  # DSM `users`, the group of the MCP folder: runbook section 2
     init: true
     restart: unless-stopped
     stop_grace_period: 60s

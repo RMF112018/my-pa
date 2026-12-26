@@ -7,6 +7,7 @@
 # the subtree first; live-gate.py refuses a read-only, too-broad or overlapping mount.
 services:
   my-pa-mcp-remote:
+    group_add: ["100"]  # DSM `users`, the group of the MCP folder: runbook section 2
     environment:
       MY_PA_FILES_WORKSPACE_ROOT: /srv/my-pa/workspaces/mcp
       MY_PA_FILES_WORKSPACE_ID: mcp

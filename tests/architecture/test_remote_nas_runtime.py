@@ -702,6 +702,7 @@ def test_files_workspace_overlays_bind_one_writable_subtree(overlay: str, servic
     assert body == [
         "services:",
         f"  {service}:",
+        '    group_add: ["100"]  # DSM `users`, the group of the MCP folder: runbook section 2',
         "    environment:",
         "      MY_PA_FILES_WORKSPACE_ROOT: /srv/my-pa/workspaces/mcp",
         "      MY_PA_FILES_WORKSPACE_ID: mcp",
@@ -891,6 +892,7 @@ def test_the_publication_overlay_is_off_and_its_worker_cannot_write_work() -> No
     assert worker.count("/volume1/homes/bfetting/Work") == 1
     assert "APPLY" not in worker and "ports:" not in worker
     assert "    networks: [data-plane]" in worker
+    assert '    group_add: ["100"]' in worker  # a person edits what it installs by the group
     configured = "MY_PA_FILES_WORKSPACES: "
     served = (ROOT / "ops/nas/remote/compose.files-work.remote.example.yml").read_text(
         encoding="utf-8"

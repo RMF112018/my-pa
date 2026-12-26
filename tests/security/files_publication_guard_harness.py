@@ -36,10 +36,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from tests.unit.test_file_workspace_application import NOW, PRINCIPAL, _Rows
 
 from my_pa.application.file_publication import AttemptStart, InstallOutcome
@@ -86,6 +88,19 @@ def swap(directory: int, first: str, second: str) -> None:
         raise OSError(code, os.strerror(code))
 
 
+def without_exchange(monkeypatch: Any) -> None:  # noqa: ANN401
+    """The store on a volume like DSM's (kernel 4.4, btrfs): `EINVAL` to every exchange."""
+    real = store_module._rename_at
+
+    def refused(flag: int, *names: Any) -> None:  # noqa: ANN401
+        if flag == store_module._EXCHANGE:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        real(flag, *names)
+
+    refused.refuses = True  # type: ignore[attr-defined]
+    monkeypatch.setattr(store_module, "_rename_at", refused)
+
+
 def _refused_exchange(event: dict[str, Any]) -> bool:
     """An exchange or exclusive rename that failed changed nothing."""
     return event["call"] in {"exchange", "rename-exclusive"} and event["errno"] is not None
@@ -125,7 +140,11 @@ class Recorder:
             event
             for event in self.events
             if (event["original_is_destination"] and not _refused_exchange(event))
-            or (event["original_is_source"] and event["call"] != "link")
+            or (
+                event["original_is_source"]
+                and event["call"] != "link"
+                and not _refused_exchange(event)
+            )
         ]
 
     @property
@@ -238,8 +257,9 @@ def recorded(
                 named,
                 code,
             )
-            if exchanged and named and code is None:
-                act("exchange")
+            installs = exchanged or (name.startswith(".install-") and not name.endswith(".out"))
+            if installs and named and code is None:
+                act("exchange")  # the new object has just got the name, by one call or two
 
     def swapped(directory: int, first: str, second: str) -> None:
         real_swap(directory, first, second)
@@ -255,6 +275,8 @@ def recorded(
     os.link, os.rename, os.replace = (two_names(c) for c in ("link", "rename", "replace"))
     os.unlink, os.rmdir = (one_name(c) for c in ("unlink", "rmdir"))
     os.open, os.fsync = opened, synced
+    if hasattr(real_flagged, "refuses"):
+        flagged.refuses = True  # type: ignore[attr-defined]
     store_module._rename_at = flagged
     module.swap = swapped  # type: ignore[attr-defined]
     try:
@@ -372,9 +394,11 @@ class World:
         self.target.write_bytes(ORIGINAL)
         return self.store.stat("f").version
 
-    @property
+    @cached_property
     def exchanges(self) -> bool:
         """Whether this volume swaps two names in one call, asked outside the store."""
+        if hasattr(store_module._rename_at, "refuses"):
+            return False
         names = [self.root.parent / f"swap-{n}" for n in range(2)]
         for name in names:
             name.touch()
@@ -387,6 +411,24 @@ class World:
             os.close(directory)
             for name in names:
                 name.unlink()
+        return True
+
+    @property
+    def replaces(self) -> bool:
+        """Whether a publication may replace here: by an exchange, or by two safe renames."""
+        first, second = (self.root.parent / f"move-{n}" for n in range(2))
+        first.touch()
+        directory = os.open(self.root.parent, os.O_RDONLY)
+        try:
+            store_module._rename_at(
+                store_module._EXCLUSIVE, directory, first.name, directory, second.name
+            )
+        except OSError:
+            return self.exchanges
+        finally:
+            os.close(directory)
+            for name in (first, second):
+                name.unlink(missing_ok=True)
         return True
 
     def stage(
@@ -586,8 +628,10 @@ class World:
 SWAPPING = ("after-preimage-link", "after-exchange")
 
 
-def _child(base: str, state: str, change_id: str, point: str) -> None:
+def _child(base: str, state: str, change_id: str, point: str, volume: str) -> None:
     """Approve `change_id` and die at `point` (the link refused, for the refusal points)."""
+    if volume == "no-exchange":  # the parent's patch does not reach this process
+        without_exchange(pytest.MonkeyPatch())
     world = World(Path(base), Path(state))
 
     def die(event: str) -> None:
@@ -625,4 +669,4 @@ def emit(record: dict[str, Any]) -> None:
 
 
 if __name__ == "__main__":
-    _child(*sys.argv[1:5])
+    _child(*sys.argv[1:6])

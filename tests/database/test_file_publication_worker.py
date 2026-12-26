@@ -139,6 +139,25 @@ def test_a_dead_workers_replacement_is_settled_with_its_history(
     assert len([each for each in _attempts(bench) if attempt_preimage_id(each) == kept]) == 1
 
 
+def test_a_file_a_dead_worker_moved_out_is_put_back(bench: Bench) -> None:
+    """Where names cannot be exchanged, a death can leave the path without its file.
+
+    The moves change the file's version token, so the item is a conflict and not retried.
+    """
+    publication = _sealed(bench, [_replacing(bench)])
+    killed("work", _child(bench, worker="worker-1", point="gap"))
+    target = bench.roots["direct"] / "a"
+    assert not target.exists()
+
+    bench.at += 61
+    assert bench.worker("worker-2").run_once(PRINCIPAL) == publication
+    conflict = ("conflict", "external_change_detected")
+    assert _states(bench, publication) == ("FAILED", {"a": conflict})
+    assert target.read_bytes() == OLD and target.stat().st_nlink == 1
+    assert _history(bench) == {}
+    assert list((bench.roots["direct"] / ".my-pa" / "versions").iterdir()) == []
+
+
 def test_a_worker_still_in_its_store_call_is_left_alone(bench: Bench) -> None:
     """Its lease ran out, but it holds the staged object: nothing is settled under it."""
     publication = _sealed(bench, [_replacing(bench)])
@@ -193,9 +212,12 @@ def test_another_writers_file_is_history_and_the_item_a_conflict(
     publication = _sealed(bench, [_replacing(bench)])
     target, theirs = bench.roots["direct"] / "a", bench.roots["direct"] / "theirs"
     real = module._rename_at
+    intruded: list[bool] = []
 
     def exchange(*arguments: Any) -> None:  # noqa: ANN401 - the store's own signature
-        if arguments[-1] == "a":
+        # Before the first rename that touches the path: the exchange, or the move out.
+        if "a" in arguments and not intruded:
+            intruded.append(True)
             theirs.write_bytes(b"their work")
             theirs.replace(target)
         real(*arguments)

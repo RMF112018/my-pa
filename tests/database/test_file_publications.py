@@ -853,12 +853,11 @@ def test_a_writer_in_the_window_makes_the_item_a_conflict_and_loses_nothing(
 def test_a_replace_that_skipped_the_ledger_is_refused_by_the_store_and_the_operator(
     bench: Bench, workspace: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The last two layers on a volume that cannot exchange names, the ledger's check removed."""
+    """The last two layers on a volume that can only overwrite, the ledger's check removed."""
     area = "direct" if workspace == "direct" else "work"
     publication_id, target = _forged_replace(bench, workspace, area)
-    monkeypatch.setattr(
-        store_module.FilesystemFileWorkspaceStore, "_can_exchange", lambda *_a: False
-    )
+    for asked in ("_can_exchange", "_can_move_out"):
+        monkeypatch.setattr(store_module.FilesystemFileWorkspaceStore, asked, lambda *_a: False)
     before, token = identity(target), bench.stores[area].stat("f").version
     bench.claim()
     item = bench.item(publication_id, "f")

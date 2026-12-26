@@ -610,6 +610,28 @@ def test_an_apply_that_died_at_the_target_is_settled_by_what_it_left(
     assert bench.staged("work") == []
 
 
+def test_an_old_file_a_dead_apply_moved_out_is_put_back(bench: Bench) -> None:
+    """Where names cannot be exchanged, `files-reconcile` ends the time without a file."""
+    publication = _sealed(bench, _replacing(bench))
+    bench.requester().run_once(PRINCIPAL)
+    first = _asked(bench)["a"]
+    killed("approve", _child(bench, change=first, point="gap"))
+    assert _visible(bench) == {}
+    for _restart in range(2):
+        bench = _restarted(bench)
+        bench.operator.reconcile("work")
+        assert _visible(bench) == {"a": OLD}
+        assert _states(bench, publication)[1]["a"][0] == "retryable_error"
+        assert _versions(bench) == {}
+        assert (bench.roots["work"] / "a").stat().st_nlink == 1
+    # The moves changed the file's version token, so the next try is a conflict.
+    bench.requester().run_once(PRINCIPAL)
+    for change in _asked(bench).values():
+        assert bench.approve(change)["reason"] == "external_change_detected"
+    assert _visible(bench) == {"a": OLD}
+    assert _states(bench, publication)[1]["a"] == ("conflict", "external_change_detected")
+
+
 def test_a_file_that_was_just_linked_is_found_installed(bench: Bench) -> None:
     publication = _sealed(bench, entry("a"))
     bench.requester().run_once(PRINCIPAL)
@@ -769,9 +791,12 @@ def _displaced(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]
     bench.requester().run_once(PRINCIPAL)
     change_id, target = _asked(bench)["a"], bench.roots["work"] / "a"
     real = store_module._rename_at
+    intruded: list[bool] = []
 
     def raced(*arguments: Any) -> Any:
-        if arguments[-1] == "a":
+        # Before the first rename that touches the path: the exchange, or the move out.
+        if "a" in arguments and not intruded:
+            intruded.append(True)
             other = target.with_name("other")
             other.write_bytes(b"another writer")
             other.rename(target)

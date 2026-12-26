@@ -585,7 +585,7 @@ class FilePublicationLedger:
         if support is not None and support.create_exclusive is False:
             raise PublicationRefusal("entries", StrategyRefusal.CODE.lower())
         if support is not None and support.conditional_replace is False:
-            # A volume that cannot exchange names or link: every replace, before
+            # A volume that cannot link, or rename safely: every replace, before
             # anything is reserved (the store would refuse it before the target too).
             for index, entry in enumerate(entries):
                 if entry["intent"] == "replace":

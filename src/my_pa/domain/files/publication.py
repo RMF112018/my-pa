@@ -113,8 +113,9 @@ class ReplacementStrategy(StrEnum):
     """
 
     #: Replace only: hard-link the observed inode into `versions`, exchange the
-    #: staged object into the name in one call, then examine what came out. Only
-    #: on a mount whose store can exchange names (`PublicationSupport`).
+    #: staged object into the name in one call (or, without an exchange, in two
+    #: renames that do not overwrite), then examine what came out. Only on a
+    #: mount whose store can do one of them (`PublicationSupport`).
     PRESERVE_BY_LINK = "preserve_by_link_v1"
     #: Create only: a first name, never over an existing entry.
     CREATE_EXCLUSIVE = "create_exclusive_v1"
@@ -235,8 +236,8 @@ class PublicationSupport:
 
     `create_exclusive` and `conditional_replace` are `None` where the caller's
     mount is read-only and only the apply mount can answer. `conditional_replace`
-    is whether names can be exchanged atomically and hard links made, which the
-    exchange-then-examine replacement needs (owner decision 2026-12-22).
+    is whether hard links can be made, and names exchanged or at least renamed
+    without overwriting (owner decisions 2026-12-22 and 2026-12-26).
     """
 
     create_exclusive: bool | None

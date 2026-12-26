@@ -86,24 +86,28 @@ the path, best effort, so the path is not left absent.
 replacement never renames over a name: the observed file is hard-linked into
 `versions/<preimage id>`, the staged object is exchanged with the name in one
 call (`renameatx_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), and what came
-out is examined. The observed file coming out is success. Anything else is a
-writer outside the product that changed the name after the last re-check: its
-object is *not* put back (a put-back moves its version token, so it would not be
-preservation; owner decision 2026-12-22). It is kept, single-named and
-unedited, as `versions/<displaced id>`, and the call raises
-`ExternalChangeDisplaced` naming the preimage, the displaced version and the
-installed one, so the item settles as a conflict and nothing is credited as
-applied. A directory, symlink or special file found there is kept the same way
-and reported by kind (`displaced_kind`): it is never a readable version. A
-failed sync or cleanup after the exchange never hides that outcome. POSIX has no
-compare-and-exchange, so that interval cannot be closed; what it can no longer
-do is lose bytes. A process that dies between the exchange and the examination
-leaves the displaced object under `versions/.install-<id>`, never unlinked. A
-filesystem without the exchange or hard links is refused before the file is
-touched, and a create without a link or an exclusive rename likewise. The
-version returned is read from the descriptor
-held since staging, never from the name alone. Which kind an upload is, is part
-of its staging name (`_PUBLICATION_SUFFIX`), not an argument a caller may omit.
+out is examined. A volume that cannot exchange names (btrfs on DSM's 4.4 kernel)
+does it in two renames that do not overwrite: the old object out to
+`versions/.install-<id>.out`, then the new one in (owner decision 2026-12-26).
+Between them the name is absent; a failure or `recover_upload` puts it back. The
+observed file coming out is success. Anything else is a writer outside the
+product that changed the name after the last re-check: its object is *not* put
+back (a put-back moves its version token, so it would not be preservation; owner
+decision 2026-12-22). It is kept, single-named and unedited, as
+`versions/<displaced id>`, and the call raises `ExternalChangeDisplaced` naming
+the preimage, the displaced version and the installed one, so the item settles
+as a conflict and nothing is credited as applied. A directory, symlink or
+special file found there is kept the same way and reported by kind
+(`displaced_kind`): it is never a readable version. A failed sync or cleanup
+after the exchange never hides that outcome. POSIX has no compare-and-exchange,
+so that interval cannot be closed; what it can no longer do is lose bytes. A
+process that dies between the exchange and the examination leaves the displaced
+object under `versions/.install-<id>`, never unlinked. A filesystem without hard
+links or either kind of rename is refused before the file is touched, and a
+create without a link or an exclusive rename likewise. The version returned is
+read from the descriptor held since staging, never from the name alone. Which
+kind an upload is, is part of its staging name (`_PUBLICATION_SUFFIX`), not an
+argument a caller may omit.
 
 **Hard links.** A regular file with `st_nlink > 1` may be a host hard link to a
 file outside the root, so its bytes are never read out: preview, download,
@@ -152,7 +156,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISREG
-from typing import Final
+from typing import Final, NoReturn
 
 from my_pa.contracts.ports import (
     FileWorkspaceBusyError,
@@ -258,6 +262,8 @@ _ACL_ATTRIBUTES: Final = ("system.syno_acl_self", "system.syno_acl_inherit")
 _SLOT_PREFIX: Final = ".install-"
 #: The empty file `_can_exchange` asks with, beside its slot.
 _PROBE_SUFFIX: Final = ".probe"
+#: What a replacement moved out of the path, beside its slot (no exchange here).
+_OUT_SUFFIX: Final = ".out"
 #: `renameatx_np` (macOS) and `renameat2` (Linux) flags: exclusive, exchange.
 _EXCLUSIVE, _EXCHANGE = (0x4, 0x2) if sys.platform == "darwin" else (0x1, 0x2)
 #: A mount or directory this process may not write.
@@ -1729,6 +1735,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 return FileWorkspacePublication(entry=entry)
             versions = self._control(stack, VERSIONS, create=False)
             if versions is not None:
+                named = self._moved_back(
+                    versions, held, parent, file_path.name, named, preimage_version_id
+                )
                 replaced = self._recovered(versions, held, named, preimage_version_id, claimed)
             elif held is not None and os.fstat(held).st_nlink == 1:
                 replaced = None  # it died before it needed a place for the old file
@@ -1743,7 +1752,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             if isinstance(replaced, _Displaced):
                 raise self._displacement(preimage_version_id, replaced, entry, durable=durable)
             # A slot that would not go is a second name of the preimage.
-            durable &= self._lstat(versions, f"{_SLOT_PREFIX}{preimage_version_id}") is None
+            slot = f"{_SLOT_PREFIX}{preimage_version_id}"
+            durable &= self._lstat(versions, slot) is None
+            durable &= self._lstat(versions, f"{slot}{_OUT_SUFFIX}") is None
             if entry is None or not durable:
                 raise self._uncertain(
                     UncertainInstall.UNVERIFIED, versions, preimage_version_id, replaced
@@ -1798,6 +1809,36 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             raise _refuse("upload_id", FilesReason.UNSUPPORTED_ENTRY)
         return descriptor
 
+    def _moved_back(
+        self,
+        versions: int,
+        held: int | None,
+        parent: int | None,
+        name: str,
+        named: os.stat_result | None,
+        preimage: str,
+    ) -> os.stat_result | None:
+        """What is at the path once a move-out that never installed is taken back.
+
+        The slot tells: the install renames it away, so with both names there the
+        process died in between, and the path is absent or someone else's.
+        """
+        slot = f"{_SLOT_PREFIX}{preimage}"
+        out = f"{slot}{_OUT_SUFFIX}"
+        moved = self._lstat(versions, out)
+        if moved is None or self._lstat(versions, slot) is None:
+            return named
+        if parent is not None and self._put_back(versions, out, moved, parent, name):
+            return self._lstat(parent, name)
+        kept = self._lstat(versions, preimage)
+        if parent is None or kept is None:
+            names = (slot, out) if kept is None else (preimage, slot, out)
+            raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=names)
+        if self._lstat(parent, name) is None:
+            raise _unavailable()  # the volume will not rename now: ask again later
+        staged = None if held is None else os.fstat(held)
+        self._name_taken(versions, slot, staged, parent, name, moved, preimage, kept)
+
     def _recovered(
         self,
         versions: int,
@@ -1810,11 +1851,19 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
         The order `_replace_bound` works in: slot, probe, preimage, exchange,
         then the slot's object is dropped or kept, and the staging name goes last.
+        Without an exchange, what came out has a name of its own (`_OUT_SUFFIX`).
         """
         slot, other = f"{_SLOT_PREFIX}{preimage}", displaced_version_id(preimage)
         probe = f"{slot}{_PROBE_SUFFIX}"
         staged = None if held is None else os.fstat(held)
+        asked = self._lstat(versions, f"{probe}{_OUT_SUFFIX}")
+        if asked is not None and S_ISREG(asked.st_mode) and not asked.st_size:
+            self._dropped(versions, f"{probe}{_OUT_SUFFIX}")
         tried, placed = self._lstat(versions, probe), self._lstat(versions, slot)
+        if placed is None:
+            placed = self._lstat(versions, f"{slot}{_OUT_SUFFIX}")
+            if placed is not None:
+                slot += _OUT_SUFFIX  # the install took the slot's own name away
         kept, foreign = self._lstat(versions, preimage), self._lstat(versions, other)
         if tried is not None:
             swapped = staged is not None and _same_inode(tried, staged)
@@ -1861,7 +1910,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         if ours:
             # Never exchanged, but someone else has the name: `kept` may be the only copy.
             self._dropped(versions, slot)
-            raise self._unproven(versions, preimage, kept)
+            raise self._unproven(versions, preimage, kept, *(() if foreign is None else (other,)))
         if placed is not None:
             if _same_inode(placed, kept):
                 self._dropped(versions, slot)  # the caller looks whether it went
@@ -1951,6 +2000,106 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         os.rename(probe, slot, src_dir_fd=versions, dst_dir_fd=versions)
         return True
 
+    def _can_move_out(self, versions: int, slot: str) -> bool:
+        """Whether this volume renames without overwriting, asked with a private file."""
+        probe = f"{slot}{_PROBE_SUFFIX}"
+        moved = f"{probe}{_OUT_SUFFIX}"
+        _close(os.open(probe, _CREATE_FLAGS, _STAGED_MODE, dir_fd=versions))
+        try:
+            _rename_at(_EXCLUSIVE, versions, probe, versions, moved)
+        except OSError as error:
+            os.unlink(probe, dir_fd=versions)
+            if error.errno in _RENAME_UNSUPPORTED:
+                return False
+            raise
+        os.unlink(moved, dir_fd=versions)
+        return True
+
+    def _install_by_moving(
+        self,
+        versions: int,
+        slot: str,
+        parent: int,
+        name: str,
+        staged: os.stat_result,
+        preimage: str,
+        current: os.stat_result,
+    ) -> str:
+        """Without an exchange: move what is at the name out, then give it the slot's object.
+
+        Neither rename overwrites, so no writer's object is lost. Between the two
+        the name is absent. Returns the name under `versions` of what came out,
+        which is then examined as after an exchange. A failure in between puts it
+        back and is raised as it came; after a death `recover_upload` does that.
+        """
+        out = f"{slot}{_OUT_SUFFIX}"
+        try:
+            _rename_at(_EXCLUSIVE, parent, name, versions, out)
+            _rename_at(_EXCLUSIVE, versions, slot, parent, name)
+        except BaseException as error:
+            # An error is not proof that nothing happened: only the names count.
+            try:
+                moved, there = self._lstat(versions, out), self._lstat(parent, name)
+            except OSError:
+                # Not to be seen, but this rename overwrites nothing: it is always safe.
+                if self._attempted(_rename_at, _EXCLUSIVE, versions, out, parent, name):
+                    raise error from None
+                raise self._unproven(versions, preimage, current, slot, out) from None
+            if moved is None:
+                if isinstance(error, FileNotFoundError):
+                    raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED) from None
+                raise
+            if there is not None and _same_inode(there, staged):
+                if isinstance(error, OSError):
+                    return out
+                raise self._unproven(versions, preimage, current, out) from None
+            if self._put_back(versions, out, moved, parent, name):
+                raise
+            self._name_taken(versions, slot, staged, parent, name, moved, preimage, current)
+        return out
+
+    def _put_back(
+        self, versions: int, out: str, moved: os.stat_result, parent: int, name: str
+    ) -> bool:
+        """Give what was moved out its name again, unless the name is taken; tried twice."""
+        for _try in range(2):
+            with suppress(OSError):
+                _rename_at(_EXCLUSIVE, versions, out, parent, name)
+            there = self._seen(parent, name)
+            if there is not None:
+                break
+        back = there is not None and _same_inode(there, moved)
+        if back:
+            self._attempted(os.fsync, parent)
+            self._attempted(os.fsync, versions)
+        return back
+
+    def _name_taken(
+        self,
+        versions: int,
+        slot: str,
+        staged: os.stat_result | None,
+        parent: int,
+        name: str,
+        moved: os.stat_result,
+        preimage: str,
+        current: os.stat_result,
+    ) -> NoReturn:
+        """What was moved out could not go back: keep every object, and say where each is."""
+        out = f"{slot}{_OUT_SUFFIX}"
+        if self._seen(parent, name) is None:
+            # Not taken: the volume will not rename. The file is missing until it does.
+            raise self._unproven(versions, preimage, current, slot, out)
+        kept_id, _, _ = self._keep_displaced(versions, out, moved, current, preimage)
+        names: tuple[str, ...] = () if kept_id == preimage else (kept_id,)
+        # The slot goes last: `out` without it would say that the install happened.
+        placed = self._seen(versions, slot)
+        if placed is not None and staged is not None and _same_inode(placed, staged):
+            self._dropped(versions, slot)  # what was to be installed, never at the name
+        elif placed is not None:
+            names += (slot,)
+        raise self._unproven(versions, preimage, current, *names)
+
     def _replace_bound(
         self,
         staging: int,
@@ -1964,11 +2113,12 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
     ) -> _Displaced | None:
         """Preserve `current` by a hard link and exchange the staged object into its name.
 
+        Where the volume cannot exchange names, `_install_by_moving` does it in two.
         Returns `None` when what came out was `current`, or another writer's
         object as it is now kept.
         """
         slot = f"{_SLOT_PREFIX}{preimage}"
-        for taken in (preimage, slot):
+        for taken in (preimage, slot, f"{slot}{_OUT_SUFFIX}"):
             if self._lstat(versions, taken) is not None:
                 raise _refuse("preimage_version_id", FilesReason.EXISTS)
         try:
@@ -1984,7 +2134,8 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         linked = attempted = False
         slot_is_ours = True
         try:
-            if not self._can_exchange(versions, slot):
+            exchanges = self._can_exchange(versions, slot)
+            if not exchanges and not self._can_move_out(versions, slot):
                 raise StrategyRefusal("exchange_unsupported")
             self._recheck(parent, name, current, "path")
             self._after_recheck("publish")
@@ -2013,9 +2164,15 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 slot_is_ours = placed is not None and _same_inode(placed, staged)
                 raise _refuse("upload_id", FilesReason.EXTERNAL_CHANGE_DETECTED)
             os.fsync(versions)
-            attempted = True
+            came_out = slot
+            if not exchanges:
+                came_out = self._install_by_moving(
+                    versions, slot, parent, name, staged, preimage, current
+                )
+            attempted = exchanges
             try:
-                _rename_at(_EXCHANGE, versions, slot, parent, name)
+                if exchanges:
+                    _rename_at(_EXCHANGE, versions, slot, parent, name)
             except OSError as error:
                 # An error is not proof that nothing happened: an exchange that
                 # took effect is examined below like any other.
@@ -2037,9 +2194,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             if slot_is_ours:
                 self._dropped(versions, slot)
             self._dropped(versions, f"{slot}{_PROBE_SUFFIX}")
+            self._dropped(versions, f"{slot}{_PROBE_SUFFIX}{_OUT_SUFFIX}")
             if linked:
                 self._dropped(versions, preimage)
             raise
+        slot = came_out
         displaced = self._seen(versions, slot)
         if displaced is None:
             raise self._unproven(versions, preimage, current, slot)
@@ -2175,7 +2334,8 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         return displaced_id, kept, synced
 
     def publication_support(self) -> PublicationSupport:
-        """Asked with private files under `versions` only: exclusive create, links, exchange."""
+        """Asked with private files under `versions` only: exclusive create, links, and
+        an exchange of names or a rename that does not overwrite."""
         with ExitStack() as stack, _translated():
             try:
                 versions = self._control(stack, VERSIONS, create=True)
@@ -2204,7 +2364,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                         raise
                 else:
                     _close(os.open(source, _CREATE_FLAGS, _STAGED_MODE, dir_fd=versions))
-                    replace = self._can_exchange(versions, source)
+                    replace = self._can_exchange(versions, source) or self._can_move_out(
+                        versions, source
+                    )
                 return PublicationSupport(create_exclusive=exclusive, conditional_replace=replace)
             finally:
                 for name in (source, target, linked):

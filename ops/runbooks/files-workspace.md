@@ -421,7 +421,7 @@ moment it acts, that it only removes a second name; one that does not apply does
 nothing. Work as an administrator on the NAS, with no approval running.
 
 *Step 1, look.* `ID` is the `preimage_version_id` of the result. After a crash it
-is the part after `.install-` in a slot's name (`ls -la` in `versions/`). With no
+is the part after `.install-`, without a final `.out`, in a slot's name (`ls -la` in `versions/`). With no
 slot and no result, leave `ID=none`: only step 2's second command can apply. The
 paths go on their own lines, so any character in them is safe:
 
@@ -436,7 +436,7 @@ ID=<version id>
 SHA=<sha256 of the change>
 FILE="$ROOT/$FILE"
 cd "$ROOT/.my-pa/versions" || exit
-ls -lid "$FILE" "$ID" ".install-$ID"   # inode, mode, link count, ...
+ls -lid "$FILE" "$ID" ".install-$ID" ".install-$ID.out"   # inode, mode, link count, ...
 find .. -samefile "$FILE"              # every other name the live file has here
 ```
 
@@ -444,7 +444,16 @@ find .. -samefile "$FILE"              # every other name the live file has here
   with `-` (a regular file). `sha256sum` follows a symlink and hangs on a FIFO. A
   directory, a symlink or a special file is someone else's object: keep it, and
   copy it out by hand.
-- **`$FILE` does not exist:** someone removed or moved it since. Do not put
+- **`$FILE` does not exist, and `.install-$ID` and `.install-$ID.out` both do:** the
+  change stopped between its two renames (§10.1), and `.install-$ID.out` is the file.
+  After a crash the worker, or `files-reconcile`, puts it back by itself: try that
+  first. By hand, this does it, and does nothing in any other case:
+
+```sh
+[ -f ".install-$ID" ] && [ -f ".install-$ID.out" ] && [ ! -e "$FILE" ] && [ ! -L "$FILE" ] && mv -n ".install-$ID.out" "$FILE"
+```
+
+- **`$FILE` does not exist otherwise:** someone removed or moved it since. Do not put
   anything back by yourself. Go to step 3, keep `$ID`, and ask the file's owner.
   `$ID` is the content before the change.
 
@@ -478,11 +487,12 @@ that name is only what the upload was called before:
 
 *Step 3, remove the slot if it is only a second name.* The first command applies
 when it is another name of `$ID`, the second when it is the change's own content,
-never installed:
+never installed, and the third for what the change moved out of the path:
 
 ```sh
 [ ! -L ".install-$ID" ] && [ ! -L "$ID" ] && [ ".install-$ID" -ef "$ID" ] && rm ".install-$ID"
 [ ! -L ".install-$ID" ] && [ -f ".install-$ID" ] && echo "$SHA  .install-$ID" | sha256sum -c - && rm ".install-$ID"
+[ ! -L ".install-$ID.out" ] && [ ! -L "$ID" ] && [ ".install-$ID.out" -ef "$ID" ] && rm ".install-$ID.out"
 ```
 
 A slot that is still there is another writer's object, or the only copy of the
@@ -494,7 +504,7 @@ content that was never installed. It can be removed.
 different inodes, and a link count of 1 each:
 
 ```sh
-ls -lid "$FILE" "$ID" ".install-$ID"
+ls -lid "$FILE" "$ID" ".install-$ID" ".install-$ID.out"
 [ -f "$FILE" ] && sha256sum "$FILE"
 [ -f "$ID" ] && sha256sum "$ID"
 ```
@@ -514,9 +524,9 @@ ls -lid "$FILE" "$ID" ".install-$ID"
   After a crash there is no such list: look for a `versions/fwver_…` as new as the
   change that `files.history` does not list.
 
-These steps have not been rehearsed on the NAS. Rehearse them on a scratch folder
-of the same volume before bulk publication is switched on, and check there that
-`cp -p` keeps the folder's ACLs on the history copy.
+Rehearse these steps on a scratch folder of the same volume before bulk publication
+is switched on. On `bf-nas` `cp -p` keeps the ACL of a file when `versions/` is under
+an ACL too, as it is where the workspace root has one (checked 2026-12-26).
 
 ### 9.5 Rollback
 
@@ -542,8 +552,16 @@ and My PA installs them by itself. What it promises, and what it does not, is in
 
 1. The migrations of the feature are applied.
 2. §9.4.1 has been rehearsed on a scratch folder of the same volume.
-3. The volume can exchange two names and make hard links; without that every replace
-   is refused (`UNSUPPORTED_REPLACEMENT_STRATEGY`), and creates still work.
+3. The volume makes hard links and renames without overwriting; without that every
+   replace is refused (`UNSUPPORTED_REPLACEMENT_STRATEGY`), and creates still work.
+   Where it can also exchange two names, a path is never without a file. DSM's 4.4
+   kernel cannot do that on btrfs: there a replace moves the old file out and then the
+   new one in, and **the file is missing for that instant**. If the process dies in it,
+   the file stays missing until the worker's next pass over that publication (after its
+   lease, 60 s) or, in an approval workspace, until the next `files-approve` or
+   `files-reconcile`: run `files-reconcile` after any crash there. The old file is
+   then back, and its item ends as a conflict (`external_change_detected`), because
+   the moves changed the file's version: publish that file again.
 4. `ops/nas/remote/compose.files-publication.remote.example.yml` is appended to the
    **live** overlay list (§3), with its `clients=` list equal to the app's.
 

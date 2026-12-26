@@ -845,8 +845,10 @@ def contract() -> dict[str, Any]:
             "is kept and the item is a conflict (EXTERNAL_CHANGE_DISPLACED), never put back; it "
             "is its own history version only if it is a file with no other name, and is "
             "otherwise reported by kind (directory, or other: a symlink, FIFO, socket or "
-            "device); a volume without the exchange or "
-            "hard links refuses before the target is named (owner decision 2026-12-22)",
+            "device); a volume without the exchange moves the old object out and then the new "
+            "one in, by renames that never overwrite, and puts the old one back if it stops in "
+            "between; one without hard links or either rename refuses before the target is "
+            "named (owner decisions 2026-12-22 and 2026-12-26)",
             "create_install": "exclusive link or exclusive rename, else refused",
             "observation": "the attempt's held object at the full target path; otherwise "
             "INSTALLED_VERSION_UNVERIFIED and no version",

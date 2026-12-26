@@ -17,12 +17,14 @@ from typing import Any
 
 import pytest
 
+from my_pa.contracts.ports import FileWorkspaceUnavailableError
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.publication import (
     ExternalChangeDisplaced,
     PublicationBinding,
     ReplacementStrategy,
+    StrategyRefusal,
     UncertainInstall,
     attempt_preimage_id,
     displaced_version_id,
@@ -87,6 +89,9 @@ class Case:
                 work()
             except (ExternalChangeDisplaced, FilesRefusal):
                 os._exit(0)  # an answer: the call ended
+            except UncertainInstall as uncertain:
+                # Someone took the name in the gap, so the old file could not go back.
+                os._exit(0 if intrude == "gap" and uncertain.code.startswith("INDET") else 3)
             except BaseException:
                 os._exit(3)
             os._exit(0)
@@ -119,6 +124,19 @@ class Case:
         assert (done.preimage_size == len(OLD)) is (self.preimage is not None)
         return "installed"
 
+    def content(self) -> bytes:
+        """What is at the path; in the one moment it may be absent, what was moved out of it."""
+        if self.target.exists():
+            return self.target.read_bytes()
+        slot = f".install-{self.preimage}"
+        assert not _exchanges()
+        assert {slot, f"{slot}.out"} <= self.names("versions")
+        return (self.root / ".my-pa" / "versions" / f"{slot}.out").read_bytes()
+
+    def came_out(self) -> str:
+        """The name under `versions` of what an install took out of the path."""
+        return f".install-{self.preimage}{'' if _exchanges() else '.out'}"
+
     def names(self, area: str) -> set[str]:
         directory = self.root / ".my-pa" / area
         return {each.name for each in directory.iterdir()} if directory.exists() else set()
@@ -129,20 +147,33 @@ class Case:
         return path.read_bytes()
 
 
+#: Whether this test's volume exchanges names, asked by the fixture `exchanges`.
+_VOLUME = {"exchanges": True}
+
+
+def _exchanges() -> bool:
+    return _VOLUME["exchanges"]
+
+
 def _arm(step: int, intrusion: Callable[[], None], when: str | None, preimage: str | None) -> None:
-    """Exit before change number `step`; intrude after the preimage link, or before the exchange."""
-    seen = 0
+    """Exit before change number `step`; intrude after the preimage link, before the old file is
+    taken out of its name, or in the gap before the new one gets it."""
+    seen, intruded = 0, False
 
     def counted(call: Callable[..., Any]) -> Callable[..., Any]:
         def changes(*arguments: Any, **named: Any) -> Any:  # noqa: ANN401 - any os call
-            nonlocal seen
+            nonlocal seen, intruded
             if seen == step:
                 os._exit(9)
             seen += 1
             before = seen
-            if when == "exchanging" and call is rename and arguments[-1] == "f":
-                intrusion()
-                seen = before
+            if call is rename and not intruded:
+                intruded = (when == "exchanging" and "f" in arguments[1:]) or (
+                    when == "gap" and arguments[-1] == "f"
+                )
+                if intruded:
+                    intrusion()
+                    seen = before
             answer = call(*arguments, **named)
             if when == "linked" and call is link and arguments[1] == preimage:
                 intrusion()
@@ -155,6 +186,35 @@ def _arm(step: int, intrusion: Callable[[], None], when: str | None, preimage: s
     for name in ("link", "unlink", "rename", "fchmod", "fsync"):
         setattr(os, name, counted(getattr(os, name)))
     module._rename_at = counted(module._rename_at)
+
+
+@pytest.fixture(autouse=True, params=["as-it-is", "no-exchange"])
+def exchanges(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every case also as on DSM's 4.4 kernel: btrfs there answers `EINVAL` to an exchange."""
+    real = module._rename_at
+
+    def refused(flag: int, *names: Any) -> None:  # noqa: ANN401
+        if flag == module._EXCHANGE:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        real(flag, *names)
+
+    if request.param == "no-exchange":
+        monkeypatch.setattr(module, "_rename_at", refused)
+    names = [tmp_path / "one", tmp_path / "other"]
+    for each in names:
+        each.touch()
+    directory = os.open(tmp_path, os.O_RDONLY)
+    try:
+        module._rename_at(module._EXCHANGE, directory, "one", directory, "other")
+        _VOLUME["exchanges"] = True
+    except OSError:
+        _VOLUME["exchanges"] = False
+    finally:
+        os.close(directory)
+        for each in names:
+            each.unlink()
 
 
 @pytest.fixture
@@ -176,7 +236,7 @@ def test_a_replace_that_died_anywhere_is_settled_without_doubt(cases: Callable[.
         case = cases(replaces=True)
         assert case.preimage is not None
         died = case.dies_before(step)
-        content = case.target.read_bytes()  # the name is never absent
+        content = case.content()
         answer = case.recover()
         assert case.target.read_bytes() == content
         assert case.target.stat().st_nlink == 1
@@ -222,17 +282,19 @@ def test_a_replace_retried_after_nothing_happened_never_lands_on_new_bytes(
 
 
 @pytest.mark.parametrize("foreign", [FOREIGN, SAME_LENGTH])
-@pytest.mark.parametrize("when", ["linked", "exchanging"])
+@pytest.mark.parametrize("when", ["linked", "exchanging", "gap"])
 def test_another_writers_object_survives_a_death_at_any_step(
     cases: Callable[..., Case], when: str, foreign: bytes
 ) -> None:
     """Their file is at the path or kept under its own id, and then it is reported."""
+    if when == "gap" and _exchanges():
+        pytest.skip("an exchange leaves no gap")
     found: list[str] = []
     for step in range(STEPS):
         case = cases(replaces=True, foreign=foreign)
         assert case.preimage is not None
         died = case.dies_before(step, intrude=when)
-        content = case.target.read_bytes()
+        content = case.content()
         answer = case.recover()
         assert case.target.read_bytes() == content
         if content == NEW:
@@ -253,8 +315,10 @@ def test_another_writers_object_survives_a_death_at_any_step(
             break
     else:
         pytest.fail("the install never finished")
-    seen = "displaced" if when == "exchanging" else UncertainInstall.INDETERMINATE
-    assert set(found) == {"nothing", seen}
+    seen = {"displaced" if when == "exchanging" else UncertainInstall.INDETERMINATE}
+    if when == "exchanging" and not _exchanges():
+        seen.add(UncertainInstall.INDETERMINATE)  # died in the gap: their file is back
+    assert set(found) == {"nothing", *seen}
 
 
 def test_a_create_that_died_is_credited_only_for_its_own_object(cases: Callable[..., Case]) -> None:
@@ -326,17 +390,19 @@ def test_a_file_saved_between_the_death_and_the_recovery_costs_neither_file(
         pytest.fail("the install never finished")
 
 
-@pytest.mark.parametrize("when", [None, "linked", "exchanging"])
+@pytest.mark.parametrize("when", [None, "linked", "exchanging", "gap"])
 def test_a_recovery_that_dies_is_finished_by_the_next(
     cases: Callable[..., Case], when: str | None
 ) -> None:
     """At every step of recovering a death at every step."""
+    if when == "gap" and _exchanges():
+        pytest.skip("an exchange leaves no gap")
     for step in range(STEPS):
         for again in range(STEPS):
             case = cases(replaces=True)
             assert case.preimage is not None
             died = case.dies_before(step, intrude=when)
-            content = case.target.read_bytes()
+            content = case.content()
             stopped = case.recovery_dies_before(again)
             answer = case.recover()
             assert case.target.read_bytes() == content
@@ -427,7 +493,7 @@ def test_a_leftover_name_that_will_not_go_is_not_verified(
     unlink, met = os.unlink, 0
     for step in range(STEPS):
         case = cases(replaces=True)
-        name = f"{case.upload}.publication" if stuck == "staging" else f".install-{case.preimage}"
+        name = f"{case.upload}.publication" if stuck == "staging" else case.came_out()
         died = case.dies_before(step)
 
         def failing(which: str, *, name: str = name, **where: int) -> None:
@@ -436,7 +502,7 @@ def test_a_leftover_name_that_will_not_go_is_not_verified(
             unlink(which, **where)
 
         there = name in case.names("staging") | case.names("versions")
-        if case.target.read_bytes() == NEW and there:
+        if case.content() == NEW and there:
             met += 1
             with monkeypatch.context() as patched:
                 patched.setattr(os, "unlink", failing)
@@ -457,7 +523,7 @@ def test_a_displacement_says_when_it_may_not_be_durable(
         for step in range(STEPS):
             case = cases(replaces=True)
             case.dies_before(step, intrude="exchanging")
-            if case.target.read_bytes() == NEW:
+            if case.content() == NEW:
                 break
         root = case.root.stat().st_ino
 
@@ -485,7 +551,7 @@ def test_our_own_bytes_in_the_slot_are_not_another_writers(cases: Callable[..., 
         died = case.dies_before(step)
         staged = case.root / ".my-pa" / "staging" / f"{case.upload}.publication"
         staged.unlink(missing_ok=True)
-        content, preserved = case.target.read_bytes(), case.preimage in case.names("versions")
+        content, preserved = case.content(), case.preimage in case.names("versions")
         answer = case.recover()
         assert case.target.read_bytes() == content
         if content == NEW:
@@ -512,8 +578,8 @@ def test_another_writers_equal_bytes_survive_an_old_file_that_is_back(
         died = case.dies_before(step, intrude="exchanging")
         control = case.root / ".my-pa"
         staged = control / "staging" / f"{case.upload}.publication"
-        exchanged = staged.exists() and staged.samefile(case.target)
-        if exchanged and f".install-{case.preimage}" in case.names("versions"):
+        exchanged = staged.exists() and case.target.exists() and staged.samefile(case.target)
+        if exchanged and case.came_out() in case.names("versions"):
             met += 1
             back = case.root / "back"
             os.link(control / "versions" / case.preimage, back)
@@ -569,3 +635,159 @@ def test_unknown_bytes_in_the_slot_are_kept_beside_an_untouched_file(
     assert caught.value.kept_names == (slot,)
     assert case.names("versions") == {slot}
     assert case.target.stat().st_nlink == 1
+
+
+def test_a_file_missing_after_a_death_waits_for_a_volume_that_renames(
+    cases: Callable[..., Case], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is put back by a later try; no answer is given, and nothing is tidied, before that."""
+    if _exchanges():
+        pytest.skip("an exchange leaves no gap")
+    met, renames = 0, module._rename_at
+
+    def fails(flag: int, *names: Any) -> None:  # noqa: ANN401
+        raise OSError(errno.EIO, "injected")
+
+    for step in range(STEPS):
+        case = cases(replaces=True)
+        died = case.dies_before(step)
+        if not case.target.exists():
+            met += 1
+            before = case.names("versions")
+            monkeypatch.setattr(module, "_rename_at", fails)
+            with pytest.raises(FileWorkspaceUnavailableError):
+                case.recover()
+            assert case.names("versions") == before
+            monkeypatch.setattr(module, "_rename_at", renames)
+            assert case.recover() == "nothing"
+            assert case.target.read_bytes() == OLD
+        if not died:
+            break
+    assert met == 1
+
+
+@pytest.mark.parametrize("gone", ["directory", "preimage"])
+def test_what_was_moved_out_is_kept_and_named_when_it_cannot_go_back(
+    cases: Callable[..., Case], gone: str
+) -> None:
+    if _exchanges():
+        pytest.skip("an exchange leaves no gap")
+    for step in range(STEPS):
+        case = cases(replaces=True)
+        case.dies_before(step)
+        if not case.target.exists():
+            break
+    assert case.preimage is not None
+    versions, slot = case.root / ".my-pa" / "versions", f".install-{case.preimage}"
+    if gone == "preimage":
+        (versions / case.preimage).unlink()
+        case.target.write_bytes(FOREIGN)  # and someone has the name
+    path = "gone/f" if gone == "directory" else "f"
+    with pytest.raises(UncertainInstall) as caught:
+        case.store.recover_upload(case.upload, path, sha256=SHA, preimage_version_id=case.preimage)
+    assert caught.value.code == UncertainInstall.INDETERMINATE
+    assert {slot, f"{slot}.out"} <= set(caught.value.kept_names)
+    assert (versions / f"{slot}.out").read_bytes() == OLD
+
+
+@pytest.mark.parametrize(
+    "failing", ["out", "in", "in-and-back", "in-and-back-once", "out-lies", "in-lies"]
+)
+def test_a_rename_that_fails_leaves_the_old_file_or_says_where_it_is(
+    cases: Callable[..., Case], monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """The process lives: the old file goes back by itself, whichever rename failed."""
+    if _exchanges():
+        pytest.skip("an exchange leaves no gap")
+    case, renames = cases(replaces=True), module._rename_at
+    assert case.preimage is not None
+
+    def broken(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        out, into = name == "f", target_name == "f"
+        lies = failing.endswith("lies")
+        if lies or not ((failing == "out" and out) or (failing != "out" and into)):
+            renames(flag, source, name, target, target_name)
+        if (out and failing.startswith("out")) or (
+            into
+            and failing.startswith("in")
+            and (failing.startswith("in-and-back") or "out" not in name)
+        ):
+            raise OSError(errno.EIO, "injected")
+
+    refused: list[str] = []
+
+    def once(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if name.endswith(".out") and target_name == "f":
+            refused.append(name)
+        tried_again = failing == "in-and-back-once" and len(refused) == 2
+        if (failing == "in" and name.endswith(".out")) or tried_again:
+            renames(flag, source, name, target, target_name)
+        else:
+            broken(flag, source, name, target, target_name)
+
+    monkeypatch.setattr(module, "_rename_at", once)
+    if failing == "in-lies":
+        case.install()
+        assert case.target.read_bytes() == NEW and case.kept(case.preimage) == OLD
+        assert case.names("versions") == {case.preimage}
+        return
+    if failing == "in-and-back":
+        with pytest.raises(UncertainInstall) as caught:
+            case.install()
+        slot = f".install-{case.preimage}"
+        assert caught.value.kept_names == (slot, f"{slot}.out")
+        assert not case.target.exists() and case.content() == OLD
+        return
+    with pytest.raises(FileWorkspaceUnavailableError):
+        case.install()
+    assert case.target.read_bytes() == OLD and case.target.stat().st_nlink == 1
+    assert case.names("versions") == set()
+    assert case.names("staging") == {f"{case.upload}.publication"}
+
+
+def test_a_file_that_cannot_be_looked_at_in_the_gap_is_put_back(
+    cases: Callable[..., Case], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The install failed and the names cannot be read: going back overwrites nothing."""
+    if _exchanges():
+        pytest.skip("an exchange leaves no gap")
+    case, renames, looks = cases(replaces=True), module._rename_at, module.os.stat
+    blind: list[str] = []
+
+    def fails(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if target_name == "f" and not name.endswith(".out"):
+            blind.append(name)
+            raise OSError(errno.EIO, "injected")
+        renames(flag, source, name, target, target_name)
+
+    def stat(path: Any, **more: Any) -> os.stat_result:  # noqa: ANN401
+        if len(blind) == 1 and str(path).endswith(".out"):
+            blind.append(path)
+            raise OSError(errno.EIO, "injected")
+        return looks(path, **more)
+
+    monkeypatch.setattr(module, "_rename_at", fails)
+    monkeypatch.setattr(module.os, "stat", stat)
+    with pytest.raises(FileWorkspaceUnavailableError):
+        case.install()
+    assert len(blind) == 2
+    assert case.target.read_bytes() == OLD and case.target.stat().st_nlink == 1
+    assert case.names("versions") == set()
+
+
+def test_a_volume_with_neither_kind_of_rename_refuses_a_replacement(
+    cases: Callable[..., Case], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = cases(replaces=True)
+
+    def refused(_flag: int, *_names: Any) -> None:  # noqa: ANN401
+        raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+
+    monkeypatch.setattr(module, "_rename_at", refused)
+    before = case.target.stat()
+    with pytest.raises(StrategyRefusal):
+        case.install()
+    after = case.target.stat()
+    assert (after.st_ino, after.st_nlink, case.target.read_bytes()) == (before.st_ino, 1, OLD)
+    assert case.names("versions") == set()
+    assert case.store.publication_support().conditional_replace is False

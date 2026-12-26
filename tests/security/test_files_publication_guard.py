@@ -89,6 +89,7 @@ NOT_LINKING = volumes("BWFP_NOLINK_VOLUMES") or [
 def _world(volume: Path | None, tmp_path: Path) -> Iterator[World]:
     base = tmp_path if volume is None else Path(tempfile.mkdtemp(prefix="w-", dir=volume))
     world = World(base, tmp_path)
+    _ = world.exchanges  # asked before a test puts faults in the way
     yield world
     if world.target.exists() and hasattr(os, "chflags"):
         os.chflags(world.target, 0)
@@ -96,8 +97,15 @@ def _world(volume: Path | None, tmp_path: Path) -> Iterator[World]:
         shutil.rmtree(base, ignore_errors=True)
 
 
+@pytest.fixture(params=["as-it-is", "no-exchange"])
+def rename_calls(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every replacement also where names cannot be exchanged, as on DSM's 4.4 kernel."""
+    if request.param == "no-exchange":
+        harness.without_exchange(monkeypatch)
+
+
 @pytest.fixture(params=LINKING)
-def world(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[World]:
+def world(request: pytest.FixtureRequest, tmp_path: Path, rename_calls: None) -> Iterator[World]:
     yield from _world(request.param, tmp_path)
 
 
@@ -224,12 +232,15 @@ def test_the_recorder_sees_an_exchange_when_there_is_one(
 
 
 def test_the_store_exchanges_only_to_probe_and_install_and_never_puts_back() -> None:
-    """One flagged-rename call site; two exchanges (the probe, the install); no put-back."""
+    """One flagged-rename call site; two exchanges (the probe, the install). Only what the
+    two-rename install moved out goes back, and only into a free name."""
     source = Path(store_module.__file__).read_text(encoding="utf-8")
     code = source.split('"""', 2)[2]
     assert code.count("libc.renameatx_np") == code.count("libc.renameat2") == 1
     assert code.count("_rename_at(_EXCHANGE,") == 2
-    assert "_put_back" not in code and "_PUT_BACK" not in code
+    back = code.split("def _put_back(")[1].split("    def ")[0]
+    assert "_rename_at(_EXCLUSIVE, versions, out, parent, name)" in back
+    assert "os.rename" not in back and code.count("self._put_back(") == 2
     flags = (0x4, 0x2) if sys.platform == "darwin" else (0x1, 0x2)
     assert flags == (store_module._EXCLUSIVE, store_module._EXCHANGE)
 
@@ -239,14 +250,18 @@ def _outcome(outcome: dict[str, Any]) -> tuple[str, str | None]:
 
 
 def _replaced(world: World, mode: str, dispatch: Callable[[], dict[str, Any]], token: str) -> Any:  # noqa: ANN401
-    """Dispatch a replacement that must succeed: exchanged in, never absent, preimage kept."""
+    """Dispatch a replacement that must succeed: put in without overwriting, preimage kept."""
     before = identity(world.target)
     with recorded(world.root, "f") as calls, Watcher(world.target) as watcher:
         outcome = dispatch()
     assert _outcome(outcome) == ("applied", None), outcome
     assert world.target.read_bytes() == REPLACEMENT
-    assert DISPLACED not in calls.sequence and watcher.absent == 0
-    assert [e["call"] for e in _names_the_target(calls) if e["call"] == "exchange"] == ["exchange"]
+    assert DISPLACED not in calls.sequence
+    named = [e["call"] for e in _names_the_target(calls) if e["call"] != "link"]
+    if world.exchanges:
+        assert named == ["exchange"] and watcher.absent == 0
+    else:  # out, then in; neither overwrites, and the name is absent in between
+        assert named == ["rename-exclusive"] * 2
     (kept,) = world.preserved
     assert identity(world.root / ".my-pa" / "versions" / kept)["ino"] == before["ino"]
     assert (world.root / ".my-pa" / "versions" / kept).read_bytes() == ORIGINAL
@@ -259,10 +274,10 @@ def _replaced(world: World, mode: str, dispatch: Callable[[], dict[str, Any]], t
 def test_a_replacement_exchanges_in_and_keeps_the_preimage(
     world: World, evidence: Callable[..., None], mode: str, condition: str
 ) -> None:
-    """Where the volume exchanges names; elsewhere refused before the target is named."""
+    """Where the volume can do it safely; elsewhere refused before the target is named."""
     version = world.original()
     support = world.store.publication_support()
-    assert support.conditional_replace is world.exchanges
+    assert support.conditional_replace is world.replaces
     if condition == "link-probe-passes":
         assert world.preflight() is None
         assert support.create_exclusive is True
@@ -280,7 +295,7 @@ def test_a_replacement_exchanges_in_and_keeps_the_preimage(
         assert identity(world.target) == later and world.rows.versions == {}
         evidence(world, "natural", mode=mode, condition=condition, outcome=outcome["reason"])
         return
-    if condition == "immutable" or not world.exchanges:
+    if condition == "immutable" or not world.replaces:
         before = identity(world.target)
         with recorded(world.root, "f") as calls:
             outcome = dispatch()
@@ -315,7 +330,7 @@ def test_a_persisted_claim_of_qualification_changes_nothing(
     """
     version = world.original()
     change = world.pend(version, {**binding().as_arguments(), claim: True})
-    if world.exchanges:
+    if world.replaces:
         _replaced(world, "approval", lambda: world.approve(change), version)
     else:
         _refuses(world, lambda: world.approve(change))
@@ -327,8 +342,8 @@ def test_a_lost_write_authority_fails_untouched_and_a_restored_one_succeeds(
     world: World, evidence: Callable[..., None], mode: str
 ) -> None:
     """The directory loses, then regains, the write bit between request, retry and restart."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         pytest.skip("root ignores the write bit")
     for change, bits in enumerate((0o555, 0o755)):
@@ -373,8 +388,8 @@ def test_an_uncoordinated_writer_never_loses_its_bytes(
     world: World, evidence: Callable[..., None], mode: str
 ) -> None:
     """A free-running thread, no hooks: its bytes end at the name or in history, never lost."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     rounds, outcomes = 40, []
     for seed in range(rounds):
         dispatch = world.apply(mode, world.original(), binding())
@@ -455,7 +470,12 @@ def _assert_rows_describe_the_kept_files(world: World, observed: str) -> None:
 
 
 def _slot(name: str) -> bool:
-    return name.startswith(".install-") and not name.endswith(".probe")
+    return name.startswith(".install-") and ".probe" not in name
+
+
+def _came_out(world: World, preimage: str) -> str:
+    """The name under `versions` of what an install took out of the path."""
+    return f".install-{preimage}{'' if world.exchanges else '.out'}"
 
 
 @pytest.mark.parametrize("nth", range(4))
@@ -465,8 +485,8 @@ def test_a_failed_sync_after_a_displacement_still_reports_it(
     world: World, evidence: Callable[..., None], mode: str, kind: str, nth: int
 ) -> None:
     """Each sync after the exchange fails in turn: the kept object keeps its id and row."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     dispatch = world.apply(mode, version, binding())
     intrude = _in_the_window(world, kind)
@@ -504,8 +524,8 @@ def test_a_failed_sync_after_a_displacement_still_reports_it(
 def test_a_failed_unlink_after_a_displacement_still_reports_it(
     world: World, evidence: Callable[..., None], mode: str, name: str, kind: str
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     if (name, kind) == ("slot", "rename-over"):
         pytest.skip("the slot is renamed, not unlinked")
     version = world.original()
@@ -541,8 +561,8 @@ def test_a_failed_slot_unlink_after_a_clean_exchange_is_unverified(
     world: World, evidence: Callable[..., None], mode: str
 ) -> None:
     """Nothing was displaced, but the preimage still has two names: no version is given."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     with recorded(world.root, "f", fail_unlink=_slot):
         outcome = dispatch()
@@ -575,11 +595,11 @@ def _break_after_the_exchange(
         if fault == "no-exchange+slot-lstat" and target_name == "f":
             exchanged[0], preimage[0] = True, name.removeprefix(".install-")
             raise failed()
-        if fault == "slot-gone" and flag == store_module._EXCHANGE and target_name == "f":
+        if fault == "slot-gone" and target_name == "f" and not name.endswith(".out"):
             os.unlink(name, dir_fd=source)
             raise failed()
         flagged(flag, source, name, target, target_name)
-        if flag == store_module._EXCHANGE and target_name == "f":
+        if target_name == "f" and not name.endswith(".out"):
             exchanged[0], preimage[0] = True, name.removeprefix(".install-")
             if fault.startswith("exchange-reports-error"):
                 raise failed()
@@ -619,8 +639,8 @@ def test_an_unproven_replacement_says_where_the_displaced_object_is(
     mode: str,
     fault: str,
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     dispatch = world.apply(mode, version, binding())
     hit = _break_after_the_exchange(world, monkeypatch, fault)
@@ -682,7 +702,7 @@ def test_a_failure_with_no_exchange_is_an_ordinary_refusal(
     """Never attempted, or shown not to have happened: nothing is in doubt, so there is
     no uncertain outcome, no row, and no name left behind."""
     if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+        pytest.skip("its faults are in the exchange; see the recovery tests for two renames")
     dispatch = world.apply(mode, world.original(), binding())
     armed, hits = [False], list[str]()
     can_exchange, after_recheck = world.store._can_exchange, world.store._after_recheck
@@ -751,8 +771,8 @@ def test_a_failure_with_no_exchange_is_an_ordinary_refusal(
 def test_a_slot_holding_another_object_is_refused_and_never_unlinked(
     world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     versions = world.root / ".my-pa" / "versions"
 
@@ -776,13 +796,13 @@ def _runbook_blocks() -> list[str]:
     text = (ROOT / "ops" / "runbooks" / "files-workspace.md").read_text(encoding="utf-8")
     steps = text.split("**The recovery steps.**")[1].split("### 9.5")[0]
     blocks = [part.split("```")[0] for part in steps.split("```sh\n")[1:]]
-    assert len(blocks) == 6
+    assert len(blocks) == 7
     return blocks
 
 
-#: The blocks, in order; the third is pasted only when there is no room for a copy.
-LOOK, COPY, NO_ROOM, STAGING, SLOT, _PROBE = range(6)
-USUAL = (LOOK, COPY, STAGING, SLOT, _PROBE)
+#: The blocks, in order; the fourth is pasted only when there is no room for a copy.
+LOOK, BACK, COPY, NO_ROOM, STAGING, SLOT, _PROBE = range(7)
+USUAL = (LOOK, BACK, COPY, STAGING, SLOT, _PROBE)
 
 
 def _recover(
@@ -835,7 +855,7 @@ def test_the_runbook_recovers_an_indeterminate_change_that_replaced_nothing(
 ) -> None:
     """The live file and its preimage are one object, which the product refuses."""
     if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+        pytest.skip("without an exchange the old file goes back and its names are removed")
     dispatch = world.apply(mode, world.original(), binding())
     with monkeypatch.context() as patched:
         hit = _break_after_the_exchange(world, patched, "no-exchange+slot-lstat")
@@ -855,8 +875,8 @@ def test_the_runbook_recovers_a_change_whose_process_died(
     world: World, evidence: Callable[..., None], point: str
 ) -> None:
     """A real death: no reason, no result, no row, and a live file with a second name."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     change_id = world.pend(world.original(), binding())
     assert _die(world, change_id, point) == 9
     again = World(world.root.parent, world.state.parent)
@@ -865,7 +885,7 @@ def test_the_runbook_recovers_a_change_whose_process_died(
     refused = again.direct(again.store.stat("f").version, binding())
     assert refused["reason"] == "unsupported_entry"
     (slot,) = _slots(again)
-    preimage = slot.removeprefix(".install-")
+    preimage = slot.removeprefix(".install-").removesuffix(".out")
     _recover(again, preimage)
     live = REPLACEMENT if point == "after-exchange" else ORIGINAL
     _assert_recovered(again, preimage, live, ORIGINAL)
@@ -876,13 +896,13 @@ def test_the_runbook_recovers_a_change_whose_process_died(
 def test_the_runbook_recovers_a_refusal_that_could_not_clean_up(
     world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     flagged = store_module._rename_at
 
     def refused(flag: int, source: int, name: str, target: int, target_name: str) -> None:
-        if target_name == "f":
+        if target_name == "f" and not name.endswith(".out"):
             raise OSError(errno.EIO, os.strerror(errno.EIO))
         flagged(flag, source, name, target, target_name)
 
@@ -918,6 +938,33 @@ def test_the_runbook_removes_nothing_that_may_be_an_only_copy(world: World, stat
     _recover(world, preimage)
     assert {path: path.read_bytes() for path in held} == held
     assert not list(versions.glob("*.copy"))
+
+
+@pytest.mark.parametrize("state", ["stopped", "installed", "taken", "not-stopped"])
+def test_the_runbook_puts_back_only_a_file_that_a_stopped_change_moved_out(
+    world: World, state: str
+) -> None:
+    """The state two renames can leave where names cannot be exchanged."""
+    world.original()
+    versions, staging, preimage = _areas(world)
+    kept, slot = versions / preimage, versions / f".install-{preimage}"
+    out = versions / f"{slot.name}.out"
+    staged = staging / issue_identifier(IdKind.FILE_UPLOAD)
+    staged.write_bytes(REPLACEMENT)
+    os.link(world.target, kept)
+    world.target.rename(out)
+    if state in {"stopped", "taken"}:
+        os.link(staged, slot)
+    if state == "installed":
+        os.link(staged, world.target)
+    if state == "taken":
+        world.target.write_bytes(INTRUSION)
+    _recover(world, preimage)
+    live = {"stopped": ORIGINAL, "installed": REPLACEMENT, "taken": INTRUSION}.get(state)
+    assert (world.target.read_bytes() if world.target.exists() else None) == live
+    assert kept.read_bytes() == ORIGINAL and kept.stat().st_nlink == 1
+    assert live is None or world.target.stat().st_nlink == 1
+    assert _slots(world) == []
 
 
 def _areas(world: World) -> tuple[Path, Path, str]:
@@ -1052,8 +1099,8 @@ def test_a_private_name_someone_else_made_is_never_unlinked(
     name: str,
 ) -> None:
     """It appears after the store saw it absent, so only the link itself can tell."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     versions, link = world.root / ".my-pa" / "versions", os.link
     made: list[Path] = []
@@ -1078,8 +1125,10 @@ def test_a_private_name_someone_else_made_is_never_unlinked(
 def test_a_slot_that_vanished_proves_nothing_and_costs_no_preimage(
     world: World, evidence: Callable[..., None], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+        pytest.skip("only an exchange leaves the slot in doubt; the old file goes back")
     dispatch = world.apply(mode, world.original(), binding())
     hit = _break_after_the_exchange(world, monkeypatch, "slot-gone")
     outcome = dispatch()
@@ -1094,8 +1143,8 @@ def test_a_slot_that_vanished_proves_nothing_and_costs_no_preimage(
 def test_a_slot_unlink_that_fails_once_is_tried_again(
     world: World, evidence: Callable[..., None], mode: str, kind: str | None
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     dispatch = world.apply(mode, version, binding())
     refused: list[str] = []
@@ -1132,8 +1181,8 @@ def test_an_edited_preimage_is_described_as_kept_or_said_to_be_unexamined(
     mode: str,
     fault: str,
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     dispatch = world.apply(mode, version, binding())
     hit = _break_after_the_exchange(world, monkeypatch, fault)
@@ -1142,7 +1191,7 @@ def test_an_edited_preimage_is_described_as_kept_or_said_to_be_unexamined(
     assert hit[0] and outcome["reason"] == "INDETERMINATE"
     result = outcome["result"]
     preimage = result["preimage_version_id"]
-    slot = f".install-{preimage}"
+    slot = _came_out(world, preimage)
     # With the slot unexamined, the preimage still shares its object with it.
     assert result["preimage_readable"] is False
     assert result["kept_names"] == ([slot] if fault == "slot-lstat" else [preimage, slot])
@@ -1165,8 +1214,8 @@ def test_a_displacement_says_when_its_preimage_cannot_be_read(
     cause: str,
 ) -> None:
     """Another name needs no fault; an unexamined preimage is never called complete."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     dispatch = world.apply(mode, version, binding())
     kind = "link-then-rename-over"
@@ -1199,8 +1248,8 @@ def test_an_exchange_that_worked_but_reported_an_error_is_examined(
     mode: str,
     intruder: str | None,
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     hit = _break_after_the_exchange(world, monkeypatch, "exchange-reports-error")
     act = None if intruder is None else _in_the_window(world, intruder)
@@ -1220,8 +1269,8 @@ def test_a_displaced_file_with_another_name_is_kept_but_is_never_a_version(
     world: World, evidence: Callable[..., None], mode: str
 ) -> None:
     """Its bytes can still change through the other name, and are never read out."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     with recorded(world.root, "f", after=_in_the_window(world, "linked-file")):
         outcome = dispatch()
@@ -1238,8 +1287,8 @@ def test_a_displaced_file_with_another_name_is_kept_but_is_never_a_version(
 def test_a_displaced_non_file_is_kept_and_named_but_is_never_a_version(
     world: World, evidence: Callable[..., None], mode: str, kind: str
 ) -> None:
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     dispatch = world.apply(mode, world.original(), binding())
     with recorded(world.root, "f", after=_in_the_window(world, kind)):
         outcome = dispatch()
@@ -1265,8 +1314,8 @@ def test_a_writer_inside_the_window_is_displaced_kept_and_never_put_back(
     world: World, evidence: Callable[..., None], mode: str, kind: str
 ) -> None:
     """The interval POSIX cannot close: what it can no longer do is lose bytes."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     original_ino = identity(world.target)["ino"]
     dispatch = world.apply(mode, version, binding())
@@ -1278,9 +1327,12 @@ def test_a_writer_inside_the_window_is_displaced_kept_and_never_put_back(
     assert outcome["reason"] == DISPLACED_CODE
     assert outcome["status"] == ("conflict" if mode == "direct" else "failed")
     result = outcome["result"]
-    assert world.target.read_bytes() == REPLACEMENT and watcher.absent == 0
-    exchanges = [e for e in _names_the_target(calls) if e["call"] == "exchange"]
-    assert len(exchanges) == 1  # never exchanged back
+    assert world.target.read_bytes() == REPLACEMENT
+    named = [e["call"] for e in _names_the_target(calls) if e["call"] != "link"]
+    if world.exchanges:
+        assert named.count("exchange") == 1 and watcher.absent == 0  # never exchanged back
+    else:
+        assert named.count("rename-exclusive") == 2  # out and in, and never back
     versions = world.root / ".my-pa" / "versions"
     preimage, displaced = result["preimage_version_id"], result["displaced_version_id"]
     if kind == "edit-in-place":
@@ -1410,8 +1462,8 @@ def test_an_ordinary_link_failure_keeps_its_class(
     with recorded(world.root, "f", fail_link=code) as calls:
         outcome = dispatch()
     # The preimage link is the one that fails, for both; a publication on a volume
-    # that cannot exchange names is refused before any link.
-    wanted = REFUSED if bound and not world.exchanges else reason
+    # that cannot replace without overwriting is refused before any link.
+    wanted = REFUSED if bound and not world.replaces else reason
     assert outcome["reason"] == wanted and calls.mutations == []
     _untouched(world, before)
     evidence(world, "injected", errno=errno.errorcode[code], mode=mode, bound=bound,
@@ -1500,7 +1552,8 @@ def test_siblings_keep_their_own_outcomes_and_the_aggregate_is_partial(
 
 def _die(world: World, change_id: str, point: str) -> int:
     command = [sys.executable, "-m", "tests.security.files_publication_guard_harness"]
-    paths = [str(world.root.parent), str(world.state.parent), change_id, point]
+    volume = "exchange" if world.exchanges else "no-exchange"
+    paths = [str(world.root.parent), str(world.state.parent), change_id, point, volume]
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     return subprocess.run(  # noqa: S603 - this test's own module and paths
         [*command, *paths], env=environment, check=False, timeout=60
@@ -1562,8 +1615,8 @@ def test_a_death_right_after_the_exchange_loses_nothing(
 ) -> None:
     """Killed between the exchange and its examination: the name holds the publication,
     the observed file is kept twice (preimage and slot), and the change stays unsettled."""
-    if not world.exchanges:
-        pytest.skip("this volume cannot exchange names")
+    if not world.replaces:
+        pytest.skip("this volume cannot replace without overwriting")
     version = world.original()
     before = identity(world.target)
     change_id = world.pend(version, binding())

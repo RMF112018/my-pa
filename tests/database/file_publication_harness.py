@@ -13,6 +13,7 @@ its own process and prints its result, for the simultaneous and killed cases.
 # ruff: noqa: ANN401 - rows, options and patched calls are of any type
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -59,6 +60,7 @@ from my_pa.domain.files.publication_ledger import (
     StorageObservation,
 )
 from my_pa.domain.files.workspaces import WriteMode
+from my_pa.infrastructure.file_workspace import store as store_module
 from my_pa.infrastructure.file_workspace.pending import FilesystemPendingChanges
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
@@ -430,6 +432,20 @@ def _die_before_commit() -> None:
     SqlAlchemyUnitOfWork.__exit__ = exits  # type: ignore[method-assign]
 
 
+def _die_in_the_gap() -> None:
+    """End this process between the two renames of a volume that exchanges no names."""
+    real = store_module._rename_at
+
+    def renamed(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if flag == store_module._EXCHANGE:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        real(flag, source, name, target, target_name)
+        if target_name.endswith(".out") and ".probe" not in target_name:
+            os._exit(9)
+
+    store_module._rename_at = renamed
+
+
 def run_job(job: str, options: dict[str, Any]) -> Any:
     engine = create_engine(
         options["url"],
@@ -491,7 +507,9 @@ def run_job(job: str, options: dict[str, Any]) -> Any:
             return bench.ledger.finalize(CREATOR, options["publication"], options["manifest"])
         if job == "work":
             # Dies as it is about to do what `point` names.
-            if options["point"] == "receipt":
+            if options["point"] == "gap":
+                _die_in_the_gap()
+            elif options["point"] == "receipt":
                 settle_work = bench.ledger.settle_attempt
 
                 def settled(*arguments: Any, **more: Any) -> str:
@@ -580,6 +598,8 @@ def _die_in_approval(bench: Bench, point: str) -> None:
         at(os, "link", after=True)
     elif point == "kept":  # so has the old file
         at(os, "link", after=True, when=lambda _from, to, **_more: str(to).startswith("fwver_"))
+    elif point == "gap":  # the old file is out of its path, the new one not yet in
+        _die_in_the_gap()
     elif point == "installed":  # the ledger does not know
         at(apply, "publish_upload", after=True)
     elif point == "settled":  # the ledger knows, the record does not

@@ -569,8 +569,10 @@ class _Checker:
         # A table prints its unit and names its rows in headers outside the quoted
         # cell: the unit and the subject may stand anywhere in the quoted passage.
         if unit is not None and not (_unit_in(unit, exact) or _unit_in(unit, shown.text)):
+            # The value is the document's own text; a unit the passage never prints is
+            # the model's addition: it is cleared (and counted), the fact is kept.
             self.dropped["unit_not_in_quote"] += 1
-            return None
+            unit = None
         context = f"{shown.text} {shown.heading} {shown.locator}"
         if not _words(subject) & _words(context):
             self.dropped["subject_unsupported"] += 1

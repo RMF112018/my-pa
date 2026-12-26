@@ -261,7 +261,6 @@ def test_a_split_passage_span_is_an_offset_in_the_whole_passage() -> None:
             {"value": "2026-03-04", "date": "2026-03-05", "quote": "Bid due 2026-03-04"},
             "date_not_in_quote",
         ),
-        ({"unit": "EUR"}, "unit_not_in_quote"),
         ({"subject": "Liquidated damages"}, "subject_unsupported"),
         ({"value": "Approved"}, "assertion_refused"),
         ({"subject": "Approved contract sum"}, "assertion_refused"),
@@ -319,6 +318,13 @@ def test_a_row_name_outside_the_quote_and_heading_supports_the_subject() -> None
     fact = _fact(subject="Concrete footings", value="48,000", unit=None, quote="value 48,000")
     parsed = parse_notes(_notes(fact), _shown(table), model=MODEL)
     assert parsed.dropped == {} and len(parsed.facts) == 1
+
+
+def test_a_unit_the_passage_never_prints_is_cleared_and_the_fact_kept() -> None:
+    parsed = parse_notes(_notes(_fact(unit="EUR")), _shown(), model=MODEL)
+    assert parsed.dropped == {"unit_not_in_quote": 1}
+    (fact,) = parsed.facts
+    assert fact.unit is None and fact.value == "$1,500,000"
 
 
 def test_a_value_is_whole_tokens_never_part_of_a_number() -> None:

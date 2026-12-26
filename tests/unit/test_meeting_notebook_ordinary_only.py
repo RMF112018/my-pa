@@ -39,6 +39,7 @@ from my_pa.domain.meeting.notebook import (
     parse_prep,
     rail_sections,
 )
+from my_pa.domain.meeting.standup_notebook import read_notebook
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
 from tests.meeting_notebook_fixtures import MEETING, SHORT_PREP, field_notes_pdf, notebook_pdf
 from tests.unit.test_meeting_notebook_delivery import NOW, PRINCIPAL, SERIES, World, _meeting
@@ -486,3 +487,37 @@ def test_review_f5_a_bullet_or_heading_under_a_table_ends_it(table: str) -> None
 def test_review_f5_a_link_with_a_title_shows_only_its_text() -> None:
     shown = _joined('## A\n- See [Plan](https://h.invalid/x "Crane plan") now\n')
     assert "See Plan now" in shown and "h.invalid" not in shown
+
+
+def test_review_r02_a_dash_cell_does_not_end_a_table_without_leading_pipes() -> None:
+    sections = parse_prep("## T\nA | B\n---|---\n- | none\n1 | 2\n- a bullet | after\n")
+    assert [item.text for item in sections[0].items] == [
+        "A: -; B: none",
+        "A: 1; B: 2",
+        "a bullet | after",
+    ]
+
+
+def test_review_r02_quoted_words_in_parentheses_are_not_a_link() -> None:
+    shown = _joined('## A\n- [Bob](said: "stop the crane") today\n')
+    assert '[Bob](said: "stop the crane") today' in shown
+
+
+def test_item_keys_in_a_standup_brief_reach_the_signals_reader() -> None:
+    """Owner decision 2026-12-26: the brief lists `NN · KEY · title`, so ink can be matched."""
+    shown = _joined(
+        "## Alice Example: open items\n"
+        "- 01 · `TBR-ST-0001` · Pump room ATP review\n"
+        "- 02 · `TBR-ST-0002` · Fence permit\n"
+    )
+    assert "01 · TBR-ST-0001 · Pump room ATP review" in shown
+    assert "02 · TBR-ST-0002 · Fence permit" in shown
+    rows = read_notebook(
+        "## Alice Example \u2014 page 3\n\n"
+        "- 01 · `TBR-ST-0001` · Pump room ATP review · **DONE \u2713**\n"
+        "- 02 · `TBR-ST-0002` · Fence permit: call Bob again\n"
+    ).rows
+    assert [(row.item_key, row.member, row.done) for row in rows] == [
+        ("TBR-ST-0001", "Alice Example", True),
+        ("TBR-ST-0002", "Alice Example", False),
+    ]

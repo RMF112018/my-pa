@@ -302,7 +302,7 @@ _BARE_ID: Final = re.compile(
 )
 #: `[text](https://...)`: paper shows the text, never the raw address.
 _LINK: Final = re.compile(
-    r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]*"
+    r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]+"
     r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)"
 )
 #: `[file: url]` or `[file: url | label]` (WP-CITE).
@@ -386,8 +386,14 @@ def _is_table(lines: Sequence[str], index: int) -> bool:
 
 
 def _is_row(line: str) -> bool:
-    """A line of an open table: a bullet or a heading ends the table, whatever it holds."""
-    return "|" in line and not _BULLET_LINE.match(line) and not _HEADING.match(line.strip())
+    """A line of an open table: a bullet or a heading ends the table, whatever it holds.
+
+    `- | x` is a row whose first cell is a dash, not a bullet.
+    """
+    bullet = _BULLET_LINE.match(line)
+    if bullet is not None and not bullet.group(2).startswith("|"):
+        return False
+    return "|" in line and _HEADING.match(line.strip()) is None
 
 
 def _table_row(headers: Sequence[str], line: str) -> str:

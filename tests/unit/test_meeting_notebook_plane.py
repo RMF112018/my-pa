@@ -53,7 +53,9 @@ def test_enabled_settings_compose() -> None:
     settings = load_settings({**_ON, **series})
     notebook = composition.notebook_settings(settings)
     assert notebook.lead.total_seconds() == 3600
-    assert notebook.standup_series_id == "mser_Synthetic01"
+    # Still accepted (the standup signals fall back to it), but no notebook reads it.
+    assert settings.meeting_notebooks_standup_series_id == "mser_Synthetic01"
+    assert not hasattr(notebook, "standup_series_id") and not hasattr(notebook, "standup_folder")
 
 
 @pytest.mark.parametrize(

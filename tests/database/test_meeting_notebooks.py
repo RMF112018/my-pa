@@ -135,8 +135,6 @@ class World:
             settings=NotebookSettings(
                 lead=timedelta(minutes=60),
                 remote_folder="/TBR/TBR Meetings",
-                standup_folder="/TBR/TBR Standup",
-                standup_series_id=None,
                 workspace_id="mcp",
             ),
             clock=lambda: self.now,
@@ -295,6 +293,28 @@ def test_the_step_delivers_once_and_replaces_on_a_prep_change_with_a_nas_version
         (1, NotebookDeliveryStatus.DELIVERED),
         (2, NotebookDeliveryStatus.DELIVERED),
     ]
+
+
+def test_a_legacy_standup_primary_of_any_prep_version_gets_no_ordinary_duplicate(
+    world: World,
+) -> None:
+    meeting = world.meeting()
+    legacy = _record(
+        meeting,
+        kind=NotebookDeliveryKind.STANDUP_COMBINED,
+        remote_path="/TBR/TBR Standup/20261204-tbr-standup",
+    )
+    with world.ledger()() as unit:
+        unit.meeting_notebooks.save_delivery(world.mine, legacy)
+        unit.meeting_notebooks.save_delivery(world.theirs, _record(world.meeting(world.theirs)))
+    world.prep(meeting, SHORT_PREP + "## Gaps\n- a synthetic gap\n")
+    assert dict(world.service().run_due(world.mine).counts) == {"legacy_primary": 1}
+    assert world.uploader.puts == [] and not (world.root / "My PA").exists()
+    with world.ledger()() as unit:
+        ledger = unit.meeting_notebooks
+        assert ledger.standup_deliveries(world.mine, meeting) == (legacy,)
+        assert ledger.standup_deliveries(world.theirs, meeting) == ()
+        assert ledger.latest_delivery(world.mine, meeting, NotebookDeliveryKind.REGULAR) is None
 
 
 def test_declined_attendees_are_not_listed(world: World) -> None:

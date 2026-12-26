@@ -35,11 +35,11 @@ services:
       MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID: mcp
       MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES: "60"
       MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER: /TBR/TBR Meetings
-      MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER: /TBR/TBR Standup
       MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S: "90"
       MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S: "45"
       MY_PA_MEETING_NOTEBOOKS_REPLACE_CUTOFF_MINUTES: "15"
       TMPDIR: /run/my-pa-notebooks
+#      Read only by the standup signals (their fallback); no notebook uses it.
 #      MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID: "mser_<the TBR standup series id>"
 #      MY_PA_MEETING_NOTEBOOKS_ENABLED: "true"
     tmpfs:

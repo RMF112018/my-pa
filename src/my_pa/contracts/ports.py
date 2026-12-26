@@ -18697,7 +18697,10 @@ class ProjectReportReadsRepository(ABC):
 
 
 class NotebookDeliveryKind(StrEnum):
-    """Which notebook a ledger row is: a regular one, or one of the two standup forms."""
+    """Which notebook a ledger row is.
+
+    Every new notebook is `REGULAR`; the two standup forms are history (MPI-DDEP R02).
+    """
 
     REGULAR = "regular"
     STANDUP_PREP_ONLY = "standup_prep_only"
@@ -18753,7 +18756,7 @@ class NotebookDeliveryRecord:
     delivered_at: datetime | None
     created_at: datetime
     updated_at: datetime
-    #: sha256 over the build's inputs (layout version, Meeting fields, prep, Field Notes).
+    #: sha256 over the build's inputs (layout version, Meeting fields, prep).
     input_sha256: str | None = None
     #: The cloud document as `stat` saw it right after our upload.
     remote_id: str | None = None
@@ -18806,6 +18809,12 @@ class MeetingNotebookRepository(ABC):
         self, principal_id: str, meeting_id: str, kind: NotebookDeliveryKind
     ) -> NotebookDeliveryRecord | None:
         """The row of that Meeting and kind with the highest prep version, or `None`."""
+
+    @abstractmethod
+    def standup_deliveries(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[NotebookDeliveryRecord, ...]:
+        """Every row of that Meeting of a standup kind, any prep version (MPI-DDEP R02)."""
 
     @abstractmethod
     def last_upload(

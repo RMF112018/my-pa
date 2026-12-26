@@ -48,7 +48,7 @@ SHORT_PREP: Final = """# Synthetic Coordination prep
 ## Waiting on me
 - Send the revised synthetic budget.
 ## Sources
-- [notes: synthetic source line that must not appear]
+- [notes: synthetic source line that reads as a source]
 """
 
 
@@ -79,7 +79,7 @@ def _long_prep() -> str:
     lines += ["## Gaps", "- A gap the rail skips.", "## Project status (PULSE)", "- PULSE line."]
     lines += ["## Unlisted section", "Paragraph in an unlisted section, after the listed ones."]
     lines += [f"Paragraph {n}: " + "synthetic words " * 40 for n in range(1, 6)]
-    lines += ["## Sources", "- mtg_ABCDEFGH12345678 a source the notebook drops"]
+    lines += ["## Sources", "- mtg_ABCDEFGH12345678 a source with its id dropped"]
     return "\n".join(lines) + "\n"
 
 

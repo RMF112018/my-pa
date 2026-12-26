@@ -292,6 +292,7 @@ def test_detail_section_bars_and_notes_block() -> None:
         "Meeting goal",
         "Questions to raise",
         "Waiting on me",
+        "Sources",
     ]
     notes = [t for t in _ops(detail, Text) if t.text == "Notes / Updates"]
     assert notes and notes[0].size == 9.5 and notes[0].font is Font.BOLD
@@ -435,8 +436,16 @@ def test_rendered_detail_pages(rendered: dict, name: str) -> None:  # type: igno
         assert all(_font(t) in ("DejaVuSans", "DejaVuSans-Bold") and t.embedded for t in texts)
         assert min(t.y for t in texts if t.y > 30) >= 38 - 0.01 or name == "none"
     all_text = " ".join(t.text for texts in pages for t in texts)
-    assert "cmsg_" not in all_text and "mtg_" not in all_text and "PULSE:" not in all_text
-    assert "must not appear" not in all_text and "a source the notebook drops" not in all_text
+    assert "cmsg_" not in all_text and "mtg_" not in all_text
+    # MPI-DDEP R02A: the detail pages keep Sources and readable tags; the rail has neither.
+    kept = {
+        "short": ("[notes: synthetic source line that reads as a source]",),
+        "long": ("[PULSE: tag]", "a source with its id dropped"),
+    }
+    detail = " ".join(t.text for texts in pages[2:-2] for t in texts)
+    rail = " ".join(t.text for t in pages[0])
+    for text in kept.get(name, ()):
+        assert text in detail and text not in rail
     if name == "none":
         assert "No meeting prep is available in My PA for this meeting." in all_text
     if name == "long":

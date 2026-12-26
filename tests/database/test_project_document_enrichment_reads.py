@@ -212,6 +212,11 @@ def test_the_register_joins_each_files_current_enrichment(eworld: EWorld) -> Non
     assert first["coverage"]["complete"] is True
     # The classification summary key is unchanged beside the new block.
     assert "summary" in _record_of(records, jobs[0])["classification"]
+    # The repository itself bounds each file's facts (the SQL window), not only the domain.
+    key = (jobs[0]["sha256"], jobs[0]["extractor_id"], jobs[0]["extractor_version"])
+    with engine.connect() as connection:
+        top = SqlProjectDocumentRegister(connection).top_facts(PRINCIPAL, project_id, [key], 3)
+    assert [fact.value for fact in top[key]] == ["03 30 00", "V1", "V2"]
 
 
 def test_a_stale_input_marker_hides_every_enrichment_field(eworld: EWorld) -> None:
@@ -304,20 +309,28 @@ def test_the_facts_read_filters_ranks_and_pages(eworld: EWorld) -> None:
             {"kind": "identifier", "subject": "Sheet", "value": "A-102"},
         ],
     )
-    everything: list[str] = []
+    # Paging serves every (file, fact) once. The synthetic world may hold two
+    # copies of one document (same SHA-256, two paths): each copy is its own
+    # file and serves the content's facts with its own citation.
+    everything: list[tuple[str, str, str]] = []
     cursor: str | None = None
     while True:
         page = _call(
             engine, "facts", FactsRequest.build(project_id=project_id, limit=2, cursor=cursor)
         )
         assert len(page["facts"]) <= 2
-        everything.extend(item["fact_id"] for item in page["facts"])
+        everything.extend(
+            (item["file"]["drive_id"], item["file"]["path"], item["fact_id"])
+            for item in page["facts"]
+        )
         cursor = page["next_cursor"]
         if cursor is None:
             break
-    assert len(everything) == len(set(everything)) == 6
+    assert len(everything) == len(set(everything)) >= 6
+    assert len({fact_id for _drive, _path, fact_id in everything}) == 6
     found = _call(engine, "facts", FactsRequest.build(project_id=project_id, query="A-101"))
-    assert [item["value"] for item in found["facts"]] == ["A-101", "see A-101 detail 4"]
+    values = [item["value"] for item in found["facts"]]
+    assert list(dict.fromkeys(values)) == ["A-101", "see A-101 detail 4"]
     item = found["facts"][0]
     assert item["file"]["sha256"] == jobs[0]["sha256"]
     assert item["enrichment"]["currentness"] == "current"
@@ -327,7 +340,11 @@ def test_the_facts_read_filters_ranks_and_pages(eworld: EWorld) -> None:
         "facts",
         FactsRequest.build(project_id=project_id, kind="date", date_from="2027-01-01"),
     )
-    assert [item["value"] for item in dated["facts"]] == ["2027-01-15"]
+    assert {item["value"] for item in dated["facts"]} == {"2027-01-15"}
+    identifiers = _call(
+        engine, "facts", FactsRequest.build(project_id=project_id, kind="identifier")
+    )
+    assert {item["value"] for item in identifiers["facts"]} == {"A-101", "A-102"}
     first = _call(engine, "facts", FactsRequest.build(project_id=project_id, limit=2))
     # A new enrichment generation refuses an old cursor.
     with engine.begin() as connection:
@@ -368,19 +385,28 @@ def test_another_principal_sees_nothing_and_counts_nothing(eworld: EWorld) -> No
 
 def test_a_corpus_hit_carries_its_document_and_matching_facts(eworld: EWorld) -> None:
     engine, project_id, jobs = _enriched_world(eworld)
+    # A word the staged text of one enriched document starts with (the synthetic
+    # world's documents vary, so the first job that has one is used).
+    word, job = None, jobs[0]
     with engine.connect() as connection:
-        word = connection.execute(
-            text(
-                "SELECT split_part(trim(text), ' ', 1) FROM "
-                "knowledge.project_document_extraction_passages WHERE sha256 = :sha "
-                "AND extractor_id = :ex AND length(split_part(trim(text), ' ', 1)) > 3 "
-                "ORDER BY ordinal LIMIT 1"
-            ),
-            {"sha": jobs[0]["sha256"], "ex": jobs[0]["extractor_id"]},
-        ).scalar_one()
+        for job in jobs:
+            if job["status"] != "enriched":
+                continue
+            word = connection.execute(
+                text(
+                    "SELECT split_part(trim(text), ' ', 1) FROM "
+                    "knowledge.project_document_extraction_passages WHERE sha256 = :sha "
+                    "AND extractor_id = :ex AND split_part(trim(text), ' ', 1) ~ '^[A-Za-z]{4,}$' "
+                    "ORDER BY ordinal LIMIT 1"
+                ),
+                {"sha": job["sha256"], "ex": job["extractor_id"]},
+            ).scalar_one_or_none()
+            if word is not None:
+                break
+    assert word is not None, "no enriched synthetic document starts with a word"
     _plant(
         engine,
-        jobs[0],
+        job,
         [
             {"kind": "other", "subject": f"{word} reference", "value": "R-7"},
             {"kind": "other", "subject": "Unrelated", "value": "Z-9"},
@@ -389,11 +415,11 @@ def test_a_corpus_hit_carries_its_document_and_matching_facts(eworld: EWorld) ->
     found = _call(
         engine, "corpus_search", CorpusSearchRequest.build(project_id=project_id, query=word)
     )
-    ours = [hit for hit in found["hits"] if hit["sha256"] == jobs[0]["sha256"]]
+    ours = [hit for hit in found["hits"] if hit["sha256"] == job["sha256"]]
     assert ours, word
     hit = ours[0]
     assert hit["document"]["enrichment_status"] == "enriched"
-    assert hit["document"]["summary"] == jobs[0]["summary_text"]
+    assert hit["document"]["summary"] == job["summary_text"]
     assert [fact["value"] for fact in hit["facts"]] == ["R-7"]
     lean = _call(
         engine,

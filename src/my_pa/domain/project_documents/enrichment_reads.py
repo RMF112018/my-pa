@@ -391,18 +391,18 @@ def _norm(value: str | None) -> str:
     return "" if value is None else _SPACE.sub(" ", value).strip().casefold()
 
 
-def _contains(haystack: tuple[str, ...], form: tuple[str, ...]) -> bool:
+def _contains(field: tuple[str, ...], form: tuple[str, ...]) -> bool:
     width = len(form)
-    if not width or width > len(haystack):
+    if not width or width > len(field):
         return False
-    return any(haystack[at : at + width] == form for at in range(len(haystack) - width + 1))
+    return any(field[at : at + width] == form for at in range(len(field) - width + 1))
 
 
-def _group_in(group: QueryGroup, haystack: tuple[str, ...]) -> bool:
-    if any(_contains(haystack, form) for form in group.forms):
+def _group_in(group: QueryGroup, field: tuple[str, ...]) -> bool:
+    if any(_contains(field, form) for form in group.forms):
         return True
     return bool(group.parts) and all(
-        any(_contains(haystack, form) for form in part) for part in group.parts
+        any(_contains(field, form) for form in part) for part in group.parts
     )
 
 

@@ -293,6 +293,9 @@ def test_query_matching_is_by_whole_tokens_and_needs_every_group() -> None:
     assert [f.ordinal for f in matching_facts(facts, parse_query("submittal 1"))] == [2]
     assert matching_facts(facts, parse_query("curing")) == []
     assert [f.ordinal for f in matching_facts(facts, parse_query("slump"))] == [3]
+    # Two groups: a fact holding only one of them does not match.
+    assert matching_facts(facts, parse_query("slump curing")) == []
+    assert [f.ordinal for f in matching_facts(facts, parse_query("slump inches"))] == [3]
 
 
 def test_value_matches_outrank_subject_and_quote_matches() -> None:

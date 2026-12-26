@@ -222,6 +222,11 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "3013c0589d52",
             frozenset({"files.publication.monitor"}),
         ),
+        # EIX-2: the enrichment reads revision.
+        "pdi_enrichment_reads": (
+            "3f2f8e7a54d9",
+            frozenset({"project_documents.facts", "project_documents.document"}),
+        ),
     }
 )
 

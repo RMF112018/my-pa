@@ -550,7 +550,7 @@ and My PA installs them by itself. What it promises, and what it does not, is in
    worker logs `file_publications.run` with counts, only when it did something.
 2. Grant the names (`files.publication.status` with `file_publication_read`, the
    four writes with `file_publication_authoring --write`), or apply profile
-   `chatllm-data-v39`. A client also needs the single-file grants its use implies:
+   `chatllm-data-v40`. A client also needs the single-file grants its use implies:
    `files.write_text` for inline text, `files.upload.begin` and `.finalize`, and
    `files.mkdir` where folders are missing.
 3. Set `ADMITTING` true and recreate the app.

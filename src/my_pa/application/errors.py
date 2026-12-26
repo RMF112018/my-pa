@@ -1081,6 +1081,10 @@ class SafeDetail(StrEnum):
     EXCERPT_CHARS = "excerpt_chars"
     FAMILY_ID = "family_id"
     CURRENT_ONLY = "current_only"
+    #: EIX-2: `project_documents.corpus_search`'s lean-results flag. The facts read
+    #: reuses `QUERY`, `PROPOSAL_KIND` (its `kind`), `DATE_FROM`, `DATE_TO`,
+    #: `DRIVE_ID`, `PATH`, `LIMIT` and `CURSOR`.
+    INCLUDE_ENRICHMENT = "include_enrichment"
     #: WP-CITE corrective cycle 1 (M3): submitted free text held a bare record id
     #: under `MY_PA_CITATION_ENFORCEMENT=refuse`.
     BARE_RECORD_ID = "bare_record_id"

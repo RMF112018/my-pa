@@ -53,6 +53,7 @@ import binascii
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Final
 
@@ -71,6 +72,7 @@ from my_pa.domain.project_documents.classification import (
     type_outcome,
     withheld,
 )
+from my_pa.domain.project_documents.enrichment_reads import StoredEnrichment
 from my_pa.domain.project_documents.extraction import JobStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
 
@@ -190,6 +192,12 @@ class RegisterRow:
     csi_titles: Mapping[str, str]
     summary: str | None
     observed_at: str | None
+    #: EIX-2: the current enricher's job of the newest extraction (`None`: none
+    #: stored), that extraction's key in the project (sha256, extractor id and
+    #: version) and when the observed version was first seen.
+    enrichment: StoredEnrichment | None = None
+    enrichment_key: tuple[str, str, str] | None = None
+    observed: datetime | None = None
 
     @property
     def method(self) -> EnrichmentMethod:

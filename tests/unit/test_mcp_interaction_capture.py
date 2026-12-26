@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 
 import apps.gateway as gateway
 import pytest
@@ -2348,6 +2348,9 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 # WP-NIX-2: register model summaries and corpus passage excerpts.
                 "project_documents.register",
                 "project_documents.corpus_search",
+                # EIX-2: enrichment summaries, topics, notes and fact text.
+                "project_documents.facts",
+                "project_documents.document",
                 # WP-CITE: each citation carries a subject, title or name.
                 "records.cite",
             }
@@ -2387,11 +2390,153 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
         "project_documents.search": frozenset({"summary"}),
         "project_documents.read": frozenset({"excerpt", "summary"}),
         "project_documents.content_search": frozenset({"excerpt"}),
-        # WP-NIX-2: the register's model summaries and the corpus search excerpts.
-        "project_documents.register": frozenset({"summary"}),
-        "project_documents.corpus_search": frozenset({"excerpt"}),
+        # WP-NIX-2: the register's model summaries and the corpus search excerpts;
+        # EIX-2: plus the enrichment's scope line, topics and each fact's value and
+        # condition, and the document read's summary and section notes.
+        "project_documents.register": frozenset(
+            {"summary", "summary_scope", "topics", "value", "condition"}
+        ),
+        "project_documents.corpus_search": frozenset(
+            {"excerpt", "summary", "summary_scope", "topics", "value", "condition"}
+        ),
+        "project_documents.facts": frozenset({"summary_scope", "topics", "value", "condition"}),
+        "project_documents.document": frozenset(
+            {"summary", "notes", "summary_scope", "topics", "value", "condition"}
+        ),
     }
     assert set(capture._CAPABILITY_OMITTED_KEYS) <= capture._TEXT_OMITTED_RESPONSES
+
+
+# ---- EIX-2: the enrichment reads never store model output or document text ------------
+
+#: One SYNTHETIC sentinel per field EIX-2 serves that is model output or document
+#: text; each must be absent from the stored row of every read that serves it.
+_EIX2_SENTINELS: Final = {
+    "summary": "Synthetic model summary sentinel 9a01",
+    "summary_scope": "Based on 61% sentinel 9a02",
+    "topics": "synthetic topic sentinel 9a03",
+    "notes": "Synthetic section notes sentinel 9a04",
+    "subject": "Synthetic fact subject sentinel 9a05",
+    "value": "Synthetic fact value sentinel 9a06",
+    "quote": "Synthetic quoted passage sentinel 9a07",
+    "condition": "if synthetic condition sentinel 9a08",
+    "excerpt": "Synthetic passage excerpt sentinel 9a09",
+    "citation": "[nas_x/a.pdf | file_a.pdf | sentinel 9a10]",
+}
+
+
+def _eix2_fact() -> dict[str, object]:
+    return {
+        "fact_id": "f1",
+        "kind": "amount",
+        "subject": _EIX2_SENTINELS["subject"],
+        "value": _EIX2_SENTINELS["value"],
+        "unit": None,
+        "date": None,
+        "condition": _EIX2_SENTINELS["condition"],
+        "modality": "stated",
+        "polarity": "affirmed",
+        "conflict_group": None,
+        "citations": [
+            {
+                "locator": "page 2",
+                "quote": _EIX2_SENTINELS["quote"],
+                "passage": 2,
+                "citation": _EIX2_SENTINELS["citation"],
+            }
+        ],
+        "citation": _EIX2_SENTINELS["citation"],
+    }
+
+
+def _eix2_block() -> dict[str, object]:
+    return {
+        "status": "enriched",
+        "summary": _EIX2_SENTINELS["summary"],
+        "summary_scope": _EIX2_SENTINELS["summary_scope"],
+        "topics": [_EIX2_SENTINELS["topics"]],
+        "facts": [_eix2_fact()],
+        "fact_count": 1,
+        "label": "model-generated summary and literal facts; verify against cited passages",
+    }
+
+
+def _eix2_payloads() -> dict[str, tuple[dict[str, object], frozenset[str]]]:
+    """Per read: a response envelope and the sentinel fields it carries."""
+    hit = {
+        "drive_id": "nas_x",
+        "path": "a.pdf",
+        "excerpt": _EIX2_SENTINELS["excerpt"],
+        "document": {
+            "summary": _EIX2_SENTINELS["summary"],
+            "summary_scope": _EIX2_SENTINELS["summary_scope"],
+            "enrichment_status": "enriched",
+        },
+        "facts": [_eix2_fact()],
+    }
+    fact_fields = frozenset({"subject", "value", "quote", "condition", "citation"})
+    section = {
+        "chunk_index": 0,
+        "notes": _EIX2_SENTINELS["notes"],
+        "citations": [{"label": "P1", "citation": _EIX2_SENTINELS["citation"]}],
+    }
+    return {
+        "project_documents.register": (
+            {"result": {"records": [{"path": "a.pdf", "enrichment": _eix2_block()}]}},
+            fact_fields | {"summary", "summary_scope", "topics"},
+        ),
+        "project_documents.corpus_search": (
+            {"result": {"hits": [hit]}},
+            fact_fields | {"summary", "summary_scope", "excerpt"},
+        ),
+        "project_documents.facts": (
+            {
+                "result": {
+                    "facts": [
+                        {
+                            **_eix2_fact(),
+                            "enrichment": {"summary_scope": _EIX2_SENTINELS["summary_scope"]},
+                        }
+                    ]
+                }
+            },
+            fact_fields | {"summary_scope"},
+        ),
+        "project_documents.document": (
+            {
+                "result": {
+                    "enrichment": {**_eix2_block(), "sections": [section]},
+                }
+            },
+            fact_fields | {"summary", "summary_scope", "topics", "notes"},
+        ),
+    }
+
+
+_EIX2_CASES: Final = [
+    (name, field) for name, (_body, fields) in _eix2_payloads().items() for field in sorted(fields)
+]
+
+
+@pytest.mark.parametrize(("name", "field"), _EIX2_CASES, ids=[f"{n}:{f}" for n, f in _EIX2_CASES])
+@pytest.mark.parametrize("facade", [False, True])
+def test_the_enrichment_reads_never_store_model_output_or_document_text(
+    name: str, field: str, facade: bool
+) -> None:
+    """EIX-2: every model-written and document string is `private_local`: the
+    stored row keeps the shape (ids, kinds, counts) but never the text."""
+    envelope, _fields = _eix2_payloads()[name]
+    payload = {"project_id": "prj_" + "e1x2" * 8}
+    request = (
+        _files_call(READ_TOOL, {"capability": name, "arguments": {"payload": payload}})
+        if facade
+        else _files_call(name, {"payload": payload})
+    )
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == name
+    stored = _serialized(row)
+    assert _EIX2_SENTINELS[field] not in stored
+    assert OMITTED in stored
 
 
 def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:

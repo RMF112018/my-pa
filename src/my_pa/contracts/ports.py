@@ -198,6 +198,11 @@ from my_pa.domain.project_documents.classification import (
     NativeRecord as ProjectDocumentNativeClassification,
 )
 from my_pa.domain.project_documents.contract import PublicationKind as ProjectDocumentKind
+from my_pa.domain.project_documents.enrichment_reads import (
+    FactCandidate,
+    NotesRecord,
+    ServedFact,
+)
 from my_pa.domain.project_documents.health import (
     ConsumerHealth as ProjectDocumentConsumerHealth,
 )
@@ -6886,6 +6891,7 @@ class ProjectDocumentRegisterRepository(ABC):
         path_prefix: str | None,
         after: tuple[str, str] | None,
         limit: int,
+        files: Sequence[tuple[str, str]] | None = None,
     ) -> Sequence[RegisterRow]: ...
 
     @abstractmethod
@@ -6900,6 +6906,77 @@ class ProjectDocumentRegisterRepository(ABC):
         offset: int,
         limit: int,
     ) -> Sequence[NativeHit]: ...
+
+    # EIX-2: the enrichment of those files (`domain.project_documents.enrichment_reads`).
+    # A job is named within the project by (sha256, extractor id, extractor version)
+    # under the current enricher version.
+
+    @abstractmethod
+    def top_facts(
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str, str]],
+        per_key: int,
+    ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]: ...
+
+    @abstractmethod
+    def facts_mentioning(
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str, str]],
+        terms: Sequence[str],
+        limit: int,
+    ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]: ...
+
+    @abstractmethod
+    def fact_candidates(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None,
+        path_prefix: str | None,
+        kind: str | None,
+        date_from: date | None,
+        date_to: date | None,
+        required: Sequence[Sequence[str]],
+        limit: int,
+    ) -> Sequence[FactCandidate]: ...
+
+    @abstractmethod
+    def enrichment_generation(self, principal_id: str, project_id: str) -> str: ...
+
+    @abstractmethod
+    def document_facts(
+        self,
+        principal_id: str,
+        project_id: str,
+        key: tuple[str, str, str],
+        *,
+        after: int | None,
+        limit: int,
+    ) -> Sequence[ServedFact]: ...
+
+    @abstractmethod
+    def conflicting_facts(
+        self, principal_id: str, project_id: str, key: tuple[str, str, str]
+    ) -> Sequence[ServedFact]: ...
+
+    @abstractmethod
+    def document_notes(
+        self, principal_id: str, project_id: str, key: tuple[str, str, str]
+    ) -> Sequence[NotesRecord]: ...
+
+    @abstractmethod
+    def passage_locators(
+        self,
+        principal_id: str,
+        project_id: str,
+        key: tuple[str, str, str],
+        ordinals: Sequence[int],
+    ) -> Mapping[int, str]: ...
 
 
 class ProjectDocumentRelationRepository(ABC):

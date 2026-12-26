@@ -296,6 +296,8 @@ from my_pa.application.commands import (
     ReadProjectDocument,
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
+    ReadProjectDocumentEnrichment,
+    ReadProjectDocumentFacts,
     ReadProjectDocumentFamily,
     ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
@@ -950,6 +952,9 @@ def _requested_scope(
             # observed roots, never a configured source.
             | ReadProjectDocumentRegister()
             | SearchProjectDocumentCorpus()
+            # EIX-2: the enrichment facts and one document's enrichment, the same.
+            | ReadProjectDocumentFacts()
+            | ReadProjectDocumentEnrichment()
             # WP-CITE: a citation names the caller's own records.
             | CiteRecords()
             # WP-MS3: the override writes name the caller's own message or

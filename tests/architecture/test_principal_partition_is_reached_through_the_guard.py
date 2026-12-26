@@ -746,7 +746,10 @@ PER_MODULE_ONLY: Final = {
         "names (observations, roots, extraction jobs, classification jobs and values, "
         "staged passages), through the module's `_current` helper or the LATERAL and CTE "
         "builders, or the inherited `_mine` for the root listing; roots join observations "
-        "through `matching_partition_criterion`. It writes nothing. Per module because the "
+        "through `matching_partition_criterion`. EIX-2 adds the enrichment jobs, chunks "
+        "and facts the same way: `partition_criterion` or `_mine` per table, and the "
+        "facts read joins jobs to observations and facts to jobs through "
+        "`matching_partition_criterion`. It writes nothing. Per module because the "
         "predicate is composed by local helpers."
     ),
     "infrastructure/persistence/project_document_mirror.py": (

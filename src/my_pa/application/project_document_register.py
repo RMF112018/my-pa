@@ -18,6 +18,28 @@ registration, so these reads never require one (an unowned project is
 cursor is bound to its request and a cursor of another request is `conflict`.
 Passage excerpts and model summaries are `private_local` source text and the
 interaction capture omits them (`adapters.mcp_interaction_capture`).
+
+**EIX-2 (PDI 7f): organized evidence from the EIX-1 enrichment.** Clients do the
+reasoning; these reads hand them ranked, cited facts with coverage, currentness
+and conflicts marked (`domain.project_documents.enrichment_reads`):
+
+* each register record gains an `enrichment` block (status, labelled model
+  summary and its deterministic scope line, topics, the first 12 facts by kind
+  priority, counts, coverage, method and model);
+* each corpus search hit gains its file's `document` summary and status and up
+  to 5 of the file's facts matching the query (`include_enrichment`, default
+  true, asks for lean hits);
+* `project_documents.facts` searches the structured facts of the project's
+  current enrichments, ranked and keyset paged, the cursor bound to the request,
+  the caller's grants and the project's enrichment generation;
+* `project_documents.document` serves one file's whole enrichment: identity,
+  outline, types and CSI, summary, every section's notes with citations, all
+  facts (200 a page), conflicts grouped, coverage and gaps.
+
+Only a **current** enrichment is served: its input marker must equal the
+current extraction's and the observation must be current, else the status is
+`stale` and nothing of it is served. With the switch off and nothing stored the
+status is `off`. A read never reaches a file outside the caller's own project.
 """
 
 from __future__ import annotations
@@ -25,7 +47,9 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Final
 
 from my_pa.application.errors import (
@@ -36,6 +60,32 @@ from my_pa.application.errors import (
 )
 from my_pa.contracts.ports import ProjectDocumentRegisterRepository
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
+from my_pa.domain.project_documents.enrichment import FactKind
+from my_pa.domain.project_documents.enrichment_reads import (
+    DOCUMENT_FACT_PAGE,
+    ENRICHMENT_LABEL,
+    HIT_FACTS,
+    MAX_SERVED_SUMMARY,
+    REGISTER_FACTS,
+    FactPosition,
+    FactSortKey,
+    NotesRecord,
+    ServedFact,
+    StoredEnrichment,
+    conflict_groups,
+    coverage_payload,
+    decode_position,
+    encode_position,
+    enrichment_block,
+    fact_payload,
+    fact_sort_key,
+    matching_facts,
+    native_passage_citation,
+    parse_label,
+    served_status,
+    serves_content,
+)
+from my_pa.domain.project_documents.reads import ParsedQuery, QueryRefusedError, parse_query
 from my_pa.domain.project_documents.register import (
     DEFAULT_LIMIT,
     MAX_LIMIT,
@@ -49,11 +99,17 @@ from my_pa.domain.project_documents.register import (
 )
 
 __all__ = [
+    "DEFAULT_FACTS_LIMIT",
     "DEFAULT_SEARCH_LIMIT",
     "MAX_CURSOR_CHARS",
+    "MAX_FACTS_LIMIT",
+    "MAX_FACT_CANDIDATES",
+    "MAX_PATH_CHARS",
     "MAX_QUERY_CHARS",
     "MAX_SEARCH_LIMIT",
     "CorpusSearchRequest",
+    "DocumentRequest",
+    "FactsRequest",
     "ProjectDocumentRegisterReads",
     "RegisterRequest",
 ]
@@ -65,6 +121,18 @@ MAX_CURSOR_CHARS: Final = 2048
 MAX_DRIVE_CHARS: Final = 512
 #: The furthest a corpus search pages (offset): a broader need narrows the query.
 MAX_SEARCH_OFFSET: Final = 500
+#: EIX-2: the facts read's page bounds.
+DEFAULT_FACTS_LIMIT: Final = 25
+MAX_FACTS_LIMIT: Final = 50
+#: The most facts the facts read ranks for one request (newest observations
+#: first); past this the answer says `candidates_capped` and a narrower request
+#: (a query, kind, root, prefix or date range) ranks all of its matches.
+MAX_FACT_CANDIDATES: Final = 5000
+#: The most facts read for one corpus search page's files (before matching).
+MAX_HIT_FACT_CANDIDATES: Final = 2000
+#: The longest workspace path the document read names.
+MAX_PATH_CHARS: Final = 4096
+_DATE_CHARS: Final = 10
 
 
 def _project(value: object) -> str:
@@ -149,6 +217,8 @@ class CorpusSearchRequest:
     path_prefix: str | None
     limit: int
     cursor: str | None
+    #: EIX-2: each hit's document summary and matching facts (false: lean hits).
+    include_enrichment: bool = True
 
     @classmethod
     def build(
@@ -160,7 +230,10 @@ class CorpusSearchRequest:
         path_prefix: object = None,
         limit: object = DEFAULT_SEARCH_LIMIT,
         cursor: object = None,
+        include_enrichment: object = True,
     ) -> CorpusSearchRequest:
+        if type(include_enrichment) is not bool:
+            raise InvalidRequestError(SafeDetail.INCLUDE_ENRICHMENT)
         if (
             not isinstance(query, str)
             or not query.strip()
@@ -175,6 +248,7 @@ class CorpusSearchRequest:
             path_prefix=_optional(path_prefix, SafeDetail.PATH, MAX_PREFIX_CHARS),
             limit=_limit(limit, MAX_SEARCH_LIMIT),
             cursor=_optional(cursor, SafeDetail.CURSOR, MAX_CURSOR_CHARS),
+            include_enrichment=include_enrichment,
         )
 
     @property
@@ -184,12 +258,164 @@ class CorpusSearchRequest:
         )
 
 
+def _iso_date(value: object, detail: SafeDetail) -> date | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) != _DATE_CHARS:
+        raise InvalidRequestError(detail)
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise InvalidRequestError(detail) from None
+
+
+@dataclass(frozen=True, slots=True)
+class FactsRequest:
+    """EIX-2 `project_documents.facts`: structured facts across the project's corpus."""
+
+    project_id: str
+    query: str | None
+    kind: str | None
+    drive_id: str | None
+    path_prefix: str | None
+    date_from: date | None
+    date_to: date | None
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        query: object = None,
+        kind: object = None,
+        drive_id: object = None,
+        path_prefix: object = None,
+        date_from: object = None,
+        date_to: object = None,
+        limit: object = DEFAULT_FACTS_LIMIT,
+        cursor: object = None,
+    ) -> FactsRequest:
+        if query is not None and (
+            not isinstance(query, str)
+            or not query.strip()
+            or len(query) > MAX_QUERY_CHARS
+            or _has_control(query)
+        ):
+            raise InvalidRequestError(SafeDetail.QUERY)
+        if kind is not None and kind not in {member.value for member in FactKind}:
+            raise InvalidRequestError(SafeDetail.PROPOSAL_KIND)
+        start = _iso_date(date_from, SafeDetail.DATE_FROM)
+        end = _iso_date(date_to, SafeDetail.DATE_TO)
+        if start is not None and end is not None and start > end:
+            raise InvalidRequestError(SafeDetail.DATE_TO)
+        return cls(
+            project_id=_project(project_id),
+            query=None if query is None else str(query).strip(),
+            kind=None if kind is None else str(kind),
+            drive_id=_optional(drive_id, SafeDetail.DRIVE_ID, MAX_DRIVE_CHARS),
+            path_prefix=_optional(path_prefix, SafeDetail.PATH, MAX_PREFIX_CHARS),
+            date_from=start,
+            date_to=end,
+            limit=_limit(limit, MAX_FACTS_LIMIT),
+            cursor=_optional(cursor, SafeDetail.CURSOR, MAX_CURSOR_CHARS),
+        )
+
+    def digest(self, *, generation: str, grants: str | None) -> str:
+        """The cursor's binding: this request, the caller's grants, the generation."""
+        return _digest(
+            "facts",
+            self.project_id,
+            self.query,
+            self.kind,
+            self.drive_id,
+            self.path_prefix,
+            None if self.date_from is None else self.date_from.isoformat(),
+            None if self.date_to is None else self.date_to.isoformat(),
+            generation,
+            grants,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentRequest:
+    """EIX-2 `project_documents.document`: one register file's whole enrichment."""
+
+    project_id: str
+    drive_id: str
+    path: str
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        drive_id: object,
+        path: object,
+        cursor: object = None,
+    ) -> DocumentRequest:
+        drive = _optional(drive_id, SafeDetail.DRIVE_ID, MAX_DRIVE_CHARS)
+        if drive is None:
+            raise InvalidRequestError(SafeDetail.DRIVE_ID)
+        exact = _optional(path, SafeDetail.PATH, MAX_PATH_CHARS)
+        if exact is None:
+            raise InvalidRequestError(SafeDetail.PATH)
+        return cls(
+            project_id=_project(project_id),
+            drive_id=drive,
+            path=exact,
+            cursor=_optional(cursor, SafeDetail.CURSOR, MAX_CURSOR_CHARS),
+        )
+
+
+def _grants_digest(grants: Sequence[tuple[str, str | None]] | None) -> str | None:
+    """The caller's `project_documents.*` grants, digested; `None` for a local caller."""
+    if grants is None:
+        return None
+    held = sorted(
+        {(name, purpose or "") for name, purpose in grants if name.startswith("project_documents.")}
+    )
+    return _digest("grants", held)
+
+
+def _query(text: str | None) -> ParsedQuery | None:
+    """The query's groups, or `None` when it has none a fact could match."""
+    if text is None:
+        return None
+    try:
+        return parse_query(text)
+    except QueryRefusedError:
+        return None
+
+
+def _required_tokens(query: ParsedQuery) -> list[list[str]]:
+    """Per required group, every token any of its forms (or parts) names."""
+    out: list[list[str]] = []
+    for group in query.required:
+        tokens = {token for form in group.forms for token in form}
+        tokens.update(token for part in group.parts for form in part for token in form)
+        out.append(sorted(tokens))
+    return out
+
+
 class ProjectDocumentRegisterReads:
     """The two reads for one Principal, inside one unit of work."""
 
-    def __init__(self, repository: ProjectDocumentRegisterRepository, *, principal_id: str) -> None:
+    def __init__(
+        self,
+        repository: ProjectDocumentRegisterRepository,
+        *,
+        principal_id: str,
+        enrichment_enabled: bool = False,
+        grants: Sequence[tuple[str, str | None]] | None = None,
+    ) -> None:
         self._repository = repository
         self._principal = principal_id
+        #: EIX-2: `MY_PA_PDI_ENRICHMENT_ENABLED` (only tells `off` from `pending`).
+        self._enrichment_enabled = enrichment_enabled
+        self._grants = _grants_digest(grants)
 
     def _owned(self, project_id: str) -> None:
         if not self._repository.owns_project(self._principal, project_id):
@@ -249,10 +475,29 @@ class ProjectDocumentRegisterReads:
             next_cursor = encode_cursor(
                 RegisterCursor(digest=digest, drive_id=last.drive_id, path=last.path)
             )
+        keys = [
+            row.enrichment_key
+            for row in page
+            if row.enrichment_key is not None and serves_content(row.enrichment)
+        ]
+        facts = self._repository.top_facts(
+            self._principal, request.project_id, keys, REGISTER_FACTS
+        )
+        records: list[dict[str, object]] = []
+        for row in page:
+            record = row.payload()
+            record["enrichment"] = enrichment_block(
+                row.enrichment,
+                facts.get(row.enrichment_key, ()) if row.enrichment_key else (),
+                enabled=self._enrichment_enabled,
+                drive_id=row.drive_id,
+                path=row.path,
+            )
+            records.append(record)
         return {
             "project_id": request.project_id,
             "roots": self._roots(request.project_id) if cursor is None else None,
-            "records": [row.payload() for row in page],
+            "records": records,
             "next_cursor": next_cursor,
             "evidence_label": "private_local_register",
         }
@@ -283,26 +528,362 @@ class ProjectDocumentRegisterReads:
             next_cursor = encode_cursor(
                 RegisterCursor(digest=digest, drive_id="", path=str(following))
             )
+        hits_payload: list[dict[str, object]] = [
+            {
+                "drive_id": hit.drive_id,
+                "root_kind": hit.root_kind,
+                "root_name": hit.root_name,
+                "workspace_id": hit.workspace_id,
+                "path": hit.path,
+                "version": hit.version,
+                "sha256": hit.sha256,
+                "extractor_id": hit.extractor_id,
+                "ordinal": hit.ordinal,
+                "locator": hit.locator,
+                "excerpt": hit.excerpt,
+                "score": round(hit.rank, 6),
+                "evidence_label": "source_passage_as_captured",
+            }
+            for hit in page
+        ]
+        if request.include_enrichment and page:
+            self._organize(request, [(hit.drive_id, hit.path) for hit in page], hits_payload)
         return {
             "project_id": request.project_id,
             "query": request.query,
-            "hits": [
-                {
-                    "drive_id": hit.drive_id,
-                    "root_kind": hit.root_kind,
-                    "root_name": hit.root_name,
-                    "workspace_id": hit.workspace_id,
-                    "path": hit.path,
-                    "version": hit.version,
-                    "sha256": hit.sha256,
-                    "extractor_id": hit.extractor_id,
-                    "ordinal": hit.ordinal,
-                    "locator": hit.locator,
-                    "excerpt": hit.excerpt,
-                    "score": round(hit.rank, 6),
-                    "evidence_label": "source_passage_as_captured",
-                }
-                for hit in page
-            ],
+            "hits": hits_payload,
             "next_cursor": next_cursor,
         }
+
+    # --- EIX-2 --------------------------------------------------------------------
+
+    def _organize(
+        self,
+        request: CorpusSearchRequest,
+        files: Sequence[tuple[str, str]],
+        hits: list[dict[str, object]],
+    ) -> None:
+        """Each hit gains its file's `document` summary and up to 5 matching facts."""
+        unique = list(dict.fromkeys(files))
+        rows = self._repository.register_rows(
+            self._principal,
+            request.project_id,
+            drive_id=None,
+            path_prefix=None,
+            after=None,
+            limit=len(unique) + 1,
+            files=unique,
+        )
+        by_file = {(row.drive_id, row.path): row for row in rows}
+        query = _query(request.query)
+        keys = [
+            row.enrichment_key
+            for row in rows
+            if row.enrichment_key is not None and serves_content(row.enrichment)
+        ]
+        found: Mapping[tuple[str, str, str], Sequence[ServedFact]] = {}
+        if query is not None and keys:
+            found = self._repository.facts_mentioning(
+                self._principal, request.project_id, keys, query.terms, MAX_HIT_FACT_CANDIDATES
+            )
+        for (drive_id, path), hit in zip(files, hits, strict=True):
+            row = by_file.get((drive_id, path))
+            record = None if row is None else row.enrichment
+            current = serves_content(record) and row is not None
+            status = served_status(record, enabled=self._enrichment_enabled)
+            summary = (
+                record.summary_text[:MAX_SERVED_SUMMARY]
+                if current and record is not None and record.summary_text
+                else None
+            )
+            hit["document"] = {
+                "summary": summary,
+                "summary_scope": record.summary_scope if current and record is not None else None,
+                "enrichment_status": status.value,
+                "label": ENRICHMENT_LABEL if current else None,
+            }
+            facts: Sequence[ServedFact] = ()
+            if current and query is not None and row is not None and row.enrichment_key:
+                facts = matching_facts(found.get(row.enrichment_key, ()), query, HIT_FACTS)
+            hit["facts"] = [fact_payload(fact, drive_id=drive_id, path=path) for fact in facts]
+
+    def facts(self, request: FactsRequest) -> dict[str, object]:
+        """Ranked facts of the project's current enrichments (module docstring)."""
+        self._owned(request.project_id)
+        generation = self._repository.enrichment_generation(self._principal, request.project_id)
+        digest = request.digest(generation=generation, grants=self._grants)
+        position: FactPosition | None = None
+        if request.cursor is not None:
+            position = decode_position(request.cursor)
+            if position is None:
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            if position.digest != digest:
+                raise ConflictError(SafeDetail.CURSOR)
+        query = _query(request.query)
+        if request.query is not None and query is None:
+            raise InvalidRequestError(SafeDetail.QUERY)
+        candidates = self._repository.fact_candidates(
+            self._principal,
+            request.project_id,
+            drive_id=request.drive_id,
+            path_prefix=request.path_prefix,
+            kind=request.kind,
+            date_from=request.date_from,
+            date_to=request.date_to,
+            required=[] if query is None else _required_tokens(query),
+            limit=MAX_FACT_CANDIDATES + 1,
+        )
+        capped = len(candidates) > MAX_FACT_CANDIDATES
+        ranked: list[tuple[FactSortKey, int]] = []
+        for index, item in enumerate(candidates[:MAX_FACT_CANDIDATES]):
+            key = fact_sort_key(
+                item.fact,
+                query,
+                observed_at=item.observed_at,
+                drive_id=item.drive_id,
+                path=item.path,
+            )
+            if key is not None and (position is None or key > position.key):
+                ranked.append((key, index))
+        ranked.sort()
+        page = ranked[: request.limit]
+        next_cursor = None
+        if len(ranked) > request.limit:
+            next_cursor = encode_position(FactPosition(digest=digest, key=page[-1][0]))
+        served: list[dict[str, object]] = []
+        for _key, index in page:
+            item = candidates[index]
+            served.append(
+                {
+                    "file": {
+                        "drive_id": item.drive_id,
+                        "root_kind": item.root_kind,
+                        "root_name": item.root_name,
+                        "workspace_id": item.workspace_id,
+                        "path": item.path,
+                        "version": item.version,
+                        "sha256": item.sha256,
+                        "extractor_id": item.extractor_id,
+                        "observed_at": None
+                        if item.observed_at is None
+                        else item.observed_at.isoformat(),
+                    },
+                    "enrichment": {
+                        "status": item.enrichment_status,
+                        "summary_scope": item.summary_scope,
+                        "complete": item.complete,
+                        "currentness": "current",
+                    },
+                    **fact_payload(item.fact, drive_id=item.drive_id, path=item.path),
+                }
+            )
+        return {
+            "project_id": request.project_id,
+            "query": request.query,
+            "kind": request.kind,
+            "facts": served,
+            "next_cursor": next_cursor,
+            "candidates_capped": capped,
+            "current_only": True,
+            "label": ENRICHMENT_LABEL,
+        }
+
+    def document(self, request: DocumentRequest) -> dict[str, object]:
+        """One register file's whole enrichment (module docstring)."""
+        self._owned(request.project_id)
+        rows = self._repository.register_rows(
+            self._principal,
+            request.project_id,
+            drive_id=None,
+            path_prefix=None,
+            after=None,
+            limit=2,
+            files=[(request.drive_id, request.path)],
+        )
+        if not rows:
+            raise NotFoundError(SafeDetail.PATH)
+        row = rows[0]
+        record = row.enrichment
+        status = served_status(record, enabled=self._enrichment_enabled)
+        identity = row.payload()
+        key = row.enrichment_key
+        if record is None or key is None or not serves_content(record):
+            if request.cursor is not None:
+                raise ConflictError(SafeDetail.CURSOR)
+            return {
+                "project_id": request.project_id,
+                "file": identity,
+                "enrichment": {
+                    "status": status.value,
+                    "currentness": "stale" if record is not None else "none",
+                    "summary": None,
+                    "summary_scope": None,
+                    "summary_citations": [],
+                    "topics": [],
+                    "sections": [],
+                    "facts": [],
+                    "fact_count": 0,
+                    "conflicts": [],
+                    "coverage": None,
+                    "gaps": None,
+                    "method": None,
+                    "model": None,
+                    "prompt_version": None,
+                    "generated_at": None,
+                    "label": None,
+                },
+                "next_cursor": None,
+            }
+        digest = _digest(
+            "document",
+            request.project_id,
+            request.drive_id,
+            request.path,
+            record.input_marker,
+            None if record.generated_at is None else record.generated_at.isoformat(),
+            record.fact_count,
+            self._grants,
+        )
+        cursor = _decoded(request.cursor, digest)
+        after: int | None = None
+        if cursor is not None:
+            if not cursor.path.isdigit():
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            after = int(cursor.path)
+        facts = list(
+            self._repository.document_facts(
+                self._principal, request.project_id, key, after=after, limit=DOCUMENT_FACT_PAGE + 1
+            )
+        )
+        page = facts[:DOCUMENT_FACT_PAGE]
+        next_cursor = None
+        if len(facts) > DOCUMENT_FACT_PAGE:
+            next_cursor = encode_cursor(
+                RegisterCursor(digest=digest, drive_id="", path=str(page[-1].ordinal))
+            )
+        first = cursor is None
+        notes = (
+            self._repository.document_notes(self._principal, request.project_id, key)
+            if first
+            else ()
+        )
+        conflicts = (
+            conflict_groups(
+                self._repository.conflicting_facts(self._principal, request.project_id, key)
+            )
+            if first
+            else None
+        )
+        locators = (
+            self._repository.passage_locators(
+                self._principal, request.project_id, key, _ordinals(record, notes)
+            )
+            if first
+            else {}
+        )
+        drive, path = row.drive_id, row.path
+        return {
+            "project_id": request.project_id,
+            "file": identity if first else None,
+            "enrichment": {
+                "status": status.value,
+                "currentness": "current",
+                "summary": (record.summary_text or "")[:MAX_SERVED_SUMMARY] or None
+                if first
+                else None,
+                "summary_scope": record.summary_scope,
+                "summary_citations": _summary_citations(record, locators, drive, path)
+                if first
+                else [],
+                "topics": list(record.topics) if first else [],
+                "sections": [_section(item, locators, drive, path) for item in notes],
+                "facts": [fact_payload(fact, drive_id=drive, path=path) for fact in page],
+                "fact_count": record.fact_count,
+                "conflicts": conflicts,
+                "coverage": coverage_payload(record),
+                "gaps": _gaps(record, identity) if first else None,
+                "method": "local_model",
+                "model": record.model_name,
+                "prompt_version": record.prompt_version,
+                "generated_at": None
+                if record.generated_at is None
+                else record.generated_at.isoformat(),
+                "label": ENRICHMENT_LABEL,
+            },
+            "next_cursor": next_cursor,
+        }
+
+
+def _ordinals(record: StoredEnrichment, notes: Sequence[NotesRecord]) -> list[int]:
+    """Every passage ordinal whose locator the document read shows."""
+    found: set[int] = set()
+    for item in notes:
+        found.update((item.first_ordinal, item.last_ordinal))
+        found.update(o for label in item.labels if (o := parse_label(label)) is not None)
+    for cited in record.summary_evidence:
+        for name in ("first", "last"):
+            value = cited.get(name)
+            if type(value) is int:
+                found.add(value)
+    return sorted(found)
+
+
+def _cite(locators: Mapping[int, str], ordinal: int | None, drive: str, path: str) -> str | None:
+    locator = None if ordinal is None else locators.get(ordinal)
+    return None if locator is None else native_passage_citation(drive, path, locator)
+
+
+def _section(
+    item: NotesRecord, locators: Mapping[int, str], drive: str, path: str
+) -> dict[str, object]:
+    return {
+        "chunk_index": item.chunk_index,
+        "first_ordinal": item.first_ordinal,
+        "last_ordinal": item.last_ordinal,
+        "first_locator": locators.get(item.first_ordinal),
+        "last_locator": locators.get(item.last_ordinal),
+        "chars": item.chars,
+        "notes": item.notes,
+        "citations": [
+            {
+                "label": label,
+                "passage": (ordinal := parse_label(label)),
+                "locator": None if ordinal is None else locators.get(ordinal),
+                "citation": _cite(locators, ordinal, drive, path),
+            }
+            for label in item.labels
+        ],
+    }
+
+
+def _summary_citations(
+    record: StoredEnrichment, locators: Mapping[int, str], drive: str, path: str
+) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for cited in record.summary_evidence:
+        first = cited.get("first")
+        last = cited.get("last")
+        start = first if type(first) is int else None
+        out.append(
+            {
+                "label": cited.get("label"),
+                "first_ordinal": start,
+                "last_ordinal": last if type(last) is int else None,
+                "locator": None if start is None else locators.get(start),
+                "citation": _cite(locators, start, drive, path),
+            }
+        )
+    return out
+
+
+def _gaps(record: StoredEnrichment, identity: Mapping[str, object]) -> dict[str, object]:
+    extraction = identity.get("extraction")
+    gaps = extraction.get("gaps") if isinstance(extraction, Mapping) else None
+    truncated = extraction.get("truncated") if isinstance(extraction, Mapping) else None
+    return {
+        "unread_chunks": max(record.chunks_total - record.chunks_done, 0),
+        "unread_passages": max(record.passages_total - record.passages_read, 0),
+        "unread_chars": max(record.chars_total - record.chars_read, 0),
+        "extraction_gaps": list(gaps) if isinstance(gaps, list) else [],
+        "extraction_truncated": truncated,
+    }

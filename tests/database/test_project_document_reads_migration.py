@@ -41,7 +41,15 @@ PARENT: Final = "b6f5f28938dd"
 PURPOSE: Final = "project_documents_read"
 #: Project-document names a later revision admits, not this one: WP-NIX's
 #: register and corpus search arrive with `9d4e1b6a2c70`.
-LATER: Final = frozenset({"project_documents.register", "project_documents.corpus_search"})
+LATER: Final = frozenset(
+    {
+        "project_documents.register",
+        "project_documents.corpus_search",
+        # EIX-2 (revision 3f2f8e7a54d9).
+        "project_documents.facts",
+        "project_documents.document",
+    }
+)
 NAMES: Final = tuple(
     sorted(
         c.value

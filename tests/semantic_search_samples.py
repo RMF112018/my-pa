@@ -24,6 +24,8 @@ from my_pa.application.commands import (
     ReadProjectDocument,
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
+    ReadProjectDocumentEnrichment,
+    ReadProjectDocumentFacts,
     ReadProjectDocumentFamily,
     ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
@@ -67,6 +69,9 @@ PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = froze
         # WP-NIX-2: a synthetic world owns no project either.
         Capability.PROJECT_DOCUMENTS_REGISTER,
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH,
+        # EIX-2: so are the enrichment reads.
+        Capability.PROJECT_DOCUMENTS_FACTS,
+        Capability.PROJECT_DOCUMENTS_DOCUMENT,
     }
 )
 
@@ -120,6 +125,16 @@ def _project_document_payloads() -> dict[Capability, dict[str, Any]]:
             "query": "synthetic slump test",
             "limit": 5,
         },
+        Capability.PROJECT_DOCUMENTS_FACTS: {
+            "project_id": _PROJECT,
+            "query": "synthetic slump test",
+            "limit": 5,
+        },
+        Capability.PROJECT_DOCUMENTS_DOCUMENT: {
+            "project_id": _PROJECT,
+            "drive_id": "nas_" + "d0c5" * 8,
+            "path": "Synthetic/Specs/slump.pdf",
+        },
     }
 
 
@@ -156,6 +171,14 @@ def semantic_search_commands(tag: str) -> dict[Capability, Any]:
         ),
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: SearchProjectDocumentCorpus(
             project_id=_PROJECT, query="synthetic slump test", limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_FACTS: ReadProjectDocumentFacts(
+            project_id=_PROJECT, query="synthetic slump test", limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_DOCUMENT: ReadProjectDocumentEnrichment(
+            project_id=_PROJECT,
+            drive_id="nas_" + "d0c5" * 8,
+            path="Synthetic/Specs/slump.pdf",
         ),
         Capability.RECORDS_CITE: CiteRecords(record_ids=(_CITED,)),
     }

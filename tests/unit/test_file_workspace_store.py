@@ -1213,10 +1213,14 @@ def test_a_folder_under_an_acl_is_not_opened_to_the_group_of_the_root(
         raise OSError(errno.EOPNOTSUPP, "none")
 
     monkeypatch.setattr(store_module.os, "getxattr", ask, raising=False)
-    store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
-    store.write_text("d/t.txt", "text")
-    store.mkdir("d/sub")
-    store.write_text("beside.txt", "text")
+    previous = os.umask(0o022)  # under 077 the group gets nothing anywhere
+    try:
+        store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+        store.write_text("d/t.txt", "text")
+        store.mkdir("d/sub")
+        store.write_text("beside.txt", "text")
+    finally:
+        os.umask(previous)
     assert not (governed / "t.txt").stat().st_mode & 0o020
     assert not (governed / "sub").stat().st_mode & 0o020
     assert (root / "beside.txt").stat().st_mode & 0o020

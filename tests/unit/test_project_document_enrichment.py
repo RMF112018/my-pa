@@ -279,6 +279,48 @@ def test_each_check_drops_the_fact_with_its_code(override: dict[str, object], co
     assert parsed.dropped == {code: 1}
 
 
+def test_a_quote_under_the_wrong_label_is_kept_with_the_passage_that_prints_it() -> None:
+    plan = plan_document(
+        [Passage(1, "page 1", "Cover sheet."), Passage(2, "page 2", BID)], chunk_chars=16_000
+    )
+    shown = shown_pieces(plan.chunks[0].pieces)
+    parsed = parse_notes(_notes(_fact(evidence=["P1"])), shown, model=MODEL)
+    (fact,) = parsed.facts
+    (ref,) = fact.evidence
+    assert ref.passage == 2 and ref.quote == "Contract sum: $1,500,000"
+    assert BID[ref.start : ref.end] == ref.quote
+
+
+def test_a_quote_two_other_passages_print_is_ambiguous_and_dropped() -> None:
+    plan = plan_document(
+        [
+            Passage(1, "page 1", "Cover sheet."),
+            Passage(2, "page 2", BID),
+            Passage(3, "page 3", BID),
+        ],
+        chunk_chars=16_000,
+    )
+    shown = shown_pieces(plan.chunks[0].pieces)
+    parsed = parse_notes(_notes(_fact(evidence=["P1"])), shown, model=MODEL)
+    assert parsed.facts == () and parsed.dropped == {"quote_not_found": 1}
+
+
+def test_a_table_header_supports_the_unit_and_subject_outside_the_quoted_cell() -> None:
+    table = "Item | Unit price (USD)\nConcrete footing | 1,250"
+    fact = _fact(subject="Concrete footing unit price", value="1,250", unit="USD", quote="1,250")
+    parsed = parse_notes(_notes(fact), _shown(table), model=MODEL)
+    assert parsed.dropped == {}
+    (kept,) = parsed.facts
+    assert kept.evidence[0].quote == "1,250"
+
+
+def test_a_row_name_outside_the_quote_and_heading_supports_the_subject() -> None:
+    table = "SCHEDULE OF VALUES\nLine 4: Concrete footings\nScheduled value 48,000"
+    fact = _fact(subject="Concrete footings", value="48,000", unit=None, quote="value 48,000")
+    parsed = parse_notes(_notes(fact), _shown(table), model=MODEL)
+    assert parsed.dropped == {} and len(parsed.facts) == 1
+
+
 def test_a_value_is_whole_tokens_never_part_of_a_number() -> None:
     shown = _shown("Quantity: 12 units; duration 1.5 hours.")
     for quote in ("Quantity: 12 units", "duration 1.5 hours"):

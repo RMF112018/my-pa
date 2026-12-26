@@ -504,6 +504,16 @@ class _Checker:
             return None
         return cleaned, tuple(ref.label for ref in refs)
 
+    def _reattributed(self, quote: str, cited: Sequence[Shown]) -> tuple[Shown, int, int] | None:
+        """A quote under the wrong label: the one other shown passage that prints it.
+
+        The span stays the document's own text; only the label the model gave is
+        corrected. A quote printed by two or more other passages is ambiguous: none.
+        """
+        others = [s for s in self.by_label.values() if s.passage and s not in cited]
+        found = [span for span in (_find_quote(quote, [s]) for s in others) if span is not None]
+        return found[0] if len(found) == 1 else None
+
     def fact(self, raw: _RawFact) -> Fact | None:
         try:
             kind = FactKind(raw.kind)
@@ -538,7 +548,7 @@ class _Checker:
         if _ASSERTION.search(subject) or _ASSERTION.search(value):
             self.dropped["assertion_refused"] += 1
             return None
-        span = _find_quote(quote, refs)
+        span = _find_quote(quote, refs) or self._reattributed(quote, refs)
         if span is None:
             self.dropped["quote_not_found"] += 1
             return None
@@ -556,10 +566,12 @@ class _Checker:
             if not _date_in(stamp, exact):
                 self.dropped["date_not_in_quote"] += 1
                 return None
-        if unit is not None and not _unit_in(unit, exact):
+        # A table prints its unit and names its rows in headers outside the quoted
+        # cell: the unit and the subject may stand anywhere in the quoted passage.
+        if unit is not None and not (_unit_in(unit, exact) or _unit_in(unit, shown.text)):
             self.dropped["unit_not_in_quote"] += 1
             return None
-        context = f"{exact} {shown.heading} {shown.locator}"
+        context = f"{shown.text} {shown.heading} {shown.locator}"
         if not _words(subject) & _words(context):
             self.dropped["subject_unsupported"] += 1
             return None

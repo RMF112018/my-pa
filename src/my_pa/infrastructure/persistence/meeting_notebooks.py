@@ -235,6 +235,24 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
         )
         return None if row is None else _record(row)
 
+    def standup_deliveries(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[NotebookDeliveryRecord, ...]:
+        rows = (
+            self._connection.execute(
+                select(deliveries)
+                .where(
+                    _mine(deliveries, principal_id),
+                    deliveries.c.meeting_id == meeting_id,
+                    deliveries.c.kind != NotebookDeliveryKind.REGULAR.value,
+                )
+                .order_by(deliveries.c.prep_version_number.desc(), deliveries.c.kind)
+            )
+            .mappings()
+            .all()
+        )
+        return tuple(_record(row) for row in rows)
+
     def last_upload(
         self, principal_id: str, meeting_id: str, remote_path: str
     ) -> NotebookDeliveryRecord | None:

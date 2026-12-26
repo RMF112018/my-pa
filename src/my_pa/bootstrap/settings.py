@@ -1089,10 +1089,12 @@ class Settings(StrictModel):
     meeting_notebooks_lead_minutes: int = Field(default=60, ge=5, le=240)
     #: `MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER`: the cloud folder of the regular notebooks.
     meeting_notebooks_remote_folder: str = "/TBR/TBR Meetings"
-    #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER`: the cloud folder of the standup notebook.
+    #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER`: retired, no longer used (MPI-DDEP R02:
+    #: a standup gets the ordinary notebook). Still accepted, so a deployed overlay loads.
     meeting_notebooks_standup_folder: str = "/TBR/TBR Standup"
     #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`: the MeetingSeries (`mser_...`)
-    #: built in standup mode. Empty: no standup mode (every Meeting is regular).
+    #: of the standup. It no longer changes any notebook (MPI-DDEP R02); the standup
+    #: signals still use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty.
     meeting_notebooks_standup_series_id: str = Field(
         default="", pattern=r"^(?:mser_[A-Za-z0-9]{8,64})?$"
     )
@@ -1101,7 +1103,7 @@ class Settings(StrictModel):
     #: rmapi rewrites it). Required when the step is on.
     meeting_notebooks_rmapi_config: str = ""
     #: `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`: the files workspace the NAS copy
-    #: is written to and the standup Field Notes are read from. Must name a
+    #: is written to. Must name a
     #: configured files workspace when the step is on.
     meeting_notebooks_workspace_id: str = Field(default="mcp", pattern=r"^[a-z][a-z0-9_]{0,63}$")
     #: `MY_PA_MEETING_NOTEBOOKS_FONT_DIR`: a directory holding `DejaVuSans.ttf` and

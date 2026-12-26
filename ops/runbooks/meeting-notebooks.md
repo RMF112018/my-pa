@@ -33,7 +33,8 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
   delivered keeps it (`legacy_primary`). One whose standup upload may have
   happened is held (`legacy_unresolved`). Both hold for every prep version,
   for `deliver` and for `--recheck`: no ordinary notebook, no ledger write, no
-  cloud call. A held Meeting needs a person to look at the tablet. There is no
+  cloud call. A held Meeting logs one `meeting_notebooks.legacy_unresolved` line
+  with its Meeting ID per process and needs a person (section 8.1). There is no
   override. Notes, transcription and summaries of old notebooks work as before.
 * **Prep Detail pages.** Source tags show their readable label without the
   record id, the Sources section is printed, table rows read as `Header: value`,
@@ -306,6 +307,18 @@ Copy a preview out with `docker cp`.
 
 Exit codes: `0` done, `1` refused or failed, `2` usage.
 
+### 8.1 A held standup (`legacy_unresolved`)
+
+Only that Meeting is held. The next standup is delivered as usual.
+
+1. `status --date YYYY-MM-DD` shows the standup row that holds it and its reason.
+2. Look on the tablet, in the old standup folder (`/TBR/TBR Standup`), for that
+   day's notebook. If it is there, use it. Nothing more is needed.
+3. If it is not there, run `preview MEETING_ID --out FILE`, copy the PDF out with
+   `docker cp` and load it on the tablet by hand.
+
+Do not edit the ledger row to release the Meeting.
+
 ## 9. Activation order
 
 0. Confirm the LMR release (`3dffcf5a`, PR #421) is deployed:
@@ -323,6 +336,6 @@ Exit codes: `0` done, `1` refused or failed, `2` usage.
 6. Run `deliver` on one Meeting and check the tablet.
 7. Uncomment `MY_PA_MEETING_NOTEBOOKS_ENABLED`, then
    recreate the service.
-8. Watch for the `meeting_notebooks.run`, `.gave_up`, `.has_ink`,
+8. Watch for the `meeting_notebooks.run`, `.gave_up`, `.legacy_unresolved`, `.has_ink`,
    `.modified_remote`, `.replace_cutoff`, `.circuit_open`, `.disabled` and
    `.check_failed` lines, and use `status`.

@@ -301,7 +301,10 @@ _BARE_ID: Final = re.compile(
     rf"[ \t]*\b(?:(?:cmsg|mtg)_[A-Za-z0-9]{{8,}}|(?:{_KINDS})_[0-9a-f]{{24,64}})\b"
 )
 #: `[text](https://...)`: paper shows the text, never the raw address.
-_LINK: Final = re.compile(r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]*\)")
+_LINK: Final = re.compile(
+    r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]*"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)"
+)
 #: `[file: url]` or `[file: url | label]` (WP-CITE).
 _FILE_TAG: Final = re.compile(
     r"([ \t]*)\[file:\s*([^\s|\]]+?)\s*(?:\\?\|\s*((?:\\.|[^\\\]\n])*))?\]"
@@ -382,6 +385,11 @@ def _is_table(lines: Sequence[str], index: int) -> bool:
     return _TABLE_RULE.match(rule) is not None and len(_cells(rule)) == len(_cells(lines[index]))
 
 
+def _is_row(line: str) -> bool:
+    """A line of an open table: a bullet or a heading ends the table, whatever it holds."""
+    return "|" in line and not _BULLET_LINE.match(line) and not _HEADING.match(line.strip())
+
+
 def _table_row(headers: Sequence[str], line: str) -> str:
     """`Header: value; Header: value`: a row that reads on its own; an empty cell is a dash."""
     cells = _cells(line)
@@ -426,14 +434,14 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
         if headers is not None:
             if index > 0 and _is_table(lines, index - 1):
                 continue  # the rule under the header
-            if "|" in raw:
+            if _is_row(expanded):
                 add("bullet", _table_row(headers, raw))
                 continue
             headers = None
         if _is_table(lines, index):
             headers = _cells(raw)
             seen = True
-            if index + 2 >= len(lines) or "|" not in lines[index + 2]:
+            if index + 2 >= len(lines) or not _is_row(lines[index + 2]):
                 add("paragraph", "; ".join(header for header in headers if header))
             continue
         first, seen = not seen, True
@@ -626,10 +634,11 @@ def _header(meeting: NotebookMeeting, page_title: str, measure: Measure) -> list
 def _footer(left: str, number: int, total: int, measure: Measure) -> list[Operation]:
     """Section 6.2."""
     right = f"{number} / {total}"
+    x = RIGHT - measure(right, Font.REGULAR, 7)
     return [
         Line(LEFT, 23.127, RIGHT, 23.127, 0.38, LIGHT),
-        Text(LEFT, 11.127, left, Font.BOLD, 7, GRAY),
-        Text(RIGHT - measure(right, Font.REGULAR, 7), 11.127, right, Font.REGULAR, 7, GRAY),
+        Text(LEFT, FOOTER_BASELINE, left, Font.BOLD, 7, GRAY),
+        Text(x, FOOTER_BASELINE, right, Font.REGULAR, 7, GRAY),
     ]
 
 
@@ -834,6 +843,8 @@ def _blank_page() -> Page:
 
 DETAIL_TOP: Final = 600.127
 DETAIL_BOTTOM: Final = 38.0
+#: The baseline of every footer (section 6.2).
+FOOTER_BASELINE: Final = 11.127
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,17 +879,26 @@ def _text_block(
     )
 
 
-def _heading_lines(text: str, size: float, width: float, measure: Measure) -> tuple[str, ...]:
-    """A detail heading in full: wrapped, never cut (one line keeps the spec's geometry)."""
+#: The most lines one detail heading is drawn on. A heading block is never split
+#: over pages, so the rest of a longer one follows as a (splittable) paragraph.
+_MAX_HEADING_LINES: Final = 4
+
+
+def _heading_lines(
+    text: str, size: float, x0: float, width: float, measure: Measure
+) -> tuple[tuple[str, ...], list[_Block]]:
+    """A detail heading in full, never cut: its lines, and the paragraph of any overflow."""
     lines = wrap(((plain_text(text), Font.BOLD),), size, width, measure)
-    return tuple("".join(piece for piece, _ in line) for line in lines)
+    head = tuple("".join(piece for piece, _ in line) for line in lines[:_MAX_HEADING_LINES])
+    rest = list(lines[_MAX_HEADING_LINES:])
+    return head, [_text_block(rest, x0, None, measure)] if rest else []
 
 
 def _detail_blocks(sections: Sequence[PrepSection], measure: Measure) -> list[_Block]:
     blocks: list[_Block] = []
     for section in sections:
         if section.title is not None:
-            bar_lines = _heading_lines(section.title, 8.75, RIGHT - 30 - 6, measure)
+            bar_lines, more = _heading_lines(section.title, 8.75, 30, RIGHT - 30 - 6, measure)
             extra = 11.4 * (len(bar_lines) - 1)
 
             def bar(
@@ -893,9 +913,10 @@ def _detail_blocks(sections: Sequence[PrepSection], measure: Measure) -> list[_B
                 ]
 
             blocks.append(_Block(height=18 + extra, draw=bar, kind="bar"))
+            blocks.extend(more)
         for item in section.items:
             if item.kind == "subheading":
-                sub_lines = _heading_lines(item.text, 8.25, RIGHT - 28, measure)
+                sub_lines, more = _heading_lines(item.text, 8.25, 28, RIGHT - 28, measure)
 
                 def sub(top: float, lines: tuple[str, ...] = sub_lines) -> list[Operation]:
                     return [
@@ -905,6 +926,7 @@ def _detail_blocks(sections: Sequence[PrepSection], measure: Measure) -> list[_B
 
                 height = 15.5 + 11.4 * (len(sub_lines) - 1)
                 blocks.append(_Block(height=height, draw=sub, kind="subheading"))
+                blocks.extend(more)
             elif item.kind == "bullet":
                 x0 = 39 + 12 * min(item.level, 8)
                 lines = wrap(inline_runs(item.text), 8.25, RIGHT - x0, measure)

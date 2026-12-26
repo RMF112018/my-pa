@@ -303,6 +303,8 @@ class MeetingNotebookDelivery:
         self._monotonic = monotonic
         #: The circuit breaker (finding 3): in memory, so a restart closes it.
         self._circuit_open_until: float | None = None
+        #: Held Meetings already logged by this process.
+        self._held_logged: set[str] = set()
 
     # ---- the step -------------------------------------------------------------------
 
@@ -569,6 +571,15 @@ class MeetingNotebookDelivery:
                 return NotebookOutcome(meeting.meeting_id, "legacy_primary", row.kind)
         for row in rows:
             if not reached_no_cloud(row):
+                if meeting.meeting_id not in self._held_logged:
+                    self._held_logged.add(meeting.meeting_id)
+                    self._log(
+                        {
+                            "event": "meeting_notebooks.legacy_unresolved",
+                            "meeting_id": meeting.meeting_id,
+                            "kind": row.kind.value,
+                        }
+                    )
                 return NotebookOutcome(meeting.meeting_id, "legacy_unresolved", row.kind)
         return None
 

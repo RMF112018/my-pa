@@ -33,6 +33,8 @@ from my_pa.contracts.ports import (
 from my_pa.domain.meeting.notebook import (
     PAGE_HEIGHT,
     PAGE_WIDTH,
+    Font,
+    Text,
     build_regular_notebook,
     parse_prep,
     rail_sections,
@@ -412,3 +414,75 @@ def test_n09_the_rail_stays_a_summary_without_citations() -> None:
     shown = " ".join(line for section in rail for item in section.items for line in item)
     assert "Alice Example owns the crane release decision" in shown
     assert "email_Crane" not in shown and "0123456789" not in shown
+
+
+# ---- independent review R01: F1, F4 and F5 ---------------------------------------------------
+
+
+@pytest.mark.parametrize("mark", ["##", "###"])
+def test_review_f1_a_very_tall_heading_continues_on_the_next_page(mark: str) -> None:
+    words = [f"word{n}" for n in range(1200)]
+    prep = f"## First\n- before\n{mark} {' '.join(words)}\n- after\n"
+    pdf = notebook_pdf()
+    layout = build_regular_notebook(MEETING, prep, pdf.measure)
+    for page in layout.pages[2:-2]:
+        body = [op for op in page.operations if isinstance(op, Text) and op.y != 11.127]
+        assert min(op.y for op in body) >= 38
+    shown = _joined(prep).split()  # also runs the pre-upload checks
+    assert [word for word in shown if word.startswith("word")] == words
+
+
+def test_review_f1_the_pre_upload_check_refuses_text_below_the_page() -> None:
+    pdf = notebook_pdf()
+    layout = build_regular_notebook(MEETING, SHORT_PREP, pdf.measure)
+    detail = layout.pages[2]
+    for y in (30.0, -562.0):
+        low = replace(detail, operations=(*detail.operations, Text(30, y, "x", Font.BOLD, 8, 0.1)))
+        bad = replace(layout, pages=(*layout.pages[:2], low, *layout.pages[3:]))
+        data = pdf.render(bad)
+        failures = pdf.check(
+            bad,
+            data,
+            data,
+            expected_pages=len(bad.pages),
+            page_size=(PAGE_WIDTH, PAGE_HEIGHT),
+            regular=True,
+        )
+        assert failures == ("text_below_page",)
+
+
+def test_review_f4_a_held_meeting_is_logged_once_with_its_id(world: World) -> None:
+    meeting = _standup(world)
+    record = _legacy(
+        meeting, NotebookDeliveryKind.STANDUP_COMBINED, NotebookDeliveryStatus.FAILED, "timeout"
+    )
+    world.rows[(STANDUP, 1, record.kind)] = record
+    service = world.service()
+    for _ in range(3):
+        assert dict(service.run_due(PRINCIPAL).counts) == {"legacy_unresolved": 1}
+    held = [line for line in world.logs if line["event"] == "meeting_notebooks.legacy_unresolved"]
+    assert held == [
+        {
+            "event": "meeting_notebooks.legacy_unresolved",
+            "meeting_id": STANDUP,
+            "kind": "standup_combined",
+        }
+    ]
+
+
+@pytest.mark.parametrize("table", ["| A | B |\n|---|---|\n| 1 | 2 |\n", "| A | B |\n|---|---|\n"])
+def test_review_f5_a_bullet_or_heading_under_a_table_ends_it(table: str) -> None:
+    sections = parse_prep(f"## T\n{table}- one | two\n### Sub | head\n- end\n")
+    items = [(item.kind, item.text) for item in sections[0].items]
+    first = ("bullet", "A: 1; B: 2") if "1" in table else ("paragraph", "A; B")
+    assert items == [
+        first,
+        ("bullet", "one | two"),
+        ("subheading", "Sub | head"),
+        ("bullet", "end"),
+    ]
+
+
+def test_review_f5_a_link_with_a_title_shows_only_its_text() -> None:
+    shown = _joined('## A\n- See [Plan](https://h.invalid/x "Crane plan") now\n')
+    assert "See Plan now" in shown and "h.invalid" not in shown

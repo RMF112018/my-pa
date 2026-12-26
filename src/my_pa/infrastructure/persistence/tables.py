@@ -29074,6 +29074,137 @@ project_document_classification_values = Table(
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
 
+# --- EIX-1: whole-document enrichment of staged documents (revision c7e4a1d9b263) ---
+
+#: The job key: one extraction job's exact version under one enricher version.
+_ENRICHMENT_JOB_KEY: Final = (
+    "principal_id",
+    "project_id",
+    "sha256",
+    "extractor_id",
+    "extractor_version",
+    "enricher_id",
+    "enricher_version",
+)
+
+#: One enrichment per (extraction job, enricher version): the queue row, the model
+#: stage, the coverage of what was read and the stored summary (a model summary,
+#: `private_local`, never extracted text and never served by this revision).
+pdi_enrichment_jobs = Table(
+    "pdi_enrichment_jobs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("enricher_id", Text, nullable=False),
+    Column("enricher_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("claimed_from", Text),
+    Column("lease_until", DateTime(timezone=True)),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("input_marker", Text, nullable=False),
+    Column("plan_marker", Text),
+    Column("model_state", Text),
+    Column("model_calls", Integer, nullable=False),
+    Column("model_failures", Integer, nullable=False),
+    Column("model_outages", Integer, nullable=False),
+    Column("model_next_attempt_at", DateTime(timezone=True)),
+    Column("prompt_version", Text),
+    Column("model_name", Text),
+    Column("runtime_version", Text),
+    Column("model_ms", BigInteger, nullable=False),
+    Column("tier", Text),
+    Column("chars_total", BigInteger, nullable=False),
+    Column("chars_read", BigInteger, nullable=False),
+    Column("passages_total", Integer, nullable=False),
+    Column("passages_read", Integer, nullable=False),
+    Column("chunks_total", Integer, nullable=False),
+    Column("chunks_done", Integer, nullable=False),
+    Column("sections_total", Integer, nullable=False),
+    Column("sections_read", Integer, nullable=False),
+    Column("complete", Boolean, nullable=False),
+    Column("next_chunk", Integer, nullable=False),
+    Column("summary_text", Text),
+    Column("summary_scope", Text),
+    Column("summary_evidence", JSONB, nullable=False),
+    Column("topics", JSONB, nullable=False),
+    Column("dropped", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("started_at", DateTime(timezone=True)),
+    Column("finished_at", DateTime(timezone=True)),
+    Column("enriched_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(*_ENRICHMENT_JOB_KEY, name="pdi_enrichment_jobs_pkey"),
+    Index("pdi_enrichment_jobs_by_status", "principal_id", "status", "model_state"),
+    Index("pdi_enrichment_jobs_by_project", "principal_id", "project_id", "status"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: One stored notes call over a chunk (level 1) or digest of notes (level 2 and up).
+pdi_enrichment_chunks = Table(
+    "pdi_enrichment_chunks",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("enricher_id", Text, nullable=False),
+    Column("enricher_version", Text, nullable=False),
+    Column("level", Integer, nullable=False),
+    Column("chunk_index", Integer, nullable=False),
+    Column("first_ordinal", Integer, nullable=False),
+    Column("last_ordinal", Integer, nullable=False),
+    Column("chars", Integer, nullable=False),
+    Column("covers", JSONB, nullable=False),
+    Column("notes_text", Text),
+    Column("notes_evidence", JSONB, nullable=False),
+    Column("facts", JSONB, nullable=False),
+    Column("prompt_version", Text, nullable=False),
+    Column("model_name", Text, nullable=False),
+    Column("done_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        *_ENRICHMENT_JOB_KEY, "level", "chunk_index", name="pdi_enrichment_chunks_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The merged key facts of a job: a literal value with every exact span printing it.
+pdi_enrichment_facts = Table(
+    "pdi_enrichment_facts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("enricher_id", Text, nullable=False),
+    Column("enricher_version", Text, nullable=False),
+    Column("fact_id", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("value", Text, nullable=False),
+    Column("unit", Text),
+    Column("date", Date),
+    Column("condition", Text),
+    Column("modality", Text, nullable=False),
+    Column("polarity", Text, nullable=False),
+    Column("conflict_group", Text),
+    Column("evidence", JSONB, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("model_name", Text, nullable=False),
+    Column("prompt_version", Text, nullable=False),
+    PrimaryKeyConstraint(*_ENRICHMENT_JOB_KEY, "fact_id", name="pdi_enrichment_facts_pkey"),
+    Index("pdi_enrichment_facts_by_project", "principal_id", "project_id", "kind"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
 # --- WP-PDI-12: the native CONTENT writer's durable state (revision 9c2e7a4d1b58) ---
 
 #: Per (Principal, project): the writer claim (the single authorised writer of the

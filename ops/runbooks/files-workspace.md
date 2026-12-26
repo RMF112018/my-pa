@@ -389,7 +389,7 @@ because a request "failed": it may be the only copy.
 | `reason` | `status` | What happened | What to do |
 |---|---|---|---|
 | `EXTERNAL_CHANGE_DISPLACED` | `failed` | The new content **is** at the path. Someone else changed the file in the last instant, and their object was kept. | Compare the path with `displaced_version_id`, and decide with the file's owner which content stands. A new request needs the file's new version. |
-| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path may hold the old content, the new content, or something a third writer put there since. | Fix the volume first, then follow the recovery steps below. It is never applied again. |
+| `INDETERMINATE` | `applying`, for good | The exchange was attempted, and the volume then failed. The path may hold the old content, the new content, or something a third writer put there since; where names cannot be exchanged (§10.1) it may also be **empty**, and nothing puts the old file back by itself. | Fix the volume first, then follow the recovery steps below. It is never applied again. |
 
 An `applied` change whose result has `observation:
 INSTALLED_VERSION_UNVERIFIED` was installed; its new version could not be read

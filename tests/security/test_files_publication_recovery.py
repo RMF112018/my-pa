@@ -687,6 +687,10 @@ def test_what_was_moved_out_is_kept_and_named_when_it_cannot_go_back(
         case.store.recover_upload(case.upload, path, sha256=SHA, preimage_version_id=case.preimage)
     assert caught.value.code == UncertainInstall.INDETERMINATE
     assert {slot, f"{slot}.out"} <= set(caught.value.kept_names)
+    # With the preimage there, its history row is the record of where the old file is.
+    known = gone == "directory"
+    assert caught.value.preimage_version_id == (case.preimage if known else None)
+    assert (case.preimage in caught.value.kept_names) is known
     assert (versions / f"{slot}.out").read_bytes() == OLD
 
 
@@ -743,6 +747,36 @@ def test_a_rename_that_fails_leaves_the_old_file_or_says_where_it_is(
     assert case.target.read_bytes() == OLD and case.target.stat().st_nlink == 1
     assert case.names("versions") == set()
     assert case.names("staging") == {f"{case.upload}.publication"}
+
+
+def test_a_file_put_back_is_durable_in_both_folders(
+    cases: Callable[..., Case], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Else a power loss could bring back the names as they were in the gap."""
+    if _exchanges():
+        pytest.skip("an exchange leaves no gap")
+    case, renames, syncs = cases(replaces=True), module._rename_at, os.fsync
+    back, synced = [False], set[int]()
+
+    def fails(flag: int, source: int, name: str, target: int, target_name: str) -> None:
+        if target_name == "f" and not name.endswith(".out"):
+            raise OSError(errno.EIO, "injected")
+        renames(flag, source, name, target, target_name)
+        back[0] = back[0] or target_name == "f"
+
+    def fsync(descriptor: int) -> None:
+        syncs(descriptor)
+        # What is synced after the slot is tidied away would come too late to count.
+        if back[0] and f".install-{case.preimage}" in case.names("versions"):
+            synced.add(os.fstat(descriptor).st_ino)
+
+    monkeypatch.setattr(module, "_rename_at", fails)
+    monkeypatch.setattr(module.os, "fsync", fsync)
+    with pytest.raises(FileWorkspaceUnavailableError):
+        case.install()
+    assert case.target.read_bytes() == OLD
+    versions = case.root / ".my-pa" / "versions"
+    assert {case.root.stat().st_ino, versions.stat().st_ino} <= synced
 
 
 def test_a_file_that_cannot_be_looked_at_in_the_gap_is_put_back(

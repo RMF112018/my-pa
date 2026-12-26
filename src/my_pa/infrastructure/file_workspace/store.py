@@ -1878,9 +1878,10 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         if parent is not None and self._put_back(versions, out, moved, parent, name):
             return self._lstat(parent, name)
         kept = self._lstat(versions, preimage)
-        if parent is None or kept is None:
-            names = (slot, out) if kept is None else (preimage, slot, out)
-            raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=names)
+        if kept is None:
+            raise UncertainInstall(UncertainInstall.INDETERMINATE, kept_names=(slot, out))
+        if parent is None:  # its folder was renamed or removed since
+            raise self._unproven(versions, preimage, kept, preimage, slot, out)
         if self._lstat(parent, name) is None:
             raise _unavailable()  # the volume will not rename now: ask again later
         staged = None if held is None else os.fstat(held)

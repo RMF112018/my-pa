@@ -20,11 +20,13 @@ Spec" (reMarkable Paper Pro portrait, 509.345 x 679.127 pt), cited by section:
 * section 7: each page, including the rail (priority, round-robin, the 105
   character cut and the 341.127 pt height budget, skip-and-continue) and the
   detail-page pagination;
-* section 8: markdown parsing and the source tags stripped before it.
+* section 8: markdown parsing; source tags leave the rail and keep their readable
+  label on the detail pages (MPI-DDEP R02A).
 
 The spec's Author "Grok Bot for RMF" is `my-pa for RMF` here (WP-RMNB N1).
 
-Standup mode (section 9, WP-RMNB N4) builds only page 1 (pointer "Full prep on
+Standup mode (section 9, WP-RMNB N4) is history: no new notebook uses it
+(MPI-DDEP R02). It builds only page 1 (pointer "Full prep on
 page 2.") and the detail pages, with no Notes / Updates block and footers
 counted against the combined total; the merge with the Field Notes is the
 renderer's.
@@ -39,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from my_pa.domain.common.citation import citation
@@ -75,6 +78,7 @@ __all__ = [
     "parse_prep",
     "rail_item_text",
     "rail_sections",
+    "readable_source_tags",
     "standup_file_name",
     "strip_source_tags",
     "time_label",
@@ -97,6 +101,8 @@ AUTHOR: Final = "my-pa for RMF"
 #: The builder-and-renderer version, part of every notebook's input digest (review
 #: round 1, finding 2): bump it whenever a change to this module or to the renderer
 #: changes the bytes built from the same inputs, so existing notebooks are rebuilt.
+#: MPI-DDEP R02A changed the detail pages and did not bump it on purpose: a delivered
+#: notebook is the primary and must not be rebuilt and re-put because of a release.
 LAYOUT_VERSION: Final = "rmnb-layout-1"
 
 #: Section 2.4: the exact markdown used when a Meeting has no current prep.
@@ -109,6 +115,7 @@ FIELD_NOTES_MISSING_MARKER: Final = "Field notes not yet published"
 
 ELLIPSIS: Final = "\u2026"
 EN_DASH: Final = "\u2013"
+EM_DASH: Final = "\u2014"
 BULLET: Final = "\u2022"
 
 
@@ -273,16 +280,62 @@ def date_label(meeting: NotebookMeeting) -> str:
 
 # --- section 8.2: source tags ---------------------------------------------------------
 
-_BRACKETED_TAG: Final = re.compile(r"[ \t]*\[(?:cmsg_|mtg_|notes|PULSE)[^\]\n]*\]")
+#: One record id as it is written in a tag: any issued kind with a digit in its
+#: suffix (`task_elevation` is a word), or the looser `cmsg_`/`mtg_` forms.
+_KINDS: Final = "|".join(sorted((re.escape(kind.value) for kind in IdKind), key=len, reverse=True))
+_TAG_ID: Final = (
+    rf"(?:(?:{_KINDS})_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{8,64}}|(?:cmsg|mtg)_[A-Za-z0-9\u2026]*)"
+)
+#: `[id | label]`, `[id, label]`, `[id; id | label]` or `[id]`; the label may hold `\]`.
+_ID_TAG: Final = re.compile(
+    rf"([ \t]*)\[{_TAG_ID}(?:\s*[,;]\s*{_TAG_ID})*(?![A-Za-z0-9_])"
+    r"\s*(?:\\?\||[,;:\u2013\u2014-])?\s*((?:\\.|[^\\\]\n])*)\]"
+)
+_BRACKETED_TAG: Final = re.compile(r"[ \t]*\[(?:notes|PULSE)[^\]\n]*\]")
+_EMPTY_TAG: Final = re.compile(r"[ \t]*\[(?:notes|PULSE)[\s:]*\]")
 #: Section 8.2 says "8 or more hex characters"; my-pa identifiers are
 #: `[A-Za-z0-9]{8,64}`, so the bare form admits the whole alphabet (a hex-only
-#: pattern would strip a prefix and leave the identifier's tail behind).
-_BARE_ID: Final = re.compile(r"[ \t]*\b(?:cmsg|mtg)_[A-Za-z0-9]{8,}\b")
+#: pattern would strip a prefix and leave the identifier's tail behind). The
+#: other kinds are matched as issued (24 or more hex characters).
+_BARE_ID: Final = re.compile(
+    rf"[ \t]*\b(?:(?:cmsg|mtg)_[A-Za-z0-9]{{8,}}|(?:{_KINDS})_[0-9a-f]{{24,64}})\b"
+)
+#: `[text](https://...)`: paper shows the text, never the raw address.
+_LINK: Final = re.compile(r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]*\)")
+#: `[file: url]` or `[file: url | label]` (WP-CITE).
+_FILE_TAG: Final = re.compile(
+    r"([ \t]*)\[file:\s*([^\s|\]]+?)\s*(?:\\?\|\s*((?:\\.|[^\\\]\n])*))?\]"
+)
+
+
+def _file_label(match: re.Match[str]) -> str:
+    """The label, else the file name in the address, else only that it was a file."""
+    label = (match.group(3) or "").strip()
+    name = unquote(urlsplit(match.group(2)).path).rstrip("/").rsplit("/", 1)[-1]
+    name = re.sub(r"([|\[\]])", r"\\\1", name)
+    return f"{match.group(1)}[{label or (f'file: {name}' if '.' in name else 'file')}]"
 
 
 def strip_source_tags(markdown: str) -> str:
-    """Section 8.2: drop `[cmsg_…]`, `[mtg_…]`, `[notes…]`, `[PULSE…]` tags and bare ids."""
-    return _BARE_ID.sub("", _BRACKETED_TAG.sub("", markdown))
+    """Section 8.2: drop every source tag, label and all, and every bare id (the rail)."""
+    text = _FILE_TAG.sub("", _LINK.sub(r"\1", markdown))
+    return _BARE_ID.sub("", _BRACKETED_TAG.sub("", _ID_TAG.sub("", text)))
+
+
+def readable_source_tags(markdown: str) -> str:
+    """Section 8.2 for the detail pages: a tag keeps its readable label and loses its id.
+
+    `[cmsg_... | email_Crane_Alice_12/22/26]` is `[email_Crane_Alice_12/22/26]`; a tag
+    with no label, and a bare id, name nothing a reader can use and are dropped.
+    """
+
+    def label(match: re.Match[str]) -> str:
+        text = _BARE_ID.sub("", match.group(2)).strip()
+        return f"{match.group(1)}[{text}]" if text else ""
+
+    text = _EMPTY_TAG.sub("", _ID_TAG.sub(label, _LINK.sub(r"\1", markdown)))
+    text = _FILE_TAG.sub(_file_label, text)
+    return _BARE_ID.sub("", text)
 
 
 # --- section 8.1: parsing ----------------------------------------------------------------
@@ -309,50 +362,98 @@ _HEADING: Final = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _BULLET_LINE: Final = re.compile(r"^( *)[-*+]\s+(.*)$")
 
 
-def parse_prep(markdown: str) -> tuple[PrepSection, ...]:
-    """Section 8.1, after section 8.2's stripping. Empty sections are kept (the rail drops them)."""
-    text = strip_source_tags(markdown.replace("\r\n", "\n").replace("\r", "\n"))
+_TABLE_RULE: Final = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+_CELL_BREAK: Final = re.compile(r"(?<!\\)\|")
+_ESCAPED: Final = re.compile(r"\\([|\[\]])")
+
+
+def _cells(line: str) -> list[str]:
+    row = line.strip().removeprefix("|")
+    if row.endswith("|") and not row.endswith("\\|"):
+        row = row[:-1]
+    return [cell.strip() for cell in _CELL_BREAK.split(row)]
+
+
+def _is_table(lines: Sequence[str], index: int) -> bool:
+    """A header line with its `|---|---|` rule right under it."""
+    if index + 1 >= len(lines) or "|" not in lines[index] or "|" not in lines[index + 1]:
+        return False
+    rule = lines[index + 1]
+    return _TABLE_RULE.match(rule) is not None and len(_cells(rule)) == len(_cells(lines[index]))
+
+
+def _table_row(headers: Sequence[str], line: str) -> str:
+    """`Header: value; Header: value`: a row that reads on its own; an empty cell is a dash."""
+    cells = _cells(line)
+    cells += [""] * (len(headers) - len(cells))
+    names = [*headers, *[""] * (len(cells) - len(headers))]
+    pairs = zip(names, cells, strict=True)
+    return "; ".join(
+        f"{name}: {cell or EM_DASH}" if name else cell for name, cell in pairs if name or cell
+    )
+
+
+def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, ...]:
+    """Section 8.1, after section 8.2. Empty sections are kept (the rail drops them).
+
+    `citations` keeps the readable source labels and the Sources section (the
+    detail pages); without it both go (the rail). A table row is a bullet naming its columns. The
+    document's title (a `#` line before anything else) is not content; a later
+    `#` line starts a section like `##`.
+    """
+    clean = readable_source_tags if citations else strip_source_tags
+    lines = clean(markdown.replace("\r\n", "\n").replace("\r", "\n")).split("\n")
     sections: list[PrepSection] = []
     title: str | None = None
     items: list[DetailItem] = []
-    dropping = False
-    started = False
+    headers: list[str] | None = None
+    seen = False
 
     def close() -> None:
-        if not dropping and (title is not None or items):
+        if title is not None and title.casefold() == "sources" and not (citations and items):
+            return
+        if title is not None or items:
             sections.append(PrepSection(title=title, items=tuple(items)))
 
-    for raw in text.split("\n"):
+    def add(kind: str, text: str, level: int = 0) -> None:
+        items.append(DetailItem(kind=kind, text=_ESCAPED.sub(r"\1", text), level=level))
+
+    for index, raw in enumerate(lines):
         if not raw.strip():
+            headers = None
             continue
         expanded = raw.replace("\t", "  ")
+        if headers is not None:
+            if index > 0 and _is_table(lines, index - 1):
+                continue  # the rule under the header
+            if "|" in raw:
+                add("bullet", _table_row(headers, raw))
+                continue
+            headers = None
+        if _is_table(lines, index):
+            headers = _cells(raw)
+            seen = True
+            if index + 2 >= len(lines) or "|" not in lines[index + 2]:
+                add("paragraph", "; ".join(header for header in headers if header))
+            continue
+        first, seen = not seen, True
         heading = _HEADING.match(expanded.strip())
         if heading is not None:
             level = len(heading.group(1))
             name = heading.group(2).strip()
-            if level == 1:
+            if level == 1 and (first or not name):
                 continue
-            if level == 2:
-                if started or items:
-                    close()
-                started = True
-                title, items = name, []
-                dropping = name.casefold() == "sources"
-                continue
-            if not dropping and name:
-                items.append(DetailItem(kind="subheading", text=name))
-            continue
-        if dropping:
+            if level <= 2:
+                close()
+                title, items = _ESCAPED.sub(r"\1", name), []
+            elif name:
+                add("subheading", name)
             continue
         bullet = _BULLET_LINE.match(expanded)
         if bullet is not None and bullet.group(2).strip():
-            items.append(
-                DetailItem(
-                    kind="bullet", text=bullet.group(2).strip(), level=len(bullet.group(1)) // 2
-                )
-            )
-        else:
-            items.append(DetailItem(kind="paragraph", text=expanded.strip()))
+            add("bullet", bullet.group(2).strip(), len(bullet.group(1)) // 2)
+        elif expanded.strip() not in ("-", "*", "+"):  # a bullet that was only a tag
+            add("paragraph", expanded.strip())
     close()
     return tuple(sections)
 
@@ -767,27 +868,43 @@ def _text_block(
     )
 
 
+def _heading_lines(text: str, size: float, width: float, measure: Measure) -> tuple[str, ...]:
+    """A detail heading in full: wrapped, never cut (one line keeps the spec's geometry)."""
+    lines = wrap(((plain_text(text), Font.BOLD),), size, width, measure)
+    return tuple("".join(piece for piece, _ in line) for line in lines)
+
+
 def _detail_blocks(sections: Sequence[PrepSection], measure: Measure) -> list[_Block]:
     blocks: list[_Block] = []
     for section in sections:
         if section.title is not None:
-            title = truncate(plain_text(section.title), Font.BOLD, 8.75, RIGHT - 30 - 6, measure)
+            bar_lines = _heading_lines(section.title, 8.75, RIGHT - 30 - 6, measure)
+            extra = 11.4 * (len(bar_lines) - 1)
 
-            def bar(top: float, title: str = title) -> list[Operation]:
+            def bar(
+                top: float, lines: tuple[str, ...] = bar_lines, extra: float = extra
+            ) -> list[Operation]:
                 return [
-                    Rect(LEFT, top - 15, RIGHT - LEFT, 15, BAR),
-                    Text(30, top - 10.7, title, Font.BOLD, 8.75, INK),
+                    Rect(LEFT, top - 15 - extra, RIGHT - LEFT, 15 + extra, BAR),
+                    *(
+                        Text(30, top - 10.7 - 11.4 * index, line, Font.BOLD, 8.75, INK)
+                        for index, line in enumerate(lines)
+                    ),
                 ]
 
-            blocks.append(_Block(height=18, draw=bar, kind="bar"))
+            blocks.append(_Block(height=18 + extra, draw=bar, kind="bar"))
         for item in section.items:
             if item.kind == "subheading":
-                text = truncate(plain_text(item.text), Font.BOLD, 8.25, RIGHT - 28, measure)
+                sub_lines = _heading_lines(item.text, 8.25, RIGHT - 28, measure)
 
-                def sub(top: float, text: str = text) -> list[Operation]:
-                    return [Text(28, top - 12.5, text, Font.BOLD, 8.25, INK)]
+                def sub(top: float, lines: tuple[str, ...] = sub_lines) -> list[Operation]:
+                    return [
+                        Text(28, top - 12.5 - 11.4 * index, line, Font.BOLD, 8.25, INK)
+                        for index, line in enumerate(lines)
+                    ]
 
-                blocks.append(_Block(height=15.5, draw=sub, kind="subheading"))
+                height = 15.5 + 11.4 * (len(sub_lines) - 1)
+                blocks.append(_Block(height=height, draw=sub, kind="subheading"))
             elif item.kind == "bullet":
                 x0 = 39 + 12 * min(item.level, 8)
                 lines = wrap(inline_runs(item.text), 8.25, RIGHT - x0, measure)
@@ -891,9 +1008,10 @@ def build_regular_notebook(
     meeting: NotebookMeeting, prep_markdown: str | None, measure: Measure
 ) -> NotebookLayout:
     """Section 5: page 1, page 2, the detail pages, two blank pages (total = 4 + detail)."""
-    sections = parse_prep(NO_PREP_MARKDOWN if prep_markdown is None else prep_markdown)
+    markdown = NO_PREP_MARKDOWN if prep_markdown is None else prep_markdown
+    sections = parse_prep(markdown)
     details = _detail_pages(
-        sections,
+        parse_prep(markdown, citations=True),
         notes_block=True,
         first_number=3,
         total=lambda count: 4 + count,

@@ -24,8 +24,8 @@ from my_pa.application.meeting_notebook_delivery import (
     MeetingNotebookDelivery,
     NotebookSettings,
     backoff,
-    field_notes_path,
     has_other_attendee,
+    input_digest,
 )
 from my_pa.contracts.ports import (
     NotebookDeliveryError,
@@ -36,15 +36,13 @@ from my_pa.contracts.ports import (
     NotebookMeetingInput,
     RemoteDocument,
 )
-from my_pa.domain.meeting.notebook import FieldNotesInfo, Font, NotebookLayout
+from my_pa.domain.meeting.notebook import Font, NotebookLayout
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 
 PRINCIPAL = "prn_Synthetic0001"
 SERIES = "mser_SyntheticStandup1"
 NOW = datetime(2026, 12, 4, 14, 0, tzinfo=UTC)
 OWN = ("rmf@example.com", "RMF.Alias@Example.com")
-FIELD_NOTES_MAGIC = b"FIELDNOTES:"
-PREPPED_MAGIC = b"PREPPED:"
 
 
 def _meeting(
@@ -100,6 +98,15 @@ class FakeLedger:
         rows = [r for (m, _, k), r in self.world.rows.items() if m == meeting_id and k == kind]
         return max(rows, key=lambda r: r.prep_version_number) if rows else None
 
+    def standup_deliveries(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[NotebookDeliveryRecord, ...]:
+        return tuple(
+            row
+            for (meeting, _, kind), row in self.world.rows.items()
+            if meeting == meeting_id and kind is not NotebookDeliveryKind.REGULAR
+        )
+
     def last_upload(
         self, principal_id: str, meeting_id: str, remote_path: str
     ) -> NotebookDeliveryRecord | None:
@@ -133,7 +140,7 @@ class FakeUnit:
 
 
 class FakePdf:
-    """Bytes are a digest of the layout; Field Notes are `FIELDNOTES:<pages>`."""
+    """Bytes are a digest of the layout."""
 
     def __init__(self) -> None:
         self.failures: tuple[str, ...] = ()
@@ -141,22 +148,11 @@ class FakePdf:
     def measure(self, text: str, font: Font, size: float) -> float:
         return len(text) * size * 0.5
 
-    def field_notes_info(self, data: bytes) -> FieldNotesInfo:
-        prepped = data.startswith(PREPPED_MAGIC)
-        body = data.removeprefix(PREPPED_MAGIC)
-        if not body.startswith(FIELD_NOTES_MAGIC):
-            raise ValueError("not a pdf")
-        pages = int(body.removeprefix(FIELD_NOTES_MAGIC).split(b":")[0])
-        return FieldNotesInfo(pages, 514.0, 685.0, already_prepended=prepped)
-
     def render(
         self, layout: NotebookLayout, *, page_size: tuple[float, float] | None = None
     ) -> bytes:
         digest = hashlib.sha256(repr((layout, page_size)).encode()).hexdigest()
         return f"%PDF-fake {digest}".encode()
-
-    def merge(self, prep_pdf: bytes, field_notes: bytes) -> bytes:
-        return PREPPED_MAGIC + prep_pdf + b"|" + field_notes
 
     def check(
         self, layout: NotebookLayout, native: bytes, final: bytes, **_: object
@@ -266,8 +262,6 @@ class World:
             settings=NotebookSettings(
                 lead=timedelta(minutes=60),
                 remote_folder="/TBR/TBR Meetings",
-                standup_folder="/TBR/TBR Standup",
-                standup_series_id=SERIES,
                 workspace_id="mcp",
                 tick_budget=self.budget,
                 replace_cutoff=timedelta(minutes=15),
@@ -279,14 +273,6 @@ class World:
 
     def run(self) -> dict[str, int]:
         return dict(self.service().run_due(PRINCIPAL).counts)
-
-    def field_notes(
-        self, meeting: NotebookMeetingInput, pages: int = 3, *, prepped: bool = False
-    ) -> None:
-        target = self.root / field_notes_path(meeting)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        data = FIELD_NOTES_MAGIC + str(pages).encode() + b":synthetic"
-        target.write_bytes((PREPPED_MAGIC if prepped else b"") + data)
 
     def row(
         self,
@@ -375,7 +361,8 @@ def test_a_new_prep_version_with_the_same_bytes_uploads_nothing(world: World) ->
         replace(
             meeting,
             prep_version_number=2,
-            prep_markdown=meeting.prep_markdown + "## Sources\n- x\n",
+            # A source with no readable label prints nothing.
+            prep_markdown=meeting.prep_markdown + "## Sources\n- [cmsg_0123456789abcdef]\n",
         )
     )
     assert world.run() == {"unchanged": 1}
@@ -473,62 +460,7 @@ def test_one_meetings_crash_does_not_stop_the_others(
     assert dict(service.run_due(PRINCIPAL).counts) == {"delivered": 1, "internal_error": 1}
 
 
-# ---- AC-N4 at the service: the standup ------------------------------------------------------
-
-
-def _standup(world: World, **kwargs: Any) -> NotebookMeetingInput:  # noqa: ANN401
-    return world.add(_meeting("mtg_Standup0001", series=SERIES, **kwargs))
-
-
-def test_standup_waits_for_field_notes_then_delivers_prep_only_then_replaces(world: World) -> None:
-    meeting = _standup(world, start=NOW + timedelta(minutes=45))
-    assert world.run() == {"waiting_field_notes": 1}
-    world.now = NOW + timedelta(minutes=15)  # 30 minutes before the start
-    assert world.run() == {"delivered": 1}
-    assert (
-        world.row(meeting, NotebookDeliveryKind.STANDUP_PREP_ONLY).status
-        is NotebookDeliveryStatus.DELIVERED
-    )
-    world.field_notes(meeting)
-    assert world.run() == {"delivered": 1}
-    assert world.run() == {"unchanged": 1}
-    (f1, n1, _), (f2, n2, combined) = world.uploader.puts
-    assert f1 == f2 == "/TBR/TBR Standup" and n1 == n2 == "20261204-tbr-standup"
-    assert combined.startswith(PREPPED_MAGIC) and combined.endswith(b"FIELDNOTES:3:synthetic")
-    assert world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).page_count is not None
-    assert (
-        world.root / "My PA/Notebooks/TBR Standup/20261204-tbr-standup.pdf"
-    ).read_bytes() == combined
-    # The source Field Notes are never touched.
-    assert (world.root / field_notes_path(meeting)).read_bytes() == b"FIELDNOTES:3:synthetic"
-
-
-def test_standup_with_field_notes_present_delivers_combined_at_once(world: World) -> None:
-    meeting = _standup(world)
-    world.field_notes(meeting, pages=2)
-    assert world.run() == {"delivered": 1}
-    assert world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).page_count == 2 + 2
-
-
-def test_standup_never_prepends_twice(world: World) -> None:
-    meeting = _standup(world)
-    world.field_notes(meeting, prepped=True)
-    assert world.run() == {"skipped_already_prepended": 1}
-    assert world.uploader.puts == []
-
-
-def test_standup_combined_is_never_downgraded_when_field_notes_vanish(world: World) -> None:
-    meeting = _standup(world, start=NOW + timedelta(minutes=20))
-    world.field_notes(meeting)
-    world.run()
-    (world.root / field_notes_path(meeting)).unlink()
-    assert world.run() == {"unchanged": 1}
-    assert len(world.uploader.puts) == 1
-
-
-def test_standup_self_only_is_skipped_too(world: World) -> None:
-    _standup(world, emails=("rmf@example.com",))
-    assert world.run() == {"skipped_self_only": 1}
+# ---- preview ---------------------------------------------------------------------------------
 
 
 def test_preview_writes_nothing(world: World) -> None:
@@ -563,19 +495,6 @@ def test_a_prep_change_never_replaces_an_inked_notebook(world: World) -> None:
     assert len(world.uploader.puts) == 1
 
 
-def test_the_standup_swap_never_replaces_an_inked_prep_only_notebook(world: World) -> None:
-    meeting = _standup(world, start=NOW + timedelta(minutes=20))
-    assert world.run() == {"delivered": 1}  # prep only, inside the grace
-    world.uploader.inked.add("/TBR/TBR Standup/20261204-tbr-standup")
-    world.field_notes(meeting)
-    assert world.run() == {"skipped_has_ink": 1}
-    assert len(world.uploader.puts) == 1
-    combined = world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED)
-    assert combined.reason_code == "has_ink"
-    nas = world.root / "My PA/Notebooks/TBR Standup/20261204-tbr-standup.pdf"
-    assert nas.read_bytes().startswith(PREPPED_MAGIC)
-
-
 def test_every_replace_asks_first_and_a_failed_ink_check_is_a_retried_failure(
     world: World,
 ) -> None:
@@ -598,41 +517,38 @@ def test_every_replace_asks_first_and_a_failed_ink_check_is_a_retried_failure(
 
 
 class NoisyPdf(FakePdf):
-    """A renderer whose merge differs on every call, as pdfium's random /ID did."""
+    """A renderer whose bytes differ on every call."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.merges = 0
+        self.renders = 0
 
-    def merge(self, prep_pdf: bytes, field_notes: bytes) -> bytes:
-        self.merges += 1
-        return super().merge(prep_pdf, field_notes) + f"/ID {self.merges}".encode()
+    def render(
+        self, layout: NotebookLayout, *, page_size: tuple[float, float] | None = None
+    ) -> bytes:
+        self.renders += 1
+        return super().render(layout, page_size=page_size) + f"/ID {self.renders}".encode()
 
 
 def test_two_ticks_with_the_same_inputs_upload_once_whatever_the_bytes(world: World) -> None:
     world.pdf = NoisyPdf()
-    meeting = _standup(world)
-    world.field_notes(meeting)
+    meeting = world.add(_meeting())
     assert world.run() == {"delivered": 1}
-    calls = (len(world.uploader.stats), world.pdf.merges, world.locks)
+    calls = (len(world.uploader.stats), world.pdf.renders, world.locks)
     assert world.run() == {"unchanged": 1}
     assert world.run() == {"unchanged": 1}
     assert len(world.uploader.puts) == 1
     # Nothing at all on an unchanged tick: no build, no NAS write, no stat.
-    assert (len(world.uploader.stats), world.pdf.merges, world.locks) == calls
-    row = world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED)
+    assert (len(world.uploader.stats), world.pdf.renders, world.locks) == calls
+    row = world.row(meeting)
     assert row.input_sha256 is not None and len(row.input_sha256) == 64
 
 
-def test_new_field_notes_are_new_inputs(world: World) -> None:
-    meeting = _standup(world)
-    world.field_notes(meeting, pages=2)
-    world.run()
-    first = world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).input_sha256
-    world.field_notes(meeting, pages=3)
-    assert world.run() == {"delivered": 1}
-    assert world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).input_sha256 != first
-    assert len(world.uploader.puts) == 2
+def test_the_regular_input_digest_is_unchanged_by_the_ordinary_only_release() -> None:
+    """A release that moved it would rebuild and re-put every delivered notebook."""
+    meeting = replace(_meeting(), start_at=NOW, end_at=NOW + timedelta(minutes=30))
+    digest = input_digest(meeting, NotebookDeliveryKind.REGULAR, "/TBR/TBR Meetings")
+    assert digest == "1e481677e2490c0e66eedc9ea15ca7e10593a9b0861d49c193f859c27753a094"
 
 
 # ---- finding 4: never replace a notebook someone else touched -------------------------------
@@ -945,17 +861,3 @@ def test_a_slow_cloud_keeps_the_tick_within_budget_plus_one_call(
     assert "circuit_open" not in report.counts  # a capped call is not a cloud timeout
     assert report.counts.get("budget_exhausted", 0) >= 2
     assert service._circuit_open_until is None
-
-
-def test_field_notes_arriving_inside_the_cutoff_never_replace_the_prep_only_notebook(
-    world: World,
-) -> None:
-    """Round 3, N5 (runbook): the prep-only notebook stays; the combined one is NAS-only."""
-    meeting = _standup(world, start=NOW + timedelta(minutes=20))
-    assert world.run() == {"delivered": 1}  # prep only, inside the 30-minute grace
-    world.now = meeting.start_at - timedelta(minutes=10)
-    world.field_notes(meeting)
-    assert world.run() == {"skipped_replace_cutoff": 1}
-    assert len(world.uploader.puts) == 1
-    nas = world.root / "My PA/Notebooks/TBR Standup/20261204-tbr-standup.pdf"
-    assert nas.read_bytes().startswith(PREPPED_MAGIC)

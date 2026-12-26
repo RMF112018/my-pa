@@ -26,21 +26,23 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
 * **Skip.** A Meeting with no attendee other than RMF gets no notebook. RMF is
   the owner's address set (`self_from_sent_lane_v3`, WP-SELFADDR).
 * **No prep.** The notebook still goes out, with the spec's fallback text.
-* **Standup.** The Meeting of `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` gets
-  standup mode. The prep pages go *before* that day's Field Notes,
-  `My PA/Standup/Field Notes/{yyyymmdd}-tbr-standup-field-notes.pdf` in the
-  files workspace. The Field Notes pages stay byte-identical. Prep pages are
-  scaled to the Field Notes page size, and the footers read `n / total`.
-  Missing Field Notes: nothing until 30 minutes before the start, then the prep
-  pages alone with the marker "Field notes not yet published". Never prepended
-  twice.
+* **Standup.** A standup gets the ordinary notebook, like every other Meeting
+  (MPI-DDEP R02, owner decision 2026-12-26). The step never reads, waits for or
+  merges Field Notes.
+* **Earlier standup notebooks.** A Meeting whose standup notebook was already
+  delivered keeps it (`legacy_primary`). One whose standup upload may have
+  happened is held (`legacy_unresolved`). Both hold for every prep version,
+  for `deliver` and for `--recheck`: no ordinary notebook, no ledger write, no
+  cloud call. A held Meeting needs a person to look at the tablet. There is no
+  override. Notes, transcription and summaries of old notebooks work as before.
+* **Prep Detail pages.** Source tags show their readable label without the
+  record id, the Sources section is printed, table rows read as `Header: value`,
+  and long headings wrap. The rail shows no citations.
 * **Once per inputs.** The ledger `knowledge.meeting_notebook_deliveries` holds
   one row per (Meeting, prep version, kind) with `input_sha256`, a digest of
   everything the notebook is built from (layout version, Meeting fields, prep
-  text, Field Notes digest). When the inputs equal the last delivered ones the
-  tick does nothing at all: no build, no NAS write, no rmapi call. The merged
-  standup PDF is byte-deterministic too (its trailer `/ID` is derived from the
-  inputs).
+  text). When the inputs equal the last delivered ones the
+  tick does nothing at all: no build, no NAS write, no rmapi call.
 * **Prep changes.** A newer prep version rebuilds and replaces the cloud
   notebook in place (same name), **only if nobody else has touched it**
   (section 2).
@@ -108,9 +110,8 @@ copy only.
   upload unchanged and without `.rm` pages. Only the replace cutoff narrows that
   window: inside it nothing is replaced. Outside it, a replace can recreate a
   document whose new strokes are still on the tablet.
-* **Late Field Notes.** Field Notes that arrive inside the replace cutoff never
-  reach the tablet that day. The prep-only notebook already delivered stays,
-  and the combined notebook goes to the NAS copy only (`skipped:replace_cutoff`). `--content-only` is not used either: a rebuilt PDF would shift the
+
+`--content-only` is not used either: a rebuilt PDF would shift the
 page layout under the ink.
 
 **Crash safety.** The ledger row is written `uploading` before `put`. A tick
@@ -118,8 +119,7 @@ that finds a fresh `uploading` row waits. Once it is older than 10 minutes it is
 treated as unknown and goes through the checks above, so an upload that did land
 (a new cloud `ID`) is held as `modified_remote`, never blindly re-put.
 
-This covers the prep-changed rebuild, the standup swap from prep-only to
-combined, and `deliver` re-delivery. The operator CLI has no override.
+This covers the prep-changed rebuild and `deliver` re-delivery. The operator CLI has no override.
 
 **To force a fresh copy:** delete the notebook on the tablet and let it sync,
 then run `deliver MEETING_ID --recheck` (section 8). Without `--recheck`,
@@ -137,11 +137,11 @@ A later WP may use that for transcriptions.
 | --- | --- | --- |
 | `MY_PA_MEETING_NOTEBOOKS_ENABLED` | `false` | The switch. Off: no step is composed. |
 | `MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES` | `60` | The due window `(now, now + lead]`, 5 to 240. |
-| `MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER` | `/TBR/TBR Meetings` | Cloud folder for regular notebooks. |
-| `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER` | `/TBR/TBR Standup` | Cloud folder for the standup. |
-| `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` | empty | The standup series (`mser_...`). Empty: no standup mode. |
+| `MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER` | `/TBR/TBR Meetings` | Cloud folder of every notebook. |
+| `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER` | `/TBR/TBR Standup` | Retired, accepted but not used. |
+| `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` | empty | The standup series (`mser_...`). Changes no notebook. The standup signals use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty, so keep it set. |
 | `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` | empty | Absolute path of `rmapi.conf`. Required when enabled. |
-| `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID` | `mcp` | The files workspace for the Field Notes and the NAS copy. It must be configured. |
+| `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID` | `mcp` | The files workspace for the NAS copy. It must be configured. |
 | `MY_PA_MEETING_NOTEBOOKS_FONT_DIR` | empty | A directory holding `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf`. Empty: the image's `/usr/share/fonts/truetype/dejavu`. |
 | `MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S` | `90` | One tick's wall-clock budget in seconds, 10 to 600. |
 | `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` | `45` | The hard timeout of one rmapi call in seconds, 5 to 300. |
@@ -321,7 +321,7 @@ Exit codes: `0` done, `1` refused or failed, `2` usage.
    the expected network, mounts and tmpfs.
 5. Run `preview` on a real upcoming Meeting and look at the PDF.
 6. Run `deliver` on one Meeting and check the tablet.
-7. Uncomment `MY_PA_MEETING_NOTEBOOKS_ENABLED` (and the standup series id), then
+7. Uncomment `MY_PA_MEETING_NOTEBOOKS_ENABLED`, then
    recreate the service.
 8. Watch for the `meeting_notebooks.run`, `.gave_up`, `.has_ink`,
    `.modified_remote`, `.replace_cutoff`, `.circuit_open`, `.disabled` and

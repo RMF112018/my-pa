@@ -9,14 +9,13 @@ each one decides, builds, checks, copies to the NAS and uploads:
   (`self_from_sent_lane_v3`, WP-SELFADDR). An attendee with no email cannot be
   shown to be RMF and counts as someone else; with no owner address known at
   all, every attendee counts as someone else (fail towards delivering).
-* **Standup** (N4 as amended by Q3): the Meeting of the configured standup
-  series. Its Field Notes are read from the files workspace at
-  `My PA/Standup/Field Notes/{yyyymmdd}-tbr-standup-field-notes.pdf`. Present:
-  the prep pages go before them (`standup_combined`), unless their first page
-  already is a prep page (skipped `already_prepended`: never prepend twice).
-  Missing: nothing until 30 minutes before the start, then the prep pages alone
-  with the "Field notes not yet published" marker (`standup_prep_only`); when
-  the Field Notes arrive before the start, the combined notebook replaces it.
+* **One format** (MPI-DDEP R02, owner decision 2026-12-26): every new notebook is
+  the ordinary one, a standup's too. Nothing here reads, waits for or merges
+  Field Notes.
+* **Legacy standup notebooks** stay the primary of their Meeting: when the
+  ledger shows that one was delivered (`legacy_primary`) or may have been
+  (`legacy_unresolved`), for any prep version, the Meeting gets no ordinary
+  notebook and its rows are left alone (`_legacy_standup`).
 * **Ledger** (`meeting_notebook_deliveries`): one row per (Meeting, prep
   version, kind). Every row carries `input_sha256`, a digest of everything the
   notebook is built from (`input_digest`). When it equals the row's (or, for a
@@ -53,7 +52,7 @@ each one decides, builds, checks, copies to the NAS and uploads:
   tick and every tick for five minutes call nothing (in memory; a restart
   closes it).
 * **NAS copy** (N3): every built notebook is also written through the files
-  workspace store to `My PA/Notebooks/{TBR Meetings|TBR Standup}/<name>.pdf`,
+  workspace store to `My PA/Notebooks/TBR Meetings/<name>.pdf`,
   before the upload, so a cloud failure never loses a notebook. A NAS failure
   is counted and never blocks the upload.
 
@@ -69,7 +68,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Final, Protocol
-from zoneinfo import ZoneInfo
 
 from my_pa.contracts.ports import (
     FileWorkspaceStore,
@@ -90,46 +88,34 @@ from my_pa.domain.meeting.notebook import (
     LAYOUT_VERSION,
     PAGE_HEIGHT,
     PAGE_WIDTH,
-    FieldNotesInfo,
     Font,
     Measure,
     NotebookLayout,
     NotebookMeeting,
     build_regular_notebook,
-    build_standup_prep,
 )
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
-    "FIELD_NOTES_PREFIX",
     "MAX_MEETINGS_PER_RUN",
     "NAS_MEETINGS_FOLDER",
-    "NAS_STANDUP_FOLDER",
     "NAS_VERSION_CAUSE",
-    "STANDUP_FIELD_NOTES_GRACE",
     "BuiltNotebook",
-    "FieldNotes",
     "MeetingNotebookDelivery",
     "NotebookOutcome",
     "NotebookPdfPort",
     "NotebookRunReport",
     "NotebookSettings",
     "backoff",
-    "field_notes_path",
     "has_other_attendee",
     "input_digest",
+    "reached_no_cloud",
 ]
 
 NAS_MEETINGS_FOLDER: Final = "My PA/Notebooks/TBR Meetings"
-NAS_STANDUP_FOLDER: Final = "My PA/Notebooks/TBR Standup"
-FIELD_NOTES_PREFIX: Final = "My PA/Standup/Field Notes"
 NAS_VERSION_CAUSE: Final = "meeting_notebooks.nas_copy"
-#: N4: the prep pages alone go out only from 30 minutes before the start.
-STANDUP_FIELD_NOTES_GRACE: Final = timedelta(minutes=30)
 #: The most Meetings one tick handles (a bound, not a quota: the window is an hour).
 MAX_MEETINGS_PER_RUN: Final = 20
-#: The largest Field Notes PDF read (the bot's PDFs are a few hundred kilobytes).
-MAX_FIELD_NOTES_BYTES: Final = 50_000_000
 _BACKOFF_CAP: Final = timedelta(minutes=15)
 #: Finding 5: a backoff past the start retries at max(now + 1 min, start - 2 min).
 RETRY_FLOOR: Final = timedelta(minutes=1)
@@ -158,12 +144,11 @@ def input_digest(
     meeting: NotebookMeetingInput,
     kind: NotebookDeliveryKind,
     folder: str,
-    field_notes: bytes | None,
 ) -> str:
     """sha256 over everything a notebook is built from (review round 1, finding 2).
 
     The builder version, the kind and target folder, the Meeting fields the
-    builder reads, the prep body and the Field Notes' digest. Equal digests mean
+    builder reads and the prep body. Equal digests mean
     an equal notebook, so a tick whose inputs match the last delivery does
     nothing at all; the prep version number is not an input (a new version with
     the same text is the same notebook).
@@ -179,19 +164,13 @@ def input_digest(
         "" if meeting.end_at is None else meeting.end_at.isoformat(),
         meeting.timezone_name,
         "\x00none" if meeting.prep_markdown is None else meeting.prep_markdown,
-        "" if field_notes is None else hashlib.sha256(field_notes).hexdigest(),
+        "",  # was the Field Notes digest: kept so delivered notebooks keep their digest
     )
     for part in parts:
         data = part.encode("utf-8", "surrogatepass")
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.hexdigest()
-
-
-def field_notes_path(meeting: NotebookMeetingInput) -> str:
-    """`My PA/Standup/Field Notes/{yyyymmdd}-tbr-standup-field-notes.pdf`, local date."""
-    local = meeting.start_at.astimezone(ZoneInfo(meeting.timezone_name))
-    return f"{FIELD_NOTES_PREFIX}/{local:%Y%m%d}-tbr-standup-field-notes.pdf"
 
 
 def has_other_attendee(meeting: NotebookMeetingInput, self_addresses: tuple[str, ...]) -> bool:
@@ -202,20 +181,24 @@ def has_other_attendee(meeting: NotebookMeetingInput, self_addresses: tuple[str,
     )
 
 
-@dataclass(frozen=True, slots=True)
-class FieldNotes:
-    """The Field Notes as the merge needs them: their bytes and what the renderer read."""
+def reached_no_cloud(row: NotebookDeliveryRecord) -> bool:
+    """Whether a ledger row proves that its notebook was never sent.
 
-    data: bytes = field(repr=False)
-    info: FieldNotesInfo
-
-    @property
-    def page_count(self) -> int:
-        return self.info.page_count
-
-    @property
-    def already_prepended(self) -> bool:
-        return self.info.already_prepended
+    Only a row still as first written can: saving a row replaces the one before
+    it, so a rewritten `check` or `self_only` may hide an earlier attempt. Any
+    other reason (a timeout, a crash, a hold) means a document may exist.
+    """
+    return (
+        row.remote_path is None
+        and row.remote_id is None
+        and row.created_at == row.updated_at
+        and (row.status, row.reason_code)
+        in {
+            (NotebookDeliveryStatus.SKIPPED, "self_only"),
+            (NotebookDeliveryStatus.FAILED, "check"),
+            (NotebookDeliveryStatus.FAILED, "uploader_unconfigured"),
+        }
+    )
 
 
 class NotebookPdfPort(Protocol):
@@ -223,13 +206,9 @@ class NotebookPdfPort(Protocol):
 
     def measure(self, text: str, font: Font, size: float) -> float: ...
 
-    def field_notes_info(self, data: bytes) -> FieldNotesInfo: ...
-
     def render(
         self, layout: NotebookLayout, *, page_size: tuple[float, float] | None = None
     ) -> bytes: ...
-
-    def merge(self, prep_pdf: bytes, field_notes: bytes) -> bytes: ...
 
     def check(
         self,
@@ -249,8 +228,6 @@ class NotebookSettings:
 
     lead: timedelta
     remote_folder: str
-    standup_folder: str
-    standup_series_id: str | None
     workspace_id: str
     #: Finding 3: one tick's wall-clock budget; the rest wait for the next tick.
     tick_budget: timedelta = timedelta(seconds=90)
@@ -413,20 +390,11 @@ class MeetingNotebookDelivery:
             meeting = unit.meeting_notebooks.meeting_input(principal_id, meeting_id)
         if meeting is None:
             return None
-        notes = self._field_notes(meeting) if self._is_standup(meeting) else None
-        if notes is not None and notes.already_prepended:
-            notes = None
-        return self.build(meeting, notes, standup=self._is_standup(meeting))
+        return self.build(meeting)
 
     # ---- building --------------------------------------------------------------------
 
-    def _is_standup(self, meeting: NotebookMeetingInput) -> bool:
-        series = self._settings.standup_series_id
-        return series is not None and meeting.meeting_series_id == series
-
-    def build(
-        self, meeting: NotebookMeetingInput, notes: FieldNotes | None, *, standup: bool
-    ) -> BuiltNotebook:
+    def build(self, meeting: NotebookMeetingInput) -> BuiltNotebook:
         """Lay out, render and check one notebook (pure apart from the renderer)."""
         subject = NotebookMeeting(
             meeting_id=meeting.meeting_id,
@@ -436,62 +404,25 @@ class MeetingNotebookDelivery:
             timezone_name=meeting.timezone_name,
         )
         measure: Measure = self._pdf.measure
-        native_size = (PAGE_WIDTH, PAGE_HEIGHT)
-        if not standup:
-            layout = build_regular_notebook(subject, meeting.prep_markdown, measure)
-            pdf = self._pdf.render(layout)
-            failures = self._pdf.check(
-                layout,
-                pdf,
-                pdf,
-                expected_pages=4 + layout.detail_pages,
-                page_size=native_size,
-                regular=True,
-            )
-            return BuiltNotebook(
-                kind=NotebookDeliveryKind.REGULAR,
-                layout=layout,
-                pdf=pdf,
-                page_count=len(layout.pages),
-                sha256=hashlib.sha256(pdf).hexdigest(),
-                failures=failures,
-                folder=self._settings.remote_folder,
-                nas_path=f"{NAS_MEETINGS_FOLDER}/{layout.name}.pdf",
-            )
-        originals = 0 if notes is None else notes.page_count
-        layout = build_standup_prep(
-            subject, meeting.prep_markdown, measure, original_pages=originals
-        )
-        native = self._pdf.render(layout)
-        if notes is None:
-            final, size, kind = native, native_size, NotebookDeliveryKind.STANDUP_PREP_ONLY
-        else:
-            size = (notes.info.width, notes.info.height)
-            scaled = (
-                native
-                if _same_size(size, native_size)
-                else self._pdf.render(layout, page_size=size)
-            )
-            final = self._pdf.merge(scaled, notes.data)
-            kind = NotebookDeliveryKind.STANDUP_COMBINED
-        expected = len(layout.pages) + originals
+        layout = build_regular_notebook(subject, meeting.prep_markdown, measure)
+        pdf = self._pdf.render(layout)
         failures = self._pdf.check(
             layout,
-            native,
-            final,
-            expected_pages=expected,
-            page_size=size,
-            regular=False,
+            pdf,
+            pdf,
+            expected_pages=4 + layout.detail_pages,
+            page_size=(PAGE_WIDTH, PAGE_HEIGHT),
+            regular=True,
         )
         return BuiltNotebook(
-            kind=kind,
+            kind=NotebookDeliveryKind.REGULAR,
             layout=layout,
-            pdf=final,
-            page_count=expected,
-            sha256=hashlib.sha256(final).hexdigest(),
+            pdf=pdf,
+            page_count=len(layout.pages),
+            sha256=hashlib.sha256(pdf).hexdigest(),
             failures=failures,
-            folder=self._settings.standup_folder,
-            nas_path=f"{NAS_STANDUP_FOLDER}/{layout.name}.pdf",
+            folder=self._settings.remote_folder,
+            nas_path=f"{NAS_MEETINGS_FOLDER}/{layout.name}.pdf",
         )
 
     # ---- the per-Meeting decision -----------------------------------------------------
@@ -507,43 +438,13 @@ class MeetingNotebookDelivery:
         deadline: float | None = None,
         recheck: bool = False,
     ) -> NotebookOutcome:
-        standup = self._is_standup(meeting)
-        regular_kind = (
-            NotebookDeliveryKind.STANDUP_COMBINED if standup else NotebookDeliveryKind.REGULAR
-        )
+        kind = NotebookDeliveryKind.REGULAR
+        legacy = self._legacy_standup(principal_id, meeting)
+        if legacy is not None:
+            return legacy
         if not has_other_attendee(meeting, own):
-            return self._skip(principal_id, meeting, regular_kind, "self_only", now)
-        notes: FieldNotes | None = None
-        if standup:
-            notes = self._field_notes(meeting)
-            if notes is not None and notes.already_prepended:
-                return self._skip(
-                    principal_id,
-                    meeting,
-                    NotebookDeliveryKind.STANDUP_COMBINED,
-                    "already_prepended",
-                    now,
-                )
-            if notes is None:
-                with self._unit_of_work() as unit:
-                    combined = unit.meeting_notebooks.latest_delivery(
-                        principal_id, meeting.meeting_id, NotebookDeliveryKind.STANDUP_COMBINED
-                    )
-                if combined is not None and combined.status is NotebookDeliveryStatus.DELIVERED:
-                    # The combined notebook is out (any prep version); Field Notes
-                    # vanishing later never replaces it with the prep pages alone.
-                    return NotebookOutcome(
-                        meeting.meeting_id, "unchanged", NotebookDeliveryKind.STANDUP_COMBINED
-                    )
-                if not operator and now < meeting.start_at - STANDUP_FIELD_NOTES_GRACE:
-                    return NotebookOutcome(meeting.meeting_id, "waiting_field_notes")
-        if not standup:
-            kind, folder = NotebookDeliveryKind.REGULAR, self._settings.remote_folder
-        elif notes is None:
-            kind, folder = NotebookDeliveryKind.STANDUP_PREP_ONLY, self._settings.standup_folder
-        else:
-            kind, folder = NotebookDeliveryKind.STANDUP_COMBINED, self._settings.standup_folder
-        digest = input_digest(meeting, kind, folder, None if notes is None else notes.data)
+            return self._skip(principal_id, meeting, kind, "self_only", now)
+        digest = input_digest(meeting, kind, self._settings.remote_folder)
         with self._unit_of_work() as unit:
             ledger = unit.meeting_notebooks
             row = ledger.read_delivery(
@@ -563,7 +464,7 @@ class MeetingNotebookDelivery:
         )
         if settled is not None:
             return settled
-        built = self.build(meeting, notes, standup=standup)
+        built = self.build(meeting)
         attempts = 0 if row is None or row.input_sha256 != digest else row.attempts
         if (
             not recheck
@@ -652,6 +553,24 @@ class MeetingNotebookDelivery:
             principal_id, meeting, built, digest, current or row, attempts, reason, now=now
         )
         return replace(outcome, detail=detail)
+
+    def _legacy_standup(
+        self, principal_id: str, meeting: NotebookMeetingInput
+    ) -> NotebookOutcome | None:
+        """The outcome when a standup notebook is, or may be, this Meeting's primary.
+
+        Every prep version counts, and the ledger alone decides: the series, the
+        title and the settings may have changed since. Nothing is written.
+        """
+        with self._unit_of_work() as unit:
+            rows = unit.meeting_notebooks.standup_deliveries(principal_id, meeting.meeting_id)
+        for row in rows:
+            if row.status is NotebookDeliveryStatus.DELIVERED:
+                return NotebookOutcome(meeting.meeting_id, "legacy_primary", row.kind)
+        for row in rows:
+            if not reached_no_cloud(row):
+                return NotebookOutcome(meeting.meeting_id, "legacy_unresolved", row.kind)
+        return None
 
     def _settled(
         self,
@@ -1003,51 +922,6 @@ class MeetingNotebookDelivery:
 
     # ---- the files workspace ------------------------------------------------------------
 
-    def _field_notes(self, meeting: NotebookMeetingInput) -> FieldNotes | None:
-        """The day's Field Notes, or `None` when absent or unreadable (logged by code)."""
-        path = field_notes_path(meeting)
-        try:
-            store = self._stores(self._settings.workspace_id)
-            entry = store.stat(path)
-            if entry.size is None or entry.size > MAX_FIELD_NOTES_BYTES:
-                raise FilesRefusal("path", FilesReason.TOO_LARGE)
-            reader = store.open_download(path, expected_version=entry.version)
-            try:
-                data = b"".join(reader.read_range(0, entry.size))
-            finally:
-                reader.close()
-        except FilesRefusal as refusal:
-            if refusal.reason is not FilesReason.NOT_FOUND:
-                self._log(
-                    {
-                        "event": "meeting_notebooks.field_notes",
-                        "meeting_id": meeting.meeting_id,
-                        "outcome": refusal.reason.value,
-                    }
-                )
-            return None
-        except Exception:
-            self._log(
-                {
-                    "event": "meeting_notebooks.field_notes",
-                    "meeting_id": meeting.meeting_id,
-                    "outcome": "unavailable",
-                }
-            )
-            return None
-        try:
-            info = self._pdf.field_notes_info(data)
-        except Exception:
-            self._log(
-                {
-                    "event": "meeting_notebooks.field_notes",
-                    "meeting_id": meeting.meeting_id,
-                    "outcome": "unreadable_pdf",
-                }
-            )
-            return None
-        return FieldNotes(data=data, info=info)
-
     def _write_nas(self, principal_id: str, built: BuiltNotebook) -> str:
         """The NAS copy (N3); a closed outcome code, never raises."""
         workspace = self._settings.workspace_id
@@ -1111,7 +985,3 @@ class MeetingNotebookDelivery:
             return f"nas_{refusal.reason.value}"
         except Exception:
             return "nas_unavailable"
-
-
-def _same_size(first: tuple[float, float], second: tuple[float, float]) -> bool:
-    return abs(first[0] - second[0]) <= 0.01 and abs(first[1] - second[1]) <= 0.01

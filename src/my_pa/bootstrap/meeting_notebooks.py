@@ -92,8 +92,6 @@ def notebook_settings(settings: Settings) -> NotebookSettings:
     return NotebookSettings(
         lead=timedelta(minutes=settings.meeting_notebooks_lead_minutes),
         remote_folder=settings.meeting_notebooks_remote_folder,
-        standup_folder=settings.meeting_notebooks_standup_folder,
-        standup_series_id=settings.meeting_notebooks_standup_series_id or None,
         workspace_id=settings.meeting_notebooks_workspace_id,
         tick_budget=timedelta(seconds=settings.meeting_notebooks_tick_budget_s),
         replace_cutoff=timedelta(minutes=settings.meeting_notebooks_replace_cutoff_minutes),

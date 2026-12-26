@@ -47,9 +47,15 @@ not as `bfetting`. Grant **both** uids read-write **with inheritance** on
 `synoacltool`), keeping `bfetting`'s own access so the folder stays usable over
 SMB. Files the product creates are owned by the service uid; inheritance is what
 keeps them readable and writable by `bfetting`. The product therefore never sets a
-mode on a file that is under an ACL: `chmod` ends the ACL of that file for good. Where
-the folder has no ACL, a new file or folder is writable by the group when the folder
-around it is. Files written before this rule keep what they have.
+mode on a file that keeps an ACL where it goes: `chmod` ends it for good.
+
+Without an ACL (so it was on `bf-nas` on 2026-12-26: root `2775 1026:100`) the root
+decides. If it is writable by its group, every new file and folder belongs to that
+group and is writable by it; the service must be a member (`group_add`). On DSM group
+100 is `users`: every local account that can reach the folder. Files and folders made
+before this rule keep what they have. In an old folder that is `0755` and the
+service's, `bfetting` can therefore edit a new file, but not add, rename or delete
+one; programs that save by replacing the file fail there.
 
 The product keeps its control directory **inside** the root,
 `.my-pa/` (`staging`, `versions`, `trash`), because a rename across bind mounts

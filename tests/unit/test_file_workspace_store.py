@@ -14,6 +14,7 @@ import hashlib
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from stat import S_IMODE, S_ISDIR, S_ISREG
 
 import pytest
 
@@ -1007,54 +1008,128 @@ def test_free_space_reserve(root: Path) -> None:
     assert _reason(caught) is FilesReason.QUOTA
 
 
-@pytest.mark.parametrize(("folder", "file_mode"), [(0o775, 0o664), (0o755, 0o644)])
-def test_what_is_written_is_writable_by_the_group_where_the_folder_is(
-    root: Path, folder: int, file_mode: int
-) -> None:
-    """Files belong to the service; a person edits them through the folder's group."""
-    previous = os.umask(0o022)
+def _written(root: Path, umask: int = 0o022) -> dict[str, os.stat_result]:
+    """Every way to make a file or a folder, used in a folder as the service makes them."""
+    old = root / "old"
+    old.mkdir()
+    old.chmod(0o755)
+    (root / "from" / "sub").mkdir(parents=True)
+    (root / "from" / "sub" / "leaf").write_bytes(b"x")
+    previous = os.umask(umask)
     try:
         store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
-        shared = root / "shared"
-        shared.mkdir()
-        shared.chmod(folder)
-        store.write_text("shared/t.txt", "text")
-        store.mkdir("shared/a/b", parents=True)
-        store.write_text("shared/a/b/deep.txt", "text")
+        store.write_text("old/t.txt", "text")
+        store.mkdir("old/a/b", parents=True)
+        store.write_text("old/a/b/deep.txt", "text")
         store.begin_upload(UPLOAD_ID)
         store.append_upload(UPLOAD_ID, 0, [b"bytes"], limit=5)
-        store.publish_upload(UPLOAD_ID, "shared/up", length=5, sha256=_sha(b"bytes"))
-        (root / "private").mkdir(mode=0o755)
-        (root / "private" / "sub").mkdir(mode=0o755)
-        (root / "private" / "sub" / "leaf").write_bytes(b"x")
-        store.copy("private", "shared/tree")
-        store.copy("private/sub/leaf", "shared/leaf")
+        store.publish_upload(UPLOAD_ID, "old/up", length=5, sha256=_sha(b"bytes"))
+        store.copy("from", "old/tree")
+        store.copy("from/sub/leaf", "old/leaf")
     finally:
         os.umask(previous)
-    modes = {
-        str(path.relative_to(shared)): path.stat().st_mode & 0o777 for path in shared.rglob("*")
+    made = {str(path.relative_to(old)): path.stat() for path in old.rglob("*")}
+    assert set(made) == {
+        *("t.txt", "a", "a/b", "a/b/deep.txt", "up"),
+        *("tree", "tree/sub", "tree/sub/leaf", "leaf"),
     }
-    directories = {"a", "a/b", "tree", "tree/sub"}
-    assert {modes.pop(each) for each in directories} == {folder}
-    assert set(modes) == {"t.txt", "a/b/deep.txt", "up", "leaf", "tree/sub/leaf"}
-    assert set(modes.values()) == {file_mode}
+    return made
+
+
+def _modes(made: dict[str, os.stat_result]) -> tuple[set[int], set[int]]:
+    """The modes of the files, and of the folders."""
+    files = {S_IMODE(each.st_mode) & 0o777 for each in made.values() if S_ISREG(each.st_mode)}
+    folders = {S_IMODE(each.st_mode) & 0o777 for each in made.values() if S_ISDIR(each.st_mode)}
+    return files, folders
 
 
 @pytest.mark.parametrize(
-    ("answers", "governed"),
+    ("root_mode", "umask", "files", "folders"),
     [
-        ({"system.syno_acl_self": errno.ENODATA}, True),
-        ({"system.syno_acl_self": errno.EOPNOTSUPP, "system.syno_acl_inherit": 0}, True),
-        ({}, False),
+        (0o775, 0o022, 0o664, 0o775),
+        (0o777, 0o022, 0o664, 0o775),  # never for everyone
+        (0o755, 0o022, 0o644, 0o755),
+        (0o775, 0o077, 0o600, 0o700),  # a strict umask is meant
+        (0o775, 0o027, 0o660, 0o770),
     ],
 )
-def test_a_file_under_a_folder_acl_is_never_given_a_mode(
-    root: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, int], governed: bool
+def test_the_workspace_root_says_whether_its_group_may_write(
+    root: Path, root_mode: int, umask: int, files: int, folders: int
+) -> None:
+    """Files belong to the service, in folders of its own; a person edits them by the group."""
+    root.chmod(root_mode)
+    assert _modes(_written(root, umask)) == ({files}, {folders})
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_write_access_goes_to_the_group_of_the_root_and_to_no_other(
+    root: Path, monkeypatch: pytest.MonkeyPatch, refused: bool
+) -> None:
+    root.chmod(0o775)
+    ours, changed = root.stat().st_gid + 1, []
+
+    def fstat(descriptor: int) -> os.stat_result:
+        """Every new object is born in another group than the root's, as on Linux."""
+        found = real(descriptor)
+        if (found.st_dev, found.st_ino) == identity or found.st_ino in changed:
+            return found
+        fields = list(found)
+        fields[5] = ours
+        extra = {
+            name: getattr(found, name) for name in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns")
+        }
+        return os.stat_result(fields, extra)
+
+    def fchown(descriptor: int, uid: int, gid: int) -> None:
+        assert (uid, gid) == (-1, root.stat().st_gid)
+        if refused:
+            raise PermissionError(errno.EPERM, "injected")
+        changed.append(real(descriptor).st_ino)
+
+    real, identity = os.fstat, (root.stat().st_dev, root.stat().st_ino)
+    monkeypatch.setattr(store_module.os, "fstat", fstat)
+    monkeypatch.setattr(store_module.os, "fchown", fchown)
+    files, folders = _modes(_written(root))
+    assert (files, folders) == (({0o644}, {0o755}) if refused else ({0o664}, {0o775}))
+    assert len(set(changed)) == (0 if refused else 9)
+
+
+#: What DSM answers for one kind of entry: `0` for some, `ENODATA` for none of that kind.
+_NO_ACL: dict[str, int] = {}
+_SELF = {"system.syno_acl_self": 0}
+_INHERITED = {"system.syno_acl_self": errno.ENODATA}
+_ONLY_INHERIT = {"system.syno_acl_inherit": 0}
+
+
+@pytest.mark.parametrize(
+    ("staging", "folder", "kept"),
+    [
+        (_INHERITED, _INHERITED, True),
+        (_SELF, _SELF, True),
+        (_ONLY_INHERIT, _ONLY_INHERIT, True),
+        ({"system.syno_acl_self": errno.EACCES}, {"system.syno_acl_self": errno.EIO}, True),
+        (_INHERITED, _NO_ACL, False),  # it would stay private to the service
+        (_NO_ACL, _INHERITED, False),
+        (_NO_ACL, _NO_ACL, False),
+    ],
+)
+def test_a_file_whose_acl_goes_on_is_never_given_a_mode(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    staging: dict[str, int],
+    folder: dict[str, int],
+    kept: bool,
 ) -> None:
     """On DSM a `chmod` ends the ACL for good: its owner could read the file and not edit it."""
+    destination = root / "d"
+    destination.mkdir()
+    there = destination.stat().st_ino
 
-    def ask(_descriptor: int, name: str) -> bytes:
-        code = answers.get(name, errno.EOPNOTSUPP)
+    def ask(descriptor: int, name: str) -> bytes:
+        inode = os.fstat(descriptor).st_ino
+        code = (folder if inode == there else staging).get(name, errno.EOPNOTSUPP)
+        if inode == root.stat().st_ino:
+            code = errno.EOPNOTSUPP
         if code:
             raise OSError(code, os.strerror(code))
         return b"entries"
@@ -1065,14 +1140,60 @@ def test_a_file_under_a_folder_acl_is_never_given_a_mode(
     monkeypatch.setattr(
         store_module.os, "fchmod", lambda fd, mode: (given.append(mode), fchmod(fd, mode))
     )
+    (root / "tree").mkdir()
+    (root / "tree" / "leaf").write_bytes(b"x")
+    mkdir = os.mkdir
+
+    def made(name: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        mkdir(name, mode, dir_fd=dir_fd)
+        if staging and str(name).startswith(".copy-"):
+            os.chmod(name, 0o700, dir_fd=dir_fd)  # its ACL gives it its mode
+
+    root.chmod(0o755)
     store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
-    root.chmod(0o775)
-    store.write_text("t.txt", "text")
-    store.mkdir("d")
-    store.copy("t.txt", "d/copy.txt")
+    monkeypatch.setattr(store_module.os, "mkdir", made)
+    store.write_text("d/t.txt", "text")
+    store.copy("d/t.txt", "d/copy.txt")
+    store.copy("tree", "d/tree")
     store.begin_upload(UPLOAD_ID)
     store.append_upload(UPLOAD_ID, 0, [b"bytes"], limit=5)
-    with pytest.raises(FilesRefusal):  # refused, so it stays staged and is made private again
+    store.publish_upload(UPLOAD_ID, "d/up", length=5, sha256=_sha(b"bytes"))
+    if kept:
+        assert given == []
+        return
+    files = [destination / each for each in ("t.txt", "copy.txt", "tree/leaf", "up")]
+    assert {S_IMODE(each.stat().st_mode) for each in files} == {0o666 & ~store._umask}
+    assert S_IMODE((destination / "tree").stat().st_mode) == 0o777 & ~store._umask
+
+
+def test_a_refused_upload_under_an_acl_keeps_it(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given: list[int] = []
+    monkeypatch.setattr(store_module.os, "getxattr", lambda _fd, _name: b"entries", raising=False)
+    monkeypatch.setattr(store_module.os, "fchmod", lambda _fd, mode: given.append(mode))
+    store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+    store.begin_upload(UPLOAD_ID)
+    store.append_upload(UPLOAD_ID, 0, [b"bytes"], limit=5)
+    # Someone takes the name at the last moment, after the upload was made ready.
+    monkeypatch.setattr(store, "_checkpoint", lambda _stage: (root / "t.txt").touch())
+    with pytest.raises(FilesRefusal):
         store.publish_upload(UPLOAD_ID, "t.txt", length=5, sha256=_sha(b"bytes"))
-    store.publish_upload(UPLOAD_ID, "up", length=5, sha256=_sha(b"bytes"))
-    assert (given == []) is governed
+    assert (root / ".my-pa" / "staging" / UPLOAD_ID).exists()
+    assert given == []
+
+
+def test_a_root_under_an_acl_shares_nothing_by_its_mode(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DSM shows such a folder as 0777, whoever its entries let in."""
+    root.chmod(0o777)
+    governed = root.stat().st_ino
+
+    def ask(descriptor: int, _name: str) -> bytes:
+        if os.fstat(descriptor).st_ino == governed:
+            return b"entries"
+        raise OSError(errno.EOPNOTSUPP, "none")
+
+    monkeypatch.setattr(store_module.os, "getxattr", ask, raising=False)
+    assert _modes(_written(root)) == ({0o644}, {0o755})

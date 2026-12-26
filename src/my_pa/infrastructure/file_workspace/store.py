@@ -116,11 +116,13 @@ over the name), so a read racing a product mutation may see `unsupported_entry`
 for that instant; the advisory lock does not cover reads.
 
 **Modes.** Files waiting under `.my-pa/staging` are created 0600 and given the
-published mode (`0666 & ~umask`, the umask read once at construction) by
-`fchmod` just before publication; a refused `fchmod` (a NAS ACL) leaves them
-0600, and a refused publication puts a still-staged upload back to 0600 (best
-effort). A staged name with `st_nlink > 1`, or one whose opened inode is not
-the one `lstat` observed, is never sized or written (`unsupported_entry`);
+published mode (`0666 & ~umask`, the umask read once at construction, and
+writable by the group where the folder is) by `fchmod` just before publication,
+and a refused publication puts a still-staged upload back to 0600 (best effort).
+A file under a Synology ACL is never given a mode: that would end its ACL, and
+without it the file follows the entries of the folder it is in. A staged name
+with `st_nlink > 1`, or one whose opened inode is not the one `lstat` observed,
+is never sized or written (`unsupported_entry`);
 discarding it only unlinks the staging name. A preimage under `versions` keeps
 the mode the user file had. The control directories are created 0700 but are
 not re-checked for group or other write bits: on the NAS their effective access
@@ -149,7 +151,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
+from stat import S_IMODE, S_ISDIR, S_ISREG
 from typing import Final
 
 from my_pa.contracts.ports import (
@@ -224,6 +226,7 @@ _APPEND_FLAGS: Final = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _FILE_MODE: Final = 0o666
 _STAGED_MODE: Final = 0o600
 _DIRECTORY_MODE: Final = 0o777
+_GROUP_WRITE: Final = 0o020
 
 _CHUNK_BYTES: Final = 1 << 20
 #: `errno`s that mean "this filesystem will not hard-link here", where a file
@@ -249,6 +252,8 @@ _RENAME_TARGET_TAKEN: Final = frozenset(
 )
 #: A staged upload of a bulk publication carries its origin in its own name.
 _PUBLICATION_SUFFIX: Final = ".publication"
+#: Where DSM answers for a file's ACL; any other volume answers "not supported".
+_ACL_ATTRIBUTES: Final = ("system.syno_acl_self", "system.syno_acl_inherit")
 #: Under `versions`: the name a publication's object is exchanged through.
 _SLOT_PREFIX: Final = ".install-"
 #: The empty file `_can_exchange` asks with, beside its slot.
@@ -306,10 +311,30 @@ def _process_umask() -> int:
     return current
 
 
+def _has_folder_acl(descriptor: int) -> bool:
+    """Whether a Synology ACL governs this file, so that its mode bits do not.
+
+    The entries it inherits are those of the folder it is in now, also after a
+    rename or a link. A `chmod` ends that for good, and nothing here can undo it.
+    """
+    ask: Callable[[int, str], bytes] | None = getattr(os, "getxattr", None)  # Linux only
+    if ask is None:
+        return False
+    for name in _ACL_ATTRIBUTES:
+        try:
+            ask(descriptor, name)
+        except OSError as error:
+            if error.errno != errno.ENODATA:  # it has an ACL, and no entry of this kind
+                continue
+        return True
+    return False
+
+
 def _publishable(descriptor: int, mode: int) -> None:
-    """Give a staged file its published mode; best effort (a NAS ACL may refuse `chmod`)."""
+    """Give a staged file its published mode, best effort; one under an ACL keeps that."""
     with suppress(OSError):
-        os.fchmod(descriptor, mode)
+        if not _has_folder_acl(descriptor):
+            os.fchmod(descriptor, mode)
 
 
 def _mounted_read_only(descriptor: int) -> bool:
@@ -723,6 +748,26 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         """No-op. Tests replace it to act between a re-check and the link or rename after it."""
 
     # ---- descriptors -------------------------------------------------------
+
+    def _mode_in(self, directory: int) -> int:
+        """The published mode, writable by the group where the folder itself is.
+
+        Files here belong to the service; the group is how their owner edits them.
+        """
+        return self._published_mode | (os.fstat(directory).st_mode & _GROUP_WRITE)
+
+    @staticmethod
+    def _make_directory(parent: int, name: str, mode: int) -> None:
+        """`mkdir`, writable by the group if `mode`, a file's mode there, is."""
+        os.mkdir(name, _DIRECTORY_MODE, dir_fd=parent)
+        if not mode & _GROUP_WRITE:
+            return
+        with suppress(OSError):
+            made = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+            try:
+                _publishable(made, S_IMODE(os.fstat(made).st_mode) | _GROUP_WRITE)
+            finally:
+                _close(made)
 
     def _open_root(self, stack: ExitStack) -> int:
         descriptor = os.open(self._root, _DIRECTORY_FLAGS)
@@ -1191,13 +1236,13 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             for component in directory_path.parent.components:
                 if parents and self._lstat(current, component) is None:
                     try:
-                        os.mkdir(component, _DIRECTORY_MODE, dir_fd=current)
+                        self._make_directory(current, component, self._mode_in(current))
                         os.fsync(current)
                     except FileExistsError:
                         pass
                 current = self._enter(stack, current, component, "path")
             try:
-                os.mkdir(directory_path.name, _DIRECTORY_MODE, dir_fd=current)
+                self._make_directory(current, directory_path.name, self._mode_in(current))
             except FileExistsError:
                 raise _refuse("path", FilesReason.EXISTS) from None
             os.fsync(current)
@@ -1325,10 +1370,12 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             staging = self._control(stack, STAGING, create=True)
             if staging is None:  # pragma: no cover - created above
                 raise _unavailable()
-            temporary = f".copy-{secrets.token_hex(12)}"
+            temporary, mode = f".copy-{secrets.token_hex(12)}", self._mode_in(target)
             if S_ISREG(observed.st_mode):
                 self.ensure_free_space(observed.st_size)
-                self._stage_file_copy(stack, source, source_path.name, observed, staging, temporary)
+                self._stage_file_copy(
+                    stack, source, source_path.name, observed, staging, temporary, mode
+                )
                 try:
                     self._checkpoint("copy")
                     self._recheck(source, source_path.name, observed, "path")
@@ -1341,11 +1388,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                     origin = self._enter(scan, source, source_path.name, "path")
                     self.ensure_free_space(self._tree_bytes(origin))
                 try:
-                    os.mkdir(temporary, _DIRECTORY_MODE, dir_fd=staging)
+                    self._make_directory(staging, temporary, mode)
                     with ExitStack() as tree:
                         origin = self._enter(tree, source, source_path.name, "path")
                         copy = self._enter(tree, staging, temporary, "path")
-                        self._copy_tree(origin, copy, depth=1, counter=[0])
+                        self._copy_tree(origin, copy, mode, depth=1, counter=[0])
                     os.fsync(staging)
                     self._checkpoint("copy")
                     self._recheck(source, source_path.name, observed, "path")
@@ -1365,10 +1412,11 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
         observed: os.stat_result,
         staging: int,
         temporary: str,
+        mode: int,
     ) -> None:
         reader = self._open_file(stack, directory, name, observed, "path")
         try:
-            self._copy_descriptor(reader, staging, temporary, self._published_mode)
+            self._copy_descriptor(reader, staging, temporary, mode)
         except BaseException:
             self._discard_quietly(staging, temporary)
             raise
@@ -1419,7 +1467,9 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
 
         return measure(directory, 1)
 
-    def _copy_tree(self, source: int, target: int, *, depth: int, counter: list[int]) -> None:
+    def _copy_tree(
+        self, source: int, target: int, mode: int, *, depth: int, counter: list[int]
+    ) -> None:
         """Recreate `source`'s addressable entries under `target`, caps re-enforced."""
         for name in _copyable_names(source):
             counter[0] += 1
@@ -1434,17 +1484,19 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             if kind is EntryKind.FILE:
                 with ExitStack() as inner:
                     reader = self._open_file(inner, source, name, status, "path")
-                    self._copy_descriptor(reader, target, name, self._published_mode)
+                    self._copy_descriptor(reader, target, name, mode)
                     if _token(os.fstat(reader)) != _token(status):
                         raise _refuse("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
                 continue
             if depth >= SEARCH_WALK_MAX_DEPTH:
                 raise _refuse("path", FilesReason.TOO_LARGE)
-            os.mkdir(name, _DIRECTORY_MODE, dir_fd=target)
+            self._make_directory(target, name, mode)
             with ExitStack() as inner:
                 nested_source = self._enter(inner, source, name, "path")
                 nested_target = self._enter(inner, target, name, "path")
-                self._copy_tree(nested_source, nested_target, depth=depth + 1, counter=counter)
+                self._copy_tree(
+                    nested_source, nested_target, mode, depth=depth + 1, counter=counter
+                )
                 os.fsync(nested_target)
         os.fsync(target)
 
@@ -2217,7 +2269,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             try:
                 try:
                     _write_all(writer, data, 0)
-                    _publishable(writer, self._published_mode)
+                    _publishable(writer, self._mode_in(parent))
                     os.fsync(writer)
                     staged = os.fstat(writer)
                 finally:
@@ -2448,7 +2500,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             # Private while staged; the published mode is given just before
             # publication (it moves `ctime`, so the staged fingerprint is re-read
             # and that post-`fchmod` fingerprint is what `_publish` compares).
-            _publishable(descriptor, self._published_mode)
+            _publishable(descriptor, self._mode_in(parent))
             staged = os.fstat(descriptor)
             try:
                 if publication is not None:
@@ -2474,7 +2526,7 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             held = os.fstat(descriptor)
             current = os.stat(name, dir_fd=staging, follow_symlinks=False)
             if _same_inode(held, current) and not _hard_linked(held):
-                os.fchmod(descriptor, _STAGED_MODE)
+                _publishable(descriptor, _STAGED_MODE)
 
     # ---- downloads -------------------------------------------------------------------
 

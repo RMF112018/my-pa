@@ -46,7 +46,10 @@ not as `bfetting`. Grant **both** uids read-write **with inheritance** on
 `/volume1/homes/bfetting/MCP` (DSM File Station → Properties → Permission, or
 `synoacltool`), keeping `bfetting`'s own access so the folder stays usable over
 SMB. Files the product creates are owned by the service uid; inheritance is what
-keeps them readable and writable by `bfetting`.
+keeps them readable and writable by `bfetting`. The product therefore never sets a
+mode on a file that is under an ACL: `chmod` ends the ACL of that file for good. Where
+the folder has no ACL, a new file or folder is writable by the group when the folder
+around it is. Files written before this rule keep what they have.
 
 The product keeps its control directory **inside** the root,
 `.my-pa/` (`staging`, `versions`, `trash`), because a rename across bind mounts

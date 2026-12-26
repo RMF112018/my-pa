@@ -1005,3 +1005,74 @@ def test_free_space_reserve(root: Path) -> None:
     with pytest.raises(FilesRefusal) as caught:
         FilesystemFileWorkspaceStore(root, disk_reserve_bytes=1 << 62).ensure_free_space(0)
     assert _reason(caught) is FilesReason.QUOTA
+
+
+@pytest.mark.parametrize(("folder", "file_mode"), [(0o775, 0o664), (0o755, 0o644)])
+def test_what_is_written_is_writable_by_the_group_where_the_folder_is(
+    root: Path, folder: int, file_mode: int
+) -> None:
+    """Files belong to the service; a person edits them through the folder's group."""
+    previous = os.umask(0o022)
+    try:
+        store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+        shared = root / "shared"
+        shared.mkdir()
+        shared.chmod(folder)
+        store.write_text("shared/t.txt", "text")
+        store.mkdir("shared/a/b", parents=True)
+        store.write_text("shared/a/b/deep.txt", "text")
+        store.begin_upload(UPLOAD_ID)
+        store.append_upload(UPLOAD_ID, 0, [b"bytes"], limit=5)
+        store.publish_upload(UPLOAD_ID, "shared/up", length=5, sha256=_sha(b"bytes"))
+        (root / "private").mkdir(mode=0o755)
+        (root / "private" / "sub").mkdir(mode=0o755)
+        (root / "private" / "sub" / "leaf").write_bytes(b"x")
+        store.copy("private", "shared/tree")
+        store.copy("private/sub/leaf", "shared/leaf")
+    finally:
+        os.umask(previous)
+    modes = {
+        str(path.relative_to(shared)): path.stat().st_mode & 0o777 for path in shared.rglob("*")
+    }
+    directories = {"a", "a/b", "tree", "tree/sub"}
+    assert {modes.pop(each) for each in directories} == {folder}
+    assert set(modes) == {"t.txt", "a/b/deep.txt", "up", "leaf", "tree/sub/leaf"}
+    assert set(modes.values()) == {file_mode}
+
+
+@pytest.mark.parametrize(
+    ("answers", "governed"),
+    [
+        ({"system.syno_acl_self": errno.ENODATA}, True),
+        ({"system.syno_acl_self": errno.EOPNOTSUPP, "system.syno_acl_inherit": 0}, True),
+        ({}, False),
+    ],
+)
+def test_a_file_under_a_folder_acl_is_never_given_a_mode(
+    root: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, int], governed: bool
+) -> None:
+    """On DSM a `chmod` ends the ACL for good: its owner could read the file and not edit it."""
+
+    def ask(_descriptor: int, name: str) -> bytes:
+        code = answers.get(name, errno.EOPNOTSUPP)
+        if code:
+            raise OSError(code, os.strerror(code))
+        return b"entries"
+
+    given: list[int] = []
+    fchmod = os.fchmod
+    monkeypatch.setattr(store_module.os, "getxattr", ask, raising=False)
+    monkeypatch.setattr(
+        store_module.os, "fchmod", lambda fd, mode: (given.append(mode), fchmod(fd, mode))
+    )
+    store = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
+    root.chmod(0o775)
+    store.write_text("t.txt", "text")
+    store.mkdir("d")
+    store.copy("t.txt", "d/copy.txt")
+    store.begin_upload(UPLOAD_ID)
+    store.append_upload(UPLOAD_ID, 0, [b"bytes"], limit=5)
+    with pytest.raises(FilesRefusal):  # refused, so it stays staged and is made private again
+        store.publish_upload(UPLOAD_ID, "t.txt", length=5, sha256=_sha(b"bytes"))
+    store.publish_upload(UPLOAD_ID, "up", length=5, sha256=_sha(b"bytes"))
+    assert (given == []) is governed

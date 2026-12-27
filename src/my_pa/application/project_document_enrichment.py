@@ -714,7 +714,9 @@ class ProjectDocumentEnrichment:
         coverage = coverage_of(
             plan,
             notes,
-            synthesized=complete or (synthesized and unavailable),
+            # A summary refused twice is named even when some parts were unreadable
+            # (review R01 item 5): the synthesis ran, its text is unavailable.
+            synthesized=complete or unavailable,
             failed=unreadable,
             summary_available=not unavailable,
         )
@@ -1107,6 +1109,9 @@ class ProjectDocumentEnrichment:
                 return None
             parsed = retried
             unavailable = parsed.text is None
+        # Only the kept answer's facts count (review R01 item 6): a retried answer's
+        # first facts are discarded, never admitted.
+        run.count_facts(parsed.counts)
         by_label = {item.label: item for item in shown}
         evidence = tuple(
             {
@@ -1147,7 +1152,6 @@ class ProjectDocumentEnrichment:
             return None
         run.successes += 1
         run.dropped.update(parsed.dropped)
-        run.count_facts(parsed.counts)
         return parsed
 
     def _digest(

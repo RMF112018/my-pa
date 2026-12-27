@@ -1047,3 +1047,28 @@ def test_an_ocr_amount_stays_in_its_notes_and_is_never_a_served_fact() -> None:
     kept = [fact for record in stored.chunks.values() for fact in record.facts]
     assert [(f.value, f.withheld) for f in kept] == [("$2,500", "ocr_unverified")]
     assert stored.telemetry["facts.withheld.ocr_unverified"] == 1
+
+
+def test_a_summary_refused_twice_beside_an_unreadable_part_says_so_in_the_scope() -> None:
+    # Review R01 item 5: an unreadable part never hides the unavailable summary.
+    world = World(model=OneBadPart(refuse_summaries=2))
+    key = world.store.add(1, _pages(10))
+    for _ in range(8):
+        world.run(chunk_chars=1000)
+        world.clock.tick(timedelta(days=5))
+    job = world.job(key)
+    assert (job.status, job.complete) == (JobState.SUMMARY_UNAVAILABLE, False)
+    summary = world.stored(key).summary
+    assert summary is not None and summary.text is None
+    assert summary.scope.endswith("; 1 of 5 parts could not be read; summary unavailable")
+
+
+def test_a_retried_summary_counts_only_the_kept_answers_facts() -> None:
+    # Review R01 item 6: the first answer's facts are discarded, never counted admitted.
+    world = World(model=ScriptedModel(refuse_summaries=1))
+    key = world.store.add(1, _pages(2, plant_last=True))
+    world.run()
+    assert world.model.tasks() == ["summary", "summary"]
+    stored = world.stored(key)
+    assert len(stored.facts) == 1
+    assert stored.telemetry["facts.admitted"] == 1

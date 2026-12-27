@@ -644,12 +644,19 @@ def test_a_long_inventory_is_bounded_and_counts_the_rest() -> None:
     assert inventory_block(plan.parts, statuses, 10) == ""
 
 
-def test_the_column_header_alone_supports_the_subject() -> None:
+def test_the_column_header_alone_never_names_the_row() -> None:
+    # Review R01 item 1: a header word alone names no row (EIX-1b first admitted it).
     shown = _shown(*_sheet())
     output = {
         "notes": {"text": "Prices [P2].", "evidence": ["P2"]},
         "facts": [_fact(subject="Unit price", value="1.10", quote="B3: 1.10", evidence=["P2"])],
     }
+    assert dict(parse_notes(output, shown, model=MODEL).counts.refused) == {
+        "subject_unsupported": 1
+    }
+    output["facts"] = [
+        _fact(subject="Rebar unit price", value="1.10", quote="B3: 1.10", evidence=["P2"])
+    ]
     assert parse_notes(output, shown, model=MODEL).counts.admitted == 1
 
 
@@ -660,3 +667,271 @@ def test_a_unit_printed_on_another_row_is_cleared() -> None:
     )
     assert _kept(parsed) and parsed.facts[0].unit is None
     assert dict(parsed.counts.downgraded) == {"unit_not_in_quote": 1}
+
+
+# --- review R01: rows and columns, conditions, wrapped lines, true values --------------
+
+DOORS: Final = (
+    "Door,Quantity,Unit price,Vendor\nD-101,4,250.00,Acme Doors\nD-102,9,310.00,Best Glass\n"
+)
+
+
+@pytest.mark.parametrize("delimiter", [",", "|", "\t", " | "], ids=["csv", "pipe", "tab", "spaced"])
+@pytest.mark.parametrize(
+    ("kind", "subject", "value", "cells", "code"),
+    [
+        # kept controls: the subject names this row and the value's column
+        ("quantity", "Door D-102 quantity", "9", ("D-102", "9", "310.00"), None),
+        ("party", "Vendor of door D-102", "Best Glass", ("310.00", "Best Glass"), None),
+        ("amount", "D-102 unit price", "310.00", ("D-102", "9", "310.00"), None),
+        # another row named, though it shares a header word
+        ("quantity", "Door D-101 quantity", "9", ("D-102", "9", "310.00"), "subject_unsupported"),
+        # this row, but another column
+        (
+            "amount",
+            "Door D-102 quantity",
+            "310.00",
+            ("D-102", "9", "310.00"),
+            "subject_unsupported",
+        ),
+        # a header word only: no row named
+        ("quantity", "Quantity", "9", ("D-102", "9", "310.00"), "subject_unsupported"),
+        # the vendor of another row
+        (
+            "party",
+            "Vendor of door D-101",
+            "Best Glass",
+            ("310.00", "Best Glass"),
+            "subject_unsupported",
+        ),
+    ],
+    ids=[
+        "right_row",
+        "right_vendor",
+        "right_price",
+        "wrong_row",
+        "wrong_column",
+        "header_only",
+        "wrong_vendor",
+    ],
+)
+def test_a_table_subject_names_its_own_row_and_column(
+    delimiter: str, kind: str, subject: str, value: str, cells: tuple[str, ...], code: str | None
+) -> None:
+    text = DOORS.replace(",", delimiter)
+    parsed = _check(
+        text,
+        locator="lines 1-3",
+        kind=kind,
+        subject=subject,
+        value=value,
+        quote=delimiter.join(cells),
+    )
+    assert _kept(parsed) if code is None else _refused(parsed, code)
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "value"),
+    [
+        (",", "9,310.00"),
+        (",", "9310.00"),
+        ("\t", "9 310.00"),  # reads as a spaced thousands figure
+        ("|", "9|310.00"),
+        (" | ", "9 | 310.00"),
+    ],
+)
+def test_two_table_cells_are_never_one_value(delimiter: str, value: str) -> None:
+    parsed = _check(
+        DOORS.replace(",", delimiter),
+        locator="lines 1-3",
+        kind="quantity",
+        subject="Door D-102",
+        value=value,
+        quote=delimiter.join(["D-102", "9", "310.00"]),
+    )
+    assert _refused(parsed, "value_not_in_quote")
+
+
+def test_a_sheet_subject_naming_another_row_is_refused() -> None:
+    shown = _shown(*_sheet())
+    output = {
+        "notes": {"text": "Prices [P2].", "evidence": ["P2"]},
+        "facts": [
+            _fact(subject="Mesh rebar unit price", value="1.10", quote="B3: 1.10", evidence=["P2"])
+        ],
+    }
+    assert dict(parse_notes(output, shown, model=MODEL).counts.refused) == {
+        "subject_unsupported": 1
+    }
+
+
+ANCHORS: Final = "Provide 12 anchors where the slab is cracked."
+PANELS: Final = "Install 24 panels unless the engineer directs otherwise."
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "subject", "condition", "kept"),
+    [
+        (ANCHORS, "12", "anchors", "where the slab is cracked", True),
+        (ANCHORS, "12", "anchors", "where", False),  # no content word
+        (ANCHORS, "12", "anchors", "-", False),  # punctuation
+        (ANCHORS, "12", "anchors", "anchors", False),  # clause words, not the qualifier's
+        (ANCHORS, "12", "anchors", "where the slab", False),  # part of what it governs
+        (PANELS, "24", "panels", "unless the engineer directs otherwise", True),
+        (PANELS, "24", "panels", "panels", False),  # drops the exception
+        ("Provide 12 anchors, if any.", "12", "anchors", "if any", True),  # governs no word
+        ("Provide 12 anchors, if any.", "12", "anchors", "-", False),
+    ],
+)
+def test_a_condition_covers_what_its_qualifier_governs(
+    text: str, value: str, subject: str, condition: str, kept: bool
+) -> None:
+    parsed = _check(
+        text,
+        kind="quantity",
+        subject=subject,
+        value=value,
+        condition=condition,
+        quote=text.rstrip("."),
+    )
+    assert _kept(parsed) if kept else _refused(parsed, "condition_lost")
+
+
+def test_a_condition_without_a_qualifier_needs_content_words() -> None:
+    text = "Contractor shall provide 2 bonds."
+    base = {
+        "kind": "requirement",
+        "subject": "Contractor bonds",
+        "value": "2",
+        "modality": "conditional_requirement",
+        "quote": "Contractor shall provide 2 bonds",
+    }
+    assert _refused(_check(text, **base, condition="-"), "condition_lost")
+    assert _kept(_check(text, **base, condition="contractor"))
+
+
+_SLAB: Final = "Where the slab is not cracked, provide 12 anchors."
+
+
+@pytest.mark.parametrize(
+    ("text", "subject", "value", "quote", "condition", "code"),
+    [
+        (
+            "The bidder shall not provide\n12 anchors.",
+            "anchors",
+            "12",
+            "12 anchors.",
+            None,
+            "polarity_mismatch",
+        ),
+        (
+            "Provide 12 anchors\nunless noted otherwise.",
+            "anchors",
+            "12",
+            "Provide 12 anchors",
+            None,
+            "condition_lost",
+        ),
+        (
+            "The contractor shall not be entitled to the 14 days.",
+            "contractor",
+            "14",
+            "The contractor shall not be entitled to the 14 days.",
+            None,
+            "polarity_mismatch",
+        ),
+        # kept controls: a blank line, a new item, a field line or a sentence end
+        ("The bidder shall not provide\n\n12 anchors.", "anchors", "12", "12 anchors.", None, None),
+        ("Scope:\n- sealant not included\n- 12 anchors", "anchors", "12", "12 anchors", None, None),
+        ("Delivery: not required\nAnchors: 12", "anchors", "12", "Anchors: 12", None, None),
+        (
+            "The bid does not include alternates.\n12 anchors are included.",
+            "anchors",
+            "12",
+            "12 anchors",
+            None,
+            None,
+        ),
+        # a negation inside a qualifier that closes before the value is the condition's
+        (_SLAB, "anchors", "12", "provide 12 anchors", "where the slab is not cracked", None),
+    ],
+)
+def test_the_clause_runs_across_wrapped_lines_and_a_negation_at_any_distance(
+    text: str, subject: str, value: str, quote: str, condition: str | None, code: str | None
+) -> None:
+    parsed = _check(
+        text, kind="quantity", subject=subject, value=value, quote=quote, condition=condition
+    )
+    assert _kept(parsed) if code is None else _refused(parsed, code)
+
+
+def test_a_wrapped_negated_fact_is_kept_as_negated() -> None:
+    parsed = _check(
+        "The bidder shall not provide\n12 anchors.",
+        kind="quantity",
+        subject="anchors",
+        value="12",
+        quote="12 anchors.",
+        polarity="negated",
+    )
+    assert _kept(parsed) and parsed.facts[0].polarity is Polarity.NEGATED
+    wrapped = _check(
+        "Provide 12 anchors\nunless noted otherwise.",
+        kind="quantity",
+        subject="anchors",
+        value="12",
+        quote="Provide 12 anchors",
+        condition="unless noted otherwise",
+    )
+    assert _kept(wrapped)
+
+
+def test_a_table_line_never_joins_the_prose_below() -> None:
+    parsed = _check(
+        "Sealant | not included\nprovide 12 anchors.",
+        kind="quantity",
+        subject="anchors",
+        value="12",
+        quote="provide 12 anchors",
+    )
+    assert _kept(parsed) and parsed.facts[0].polarity is Polarity.AFFIRMED
+
+
+def test_a_table_row_never_joins_the_row_above() -> None:
+    text = "Item | Included\nSealant | no\nAnchors | 12"
+    parsed = _check(
+        text,
+        locator="table 1 rows 1-3",
+        kind="quantity",
+        subject="Anchors",
+        value="12",
+        quote="Anchors | 12",
+    )
+    assert _kept(parsed) and parsed.facts[0].polarity is Polarity.AFFIRMED
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "kind", "kept"),
+    [
+        ("Blocking size: 2x4", "2x4", "other", True),
+        ("Balance due: 0.00", "0.00", "amount", True),
+        ("Rebar size: #5", "#5", "identifier", True),
+        ("Bid date: 12/XX/2026", "12/XX/2026", "date", False),
+        ("Bid date: XX/XX/XXXX", "XX/XX/XXXX", "date", False),
+        ("Bid date: 00/00/0000", "00/00/0000", "date", False),
+    ],
+)
+def test_a_true_value_is_no_mask(text: str, value: str, kind: str, kept: bool) -> None:
+    subject = text.split(":")[0]
+    parsed = _check(text, kind=kind, subject=subject, value=value, quote=text)
+    assert _kept(parsed) if kept else _refused(parsed, "not_instantiated")
+
+
+def test_a_csv_rate_after_a_numeric_cell_keeps_its_column_basis() -> None:
+    # The value's span is its own cell, so the column's basis is read (unit_basis).
+    text = "Item,Qty,Unit price ($/SF)\nCarpet,12,4.25\n"
+    base = {"kind": "amount", "subject": "Carpet unit price", "value": "4.25"}
+    flattened = _check(text, locator="lines 1-2", unit="USD", quote="Carpet,12,4.25", **base)
+    assert _refused(flattened, "unit_basis")
+    kept = _check(text, locator="lines 1-2", unit="$/SF", quote="Carpet,12,4.25", **base)
+    assert _kept(kept) and kept.facts[0].unit == "$/SF"

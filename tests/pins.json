@@ -233,7 +233,7 @@
     "chatllm_policy_entries": 371,
     "id_kind": 222,
     "purpose": 85,
-    "safe_detail": 604
+    "safe_detail": 605
   },
   "vocabulary": {
     "capability": [
@@ -1174,6 +1174,7 @@
       "include_history",
       "include_manifest",
       "include_manifests",
+      "include_model_reading",
       "include_personal",
       "include_rows",
       "include_sha256",

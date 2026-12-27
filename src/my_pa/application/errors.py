@@ -1085,6 +1085,9 @@ class SafeDetail(StrEnum):
     #: reuses `QUERY`, `PROPOSAL_KIND` (its `kind`), `DATE_FROM`, `DATE_TO`,
     #: `DRIVE_ID`, `PATH`, `LIMIT` and `CURSOR`.
     INCLUDE_ENRICHMENT = "include_enrichment"
+    #: EIX-1c: the enrichment reads' model-readings flag (register, corpus search,
+    #: facts and document).
+    INCLUDE_MODEL_READING = "include_model_reading"
     #: WP-CITE corrective cycle 1 (M3): submitted free text held a bare record id
     #: under `MY_PA_CITATION_ENFORCEMENT=refuse`.
     BARE_RECORD_ID = "bare_record_id"

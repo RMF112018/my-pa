@@ -30,8 +30,9 @@ Graph item or web URL, so its identity form is ``[{drive_id}/{path} |
 file_{name} | {locator}]``, the register row's own identity (drive and path)
 in the id part. Nothing here invents a format.
 
-**Ranking.** The register shows a file's first `REGISTER_FACTS` facts by kind
-priority (`KIND_PRIORITY`), then stored order. A corpus search hit shows up to
+**Ranking.** The register shows a file's first `REGISTER_FACTS` facts
+(structured facts and evidence items together) by kind priority
+(`KIND_PRIORITY`), then stored order. A corpus search hit shows up to
 `HIT_FACTS` facts of the same file matching the query's groups
 (`reads.parse_query`), strongest first (`match_strength`). The facts read ranks
 exact identifier and value matches first, then subject term matches, then the
@@ -41,20 +42,35 @@ forms: thousands separators are dropped on both sides (`number_form`), so
 `1250000` finds `$1,250,000` and `1,250,000` finds `1250000`; an exact value
 compares the same way, currency symbols dropped too.
 
-**Serving gates (EIX-1b F).** A `ServingPolicy` names the packet families whose
-facts are served, the fact kinds served and the families whose summaries (and
-notes) are served (`MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES`, `..._SERVE_KINDS`,
-`..._SERVE_SUMMARY_FAMILIES`; conservative defaults until the owner qualifies
-more after the next review). A document's family follows its extractor id
-(`enrichment.family_of`). What is not qualified is never served: a file
-neither of whose halves is qualified shows `status: withheld` with the reason
-`not_qualified` and no content; a file with one half qualified names the
-other in `withheld`. Stored data is kept, so qualifying a family or kind
-later needs no re-run. A `summary_unavailable` document (the summary refused
-twice) shows that status, its facts and no summary.
+**Evidence first (EIX-1c).** The independent review R03 found the cited
+passages dependable (quotes right in 186 of 187 rows) and the model's *reading*
+of them not (subject, modality, unit, condition and polarity misread). So every
+stored fact of a document that serves content is served by default as an
+**evidence item** (`evidence_payload`): its quote, locator and WP-CITE
+citation, with its kind as a search hint only, and none of the model's other
+fields. Only **qualified** facts are served as **structured facts**
+(`fact_payload`) with their model fields, each labelled `reading: "model"`,
+`verified: false` (`MODEL_READING`): a fact whose kind is in
+`MY_PA_PDI_ENRICHMENT_SERVE_KINDS` (default `identifier,date`) and whose
+document's family is in `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES` (default every
+family; `enrichment.family_of` follows the extractor id). A structured fact is
+never repeated as an evidence item (`split_facts`). OCR'd identifiers and
+amounts are never stored as facts at all (EIX-1b, `ocr_unverified`), so they
+are neither.
 
-Every model-written string (summary, topics, notes) and every document string
-(subject, value, quote, condition) is `private_local`; interaction capture
+**Model readings on request.** The summary, topics and section notes are model
+readings: withheld by default (`MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES`,
+default none) with `withheld: ["summary"]` and the reason
+`unverified_reading` (`UNVERIFIED_REASON`). A read asked with
+`include_model_reading=true` serves them for every family, and each evidence
+item also carries the model's fields, all with the `MODEL_READING` labels.
+Every response serving enrichment states the fixed `TRUST` note once. Stored
+data is kept, so qualifying more kinds, families or summaries later needs no
+re-run; a facts or document cursor is bound to the policy and the flag.
+`serving_counts` projects stored records through a policy (counts only).
+
+Every model-written string (summary, topics, notes, the model's fact fields) and
+every document string (quote, citation) is `private_local`; interaction capture
 omits them (`adapters.mcp_interaction_capture`). Nothing here reads a file, the
 database or a model.
 """
@@ -71,6 +87,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 from functools import lru_cache
+from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.project_documents.citation import passage_citation
@@ -97,10 +114,13 @@ __all__ = [
     "HIT_FACTS",
     "KIND_PRIORITY",
     "MAX_SERVED_SUMMARY",
+    "MODEL_READING",
     "REGISTER_FACTS",
     "SERVE_FAMILIES_DEFAULT",
     "SERVE_KINDS_DEFAULT",
     "SERVE_SUMMARY_FAMILIES_DEFAULT",
+    "TRUST",
+    "UNVERIFIED_REASON",
     "WITHHELD_REASON",
     "FactCandidate",
     "FactPosition",
@@ -116,6 +136,7 @@ __all__ = [
     "decode_position",
     "encode_position",
     "enrichment_block",
+    "evidence_payload",
     "fact_payload",
     "fact_sort_key",
     "file_digest",
@@ -127,6 +148,8 @@ __all__ = [
     "parse_label",
     "served_status",
     "serves_content",
+    "serving_counts",
+    "split_facts",
     "top_facts",
 ]
 
@@ -140,7 +163,21 @@ MAX_SERVED_SUMMARY: Final = 1500
 #: The one method EIX-1 writes.
 ENRICHMENT_METHOD: Final = "local_model"
 #: The label every served enrichment carries.
-ENRICHMENT_LABEL: Final = "model-generated summary and literal facts; verify against cited passages"
+ENRICHMENT_LABEL: Final = (
+    "cited document passages; model readings are unverified, verify against the quote"
+)
+#: EIX-1c E4: the one fixed trust note a response serving enrichment states once.
+TRUST: Final = (
+    "Quotes and locators are the document's own text. Model readings (summary, "
+    "topics, section notes and every fact field but the quote and locator) are "
+    "unverified: verify each against its quote."
+)
+#: EIX-1c E2/E3: the labels every served model reading carries.
+MODEL_READING: Final[Mapping[str, object]] = MappingProxyType(
+    {"reading": "model", "verified": False, "reading_status": "unverified"}
+)
+#: EIX-1c E3: why the summary, topics and notes are not served by default.
+UNVERIFIED_REASON: Final = "unverified_reading"
 
 #: Most useful first: what identifies, costs and dates a document, then the rest.
 KIND_PRIORITY: Final[tuple[FactKind, ...]] = (
@@ -175,17 +212,21 @@ class ServedStatus(StrEnum):
     STALE = "stale"
     #: EIX-1b: every part read, the summary refused twice; facts served, no summary.
     SUMMARY_UNAVAILABLE = "summary_unavailable"
-    #: EIX-1b: neither the facts nor the summary of this family are qualified.
+    #: EIX-1b: neither half of the family was qualified. EIX-1c serves every
+    #: content-serving file's evidence, so the reads no longer answer it; the
+    #: value stays in the closed vocabulary.
     WITHHELD = "withheld"
 
 
-#: EIX-1b F: the reason a withheld half is not served.
+#: EIX-1b F: the reason a withheld half was not served (no longer answered, as
+#: `ServedStatus.WITHHELD`).
 WITHHELD_REASON: Final = "not_qualified"
-#: EIX-1b F: the serving gates' defaults (conservative placeholders; the owner
-#: widens them after the next review).
-SERVE_FAMILIES_DEFAULT: Final = "text,other"
-SERVE_KINDS_DEFAULT: Final = "identifier,quantity,party"
-SERVE_SUMMARY_FAMILIES_DEFAULT: Final = "text,other"
+#: EIX-1c: the serving gates' defaults. Structured facts: the two kinds R03 found
+#: dependable (identifier 86%, date 95%), of every family; summaries: none
+#: (32% in R03) unless a read asks for model readings.
+SERVE_FAMILIES_DEFAULT: Final = ",".join(FAMILIES)
+SERVE_KINDS_DEFAULT: Final = "identifier,date"
+SERVE_SUMMARY_FAMILIES_DEFAULT: Final = ""
 
 
 def _names(raw: str, known: Sequence[str]) -> frozenset[str]:
@@ -195,7 +236,8 @@ def _names(raw: str, known: Sequence[str]) -> frozenset[str]:
 
 @dataclass(frozen=True, slots=True)
 class ServingPolicy:
-    """Which families' facts and summaries, and which fact kinds, the reads serve."""
+    """Which families' and kinds' facts are structured, and which families'
+    summaries are served without `include_model_reading` (module docstring)."""
 
     families: frozenset[str]
     kinds: frozenset[str]
@@ -225,13 +267,20 @@ class ServingPolicy:
         )
 
     def facts_served(self, extractor_id: str | None) -> bool:
+        """Whether this family's qualified kinds are served as structured facts."""
         return family_of(extractor_id or "none") in self.families
 
-    def summary_served(self, extractor_id: str | None) -> bool:
-        return family_of(extractor_id or "none") in self.summary_families
+    def summary_served(self, extractor_id: str | None, *, model_reading: bool = False) -> bool:
+        """Whether the summary, topics and notes are served: asked for, or qualified."""
+        return model_reading or family_of(extractor_id or "none") in self.summary_families
 
     def kind_served(self, kind: str) -> bool:
+        """Whether this kind is served as structured facts (of a qualified family)."""
         return kind in self.kinds
+
+    def structured(self, extractor_id: str | None, kind: str) -> bool:
+        """Whether a fact is served structured (E2), not as an evidence item (E1)."""
+        return self.facts_served(extractor_id) and self.kind_served(kind)
 
     @property
     def served_kinds(self) -> tuple[str, ...]:
@@ -256,14 +305,11 @@ class ServingPolicy:
             )
         )
 
-    def withheld(self, extractor_id: str | None) -> list[str]:
-        """The halves of a file's enrichment not served (`facts`, `summary`)."""
-        out = []
-        if not self.facts_served(extractor_id):
-            out.append("facts")
-        if not self.summary_served(extractor_id):
-            out.append("summary")
-        return out
+    def withheld(self, extractor_id: str | None, *, model_reading: bool = False) -> list[str]:
+        """What of a content-serving file's enrichment is withheld: `summary` (its
+        summary, topics and notes, reason `unverified_reading`) or nothing. Facts
+        are never withheld: an unqualified one is served as an evidence item."""
+        return [] if self.summary_served(extractor_id, model_reading=model_reading) else ["summary"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,13 +454,9 @@ def _citations(fact: ServedFact, drive_id: str, path: str) -> list[dict[str, obj
     ]
 
 
-def fact_payload(fact: ServedFact, *, drive_id: str, path: str) -> dict[str, object]:
-    """One served fact: its literal fields, every evidence span and its citations."""
-    citations = _citations(fact, drive_id, path)
-    first = next((item["citation"] for item in citations if item["citation"]), None)
+def _reading(fact: ServedFact) -> dict[str, object]:
+    """The model's reading of a fact's quote, labelled unverified (E2, E3)."""
     return {
-        "fact_id": fact.fact_id,
-        "kind": fact.kind,
         "subject": fact.subject,
         "value": fact.value,
         "unit": fact.unit,
@@ -423,9 +465,55 @@ def fact_payload(fact: ServedFact, *, drive_id: str, path: str) -> dict[str, obj
         "modality": fact.modality,
         "polarity": fact.polarity,
         "conflict_group": fact.conflict_group,
+        **MODEL_READING,
+    }
+
+
+def fact_payload(fact: ServedFact, *, drive_id: str, path: str) -> dict[str, object]:
+    """One structured fact (E2): the model's fields, labelled `reading: "model"`,
+    `verified: false`, with every evidence span and its citations."""
+    citations = _citations(fact, drive_id, path)
+    first = next((item["citation"] for item in citations if item["citation"]), None)
+    return {
+        "fact_id": fact.fact_id,
+        "kind": fact.kind,
+        **_reading(fact),
         "citations": citations,
         "citation": first,
     }
+
+
+def evidence_payload(
+    fact: ServedFact, *, drive_id: str, path: str, model_reading: bool = False
+) -> dict[str, object]:
+    """One evidence item (E1): the document's own text and where it stands -- the
+    first quoted span's quote, locator and citation, every span in `citations` --
+    and the kind as a search hint. With `model_reading` (E3) the model's fields
+    too, labelled unverified; without, none of them."""
+    citations = _citations(fact, drive_id, path)
+    first = next((item for item in citations if item["quote"]), citations[0] if citations else {})
+    item: dict[str, object] = {
+        "fact_id": fact.fact_id,
+        "kind": fact.kind,
+        "quote": first.get("quote"),
+        "locator": first.get("locator"),
+        "citation": first.get("citation"),
+        "citations": citations,
+    }
+    if model_reading:
+        item.update(_reading(fact))
+    return item
+
+
+def split_facts(
+    facts: Iterable[ServedFact], policy: ServingPolicy, extractor_id: str | None
+) -> tuple[list[ServedFact], list[ServedFact]]:
+    """`(structured, evidence)`, each in the given order: a fact is in exactly one."""
+    structured: list[ServedFact] = []
+    evidence: list[ServedFact] = []
+    for fact in facts:
+        (structured if policy.structured(extractor_id, fact.kind) else evidence).append(fact)
+    return structured, evidence
 
 
 def top_facts(facts: Iterable[ServedFact], limit: int = REGISTER_FACTS) -> list[ServedFact]:
@@ -449,17 +537,17 @@ def coverage_payload(record: StoredEnrichment) -> dict[str, object]:
     }
 
 
-def _empty_block(
-    status: ServedStatus, *, reason: str | None = None, withheld: Sequence[str] = ()
-) -> dict[str, object]:
+def _empty_block(status: ServedStatus) -> dict[str, object]:
     return {
         "status": status.value,
-        "reason": reason,
-        "withheld": list(withheld),
+        "reason": None,
+        "withheld": [],
         "summary": None,
+        "summary_reading": None,
         "summary_scope": None,
         "topics": [],
         "facts": [],
+        "evidence": [],
         "fact_count": 0,
         "conflict_count": 0,
         "coverage": None,
@@ -481,32 +569,33 @@ def enrichment_block(
     limit: int = REGISTER_FACTS,
     extractor_id: str | None = None,
     policy: ServingPolicy | None = None,
+    model_reading: bool = False,
 ) -> dict[str, object]:
-    """A file's served `enrichment` block: content only when current and qualified
-    (module docstring)."""
+    """A file's served `enrichment` block: content only when current and not failed;
+    the first `limit` facts split into structured `facts` and `evidence` items;
+    the summary and topics only when served (module docstring)."""
     status = served_status(record, enabled=enabled)
     if record is None or not serves_content(record):
         return _empty_block(status)
     gate = policy if policy is not None else ServingPolicy.everything()
-    withheld = gate.withheld(extractor_id)
-    if len(withheld) == 2:
-        return _empty_block(ServedStatus.WITHHELD, reason=WITHHELD_REASON, withheld=withheld)
-    summarised = "summary" not in withheld
-    served = (
-        [fact for fact in facts if gate.kind_served(fact.kind)] if "facts" not in withheld else []
-    )
+    withheld = gate.withheld(extractor_id, model_reading=model_reading)
+    summarised = not withheld
+    structured, evidence = split_facts(top_facts(facts, limit), gate, extractor_id)
     summary = (
         record.summary_text[:MAX_SERVED_SUMMARY] if summarised and record.summary_text else None
     )
     return {
         "status": status.value,
-        "reason": WITHHELD_REASON if withheld else None,
+        "reason": UNVERIFIED_REASON if withheld else None,
         "withheld": withheld,
         "summary": summary,
+        "summary_reading": dict(MODEL_READING) if summary is not None else None,
         "summary_scope": record.summary_scope,
         "topics": list(record.topics) if summarised else [],
-        "facts": [
-            fact_payload(fact, drive_id=drive_id, path=path) for fact in top_facts(served, limit)
+        "facts": [fact_payload(fact, drive_id=drive_id, path=path) for fact in structured],
+        "evidence": [
+            evidence_payload(fact, drive_id=drive_id, path=path, model_reading=model_reading)
+            for fact in evidence
         ],
         "fact_count": record.fact_count,
         "conflict_count": record.conflict_count,
@@ -744,3 +833,69 @@ def parse_label(label: str) -> int | None:
     """The passage ordinal a `P<ordinal>` or `P<ordinal>.<part>` label names, else `None`."""
     found = _PASSAGE_LABEL.match(label)
     return None if found is None else int(found.group(1))
+
+
+# --- EIX-1c: what a policy serves (counts only) -----------------------------------------
+
+
+def serving_counts(
+    documents: Iterable[tuple[StoredEnrichment | None, str | None, Sequence[ServedFact]]],
+    policy: ServingPolicy,
+    *,
+    model_reading: bool = False,
+) -> dict[str, object]:
+    """Counts of what the reads would serve of stored records under `policy`.
+
+    `documents`: per document, its stored record (`None`: nothing stored), its
+    extractor id and every stored fact of it. A document serves content only
+    when `serves_content` (current, not failed); each of its facts is then one
+    structured fact or one evidence item (`split_facts`), counted in total, per
+    family (`enrichment.family_of`) and per kind. Summaries count as served when
+    the record has one and the policy (or `model_reading`) serves it. Counts
+    only: no text of any record or fact is returned.
+    """
+    by_family: dict[str, dict[str, int]] = {}
+    by_kind: dict[str, dict[str, int]] = {}
+    not_serving: dict[str, int] = {}
+    totals = {
+        "documents": 0,
+        "documents_serving": 0,
+        "evidence": 0,
+        "structured": 0,
+        "summaries_served": 0,
+        "summaries_withheld": 0,
+    }
+    for record, extractor_id, facts in documents:
+        totals["documents"] += 1
+        if record is None or not serves_content(record):
+            status = served_status(record, enabled=True).value
+            not_serving[status] = not_serving.get(status, 0) + 1
+            continue
+        totals["documents_serving"] += 1
+        family = family_of(extractor_id or "none")
+        row = by_family.setdefault(
+            family,
+            {"documents": 0, "evidence": 0, "structured": 0, "summaries_served": 0},
+        )
+        row["documents"] += 1
+        structured, evidence = split_facts(facts, policy, extractor_id)
+        for name, members in (("structured", structured), ("evidence", evidence)):
+            totals[name] += len(members)
+            row[name] += len(members)
+            for fact in members:
+                kind = by_kind.setdefault(fact.kind, {"evidence": 0, "structured": 0})
+                kind[name] += 1
+        if record.summary_text:
+            if policy.summary_served(extractor_id, model_reading=model_reading):
+                totals["summaries_served"] += 1
+                row["summaries_served"] += 1
+            else:
+                totals["summaries_withheld"] += 1
+    return {
+        **totals,
+        "documents_not_serving": dict(sorted(not_serving.items())),
+        "by_family": dict(sorted(by_family.items())),
+        "by_kind": dict(sorted(by_kind.items(), key=lambda item: (kind_rank(item[0]), item[0]))),
+        "policy": policy.marker,
+        "model_reading": model_reading,
+    }

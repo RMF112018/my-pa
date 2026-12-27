@@ -6,6 +6,7 @@ FAST tier: no database, no file, no model. Every value is SYNTHETIC.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -21,11 +22,18 @@ from my_pa.application.project_document_register import (
     ProjectDocumentRegisterReads,
     RegisterRequest,
 )
+from my_pa.bootstrap.settings import Settings
 from my_pa.contracts.ports import ProjectDocumentRegisterRepository
 from my_pa.domain.project_documents.classification import Evidence
+from my_pa.domain.project_documents.enrichment import FAMILIES
 from my_pa.domain.project_documents.enrichment_reads import (
     ENRICHMENT_LABEL,
     REGISTER_FACTS,
+    SERVE_FAMILIES_DEFAULT,
+    SERVE_KINDS_DEFAULT,
+    SERVE_SUMMARY_FAMILIES_DEFAULT,
+    TRUST,
+    WITHHELD_REASON,
     FactCandidate,
     FactPosition,
     NotesRecord,
@@ -44,10 +52,13 @@ from my_pa.domain.project_documents.enrichment_reads import (
     native_passage_citation,
     parse_label,
     served_status,
+    serving_counts,
     top_facts,
 )
 from my_pa.domain.project_documents.reads import parse_query
 from my_pa.domain.project_documents.register import NativeHit, RegisterRow
+from tests.unit.test_project_document_enrichment_service import World as ServiceWorld
+from tests.unit.test_project_document_enrichment_service import _pages as service_pages
 
 PROJECT: Final = "prj_" + "e1x2" * 8
 OTHER_PROJECT: Final = "prj_" + "0th3" * 8
@@ -194,9 +205,11 @@ def test_a_current_block_has_the_designed_shape_and_label() -> None:
         "reason",
         "withheld",
         "summary",
+        "summary_reading",
         "summary_scope",
         "topics",
         "facts",
+        "evidence",
         "fact_count",
         "conflict_count",
         "coverage",
@@ -239,9 +252,13 @@ def test_a_current_block_has_the_designed_shape_and_label() -> None:
         "modality",
         "polarity",
         "conflict_group",
+        "reading",
+        "verified",
+        "reading_status",
         "citations",
         "citation",
     }
+    assert block["evidence"] == []
 
 
 def test_the_served_summary_is_bounded() -> None:
@@ -518,7 +535,8 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         self.calls.append("fact_candidates")
         for row in self.rows:
             record = row.enrichment
-            if record is None or not record.current:
+            # The SQL join's rule: a current job that is not failed (`serves_content`).
+            if record is None or not record.current or record.status == "failed":
                 continue
             if extractor_ids is not None and row.extractor_id not in extractor_ids:
                 continue
@@ -535,7 +553,7 @@ class FakeRegister(ProjectDocumentRegisterRepository):
                         version=row.version,
                         sha256=row.sha256 or "",
                         observed_at=row.observed,
-                        extractor_id=KEY[1],
+                        extractor_id=row.extractor_id or KEY[1],
                         extractor_version=KEY[2],
                         enrichment_status=record.status,
                         summary_scope=record.summary_scope,
@@ -656,6 +674,7 @@ def test_a_corpus_hit_gains_its_document_and_matching_facts_unless_lean() -> Non
     first = full["hits"][0]
     assert first["document"] == {
         "summary": "A synthetic concrete specification [P1].",
+        "summary_reading": {"reading": "model", "verified": False, "reading_status": "unverified"},
         "summary_scope": "Based on 100% of 4 passages",
         "enrichment_status": "enriched",
         "reason": None,
@@ -663,6 +682,7 @@ def test_a_corpus_hit_gains_its_document_and_matching_facts_unless_lean() -> Non
         "label": ENRICHMENT_LABEL,
     }
     assert [f["fact_id"] for f in first["facts"]] == ["f001", "f003"]
+    assert first["evidence"] == []
     assert first["excerpt"] == "<<slump>> four inches"
     repository.calls.clear()
     lean = reads.corpus_search(
@@ -895,212 +915,456 @@ def test_a_number_matches_whatever_its_thousands_separators() -> None:
         assert all(s is not None and s.exact == 1 for s in strengths), query
 
 
-# --- EIX-1b: the serving gates ---------------------------------------------------------
+# --- EIX-1b/1c: the serving gates and evidence first ------------------------------------
 
-#: The defaults: text and other families' facts and summaries; three fact kinds.
+#: The EIX-1c defaults: identifiers and dates of every family structured; no summary.
 DEFAULTS: Final = ServingPolicy.parse()
+#: An evidence item's keys: the document's text and where it stands, the kind a hint.
+EVIDENCE_KEYS: Final = {"fact_id", "kind", "quote", "locator", "citation", "citations"}
+#: The model's fields of a fact (served only structured, or on request).
+READING_KEYS: Final = {
+    "subject",
+    "value",
+    "unit",
+    "date",
+    "condition",
+    "modality",
+    "polarity",
+    "conflict_group",
+}
+LABELS: Final = {"reading": "model", "verified": False, "reading_status": "unverified"}
+
+
+def _mixed() -> list[ServedFact]:
+    """An amount, an identifier, a date and a party (two qualified kinds of four)."""
+    return [
+        _fact(1),
+        _fact(2, "identifier", "Spec section", "03 30 00"),
+        _fact(3, "date", "Bid date", "2026-12-01", when=date(2026, 12, 1)),
+        _fact(4, "party", "Owner", "Synthetic Owner LLC", condition="if awarded"),
+    ]
+
+
+def _block(
+    facts: Sequence[ServedFact] | None = None,
+    *,
+    record: StoredEnrichment | None = None,
+    extractor_id: str = "pdf",
+    policy: ServingPolicy = DEFAULTS,
+    model_reading: bool = False,
+) -> dict[str, Any]:
+    return enrichment_block(
+        record if record is not None else _record(),
+        _mixed() if facts is None else facts,
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id=extractor_id,
+        policy=policy,
+        model_reading=model_reading,
+    )
 
 
 def test_the_serving_settings_parse_closed_and_fail_closed() -> None:
-    assert DEFAULTS.families == {"text", "other"}
-    assert DEFAULTS.kinds == {"identifier", "quantity", "party"}
-    assert DEFAULTS.summary_families == {"text", "other"}
+    assert DEFAULTS.families == frozenset(FAMILIES)
+    assert DEFAULTS.kinds == {"identifier", "date"}
+    assert DEFAULTS.summary_families == frozenset()
     odd = ServingPolicy.parse(" PDF, sheet  bogus ", "amount;date", "")
     # Comma or space separated, case-insensitive; an unknown name qualifies nothing.
     assert odd.families == {"pdf", "sheet"} and odd.kinds == frozenset()
     assert odd.summary_families == frozenset()
-    assert ServingPolicy.parse("", "", "").withheld("text") == ["facts", "summary"]
+    # Facts are never withheld (an unqualified one is evidence); the summary is.
+    assert ServingPolicy.parse("", "", "").withheld("text") == ["summary"]
+    assert DEFAULTS.withheld("text") == ["summary"]
+    assert DEFAULTS.withheld("text", model_reading=True) == []
+    assert ServingPolicy.parse(summary_families="text").withheld("text") == []
     everything = ServingPolicy.everything()
     assert everything.fact_extractors is None and everything.withheld("pdf") == []
-    assert DEFAULTS.facts_served("text") and not DEFAULTS.facts_served("pdf")
+    assert DEFAULTS.structured("pdf", "identifier") and DEFAULTS.structured("eml", "date")
+    assert not DEFAULTS.structured("pdf", "amount")
+    assert not ServingPolicy.parse("text").structured("pdf", "identifier")
     # A row without an extractor id is the `other` family's (`family_of("none")`).
-    assert DEFAULTS.facts_served(None) and not ServingPolicy.parse("pdf").facts_served(None)
-    assert "pdf" not in (DEFAULTS.fact_extractors or ())
-    assert "text" in (DEFAULTS.fact_extractors or ())
+    assert DEFAULTS.structured(None, "date")
+    assert not ServingPolicy.parse("pdf").structured(None, "date")
     assert DEFAULTS.marker != everything.marker
 
 
-def test_an_unqualified_family_is_withheld_with_no_content() -> None:
-    block = enrichment_block(
-        _record(),
-        [_fact(1)],
-        enabled=True,
-        drive_id=DRIVE,
-        path=PATH,
-        extractor_id="pdf",
-        policy=DEFAULTS,
+def test_the_settings_defaults_are_the_policy_defaults() -> None:
+    fields = Settings.model_fields
+    assert fields["pdi_enrichment_serve_families"].default == SERVE_FAMILIES_DEFAULT
+    assert fields["pdi_enrichment_serve_kinds"].default == SERVE_KINDS_DEFAULT == "identifier,date"
+    assert fields["pdi_enrichment_serve_summary_families"].default == SERVE_SUMMARY_FAMILIES_DEFAULT
+    assert SERVE_SUMMARY_FAMILIES_DEFAULT == ""
+    assert ServingPolicy.parse(
+        fields["pdi_enrichment_serve_families"].default,
+        fields["pdi_enrichment_serve_kinds"].default,
+        fields["pdi_enrichment_serve_summary_families"].default,
+    ) == ServingPolicy(
+        families=frozenset(FAMILIES),
+        kinds=frozenset({"identifier", "date"}),
+        summary_families=frozenset(),
     )
-    assert block["status"] == "withheld" and block["reason"] == "not_qualified"
-    assert block["withheld"] == ["facts", "summary"]
-    assert block["summary"] is None and block["facts"] == [] and block["topics"] == []
-    assert block["summary_scope"] is None and block["fact_count"] == 0
-    # A file with nothing current is never `withheld`: it keeps its own status.
-    stale = enrichment_block(
-        _record(input_marker="content:0"),
-        [],
-        enabled=True,
-        drive_id=DRIVE,
-        path=PATH,
-        extractor_id="pdf",
-        policy=DEFAULTS,
-    )
-    assert stale["status"] == "stale" and stale["reason"] is None
 
 
-def test_only_the_qualified_kinds_and_halves_are_served() -> None:
-    facts = [_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")]
-    text = enrichment_block(
-        _record(),
-        facts,
-        enabled=True,
-        drive_id=DRIVE,
-        path=PATH,
-        extractor_id="text",
-        policy=DEFAULTS,
-    )
-    assert text["status"] == "enriched" and text["reason"] is None and text["withheld"] == []
-    assert [f["kind"] for f in text["facts"]] == ["identifier"]
-    assert text["summary"] == "A synthetic concrete specification [P1]."
-    facts_only = ServingPolicy.parse("pdf", "amount,identifier", "")
-    pdf = enrichment_block(
-        _record(),
-        facts,
-        enabled=True,
-        drive_id=DRIVE,
-        path=PATH,
-        extractor_id="pdf",
-        policy=facts_only,
-    )
-    assert pdf["status"] == "enriched" and pdf["reason"] == "not_qualified"
-    assert pdf["withheld"] == ["summary"]
-    assert pdf["summary"] is None and pdf["topics"] == []
-    assert sorted(f["fact_id"] for f in pdf["facts"]) == ["f001", "f002"]
+def test_an_evidence_item_is_document_text_with_its_location_and_no_model_field() -> None:
+    block = _block()
+    evidence = block["evidence"]
+    assert [item["fact_id"] for item in evidence] == ["f001", "f004"]
+    for item in evidence:
+        assert set(item) == EVIDENCE_KEYS
+        assert not READING_KEYS & set(item) and "reading" not in item
+    amount = evidence[0]
+    assert amount["kind"] == "amount" and amount["quote"] == "Contract sum $1,250,000"
+    assert amount["locator"] == "page 2"
+    assert amount["citation"] == native_passage_citation(DRIVE, PATH, "page 2")
+    assert amount["citations"] == [
+        {
+            "locator": "page 2",
+            "quote": "Contract sum $1,250,000",
+            "passage": 1,
+            "citation": amount["citation"],
+        }
+    ]
+    # The document's own text only: no subject, value or condition anywhere in it.
+    assert "if awarded" not in repr(evidence)
 
 
-def test_the_register_withholds_an_unqualified_family_and_asks_for_no_facts() -> None:
+def test_structured_facts_are_the_qualified_kinds_labelled_and_never_repeated() -> None:
+    block = _block()
+    facts = block["facts"]
+    assert [(f["fact_id"], f["kind"]) for f in facts] == [("f002", "identifier"), ("f003", "date")]
+    for fact in facts:
+        assert {key: fact[key] for key in LABELS} == LABELS
+        assert set(fact) >= READING_KEYS
+    assert facts[1]["date"] == "2026-12-01"
+    served = [f["fact_id"] for f in facts] + [e["fact_id"] for e in block["evidence"]]
+    assert sorted(served) == ["f001", "f002", "f003", "f004"]
+    assert len(served) == len(set(served))
+    # An unqualified family's identifiers are evidence, not structured.
+    text_only = _block(policy=ServingPolicy.parse("text", "identifier,date", ""))
+    assert text_only["facts"] == []
+    assert [e["fact_id"] for e in text_only["evidence"]] == ["f002", "f001", "f003", "f004"]
+    csv = _block(extractor_id="text", policy=ServingPolicy.parse("text", "identifier,date", ""))
+    assert [f["fact_id"] for f in csv["facts"]] == ["f002", "f003"]
+
+
+def test_the_summary_is_withheld_by_default_as_an_unverified_reading() -> None:
+    block = _block()
+    assert block["status"] == "enriched"
+    assert block["withheld"] == ["summary"] and block["reason"] == "unverified_reading"
+    assert block["reason"] != WITHHELD_REASON
+    assert block["summary"] is None and block["topics"] == []
+    assert block["summary_reading"] is None
+    # The scope line is deterministic, never model-written: it stays.
+    assert block["summary_scope"] == "Based on 100% of 4 passages"
+    assert block["label"] == ENRICHMENT_LABEL and block["coverage"] is not None
+    # A family qualified for summaries serves it, labelled.
+    qualified = _block(policy=ServingPolicy.parse(summary_families="pdf"))
+    assert qualified["withheld"] == [] and qualified["reason"] is None
+    assert qualified["summary"] == "A synthetic concrete specification [P1]."
+    assert qualified["summary_reading"] == LABELS
+
+
+def test_model_readings_are_served_on_request_and_labelled() -> None:
+    block = _block(model_reading=True)
+    assert block["withheld"] == [] and block["reason"] is None
+    assert block["summary"] == "A synthetic concrete specification [P1]."
+    assert block["summary_reading"] == LABELS
+    assert block["topics"] == ["concrete", "curing"]
+    # Structured facts are unchanged; each evidence item also carries the reading.
+    assert [f["fact_id"] for f in block["facts"]] == ["f002", "f003"]
+    for item in block["evidence"]:
+        assert set(item) == EVIDENCE_KEYS | READING_KEYS | set(LABELS)
+        assert {key: item[key] for key in LABELS} == LABELS
+    party = block["evidence"][1]
+    assert (party["subject"], party["value"], party["condition"]) == (
+        "Owner",
+        "Synthetic Owner LLC",
+        "if awarded",
+    )
+
+
+@pytest.mark.parametrize(
+    "record",
+    [_record(input_marker="content:0"), _record(current_marker=None), _record(status="failed")],
+    ids=["re-staged", "observation-not-current", "failed"],
+)
+@pytest.mark.parametrize("model_reading", [False, True])
+def test_stale_and_failed_records_serve_no_evidence_and_no_reading(
+    record: StoredEnrichment, model_reading: bool
+) -> None:
+    block = _block(record=record, model_reading=model_reading)
+    assert block["status"] in {"stale", "failed"}
+    assert block["facts"] == [] and block["evidence"] == []
+    assert block["summary"] is None and block["topics"] == [] and block["summary_reading"] is None
+    assert block["withheld"] == [] and block["reason"] is None and block["label"] is None
     repository = FakeRegister(
-        [_row("a.pdf", _record(), extractor_id="pdf")],
-        facts=[_fact(1, "identifier", "Spec section", "03 30 00")],
-    )
-    page = _reads(repository, serving=DEFAULTS).register(RegisterRequest.build(project_id=PROJECT))
-    block = page["records"][0]["enrichment"]
-    assert block["status"] == "withheld" and block["reason"] == "not_qualified"
-    assert block["facts"] == [] and block["summary"] is None
-    assert repository.calls.count("top_facts") <= 1
-
-
-def test_the_register_serves_a_qualified_family_s_qualified_kinds() -> None:
-    repository = FakeRegister(
-        [_row("a.csv", _record(), extractor_id="text")],
-        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
-    )
-    page = _reads(repository, serving=DEFAULTS).register(RegisterRequest.build(project_id=PROJECT))
-    block = page["records"][0]["enrichment"]
-    assert block["status"] == "enriched" and [f["fact_id"] for f in block["facts"]] == ["f002"]
-
-
-def _hit(extractor: str) -> NativeHit:
-    return NativeHit(
-        DRIVE, "r", "native", "ws", PATH, "v1", SHA, extractor, 2, "page 2", "slump", 0.5
-    )
-
-
-def test_a_withheld_hit_shows_withheld_and_no_content() -> None:
-    repository = FakeRegister(
-        [_row(PATH, _record(), extractor_id="pdf")],
-        facts=[_fact(1, "quantity", "Slump", "4 inches")],
+        [_row(PATH, record)],
+        facts=_mixed(),
+        notes=[NotesRecord(0, 1, 2, 10, "notes", ("P1",))],
         hits=[_hit("pdf")],
     )
-    found = _reads(repository, serving=DEFAULTS).corpus_search(
-        CorpusSearchRequest.build(project_id=PROJECT, query="slump")
+    reads = _reads(repository, serving=DEFAULTS)
+    found = reads.corpus_search(
+        CorpusSearchRequest.build(
+            project_id=PROJECT, query="owner", include_model_reading=model_reading
+        )
     )
     hit = found["hits"][0]
-    assert hit["document"] == {
-        "summary": None,
-        "summary_scope": None,
-        "enrichment_status": "withheld",
-        "reason": "not_qualified",
-        "withheld": ["facts", "summary"],
-        "label": None,
-    }
-    assert hit["facts"] == [] and "facts_mentioning" not in repository.calls
+    assert hit["facts"] == [] and hit["evidence"] == [] and hit["document"]["summary"] is None
+    facts = reads.facts(FactsRequest.build(project_id=PROJECT, include_model_reading=model_reading))
+    assert facts["facts"] == [] and facts["evidence"] == []
+    document = reads.document(
+        DocumentRequest.build(
+            project_id=PROJECT, drive_id=DRIVE, path=PATH, include_model_reading=model_reading
+        )
+    )["enrichment"]
+    assert document["facts"] == [] and document["evidence"] == []
+    assert document["summary"] is None and document["sections"] == []
+    assert "document_facts" not in repository.calls
 
 
-def test_a_qualified_hit_serves_only_qualified_kinds() -> None:
+def test_an_ocr_amount_is_neither_a_structured_fact_nor_evidence() -> None:
+    """EIX-1b E stays: an OCR'd identifier or amount is never merged into the stored
+    facts, so the reads (which serve only stored facts) serve it in no form."""
+    for method, expected in (("ocr_tesseract_v1", 0), ("pdf_text_v3", 1)):
+        world = ServiceWorld()
+        passages = [replace(p, method=method) for p in service_pages(40, plant_last=True)]
+        key = world.store.add(1, passages)
+        for _ in range(3):
+            world.run(chunk_chars=2000)
+        stored = [
+            ServedFact(
+                fact_id=item.fact_id,
+                ordinal=ordinal,
+                kind=item.fact.kind.value,
+                subject=item.fact.subject,
+                value=item.fact.value,
+                unit=item.fact.unit,
+                date=item.fact.date,
+                condition=item.fact.condition,
+                modality=item.fact.modality.value,
+                polarity=item.fact.polarity.value,
+                conflict_group=item.conflict_group,
+                evidence=item.fact.evidence,
+            )
+            for ordinal, item in enumerate(world.stored(key).facts, 1)
+        ]
+        for reading in (False, True):
+            block = _block(stored, model_reading=reading)
+            quotes = [e["quote"] for e in block["evidence"]] + [
+                c["quote"] for f in block["facts"] for c in f["citations"]
+            ]
+            planted = [q for q in quotes if q and "$2,500" in q]
+            assert len(planted) == expected, (method, reading)
+            # Never structured: an amount is not a qualified kind, OCR'd or not.
+            assert block["facts"] == []
+
+
+def test_the_register_serves_evidence_of_every_family_and_the_trust_note_once() -> None:
     repository = FakeRegister(
-        [_row(PATH, _record(), extractor_id="text")],
-        facts=[_fact(1, "quantity", "Slump", "4 inches"), _fact(3, "other", "Slump", "max")],
-        hits=[_hit("text")],
+        [
+            _row("a.pdf", _record(), extractor_id="pdf"),
+            _row("b.pdf", _record(), extractor_id="pdf"),
+        ],
+        facts=_mixed(),
     )
-    found = _reads(repository, serving=DEFAULTS).corpus_search(
-        CorpusSearchRequest.build(project_id=PROJECT, query="slump")
-    )
-    hit = found["hits"][0]
-    assert hit["document"]["enrichment_status"] == "enriched"
-    assert [f["fact_id"] for f in hit["facts"]] == ["f001"]
+    page = _reads(repository, serving=DEFAULTS).register(RegisterRequest.build(project_id=PROJECT))
+    for record in page["records"]:
+        block = record["enrichment"]
+        assert block["status"] == "enriched" and block["withheld"] == ["summary"]
+        assert [f["fact_id"] for f in block["facts"]] == ["f002", "f003"]
+        assert [e["fact_id"] for e in block["evidence"]] == ["f001", "f004"]
+    assert page["trust"] == TRUST
+    assert json.dumps(page).count(TRUST) == 1
 
 
-def test_the_facts_read_withholds_an_unqualified_kind_and_family() -> None:
+def test_the_register_serves_an_unqualified_family_s_facts_as_evidence() -> None:
+    """E1: a family outside the structured gate still serves its facts, as evidence;
+    the repository is asked for them (no family filter before the split)."""
+    repository = FakeRegister([_row("a.pdf", _record(), extractor_id="pdf")], facts=_mixed())
+    narrow = ServingPolicy.parse("text", "identifier,date", "")
+    page = _reads(repository, serving=narrow).register(RegisterRequest.build(project_id=PROJECT))
+    block = page["records"][0]["enrichment"]
+    assert block["status"] == "enriched" and block["facts"] == []
+    assert [e["fact_id"] for e in block["evidence"]] == ["f002", "f001", "f003", "f004"]
+    assert "top_facts" in repository.calls
+
+
+def test_a_corpus_hit_splits_its_matches_and_states_the_trust_note_once() -> None:
+    repository = FakeRegister(
+        [_row(PATH, _record(), extractor_id="pdf")],
+        facts=[_fact(1, "quantity", "Slump", "4 inches"), _fact(2, "date", "Slump test", "2026")],
+        hits=[_hit("pdf"), _hit("pdf")],
+    )
+    reads = _reads(repository, serving=DEFAULTS)
+    found = reads.corpus_search(CorpusSearchRequest.build(project_id=PROJECT, query="slump"))
+    for hit in found["hits"]:
+        assert hit["document"] == {
+            "summary": None,
+            "summary_reading": None,
+            "summary_scope": "Based on 100% of 4 passages",
+            "enrichment_status": "enriched",
+            "reason": "unverified_reading",
+            "withheld": ["summary"],
+            "label": ENRICHMENT_LABEL,
+        }
+        assert [f["fact_id"] for f in hit["facts"]] == ["f002"]
+        assert [e["fact_id"] for e in hit["evidence"]] == ["f001"]
+        assert set(hit["evidence"][0]) == EVIDENCE_KEYS
+    assert found["trust"] == TRUST and json.dumps(found).count(TRUST) == 1
+    asked = reads.corpus_search(
+        CorpusSearchRequest.build(project_id=PROJECT, query="slump", include_model_reading=True)
+    )
+    first = asked["hits"][0]
+    assert first["document"]["summary"] == "A synthetic concrete specification [P1]."
+    assert first["document"]["summary_reading"] == LABELS and first["document"]["withheld"] == []
+    assert first["evidence"][0]["subject"] == "Slump" and first["evidence"][0]["verified"] is False
+    lean = reads.corpus_search(
+        CorpusSearchRequest.build(project_id=PROJECT, query="slump", include_enrichment=False)
+    )
+    assert lean["trust"] is None
+
+
+def test_the_facts_read_serves_every_kind_as_evidence_and_qualified_ones_structured() -> None:
     repository = FakeRegister(
         [
             _row("a.pdf", _record(), extractor_id="pdf"),
             _row("b.csv", _record(), extractor_id="text"),
         ],
-        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
+        facts=_mixed(),
+    )
+    narrow = ServingPolicy.parse("text", "identifier,date", "")
+    reads = _reads(repository, serving=narrow)
+    page = reads.facts(FactsRequest.build(project_id=PROJECT))
+    structured = {(f["fact_id"], f["file"]["path"]) for f in page["facts"]}
+    evidence = {(e["fact_id"], e["file"]["path"]) for e in page["evidence"]}
+    assert structured == {("f002", "b.csv"), ("f003", "b.csv")}
+    assert evidence == {
+        ("f001", "a.pdf"),
+        ("f002", "a.pdf"),
+        ("f003", "a.pdf"),
+        ("f004", "a.pdf"),
+        ("f001", "b.csv"),
+        ("f004", "b.csv"),
+    }
+    for item in page["evidence"]:
+        assert set(item) == EVIDENCE_KEYS | {"file", "enrichment"}
+    for item in page["facts"]:
+        assert {key: item[key] for key in LABELS} == LABELS
+    assert page["served_kinds"] == ["date", "identifier"] and page["served_families"] == ["text"]
+    assert page["trust"] == TRUST and json.dumps(page).count(TRUST) == 1
+    assert "status" not in page
+    # A kind not structured is a search hint over the evidence, never `withheld`.
+    amounts = reads.facts(FactsRequest.build(project_id=PROJECT, kind="amount"))
+    assert amounts["facts"] == []
+    assert {e["fact_id"] for e in amounts["evidence"]} == {"f001"}
+    asked = reads.facts(
+        FactsRequest.build(project_id=PROJECT, kind="party", include_model_reading=True)
+    )
+    assert {e["value"] for e in asked["evidence"]} == {"Synthetic Owner LLC"}
+    assert all(e["reading_status"] == "unverified" for e in asked["evidence"])
+
+
+def test_the_document_read_serves_evidence_and_readings_only_on_request() -> None:
+    facts = [*_mixed(), _fact(5, value="$12", group="g1"), _fact(6, value="$13", group="g1")]
+    facts += [
+        _fact(7, "date", "Start", "2027-01-02", group="g2"),
+        _fact(8, "date", "Start", "2027-02-01", group="g2"),
+    ]
+    repository = FakeRegister(
+        [_row(PATH, _record(fact_count=8), extractor_id="pdf")],
+        facts=facts,
+        notes=[NotesRecord(0, 1, 2, 10, "notes [P1].", ("P1",))],
     )
     reads = _reads(repository, serving=DEFAULTS)
-    refused = reads.facts(FactsRequest.build(project_id=PROJECT, kind="amount"))
-    assert refused["status"] == "withheld" and refused["reason"] == "not_qualified"
-    assert refused["facts"] == [] and refused["served_kinds"] == ["identifier", "party", "quantity"]
-    assert "fact_candidates" not in repository.calls
-    served = reads.facts(FactsRequest.build(project_id=PROJECT))
-    assert served["status"] is None
-    assert [(f["fact_id"], f["file"]["path"]) for f in served["facts"]] == [("f002", "b.csv")]
+    answer = reads.document(DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH))
+    enrichment = answer["enrichment"]
+    assert enrichment["status"] == "enriched"
+    assert enrichment["withheld"] == ["summary"] and enrichment["reason"] == "unverified_reading"
+    assert enrichment["summary"] is None and enrichment["topics"] == []
+    assert enrichment["summary_citations"] == [] and enrichment["sections"] == []
+    assert [f["fact_id"] for f in enrichment["facts"]] == ["f002", "f003", "f007", "f008"]
+    assert [e["fact_id"] for e in enrichment["evidence"]] == ["f001", "f004", "f005", "f006"]
+    # A conflict group is a model reading: only structured facts' groups by default.
+    assert enrichment["conflicts"] == [{"conflict_group": "g2", "fact_ids": ["f007", "f008"]}]
+    assert answer["trust"] == TRUST and json.dumps(answer).count(TRUST) == 1
+    asked = reads.document(
+        DocumentRequest.build(
+            project_id=PROJECT, drive_id=DRIVE, path=PATH, include_model_reading=True
+        )
+    )["enrichment"]
+    assert asked["withheld"] == [] and asked["summary_reading"] == LABELS
+    assert asked["summary"] == "A synthetic concrete specification [P1]."
+    assert asked["sections"][0]["notes"] == "notes [P1]." and asked["topics"]
+    assert [g["conflict_group"] for g in asked["conflicts"]] == ["g1", "g2"]
+    assert all(e["reading"] == "model" for e in asked["evidence"])
 
 
-def test_a_facts_cursor_is_bound_to_the_serving_gates() -> None:
+def test_the_model_reading_flag_must_be_a_boolean() -> None:
+    builders = (
+        lambda flag: RegisterRequest.build(project_id=PROJECT, include_model_reading=flag),
+        lambda flag: CorpusSearchRequest.build(
+            project_id=PROJECT, query="x", include_model_reading=flag
+        ),
+        lambda flag: FactsRequest.build(project_id=PROJECT, include_model_reading=flag),
+        lambda flag: DocumentRequest.build(
+            project_id=PROJECT, drive_id=DRIVE, path=PATH, include_model_reading=flag
+        ),
+    )
+    for build in builders:
+        assert build(True).include_model_reading is True
+        for bad in ("true", 1, None):
+            with pytest.raises(InvalidRequestError):
+                build(bad)
+
+
+def test_a_facts_cursor_is_bound_to_the_serving_gates_and_the_reading_flag() -> None:
     facts = [_fact(n, "identifier", "Spec section", f"0{n} 00 00") for n in range(1, 6)]
     repository = FakeRegister([_row("b.csv", _record(), extractor_id="text")], facts=facts)
     first = _reads(repository, serving=DEFAULTS).facts(
         FactsRequest.build(project_id=PROJECT, limit=2)
     )
     assert first["next_cursor"]
-    wider = _reads(repository, serving=ServingPolicy.parse("text,other,pdf"))
+    same = _reads(repository, serving=DEFAULTS).facts(
+        FactsRequest.build(project_id=PROJECT, limit=2, cursor=first["next_cursor"])
+    )
+    assert [f["fact_id"] for f in same["facts"]] == ["f003", "f004"]
+    narrower = _reads(repository, serving=ServingPolicy.parse(kinds="identifier"))
     with pytest.raises(ConflictError):
-        wider.facts(FactsRequest.build(project_id=PROJECT, limit=2, cursor=first["next_cursor"]))
+        narrower.facts(FactsRequest.build(project_id=PROJECT, limit=2, cursor=first["next_cursor"]))
+    with pytest.raises(ConflictError):
+        _reads(repository, serving=DEFAULTS).facts(
+            FactsRequest.build(
+                project_id=PROJECT, limit=2, cursor=first["next_cursor"], include_model_reading=True
+            )
+        )
 
 
-def test_the_document_read_withholds_an_unqualified_family() -> None:
-    repository = FakeRegister(
-        [_row(PATH, _record(), extractor_id="pdf")],
-        facts=[_fact(1)],
-        notes=[NotesRecord(0, 1, 2, 10, "notes [P1].", ("P1",))],
-    )
-    answer = _reads(repository, serving=DEFAULTS).document(
+def test_a_document_cursor_is_bound_to_the_serving_gates_and_the_reading_flag() -> None:
+    facts = [_fact(n, "identifier", "Spec section", f"{n:02d} 00 00") for n in range(1, 206)]
+    repository = FakeRegister([_row(PATH, _record(fact_count=205), extractor_id="text")], facts)
+    first = _reads(repository, serving=DEFAULTS).document(
         DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
     )
-    enrichment = answer["enrichment"]
-    assert enrichment["status"] == "withheld" and enrichment["reason"] == "not_qualified"
-    assert enrichment["summary"] is None and enrichment["facts"] == []
-    assert enrichment["sections"] == [] and enrichment["topics"] == []
-    assert "document_facts" not in repository.calls
-
-
-def test_the_document_read_serves_facts_without_an_unqualified_summary() -> None:
-    repository = FakeRegister(
-        [_row(PATH, _record(), extractor_id="pdf")],
-        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
-        notes=[NotesRecord(0, 1, 2, 10, "notes [P1].", ("P1",))],
-    )
-    policy = ServingPolicy.parse("pdf", "identifier", "")
-    answer = _reads(repository, serving=policy).document(
-        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
-    )
-    enrichment = answer["enrichment"]
-    assert enrichment["status"] == "enriched" and enrichment["withheld"] == ["summary"]
-    assert enrichment["summary"] is None and enrichment["topics"] == []
-    assert enrichment["summary_citations"] == [] and enrichment["sections"] == []
-    assert [f["fact_id"] for f in enrichment["facts"]] == ["f002"]
+    assert first["next_cursor"]
+    wider = _reads(repository, serving=ServingPolicy.parse(summary_families="text"))
+    with pytest.raises(ConflictError):
+        wider.document(
+            DocumentRequest.build(
+                project_id=PROJECT, drive_id=DRIVE, path=PATH, cursor=first["next_cursor"]
+            )
+        )
+    with pytest.raises(ConflictError):
+        _reads(repository, serving=DEFAULTS).document(
+            DocumentRequest.build(
+                project_id=PROJECT,
+                drive_id=DRIVE,
+                path=PATH,
+                cursor=first["next_cursor"],
+                include_model_reading=True,
+            )
+        )
 
 
 def test_an_unavailable_summary_is_its_own_status_with_its_facts() -> None:
@@ -1112,31 +1376,48 @@ def test_an_unavailable_summary_is_its_own_status_with_its_facts() -> None:
         topics=(),
     )
     assert served_status(record, enabled=True) is ServedStatus.SUMMARY_UNAVAILABLE
-    block = enrichment_block(
-        record,
-        [_fact(2, "identifier", "Spec section", "03 30 00")],
-        enabled=True,
-        drive_id=DRIVE,
-        path=PATH,
-        extractor_id="text",
-        policy=DEFAULTS,
-    )
+    block = _block(record=record, extractor_id="text", model_reading=True)
     assert block["status"] == "summary_unavailable" and block["summary"] is None
+    assert block["summary_reading"] is None
     assert block["summary_scope"] == "Based on 100% of 4 passages; summary unavailable"
-    assert [f["fact_id"] for f in block["facts"]] == ["f002"]
+    assert [f["fact_id"] for f in block["facts"]] == ["f002", "f003"]
 
 
-def test_a_document_cursor_is_bound_to_the_serving_gates() -> None:
-    facts = [_fact(n, "identifier", "Spec section", f"{n:02d} 00 00") for n in range(1, 206)]
-    repository = FakeRegister([_row(PATH, _record(fact_count=205), extractor_id="text")], facts)
-    first = _reads(repository, serving=DEFAULTS).document(
-        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+def _hit(extractor: str) -> NativeHit:
+    return NativeHit(
+        DRIVE, "r", "native", "ws", PATH, "v1", SHA, extractor, 2, "page 2", "slump", 0.5
     )
-    assert first["next_cursor"]
-    wider = _reads(repository, serving=ServingPolicy.parse("text,other,pdf"))
-    with pytest.raises(ConflictError):
-        wider.document(
-            DocumentRequest.build(
-                project_id=PROJECT, drive_id=DRIVE, path=PATH, cursor=first["next_cursor"]
-            )
-        )
+
+
+# --- EIX-1c: the counts a policy serves --------------------------------------------------
+
+
+def test_serving_counts_project_stored_records_per_family_and_kind() -> None:
+    documents = [
+        (_record(), "pdf", _mixed()),
+        (_record(), "text", _mixed()),
+        (_record(input_marker="content:0"), "pdf", _mixed()),
+        (_record(status="failed"), "eml", _mixed()),
+        (None, "pdf", ()),
+    ]
+    counts = serving_counts(documents, DEFAULTS)
+    assert counts["documents"] == 5 and counts["documents_serving"] == 2
+    assert counts["documents_not_serving"] == {"failed": 1, "pending": 1, "stale": 1}
+    assert (counts["structured"], counts["evidence"]) == (4, 4)
+    assert (counts["summaries_served"], counts["summaries_withheld"]) == (0, 2)
+    assert counts["by_family"] == {
+        "pdf": {"documents": 1, "evidence": 2, "structured": 2, "summaries_served": 0},
+        "text": {"documents": 1, "evidence": 2, "structured": 2, "summaries_served": 0},
+    }
+    assert list(counts["by_kind"]) == ["identifier", "amount", "date", "party"]
+    assert counts["by_kind"]["amount"] == {"evidence": 2, "structured": 0}
+    assert counts["by_kind"]["date"] == {"evidence": 0, "structured": 2}
+    assert counts["policy"] == DEFAULTS.marker and counts["model_reading"] is False
+    narrow = serving_counts(documents, ServingPolicy.parse("text", "identifier", "text"))
+    assert (narrow["structured"], narrow["evidence"]) == (1, 7)
+    assert (narrow["summaries_served"], narrow["summaries_withheld"]) == (1, 1)
+    asked = serving_counts(documents, DEFAULTS, model_reading=True)
+    assert asked["summaries_served"] == 2 and asked["summaries_withheld"] == 0
+    # Counts only: no text of a record or fact leaves the helper.
+    text = json.dumps(counts)
+    assert "Contract sum" not in text and "synthetic concrete" not in text

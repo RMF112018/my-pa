@@ -5425,8 +5425,8 @@ class ApplicationService:
         self._pdi_context_enabled = pdi_context_enabled
         #: EIX-2: `MY_PA_PDI_ENRICHMENT_ENABLED`, for the register's `off` status only.
         self._pdi_enrichment_enabled = pdi_enrichment_enabled
-        #: EIX-1b: the serving gates (`MY_PA_PDI_ENRICHMENT_SERVE_*`; the conservative
-        #: defaults when not given).
+        #: EIX-1b/1c: the serving gates (`MY_PA_PDI_ENRICHMENT_SERVE_*`; the
+        #: evidence-first defaults when not given).
         self._pdi_enrichment_serving = pdi_enrichment_serving
         #: WP-PDI-4: `MY_PA_PDI_SEMANTIC_ENABLED` (default off). With a local
         #: model composed, `project_documents.content_search` scores passages

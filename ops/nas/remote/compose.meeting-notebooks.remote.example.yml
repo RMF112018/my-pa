@@ -39,7 +39,10 @@ services:
       MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S: "45"
       MY_PA_MEETING_NOTEBOOKS_REPLACE_CUTOFF_MINUTES: "15"
       TMPDIR: /run/my-pa-notebooks
-#      Read only by the standup signals (their fallback); no notebook uses it.
+      # A standup's notebook, once delivered or possibly delivered, is never replaced
+      # (owner decision 2026-12-27). "false" turns that off. It needs the series below,
+      # which the standup signals also use as their fallback.
+      MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP: "true"
 #      MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID: "mser_<the TBR standup series id>"
 #      MY_PA_MEETING_NOTEBOOKS_ENABLED: "true"
     tmpfs:

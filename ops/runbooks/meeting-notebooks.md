@@ -29,6 +29,18 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
 * **Standup.** A standup gets the ordinary notebook, like every other Meeting
   (MPI-DDEP R02, owner decision 2026-12-26). The step never reads, waits for or
   merges Field Notes.
+* **A standup notebook is kept** (owner decision 2026-12-27). Once the notebook of a
+  Meeting of the series `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` is delivered, or
+  may have been, it is never replaced and the Meeting gets no second one, whatever
+  changes: prep, citations, layout, title or start. Its ledger row and its NAS copy
+  stay as they are, and it is never uploaded with `--force`. Each new standup still
+  gets its own. An upload in doubt is settled by asking the cloud for the path it went
+  to: a document there is kept, no clear answer changes nothing, and only `file doesn't
+  exist` lets the first delivery be made. `status` shows `"held": "standup_kept"` when
+  the prep, title or time has changed since, and `"held": "standup_unresolved"` while an
+  upload is in doubt; the log has one line of the same name per process.
+  `MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP=false` turns this off: a standup is then
+  replaced under the rules of section 2, like any other Meeting.
 * **Earlier standup notebooks.** A Meeting whose standup notebook was already
   delivered keeps it (`legacy_primary`). One whose standup upload may have
   happened is held (`legacy_unresolved`). Both hold for every prep version,
@@ -140,7 +152,8 @@ A later WP may use that for transcriptions.
 | `MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES` | `60` | The due window `(now, now + lead]`, 5 to 240. |
 | `MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER` | `/TBR/TBR Meetings` | Cloud folder of every notebook. |
 | `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER` | `/TBR/TBR Standup` | Retired, accepted but not used. |
-| `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` | empty | The standup series (`mser_...`). Changes no notebook. The standup signals use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty, so keep it set. |
+| `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID` | empty | The standup series (`mser_...`), whose notebooks are kept. The standup signals use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty, so keep it set. |
+| `MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP` | `true` | A delivered standup notebook is never replaced (section 1). Needs the series above; without it no Meeting is a standup. |
 | `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` | empty | Absolute path of `rmapi.conf`. Required when enabled. |
 | `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID` | `mcp` | The files workspace for the NAS copy. It must be configured. |
 | `MY_PA_MEETING_NOTEBOOKS_FONT_DIR` | empty | A directory holding `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf`. Empty: the image's `/usr/share/fonts/truetype/dejavu`. |
@@ -300,10 +313,12 @@ Copy a preview out with `docker cp`.
   skip rules, the same-inputs rule and every replace check in section 2 still
   apply. `--recheck` bypasses only the same-inputs rule: the cloud is asked again,
   so a notebook deleted on the tablet is re-sent, and one untouched since our
-  upload is replaced outside the cutoff. It prints the outcome, and on a failure rmapi's redacted `detail`. It refuses
+  upload is replaced outside the cutoff. A kept standup is never replaced: `--recheck`
+  sends it again only when the cloud no longer has it. It prints the outcome, and on a failure rmapi's redacted `detail`. It refuses
   `target_mismatch`, `uploader_unconfigured` and `lock_held` (the step holds
   the same advisory lock).
-* `status` lists one local day's ledger rows, without titles.
+* `status` lists one local day's ledger rows, without titles, and `held` for a standup
+  whose notebook is kept or in doubt.
 
 Exit codes: `0` done, `1` refused or failed, `2` usage.
 
@@ -318,6 +333,13 @@ Only that Meeting is held. The next standup is delivered as usual.
    `docker cp` and load it on the tablet by hand.
 
 Do not edit the ledger row to release the Meeting.
+
+### 8.2 Turning on the kept standup
+
+Set the series and `MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP` in the overlay and recreate the
+scheduler when no standup starts within the lead time. A row that an earlier release left
+`failed` does not say whether its upload had begun, so such a standup is retried under its
+current title. To go back, set the switch to `false` and recreate; no ledger change is needed.
 
 ## 9. Activation order
 

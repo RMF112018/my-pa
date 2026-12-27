@@ -107,6 +107,16 @@ class FakeLedger:
             if meeting == meeting_id and kind is not NotebookDeliveryKind.REGULAR
         )
 
+    def ordinary_deliveries(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[NotebookDeliveryRecord, ...]:
+        rows = [
+            row
+            for (meeting, _, kind), row in self.world.rows.items()
+            if meeting == meeting_id and kind is NotebookDeliveryKind.REGULAR
+        ]
+        return tuple(sorted(rows, key=lambda row: -row.prep_version_number))
+
     def last_upload(
         self, principal_id: str, meeting_id: str, remote_path: str
     ) -> NotebookDeliveryRecord | None:
@@ -167,6 +177,7 @@ class FakeUploader:
     error: str | None = None
     crash: Exception | None = None
     puts: list[tuple[str, str, bytes]] = field(default_factory=list)
+    creates: list[str] = field(default_factory=list)
     docs: dict[str, RemoteDocument] = field(default_factory=dict)
     stats: list[str] = field(default_factory=list)
     stat_error: str | None = None
@@ -188,6 +199,12 @@ class FakeUploader:
         # As on the real cloud: a new ID, Version 0, a client mtime.
         self.docs[path] = RemoteDocument(f"doc-{len(self.puts)}", 0, "2026-12-04T14:00:00Z")
         return path
+
+    def put_new(self, folder: str, name: str, pdf: bytes) -> str:
+        self.creates.append(name)
+        if f"{folder}/{name}" in self.docs:
+            raise NotebookDeliveryError("rmapi_error", "entry already exists")
+        return self.put(folder, name, pdf)
 
     def stat(self, path: str) -> RemoteDocument | None:
         self.stats.append(path)
@@ -236,6 +253,7 @@ class World:
     #: The monotonic clock the tick budget reads, in seconds.
     seconds: float = 0.0
     budget: timedelta = timedelta(seconds=90)
+    keep_series_id: str = ""
 
     def add(self, meeting: NotebookMeetingInput) -> NotebookMeetingInput:
         self.meetings[meeting.meeting_id] = meeting
@@ -265,6 +283,7 @@ class World:
                 workspace_id="mcp",
                 tick_budget=self.budget,
                 replace_cutoff=timedelta(minutes=15),
+                keep_series_id=self.keep_series_id,
             ),
             clock=lambda: self.now,
             log=lambda fields: self.logs.append(dict(fields)),

@@ -1093,11 +1093,16 @@ class Settings(StrictModel):
     #: a standup gets the ordinary notebook). Still accepted, so a deployed overlay loads.
     meeting_notebooks_standup_folder: str = "/TBR/TBR Standup"
     #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`: the MeetingSeries (`mser_...`)
-    #: of the standup. It no longer changes any notebook (MPI-DDEP R02); the standup
-    #: signals still use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty.
+    #: of the standup, whose notebooks `meeting_notebooks_keep_standup` keeps. The
+    #: standup signals also use it when `MY_PA_STANDUP_SIGNALS_SERIES_ID` is empty.
     meeting_notebooks_standup_series_id: str = Field(
         default="", pattern=r"^(?:mser_[A-Za-z0-9]{8,64})?$"
     )
+    #: `MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP`: a standup's notebook, once delivered or
+    #: possibly delivered, is never replaced and never gets a second one, whatever
+    #: changes (owner decision 2026-12-27). Default on; it needs the series above, and
+    #: without it no Meeting is a standup. Off: a standup is handled like any Meeting.
+    meeting_notebooks_keep_standup: bool = True
     #: `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG`: the absolute path of the rmapi
     #: credential file (a secret's location, not a secret; the file is 0600 and
     #: rmapi rewrites it). Required when the step is on.

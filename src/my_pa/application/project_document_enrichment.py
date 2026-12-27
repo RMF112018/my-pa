@@ -166,6 +166,11 @@ LEASE_MARGIN: Final = timedelta(minutes=30)
 EMPTY_SCOPE: Final = "No usable passage to read"
 
 
+#: The reason of a run that only failed parts of a document that has notes: no failure
+#: of the document, a retry of those parts later (each part bounded by `MAX_PART_FAILURES`).
+PART_RETRY: Final = "part_retry"
+
+
 class EnrichmentLockedError(Exception):
     """Another pass holds the enrichment lock."""
 
@@ -279,6 +284,8 @@ class _Run:
     part_failures: int = 0
     in_a_row: int = 0
     last_failure: str | None = None
+    #: The run was stopped by its parts' failures (two in a row), not by another call.
+    part_stop: bool = False
 
 
 class _Stop(Exception):  # noqa: N818 - control flow, never escapes the service
@@ -653,7 +660,17 @@ class ProjectDocumentEnrichment:
         )
         if not complete and not reset and summary is None:
             complete = job.complete
-        if run.stop is None and not run.successes and run.part_failures:
+        if (
+            notes
+            and not run.successes
+            and run.part_failures
+            and (run.stop is None or run.part_stop)
+        ):
+            # The document has notes under this plan: its failing parts are each bounded
+            # (`MAX_PART_FAILURES`), so a run that only failed parts is no failure of the
+            # document; it retries later and the synthesis runs once every part settles.
+            run.stop = PART_RETRY
+        elif run.stop is None and not run.successes and run.part_failures:
             # A run that read nothing is the model's failure, as one stopped by it.
             run.stop = run.last_failure
         coverage = coverage_of(plan, notes, synthesized=complete, failed=unreadable)
@@ -707,6 +724,9 @@ class ProjectDocumentEnrichment:
             outages = base_outages + 1
             model_state = ModelState.RETRY
             next_at = backoff(outages, now)
+        elif run.stop == PART_RETRY:
+            model_state = ModelState.RETRY
+            next_at = backoff(1, now)
         elif run.stop in ("call_failed", "bad_output"):
             failures = base_failures + 1
             if failures >= MAX_MODEL_FAILURES:
@@ -899,6 +919,7 @@ class ProjectDocumentEnrichment:
         run.in_a_row += 1
         run.last_failure = reason
         run.stop = reason if run.in_a_row >= 2 else None
+        run.part_stop = run.stop is not None
         record = ChunkRecord(
             level=1,
             index=chunk.index,

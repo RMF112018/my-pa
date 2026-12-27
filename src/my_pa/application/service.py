@@ -380,6 +380,8 @@ from my_pa.application.commands import (
     ReadProjectDocument,
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
+    ReadProjectDocumentEnrichment,
+    ReadProjectDocumentFacts,
     ReadProjectDocumentFamily,
     ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
@@ -5410,6 +5412,7 @@ class ApplicationService:
         citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
         pdi_semantic_enabled: bool = False,
         pdi_context_enabled: bool = False,
+        pdi_enrichment_enabled: bool = False,
     ) -> None:
         self._unit_of_work = unit_of_work
         #: WP-PDI-6: `MY_PA_PDI_CONTEXT_ENABLED` (default off). On, project documents
@@ -5418,6 +5421,8 @@ class ApplicationService:
         #: prep plan (`project_documents`) and prep runs may cite a document
         #: version. Off, every one of those answers exactly as before.
         self._pdi_context_enabled = pdi_context_enabled
+        #: EIX-2: `MY_PA_PDI_ENRICHMENT_ENABLED`, for the register's `off` status only.
+        self._pdi_enrichment_enabled = pdi_enrichment_enabled
         #: WP-PDI-4: `MY_PA_PDI_SEMANTIC_ENABLED` (default off). With a local
         #: model composed, `project_documents.content_search` scores passages
         #: semantically; otherwise semantic answers `semantic_unavailable` and
@@ -19194,17 +19199,33 @@ class ApplicationService:
         A native corpus has no PDI registration, so only ownership is required
         (an unowned project is `not_found`). Excerpts and summaries are
         `private_local`, never cloud eligible.
+
+        EIX-2: the same handler serves the enrichment facts and one document's
+        enrichment; the enrichment switch only tells `off` from `pending`, and
+        the caller's grants bind the facts cursor.
         """
         require_read_grant(authorization.capability_grants, command.capability)
+        grants = authorization.capability_grants
         reads = ProjectDocumentRegisterReads(
             unit_of_work.project_document_register,
             principal_id=authorization.principal.principal_id,
+            enrichment_enabled=self._pdi_enrichment_enabled,
+            grants=None
+            if grants is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in grants
+            ),
         )
         if isinstance(command, ReadProjectDocumentRegister):
             payload = reads.register(command.read_request())
         elif isinstance(command, SearchProjectDocumentCorpus):
             payload = reads.corpus_search(command.read_request())
-        else:  # pragma: no cover - bound to exactly the 2 names below
+        elif isinstance(command, ReadProjectDocumentFacts):
+            payload = reads.facts(command.read_request())
+        elif isinstance(command, ReadProjectDocumentEnrichment):
+            payload = reads.document(command.read_request())
+        else:  # pragma: no cover - bound to exactly the 4 names below
             raise UnsupportedError()
         next_cursor = payload.get("next_cursor")
         cursor = next_cursor if isinstance(next_cursor, str) else None
@@ -22252,6 +22273,8 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.PROJECT_DOCUMENTS_STATUS: ApplicationService._project_documents,
         Capability.PROJECT_DOCUMENTS_REGISTER: ApplicationService._project_document_register,
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: ApplicationService._project_document_register,
+        Capability.PROJECT_DOCUMENTS_FACTS: ApplicationService._project_document_register,
+        Capability.PROJECT_DOCUMENTS_DOCUMENT: ApplicationService._project_document_register,
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,

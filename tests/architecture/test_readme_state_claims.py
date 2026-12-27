@@ -516,8 +516,8 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     # WP-CEREF +4, WP-CSIG +2, PREPLOOP WP1 +2, WP-LMR-2 +1, WP-SUS-2 +3,
     # PREPLOOP WP2/WP3 +4, PREPLOOP WP4 +7, PREPLOOP WP5/WP6 +6, WP-RMNT-1 +3,
     # WP-ELR-2a +1, WP-PDI-3 +8 (no switch), WP-CITE +1 (no switch), WP-NIX-2 +2
-    # (no switch).
-    assert default == 171 and withheld == 198
+    # (no switch), EIX-2 +2 (no switch).
+    assert default == 173 and withheld == 198
 
     # Exercise the same application and MCP publication composition that owns
     # the current 91-tool measurement. GoodNotes pull is part of that measured
@@ -544,7 +544,7 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     assert authenticated_mcp_capabilities == {
         capability.value for capability in application_capabilities
     }
-    assert len(local_mcp_capabilities) == default - 3 == 168
+    assert len(local_mcp_capabilities) == default - 3 == 170
     assert authenticated_mcp_capabilities - local_mcp_capabilities == {
         "goodnotes.pull",
         "goodnotes.complete",

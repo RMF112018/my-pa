@@ -565,9 +565,27 @@
       "reason": "BWFP WP7 (R03 F10): optional monitoring_required, before the name was ever served",
       "section": "tools",
       "to": "c347498908cd11b7a93486814e2fe348e4fa7eeb65f3c2041c68810aed010de2"
+    },
+    {
+      "date": "2026-12-26",
+      "kind": "added",
+      "names": [
+        "project_documents.document",
+        "project_documents.facts"
+      ],
+      "section": "tools"
+    },
+    {
+      "date": "2026-12-26",
+      "from": "9125e1c2569e5f85b570fe942107d465255c7b0d5edb0a76c2e918dc5ee674bb",
+      "kind": "changed",
+      "name": "project_documents.corpus_search",
+      "reason": "EIX-2 design section 2: optional include_enrichment flag (boolean, default true), additive",
+      "section": "tools",
+      "to": "ab2aa195cfa8ffd9429eae06f003d484bbcf0acc4cf7dd349b9e9bcef7afe7fe"
     }
   ],
-  "seal": "1e44696529372119fda9d0995a0934758c328ff0b94236a8c50a2b9ad8cfc78b",
+  "seal": "a02146b9e5d13a2aa35eba4f70fa0a30dc489023e6b3e877ef2b9855b69160fa",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -815,8 +833,10 @@
     "project_controls.status": "bf7f9192978f1785b0939d890a89c3b562db9125d34cb44f988d990e2bbc509c",
     "project_documents.changes": "04c139b4d02d5850dbfccd9ee351c1e8616c4999af9e5034c907d881268758d9",
     "project_documents.content_search": "520da2b0a30ba96e188117ab3b884ea4cffc2a2cd4fcb39f9a7b686f6f30a9dc",
-    "project_documents.corpus_search": "9125e1c2569e5f85b570fe942107d465255c7b0d5edb0a76c2e918dc5ee674bb",
+    "project_documents.corpus_search": "ab2aa195cfa8ffd9429eae06f003d484bbcf0acc4cf7dd349b9e9bcef7afe7fe",
     "project_documents.coverage": "a8dd2787fd0a72169e9db294612b7376c4a0d3a7fd88aa5f6c023301de0a0394",
+    "project_documents.document": "9b0fac8deb3f69cce90945aabce5dbdb26b168cc5f4a6899c13a1acf469247e2",
+    "project_documents.facts": "5db4c1e0bf624961a8d0032862e183a11c9ee03a210c8c662a48edb01dc76190",
     "project_documents.family": "859b57b3d60f7f9bf02ba52e8faa6a3d15e00de9bbe2b547c2593565f2cb0613",
     "project_documents.read": "7ba42b5eb8646db4e18b81ef38e6e1c78c70cbd5451b29f6120eb62cdde913bf",
     "project_documents.register": "1e027ae399624d53520eb141b9333a8c339c566c394b01dc69bbf621340b3036",

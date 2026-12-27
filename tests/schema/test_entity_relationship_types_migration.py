@@ -572,6 +572,10 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         # WP-NIX-5 stacks the MasterFormat CSI catalog.
         "masterformat_editions",
         "masterformat_codes",
+        # EIX-1 stacks the document enrichment queue, its notes and its facts.
+        "pdi_enrichment_jobs",
+        "pdi_enrichment_chunks",
+        "pdi_enrichment_facts",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

@@ -504,6 +504,10 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         # WP-NIX-5 stacks the MasterFormat CSI catalog.
         "masterformat_editions",
         "masterformat_codes",
+        # EIX-1 stacks the document enrichment queue, its notes and its facts.
+        "pdi_enrichment_jobs",
+        "pdi_enrichment_chunks",
+        "pdi_enrichment_facts",
     }
     assert {
         "entities",

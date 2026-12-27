@@ -1499,6 +1499,31 @@ class Settings(StrictModel):
     pdi_classification_model_max_passage_chars: int = Field(default=1500, ge=100, le=8000)
     #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_CHARS`: characters shown per document.
     pdi_classification_model_max_chars: int = Field(default=6000, ge=100, le=24_000)
+    #: EIX-1 (PDI 7b): whole-document enrichment, env `MY_PA_PDI_ENRICHMENT_ENABLED`.
+    #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED` (the owner's own runtime and
+    #: the configured judge model; never a cloud model). On, the `cycles` plane writes
+    #: a cited model summary, topics, grounded key facts and the coverage of what was
+    #: read for every staged document, reading every section across passes.
+    pdi_enrichment_enabled: bool = False
+    #: `MY_PA_PDI_ENRICHMENT_SECONDS`: how often the step runs (and at once on start).
+    pdi_enrichment_seconds: int = Field(default=300, ge=60, le=86_400)
+    #: `MY_PA_PDI_ENRICHMENT_MAX_DOCUMENTS`: the most documents one pass works on.
+    pdi_enrichment_max_documents: int = Field(default=20, ge=1, le=1000)
+    #: `MY_PA_PDI_ENRICHMENT_MAX_CALLS`: the most model calls one pass makes.
+    pdi_enrichment_max_calls: int = Field(default=60, ge=1, le=10_000)
+    #: `MY_PA_PDI_ENRICHMENT_MAX_SECONDS`: a call starts only while two
+    #: `MY_PA_LOCAL_MODEL_TIMEOUT_S` (and a probe) of this wall-clock budget remain.
+    pdi_enrichment_max_seconds: int = Field(default=900, ge=30, le=3600)
+    #: `MY_PA_PDI_ENRICHMENT_CHUNK_CHARS`: the most document characters one call reads.
+    pdi_enrichment_chunk_chars: int = Field(default=16_000, ge=4000, le=64_000)
+    #: `MY_PA_PDI_ENRICHMENT_MAX_CALLS_PER_DOCUMENT`: calls one document gets per pass
+    #: (the rest of it is read at later passes, never cut).
+    pdi_enrichment_max_calls_per_document: int = Field(default=12, ge=1, le=1000)
+    #: `MY_PA_PDI_ENRICHMENT_MAX_CHUNKS_PER_DOCUMENT`: a longer document is summarised
+    #: once this many chunks are read, with the rest a visible gap, and again at the end.
+    pdi_enrichment_max_chunks_per_document: int = Field(default=400, ge=1, le=100_000)
+    #: `MY_PA_PDI_ENRICHMENT_NUM_CTX`: the context window, in tokens, each call asks for.
+    pdi_enrichment_num_ctx: int = Field(default=16_384, ge=2048, le=131_072)
     #: WP-PDI-12: the native CONTENT writer, env `MY_PA_PDI_CONTENT_WRITER_ENABLED`.
     #: Default off. On, the `cycles` plane publishes PDI-PUB CONTENT from verified
     #: mirror versions for the projects an operator claimed (`enable`), and admits it.
@@ -2186,6 +2211,25 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_PDI_CLASSIFICATION_MODEL_FIRST_PASSAGES must not exceed MAX_PASSAGES, "
                 "and MODEL_MAX_CHARS must hold one passage (MODEL_MAX_PASSAGE_CHARS)"
+            )
+        if self.pdi_enrichment_enabled and not self.local_model_enabled:
+            raise SettingsError("MY_PA_PDI_ENRICHMENT_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
+        if self.pdi_enrichment_max_calls_per_document > self.pdi_enrichment_max_calls:
+            raise SettingsError(
+                "MY_PA_PDI_ENRICHMENT_MAX_CALLS_PER_DOCUMENT must not exceed "
+                "MY_PA_PDI_ENRICHMENT_MAX_CALLS"
+            )
+        if self.pdi_enrichment_chunk_chars > 2 * self.pdi_enrichment_num_ctx:
+            raise SettingsError(
+                "MY_PA_PDI_ENRICHMENT_CHUNK_CHARS must fit MY_PA_PDI_ENRICHMENT_NUM_CTX "
+                "(at most two characters per token)"
+            )
+        if self.pdi_enrichment_enabled and (
+            self.pdi_enrichment_max_seconds < 2 * self.local_model_timeout_s + 3
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_ENRICHMENT_MAX_SECONDS must hold one call: twice "
+                "MY_PA_LOCAL_MODEL_TIMEOUT_S and a probe"
             )
         if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
             raise SettingsError(

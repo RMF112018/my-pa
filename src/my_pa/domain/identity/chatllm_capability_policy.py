@@ -25,8 +25,10 @@ from my_pa.domain.identity.operation import Capability
 #: eight `project_documents.*` reads (agreed with the v35 reservation); v36 is
 #: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager); v37 is
 #: v36 plus WP-NIX-2's `project_documents.register` and `.corpus_search`;
-#: v38 is v37 plus BWFP WP6's five `files.publication.*` names.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v39"
+#: v38 is v37 plus BWFP WP6's five `files.publication.*` names; v39 is v38 plus
+#: BWFP WP7's `files.publication.monitor`; v40 is v39 plus EIX-2's
+#: `project_documents.facts` and `.document` (claimed for EIX-2 on the board).
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v40"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -224,6 +226,10 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # identical for all four clients (grant parity); no switch.
         Capability.PROJECT_DOCUMENTS_REGISTER,
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH,
+        # chatllm-data-v40 (EIX-2): the enrichment facts and document reads --
+        # identical for all four clients (grant parity); no switch.
+        Capability.PROJECT_DOCUMENTS_FACTS,
+        Capability.PROJECT_DOCUMENTS_DOCUMENT,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

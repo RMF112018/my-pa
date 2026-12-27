@@ -1485,6 +1485,14 @@ class Capability(StrEnum):
     PROJECT_DOCUMENTS_REGISTER = "project_documents.register"
     #: Lexical search of the privately staged passages of current observed files.
     PROJECT_DOCUMENTS_CORPUS_SEARCH = "project_documents.corpus_search"
+    #: EIX-2 (PDI 7f, owner 2026-12-26: clients get organized evidence): the
+    #: structured key facts of the project's current EIX-1 enrichments, ranked,
+    #: cited and keyset paged. Reads under `Purpose.PROJECT_DOCUMENTS_READ`;
+    #: scopeless; not operator-only; no switch (an unowned project is `not_found`).
+    PROJECT_DOCUMENTS_FACTS = "project_documents.facts"
+    #: One register file's whole enrichment: summary, section notes, all facts
+    #: (paged), conflicts, coverage and gaps.
+    PROJECT_DOCUMENTS_DOCUMENT = "project_documents.document"
     #: WP-CITE (operator ruling 2026-12-11): the human-readable citation of 1 to
     #: 50 named records, each `[{id} | {human-readable}]` or `unavailable`. A read
     #: under `Purpose.RECORD_LINEAGE_READ` (no new purpose: the narrowest read
@@ -2335,6 +2343,8 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PROJECT_DOCUMENTS_STATUS: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_REGISTER: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_FACTS: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_DOCUMENT: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         # WP-CITE: record citations, under the record read purpose `records.*`
         # reads already use.
         Capability.RECORDS_CITE: frozenset({Purpose.RECORD_LINEAGE_READ}),

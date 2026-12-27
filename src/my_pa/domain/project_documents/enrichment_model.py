@@ -22,9 +22,15 @@ statuses (classification's rule). The schemas have nowhere to put one.
 
 **Strict typed parse.** An answer must be the schema's object with exactly its
 keys and types (a `bool` is no string, a list no longer than its bound), else
-`ModelOutputError`: the answer is bad output and nothing from it is kept. Then
-each value is checked on its own and dropped, with a counted closed reason,
-never stored:
+`ModelOutputError`: the answer is bad output and nothing from it is kept. One
+exception keeps a good answer from being lost to one bad fact: `facts` must be
+a list, but a fact item that is not exactly the fact object (an extra or
+missing key, a wrong type) is dropped alone (`fact_malformed`), and facts past
+`MAX_FACTS` are dropped and counted (`facts_over_limit`). Then each value is
+checked on its own and dropped, with a counted closed reason, never stored:
+
+* no text holds a NUL or a lone surrogate, which neither UTF-8 nor PostgreSQL
+  stores (`unstorable_text`: the note, summary, topic or fact is dropped);
 
 * every cited label was shown (`unshown_ref`), and at least one is cited
   (`unevidenced`);
@@ -36,9 +42,17 @@ never stored:
 * its `value` stands as whole tokens inside the quote, never inside a word or a
   number ("1" is not in "12" or "1.5"), numbers compared after dropping
   thousands separators and currency symbols (`value_not_in_quote`);
-* its `date` is a real ISO `yyyy-mm-dd` (`date_invalid`) whose year, month and
-  day each appear in the quote (`date_not_in_quote`);
-* its `unit` appears in the quote (`unit_not_in_quote`);
+* its `date` is a real ISO `yyyy-mm-dd` (`date_invalid`) that the quote prints
+  as one date (`date_not_in_quote`): ISO `yyyy-mm-dd` (or `/`, `.`), a numeric
+  `a/b/yyyy` (or `-`, `.`, a two-digit year) read month first, a month name
+  with its day and year (`May 5, 2026`, `5 May 2026`, `5-May-26`). Each part is
+  its own number, in that order. A numeric `a/b/y` with two readings (both
+  `a` and `b` at most 12 and different) is ambiguous and supports neither; one
+  that only reads day first (`25/12/2026`) supports that reading. An
+  unsupported date is the model's: it is cleared (and counted) and the fact
+  kept, as a unit is;
+* its `unit` appears in the quote or the passage (`unit_not_in_quote`: cleared
+  and counted, the fact kept);
 * its `subject` has a content word in the quote or in the passage's heading or
   locator (`subject_unsupported`);
 * no summary, notes, subject or value asserts a decision (classification's
@@ -65,6 +79,8 @@ from my_pa.domain.project_documents.classification_model import (
     ModelOutputError,
 )
 from my_pa.domain.project_documents.enrichment import (
+    BLOCK_SEPARATOR,
+    PASSAGES_HEAD,
     Fact,
     FactKind,
     Modality,
@@ -72,9 +88,12 @@ from my_pa.domain.project_documents.enrichment import (
     Polarity,
     Tier,
     Unit,
+    outline_block,
+    passage_block,
 )
 
 __all__ = [
+    "DIGEST_HEAD",
     "DIGEST_SCHEMA",
     "DIGEST_TASK",
     "MAX_FACTS",
@@ -98,6 +117,7 @@ __all__ = [
     "shown_units",
     "summary_prompt",
     "summary_schema",
+    "synthesis_notes_head",
     "system_prompt",
 ]
 
@@ -124,7 +144,26 @@ _NUMBER_AFTER: Final = _AFTER + r"(?![.,]\d)"
 _CURRENCY: Final = re.compile(r"[$\u20ac\u00a3\u00a5]")
 _THOUSANDS: Final = re.compile(r"(?<=\d)[,\u00a0\u202f\u2009'](?=\d{3}(?!\d))")
 _ISO_DATE: Final = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
-_TOKEN: Final = re.compile(r"[A-Za-z]+|\d+")
+#: What neither UTF-8 nor PostgreSQL stores: a NUL, or a lone surrogate.
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
+_MONTH_NAME: Final = (
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+)
+_DAY: Final = r"(\d{1,2})(?:st|nd|rd|th)?"
+#: `yyyy-mm-dd` (or `/`, `.`), one separator throughout.
+_YMD: Final = re.compile(r"(?<![\d.\-/])(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?![\d])")
+#: `a/b/yyyy` or `a/b/yy` (or `-`, `.`), one separator throughout.
+_NUMERIC: Final = re.compile(r"(?<![\d.\-/])(\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{2})(?![\d])")
+#: `May 5, 2026`, `May 5th 2026`.
+_NAME_DAY_YEAR: Final = re.compile(
+    rf"(?<![a-z]){_MONTH_NAME}\s+{_DAY},?\s+(\d{{4}})(?!\d)", re.IGNORECASE
+)
+#: `5 May 2026`, `5th of May, 2026`, `05-May-26`.
+_DAY_NAME_YEAR: Final = re.compile(
+    rf"(?<!\d){_DAY}(?:\s+of)?[\s-]+{_MONTH_NAME},?[\s-]+(\d{{4}}|\d{{2}})(?!\d)",
+    re.IGNORECASE,
+)
 _WORD: Final = re.compile(r"[A-Za-z]{3,}")
 _MONTHS: Final = (
     "jan",
@@ -351,25 +390,35 @@ def system_prompt(task: str) -> str:
     return text + _FACT_RULES if whole else text
 
 
+#: The head of a digest prompt (`digest_groups` budgets the rest).
+DIGEST_HEAD: Final = "Notes:\n\n"
+_SYNTHESIS_NOTES: Final = "Notes of every part:\n\n"
+
+
 def _blocks(shown: Sequence[Shown]) -> str:
-    return "\n\n".join(f"[{s.label}] ({s.locator})\n{s.text}" for s in shown)
+    return BLOCK_SEPARATOR.join(passage_block(s.label, s.locator, s.text) for s in shown)
 
 
 def notes_prompt(shown: Sequence[Shown]) -> str:
-    return "Passages:\n\n" + _blocks(shown)
+    """A notes call's prompt (`enrichment.plan_document` bounds it by `chunk_chars`)."""
+    return PASSAGES_HEAD + _blocks(shown)
 
 
 def digest_prompt(units: Sequence[Unit]) -> str:
-    return "Notes:\n\n" + "\n\n".join(unit.block for unit in units)
+    return DIGEST_HEAD + BLOCK_SEPARATOR.join(unit.block for unit in units)
+
+
+def synthesis_notes_head(outline: Sequence[str]) -> str:
+    """What a hierarchical synthesis prompt shows before its units."""
+    return outline_block(outline) + _SYNTHESIS_NOTES
 
 
 def summary_prompt(
     tier: Tier, outline: Sequence[str], shown: Sequence[Shown], units: Sequence[Unit] = ()
 ) -> str:
-    head = "Outline:\n" + ("\n".join(f"- {line}" for line in outline) or "(none)") + "\n\n"
     if tier is Tier.WHOLE:
-        return head + "Passages:\n\n" + _blocks(shown)
-    return head + "Notes of every part:\n\n" + "\n\n".join(unit.block for unit in units)
+        return outline_block(outline) + PASSAGES_HEAD + _blocks(shown)
+    return synthesis_notes_head(outline) + BLOCK_SEPARATOR.join(unit.block for unit in units)
 
 
 # --- parsing --------------------------------------------------------------------------
@@ -417,24 +466,37 @@ class _RawFact:
     evidence: tuple[str, ...]
 
 
-def _raw_facts(value: object) -> list[_RawFact]:
+def _raw_fact(item: object) -> _RawFact:
+    raw = _object(item, _FACT_KEYS, "fact_keys")
+    return _RawFact(
+        kind=_string(raw["kind"], "fact_kind"),
+        subject=_string(raw["subject"], "fact_subject"),
+        value=_string(raw["value"], "fact_value"),
+        unit=_optional(raw["unit"], "fact_unit"),
+        date=_optional(raw["date"], "fact_date"),
+        condition=_optional(raw["condition"], "fact_condition"),
+        modality=_string(raw["modality"], "fact_modality"),
+        polarity=_string(raw["polarity"], "fact_polarity"),
+        quote=_string(raw["quote"], "fact_quote"),
+        evidence=tuple(_strings(raw["evidence"], MAX_CITED, "fact_evidence")),
+    )
+
+
+def _raw_facts(value: object, dropped: Counter[str]) -> list[_RawFact]:
+    """The well-formed fact items: `facts` must be a list; one malformed item, or the
+    items past `MAX_FACTS`, are dropped and counted, never the whole answer."""
+    if not isinstance(value, list):
+        raise ModelOutputError("facts")
+    items = list(value)
+    if len(items) > MAX_FACTS:
+        dropped["facts_over_limit"] += len(items) - MAX_FACTS
+        items = items[:MAX_FACTS]
     found: list[_RawFact] = []
-    for item in _list(value, MAX_FACTS, "facts"):
-        raw = _object(item, _FACT_KEYS, "fact_keys")
-        found.append(
-            _RawFact(
-                kind=_string(raw["kind"], "fact_kind"),
-                subject=_string(raw["subject"], "fact_subject"),
-                value=_string(raw["value"], "fact_value"),
-                unit=_optional(raw["unit"], "fact_unit"),
-                date=_optional(raw["date"], "fact_date"),
-                condition=_optional(raw["condition"], "fact_condition"),
-                modality=_string(raw["modality"], "fact_modality"),
-                polarity=_string(raw["polarity"], "fact_polarity"),
-                quote=_string(raw["quote"], "fact_quote"),
-                evidence=tuple(_strings(raw["evidence"], MAX_CITED, "fact_evidence")),
-            )
-        )
+    for item in items:
+        try:
+            found.append(_raw_fact(item))
+        except ModelOutputError:
+            dropped["fact_malformed"] += 1
     return found
 
 
@@ -493,6 +555,9 @@ class _Checker:
         cleaned = text.strip()
         if not cleaned:
             return None
+        if _UNSTORABLE.search(cleaned):
+            self.dropped["unstorable_text"] += 1
+            return None
         if len(cleaned) > limit:
             self.dropped[bounds] += 1
             return None
@@ -515,6 +580,10 @@ class _Checker:
         return found[0] if len(found) == 1 else None
 
     def fact(self, raw: _RawFact) -> Fact | None:
+        texts = (raw.subject, raw.value, raw.unit, raw.condition, raw.quote, raw.date)
+        if any(text is not None and _UNSTORABLE.search(text) for text in texts):
+            self.dropped["unstorable_text"] += 1
+            return None
         try:
             kind = FactKind(raw.kind)
             modality = Modality(raw.modality)
@@ -559,13 +628,14 @@ class _Checker:
             return None
         stamp: date | None = None
         if raw.date is not None and raw.date.strip():
+            # A date the quote does not print as that one date is the model's addition:
+            # it is cleared (and counted), the fact is kept (as a unit is, below).
             stamp = _iso_date(raw.date.strip())
             if stamp is None:
                 self.dropped["date_invalid"] += 1
-                return None
-            if not _date_in(stamp, exact):
+            elif not _date_in(stamp, exact):
                 self.dropped["date_not_in_quote"] += 1
-                return None
+                stamp = None
         # A table prints its unit and names its rows in headers outside the quoted
         # cell: the unit and the subject may stand anywhere in the quoted passage.
         if unit is not None and not (_unit_in(unit, exact) or _unit_in(unit, shown.text)):
@@ -618,17 +688,58 @@ def _iso_date(text: str) -> date | None:
         return None
 
 
+def _real(year: str, month: int, day: int) -> bool:
+    full = int(year) if len(year) == 4 else 2000 + int(year)
+    try:
+        date(full, month, day)
+    except ValueError:
+        return False
+    return True
+
+
+def _month(name: str) -> int:
+    return _MONTHS.index(name[:3].casefold()) + 1
+
+
+def _date_readings(quote: str) -> set[tuple[str, int, int]]:
+    """Every date the quote prints, as (year as printed, month, day) (module docstring).
+
+    Each form matches its parts as distinct numbers in its own order; a numeric
+    `a/b/y` with two different readings is ambiguous and gives none.
+    """
+    found: set[tuple[str, int, int]] = set()
+    for match in _YMD.finditer(quote):
+        year, month, day = match.group(1), int(match.group(3)), int(match.group(4))
+        if _real(year, month, day):
+            found.add((year, month, day))
+    for match in _NUMERIC.finditer(quote):
+        first, second, year = int(match.group(1)), int(match.group(3)), match.group(4)
+        readings = {
+            (year, month, day)
+            for month, day in ((first, second), (second, first))
+            if _real(year, month, day)
+        }
+        if len(readings) == 1:
+            found.update(readings)
+    for match in _NAME_DAY_YEAR.finditer(quote):
+        month, day, year = _month(match.group(1)), int(match.group(2)), match.group(3)
+        if _real(year, month, day):
+            found.add((year, month, day))
+    for match in _DAY_NAME_YEAR.finditer(quote):
+        day, month, year = int(match.group(1)), _month(match.group(2)), match.group(3)
+        if _real(year, month, day):
+            found.add((year, month, day))
+    return found
+
+
 def _date_in(stamp: date, quote: str) -> bool:
-    """Year, month and day each appear in the quote (as numbers or the month's name)."""
-    tokens = [token.casefold() for token in _TOKEN.findall(quote)]
-    numbers = [int(token) for token in tokens if token.isdigit()]
-    year = str(stamp.year) in tokens or f"{stamp.year % 100:02d}" in tokens
-    month_name = _MONTHS[stamp.month - 1]
-    month = stamp.month in numbers or any(
-        token.startswith(month_name) for token in tokens if token.isalpha()
-    )
-    day = stamp.day in numbers
-    return year and month and day
+    """The quote prints `stamp` as one date (`_date_readings`); a two-digit year
+    stands for the stamp's year when its last two digits are those."""
+    for year, month, day in _date_readings(quote):
+        same_year = year == str(stamp.year) or (len(year) == 2 and int(year) == stamp.year % 100)
+        if same_year and (month, day) == (stamp.month, stamp.day):
+            return True
+    return False
 
 
 def _unit_in(unit: str, quote: str) -> bool:
@@ -672,8 +783,8 @@ def parse_notes(
     """The strict parse and per-value checks of a notes answer (module docstring)."""
     raw = _object(output, ("notes", "facts"), "output_keys")
     text, labels = _cited(raw["notes"], "notes")
-    facts = _raw_facts(raw["facts"])
     check = _Checker(shown, model, prompt_version)
+    facts = _raw_facts(raw["facts"], check.dropped)
     kept = check.text(text, labels, MAX_NOTES, "notes_bounds")
     found = [fact for fact in (check.fact(item) for item in facts) if fact is not None]
     return ParsedNotes(
@@ -717,13 +828,15 @@ def parse_summary(
     raw = _object(output, keys, "output_keys")
     text, labels = _cited(raw["summary"], "summary")
     topics = _strings(raw["topics"], MAX_TOPICS, "topics")
-    facts = _raw_facts(raw["facts"]) if tier is Tier.WHOLE else []
     check = _Checker(shown, model, prompt_version)
+    facts = _raw_facts(raw["facts"], check.dropped) if tier is Tier.WHOLE else []
     kept = check.text(text, labels, MAX_SUMMARY, "summary_bounds")
     kept_topics: list[str] = []
     for topic in topics:
         cleaned = " ".join(topic.split())
-        if not cleaned or len(cleaned) > MAX_TOPIC:
+        if _UNSTORABLE.search(cleaned):
+            check.dropped["unstorable_text"] += 1
+        elif not cleaned or len(cleaned) > MAX_TOPIC:
             check.dropped["topic_bounds"] += 1
         elif _ASSERTION.search(cleaned):
             check.dropped["assertion_refused"] += 1

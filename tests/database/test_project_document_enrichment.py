@@ -32,12 +32,14 @@ from my_pa.contracts.local_model import (
     EmbedResult,
     JudgeRequest,
     JudgeResult,
+    LocalModelBadOutput,
     LocalModelUnavailable,
 )
 from my_pa.domain.project_documents.classification import Evidence
 from my_pa.domain.project_documents.enrichment import (
     ChunkRecord,
     Coverage,
+    EnrichmentKey,
     Fact,
     FactKind,
     JobState,
@@ -55,6 +57,7 @@ from my_pa.infrastructure.persistence.project_document_enrichment import (
 )
 from my_pa.infrastructure.persistence.tables import (
     pdi_enrichment_chunks,
+    pdi_enrichment_facts,
     pdi_enrichment_jobs,
     project_document_classification_jobs,
     project_document_enrichment_rows,
@@ -337,6 +340,7 @@ def test_the_store_round_trips_a_run(eworld: EWorld) -> None:
         assert isinstance(store, SqlProjectDocumentEnrichmentStore)
         key = next(iter(store.jobs(PRINCIPAL)))
     clock = eworld.x.world.clock
+    clock.tick()
     now = clock()
     evidence = (Evidence(passage=1, locator="page 1", start=0, end=4, quote="$1.0"),)
     fact = Fact(
@@ -389,11 +393,25 @@ def test_the_store_round_trips_a_run(eworld: EWorld) -> None:
         started_at=now,
         finished_at=now,
     )
+
+    def content_at() -> Any:  # noqa: ANN401
+        return next(
+            j["content_at"]
+            for j in eworld.jobs()
+            if j["sha256"] == key[1] and j["extractor_id"] == key[2]
+        )
+
+    before = content_at()
     with eworld.engine.begin() as connection:
         store = SqlProjectDocumentEnrichmentStore(connection)
         assert store.claim(PRINCIPAL, [key], lease_until=now + timedelta(hours=1), now=now)
         assert store.start(PRINCIPAL, key, lease_until=now + timedelta(hours=1), now=now)
+    # A claim and a start change no served content.
+    assert content_at() == before < now
+    with eworld.engine.begin() as connection:
+        store = SqlProjectDocumentEnrichmentStore(connection)
         store.finish(PRINCIPAL, key, result)
+    assert content_at() == now
     with eworld.engine.begin() as connection:
         store = SqlProjectDocumentEnrichmentStore(connection)
         job = store.jobs(PRINCIPAL)[key]
@@ -428,3 +446,127 @@ def test_status_counts_every_library_file(eworld: EWorld) -> None:
     assert by_status.get("enriched", 0) >= len(eworld.jobs())
     assert after["by_coverage"] == {"complete": by_status["enriched"]}
     assert after["by_model_state"] == {"done": by_status["enriched"]}
+
+
+# --- review R01: one bad answer, part or record never stops the pass -------------------
+
+
+@dataclass
+class _Unstorable(ScriptedModel):
+    """The first synthesis answer carries text PostgreSQL cannot store."""
+
+    char: str = "\x00"
+    hits: int = 0
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        answer = super().judge(request)
+        output = dict(answer.output)
+        if "summary" in output and not self.hits:
+            self.hits = 1
+            summary = output["summary"]
+            assert isinstance(summary, Mapping)
+            output["summary"] = {**summary, "text": f"bad{self.char}text"}
+            output["topics"] = [f"topic{self.char}", "synthetic"]
+            return JudgeResult(
+                output=output,
+                model=answer.model,
+                prompt_version=answer.prompt_version,
+                runtime_version=answer.runtime_version,
+                latency_ms=answer.latency_ms,
+                input_truncated=False,
+            )
+        return answer
+
+
+def _resting(eworld: EWorld) -> None:
+    for job in eworld.jobs():
+        assert job["status"] not in ("claimed", "enriching"), job["extractor_id"]
+        assert job["lease_until"] is None and job["claimed_from"] is None
+
+
+@pytest.mark.parametrize("char", ["\x00", "\ud800"])
+def test_an_answer_with_text_postgresql_cannot_store_never_stops_the_pass(
+    eworld: EWorld, char: str
+) -> None:
+    eworld.model = _Unstorable(char=char)
+    counts = eworld.run()
+    _resting(eworld)
+    jobs = eworld.jobs()
+    assert counts["model_dropped_unstorable_text"] == 2
+    assert all(job["status"] == "enriched" and job["complete"] for job in jobs)
+    [bad] = [job for job in jobs if job["summary_text"] is None]
+    assert bad["summary_scope"].startswith("Based on 100% of ") and bad["topics"] == ["synthetic"]
+    assert bad["dropped"] == {"unstorable_text": 2}
+
+
+def test_a_record_postgresql_refuses_is_one_job_s_failure_and_the_pass_goes_on(
+    eworld: EWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = SqlProjectDocumentEnrichmentStore._replace_facts
+    refused: list[str] = []
+
+    def refuse_once(
+        self: SqlProjectDocumentEnrichmentStore,
+        principal_id: str,
+        key: EnrichmentKey,
+        result: RunResult,
+    ) -> None:
+        if not refused:
+            refused.append(key[1])
+            # A real server-side error: the run's transaction is aborted and rolled back.
+            self._connection.execute(select(func.sqrt(-1)))
+        original(self, principal_id, key, result)
+
+    monkeypatch.setattr(SqlProjectDocumentEnrichmentStore, "_replace_facts", refuse_once)
+    counts = eworld.run()
+    assert counts["finish_raised"] == 1 and refused
+    _resting(eworld)
+    jobs = eworld.jobs()
+    [failed] = [job for job in jobs if job["sha256"] == refused[0] and job["failures"]]
+    assert failed["status"] == "queued" and failed["failures"] == 1
+    assert failed["summary_text"] is None and failed["next_attempt_at"] is not None
+    others = [job for job in jobs if job is not failed]
+    assert others and all(job["status"] == "enriched" for job in others)
+    with eworld.engine.connect() as connection:
+        kept = connection.execute(
+            select(func.count())
+            .select_from(pdi_enrichment_facts)
+            .where(pdi_enrichment_facts.c.sha256 == refused[0])
+        ).scalar_one()
+    assert kept == 0  # nothing of the refused run was kept
+
+
+@dataclass
+class _BadSecondPassage(ScriptedModel):
+    """Every notes call showing passage 2 (or one of its parts) is refused."""
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        shown = ("[P2]" in request.user) or ("[P2.1]" in request.user)
+        if request.task == "pdi_document_notes" and shown:
+            self.calls.append(request)
+            raise LocalModelBadOutput
+        return super().judge(request)
+
+
+def test_an_unreadable_part_is_stored_shown_and_never_complete(eworld: EWorld) -> None:
+    sha, extractor = _lengthen_the_report(eworld, 6)
+    eworld.model = _BadSecondPassage()
+    budgets = {"chunk_chars": 300, "max_calls": 500, "max_calls_per_document": 40}
+    for _ in range(4):
+        eworld.run(**budgets)
+        eworld.x.world.clock.tick(5 * 24 * 3600)
+    _resting(eworld)
+    [job] = [j for j in eworld.jobs() if (j["sha256"], j["extractor_id"]) == (sha, extractor)]
+    assert (job["status"], job["model_state"], job["complete"]) == ("enriched", "done", False)
+    assert job["chunks_failed"] == 1 and job["chunks_done"] == job["chunks_total"] - 1
+    assert job["summary_scope"].endswith(f"; 1 of {job['chunks_total']} parts could not be read")
+    with eworld.engine.connect() as connection:
+        failed = connection.execute(
+            select(pdi_enrichment_chunks).where(
+                pdi_enrichment_chunks.c.sha256 == sha,
+                pdi_enrichment_chunks.c.extractor_id == extractor,
+                pdi_enrichment_chunks.c.read.is_(False),
+            )
+        ).all()
+    [row] = failed
+    assert (row.failures, row.notes_text, row.facts, row.notes_evidence) == (3, None, [], [])

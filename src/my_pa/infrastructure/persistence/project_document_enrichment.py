@@ -142,6 +142,8 @@ def _chunk_of(row: Row[Any]) -> ChunkRecord:
         prompt_version=mapping["prompt_version"],
         model=mapping["model_name"],
         done_at=mapping["done_at"],
+        read=mapping["read"],
+        failures=mapping["failures"],
     )
 
 
@@ -163,6 +165,7 @@ _CLEARED: Final[Mapping[str, object]] = {
     "passages_read": 0,
     "chunks_total": 0,
     "chunks_done": 0,
+    "chunks_failed": 0,
     "sections_total": 0,
     "sections_read": 0,
     "complete": False,
@@ -274,6 +277,7 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
                     **_CLEARED,
                     "created_at": now,
                     "updated_at": now,
+                    "content_at": now,
                 },
                 jobs,
                 context,
@@ -321,6 +325,7 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
                     reason=reason,
                     model_state=None if status is JobState.EMPTY else ModelState.PENDING.value,
                     updated_at=now,
+                    content_at=now,
                 )
                 .returning(jobs.c.sha256)
             ).first()
@@ -468,6 +473,8 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
                     "prompt_version": record.prompt_version,
                     "model_name": record.model,
                     "done_at": record.done_at,
+                    "read": record.read,
+                    "failures": record.failures,
                 },
                 chunks_,
                 context,
@@ -486,6 +493,8 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
                     "prompt_version",
                     "model_name",
                     "done_at",
+                    "read",
+                    "failures",
                 )
             }
             self._connection.execute(
@@ -593,6 +602,9 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
             self._connection.execute(stale)
         if result.facts is not None:
             self._replace_facts(principal_id, key, result)
+        changed = result.reset_chunks or result.facts is not None or result.summary is not None
+        if changed and finished is not None:
+            values["content_at"] = finished
         coverage = result.coverage
         if coverage is not None:
             values.update(
@@ -604,6 +616,7 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
                 passages_read=coverage.passages_read,
                 chunks_total=coverage.chunks_total,
                 chunks_done=coverage.chunks_done,
+                chunks_failed=coverage.chunks_failed,
                 sections_total=coverage.sections_total,
                 sections_read=coverage.sections_read,
                 complete=coverage.complete,

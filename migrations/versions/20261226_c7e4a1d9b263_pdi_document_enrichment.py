@@ -20,13 +20,16 @@ in them is `private_local`. In order it:
    queue status (closed set of seven), lease, retry, the input it was built
    from, the plan it reads under, the model stage (closed set of five; none
    only for an `empty` job), the coverage of what the model read (bounded:
-   nothing read exceeds its total, and `complete` means everything was read),
-   and the stored summary with its deterministic scope line, citations and
-   topics. An `enriched` job has a scope line. The extraction job is a
-   composite foreign key (`ON DELETE RESTRICT`);
+   nothing read exceeds its total, parts read and parts left unreadable never
+   exceed the parts, and `complete` means everything was read), when its served
+   content last changed (`content_at`), and the stored summary with its
+   deterministic scope line, citations and topics. An `enriched` job has a
+   scope line. The extraction job is a composite foreign key (`ON DELETE
+   RESTRICT`);
 3. creates `pdi_enrichment_chunks` -- each stored notes call (level 1) or
    digest (level 2 and up): its passage range, notes, citations and the facts
-   its call kept, with the prompt version and model;
+   its call kept, with the prompt version and model; or a part whose notes
+   call failed (`read` false, `failures` counted, nothing kept);
 4. creates `pdi_enrichment_facts` -- the merged key facts: kind, modality and
    polarity (closed sets), subject, value, unit, date, condition, the conflict
    group shared by differing values, and a non-empty evidence list. Method is
@@ -134,6 +137,7 @@ _JOBS: Final = f"""
       passages_read INTEGER NOT NULL,
       chunks_total INTEGER NOT NULL,
       chunks_done INTEGER NOT NULL,
+      chunks_failed INTEGER NOT NULL,
       sections_total INTEGER NOT NULL,
       sections_read INTEGER NOT NULL,
       complete BOOLEAN NOT NULL,
@@ -145,6 +149,7 @@ _JOBS: Final = f"""
       dropped JSONB NOT NULL,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      content_at TIMESTAMP WITH TIME ZONE NOT NULL,
       started_at TIMESTAMP WITH TIME ZONE,
       finished_at TIMESTAMP WITH TIME ZONE,
       enriched_at TIMESTAMP WITH TIME ZONE,
@@ -166,11 +171,13 @@ _JOBS: Final = f"""
         BETWEEN 0 AND attempts AND model_calls >= 0 AND model_failures >= 0 AND
         model_outages >= 0 AND model_ms >= 0 AND chars_read BETWEEN 0 AND chars_total AND
         passages_read BETWEEN 0 AND passages_total AND chunks_done BETWEEN 0 AND
-        chunks_total AND sections_read BETWEEN 0 AND sections_total AND next_chunk BETWEEN
-        0 AND chunks_total),
+        chunks_total AND chunks_failed >= 0 AND chunks_done + chunks_failed <= chunks_total
+        AND sections_read BETWEEN 0 AND sections_total AND next_chunk BETWEEN 0 AND
+        chunks_total),
       CONSTRAINT a_complete_pdi_enrichment_read_everything CHECK (NOT complete OR
         ((status = 'enriched' OR (status IN ('claimed', 'enriching') AND claimed_from =
-        'enriched')) AND chunks_done = chunks_total AND chars_read = chars_total AND
+        'enriched')) AND chunks_done = chunks_total AND chunks_failed = 0 AND
+        chars_read = chars_total AND
         passages_read = passages_total AND sections_read = sections_total)),
       CONSTRAINT an_enriched_pdi_document_states_its_scope CHECK (status <> 'enriched' OR
         (summary_scope IS NOT NULL AND tier IS NOT NULL AND enriched_at IS NOT NULL)),
@@ -220,6 +227,8 @@ _CHUNKS: Final = f"""
       prompt_version TEXT NOT NULL,
       model_name TEXT NOT NULL,
       done_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      read BOOLEAN NOT NULL,
+      failures INTEGER NOT NULL,
       CONSTRAINT pdi_enrichment_chunks_pkey PRIMARY KEY ({_KEY}, level, chunk_index),{
     _shared("a_pdi_enrichment_chunk")
 },
@@ -231,7 +240,12 @@ _CHUNKS: Final = f"""
         jsonb_array_length(facts) <= 50 AND char_length(prompt_version) BETWEEN 1 AND 128 AND
         char_length(model_name) BETWEEN 1 AND 128),
       CONSTRAINT only_a_pdi_chunk_note_keeps_facts CHECK (level = 1 OR
-        jsonb_array_length(facts) = 0),{_job_key("a_pdi_enrichment_chunk_belongs_to_a_job")}
+        jsonb_array_length(facts) = 0),
+      CONSTRAINT a_failed_pdi_part_kept_nothing CHECK (failures >= 0 AND (read OR (level = 1
+        AND failures >= 1 AND notes_text IS NULL AND jsonb_array_length(facts) = 0 AND
+        jsonb_array_length(notes_evidence) = 0))),{
+    _job_key("a_pdi_enrichment_chunk_belongs_to_a_job")
+}
     )
     """
 

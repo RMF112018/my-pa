@@ -191,9 +191,12 @@ Owner direction (2026-12-26): clients get **organized evidence** and do the
 reasoning themselves. EIX-1's pass (`MY_PA_PDI_ENRICHMENT_*`, default off)
 stores, per extraction job, a model summary with a deterministic scope line,
 topics, per-chunk notes, grounded key facts (each a literal value with the exact
-passage spans printing it; differing values of one subject share a
-`conflict_group` and are never reconciled) and the coverage of what the model
-read. EIX-2 serves them; it adds no table (migration `3f2f8e7a54d9` only admits
+passage spans printing it; differing values of one subject of a single-valued
+kind -- amount, date, percentage, duration, quantity, identifier -- share a
+`conflict_group` and are never reconciled; several parties, places or
+requirements are no conflict) and the coverage of what the model read. A part
+the model cannot read after three tries does not stop the document: the rest is
+read and summarised and the part stays a visible gap. EIX-2 serves them; it adds no table (migration `3f2f8e7a54d9` only admits
 the two new names in the audit vocabulary).
 
 **Currentness.** A file's enrichment is served only when its job is the current
@@ -204,10 +207,11 @@ note or fact of it is served, anywhere. A re-staged or changed file is therefore
 never described by its old text.
 
 **Status**, one per file: `enriched` (every part read and summarised),
-`partial` (notes in progress, or an over-cap document summarised with a visible
-gap), `pending` (switch on, nothing read yet), `empty` (no usable passage),
-`failed` (the job gave up), `stale` (above), `off` (switch off and nothing
-stored). `MY_PA_PDI_ENRICHMENT_ENABLED` only tells `off` from `pending`: stored
+`partial` (notes in progress, an over-cap document summarised with a visible
+gap, or one summarised with parts the model could not read), `pending` (switch
+on, nothing read yet), `empty` (no usable passage), `failed` (the job gave up;
+like `stale`, it serves no summary, topic, note or fact), `stale` (above),
+`off` (switch off and nothing stored). `MY_PA_PDI_ENRICHMENT_ENABLED` only tells `off` from `pending`: stored
 current enrichment is served whether the switch is on or off.
 
 **Fields.**
@@ -218,7 +222,8 @@ current enrichment is served whether the switch is on or off.
   kind priority: identifier, amount, date, quantity, requirement, duration,
   percentage, party, place, other; then stored order), `fact_count`,
   `conflict_count`, `coverage` (tier, complete, characters, passages, sections
-  and chunks read of total), `method` (`local_model`), `model`,
+  and chunks read of total, and `chunks_failed`: parts the model could not
+  read), `method` (`local_model`), `model`,
   `prompt_version`, `generated_at` and `label`. Every existing key is unchanged;
   `classification.summary` (the classifier's advisory summary) stays as it was.
 * `project_documents.corpus_search`: each hit keeps its excerpt and gains
@@ -228,22 +233,26 @@ current enrichment is served whether the switch is on or off.
   first. `include_enrichment: false` asks for lean hits.
 * `project_documents.facts` (new): the facts of the project's current
   enrichments, filtered by `query`, `kind`, `drive_id`, `path_prefix` and
-  `date_from`/`date_to` (on the fact's date). Ranked: an identifier whose value
+  `date_from`/`date_to` (on the fact's date). A number matches whatever its
+  thousands separators (`1250000` finds `$1,250,000` and the reverse). Ranked:
+  an identifier whose value
   is the query, then another exact value, then every query group in the value,
   then in the subject, then spread over the fact; within a tier more subject
   matches, then the newest observation, then a stable file digest and the stored
   order. Keyset paged (25, at most 50); the cursor is bound to the request, the
   caller's `project_documents.*` grants and the project's enrichment generation
-  (a cursor from before the enrichment changed is `conflict`). It ranks at most
+  (a cursor from before a job's served content -- facts, summary or input --
+  changed is `conflict`; the pass claiming and releasing jobs is not a change). It ranks at most
   5,000 candidate facts (newest observations first) and says
   `candidates_capped: true` past that; narrow the request then. Current only.
 * `project_documents.document` (new; `drive_id` and exact `path` from the
   register): the register record (identity, outline, types and CSI), the summary
   with `summary_citations`, `topics`, every chunk's `sections` (passage range
   and its first and last locator, notes, each cited label's locator and
-  citation), all facts (200 a page, `next_cursor`), `conflicts` grouped,
-  `coverage`, `gaps` (unread chunks, passages and characters, the extraction's
-  own gaps and truncation), method, model and prompt.
+  citation, and `read`: false for a part the model could not read), all facts
+  (200 a page, `next_cursor`), `conflicts` grouped, `coverage`, `gaps` (chunks
+  not yet read, `unreadable_chunks`, unread passages and characters, the
+  extraction's own gaps and truncation), method, model and prompt.
 
 Each fact carries `citations` (locator, quote, passage ordinal and citation)
 and `citation`, the platform's WP-CITE form. A native register file has no Graph

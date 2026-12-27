@@ -38,6 +38,7 @@ from my_pa.domain.project_documents.enrichment_reads import (
     enrichment_block,
     fact_payload,
     fact_sort_key,
+    match_strength,
     matching_facts,
     native_passage_citation,
     parse_label,
@@ -220,6 +221,7 @@ def test_a_current_block_has_the_designed_shape_and_label() -> None:
         "sections_read",
         "chunks_total",
         "chunks_done",
+        "chunks_failed",
     }
     facts = block["facts"]
     assert isinstance(facts, list) and len(facts) == 2
@@ -794,3 +796,62 @@ def test_an_unknown_document_is_not_found() -> None:
     reads = _reads(FakeRegister([]))
     with pytest.raises(NotFoundError):
         reads.document(DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path="nope.pdf"))
+
+
+# --- review R01: failed serves nothing, unreadable parts are gaps, numbers match ---------
+
+
+def test_a_failed_record_serves_no_content_like_a_stale_one() -> None:
+    failed = _record(status="failed")
+    block = enrichment_block(failed, [_fact(1)], enabled=True, drive_id=DRIVE, path=PATH)
+    assert block["status"] == "failed"
+    assert block["summary"] is None and block["summary_scope"] is None
+    assert block["topics"] == [] and block["facts"] == [] and block["coverage"] is None
+    repository = FakeRegister(
+        [_row(PATH, failed)], facts=[_fact(1)], notes=[NotesRecord(0, 1, 2, 10, "notes", ("P1",))]
+    )
+    answer = _reads(repository).document(
+        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+    )
+    enrichment = answer["enrichment"]
+    assert (enrichment["status"], enrichment["currentness"]) == ("failed", "current")
+    assert enrichment["summary"] is None and enrichment["facts"] == []
+    assert enrichment["sections"] == [] and "document_facts" not in repository.calls
+
+
+def test_an_unreadable_part_is_its_own_gap_and_its_section_says_so() -> None:
+    notes = [
+        NotesRecord(0, 1, 40, 8000, "Part one covers scope [P3].", ("P3",)),
+        NotesRecord(1, 41, 80, 8000, None, (), read=False),
+    ]
+    record = _record(
+        complete=False,
+        chunks_total=3,
+        chunks_done=1,
+        chunks_failed=1,
+        passages_total=100,
+        passages_read=40,
+        summary_scope="Based on 40% of the document; 1 of 3 parts not yet read; "
+        "1 of 3 parts could not be read",
+    )
+    repository = FakeRegister([_row(PATH, record)], facts=[_fact(1)], notes=notes)
+    answer = _reads(repository).document(
+        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+    )
+    enrichment = answer["enrichment"]
+    assert enrichment["status"] == "partial"
+    assert enrichment["gaps"]["unread_chunks"] == 1
+    assert enrichment["gaps"]["unreadable_chunks"] == 1
+    assert enrichment["coverage"]["chunks_failed"] == 1
+    assert [section["read"] for section in enrichment["sections"]] == [True, False]
+
+
+def test_a_number_matches_whatever_its_thousands_separators() -> None:
+    printed = _fact(1, "amount", "Contract sum", "$1,250,000", quote="Contract sum $1,250,000")
+    plain = _fact(2, "amount", "Allowance", "1250000", quote="Allowance 1250000")
+    other = _fact(3, "amount", "Bond", "$12,500", quote="Bond $12,500")
+    for query in ("1250000", "1,250,000", "$1,250,000"):
+        found = matching_facts([printed, plain, other], parse_query(query), limit=5)
+        assert sorted(f.ordinal for f in found) == [1, 2], query
+        strengths = [match_strength(f, parse_query(query)) for f in (printed, plain)]
+        assert all(s is not None and s.exact == 1 for s in strengths), query

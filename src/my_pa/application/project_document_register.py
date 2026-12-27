@@ -715,7 +715,9 @@ class ProjectDocumentRegisterReads:
                 "file": identity,
                 "enrichment": {
                     "status": status.value,
-                    "currentness": "stale" if record is not None else "none",
+                    "currentness": "none"
+                    if record is None
+                    else ("current" if record.current else "stale"),
                     "summary": None,
                     "summary_scope": None,
                     "summary_citations": [],
@@ -844,6 +846,7 @@ def _section(
         "last_locator": locators.get(item.last_ordinal),
         "chars": item.chars,
         "notes": item.notes,
+        "read": item.read,
         "citations": [
             {
                 "label": label,
@@ -881,7 +884,8 @@ def _gaps(record: StoredEnrichment, identity: Mapping[str, object]) -> dict[str,
     gaps = extraction.get("gaps") if isinstance(extraction, Mapping) else None
     truncated = extraction.get("truncated") if isinstance(extraction, Mapping) else None
     return {
-        "unread_chunks": max(record.chunks_total - record.chunks_done, 0),
+        "unread_chunks": max(record.chunks_total - record.chunks_done - record.chunks_failed, 0),
+        "unreadable_chunks": record.chunks_failed,
         "unread_passages": max(record.passages_total - record.passages_read, 0),
         "unread_chars": max(record.chars_total - record.chars_read, 0),
         "extraction_gaps": list(gaps) if isinstance(gaps, list) else [],

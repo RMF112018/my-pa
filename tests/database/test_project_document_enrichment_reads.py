@@ -13,7 +13,7 @@ path and byte is SYNTHETIC.
 from __future__ import annotations
 
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Final
 
 import pytest
@@ -28,6 +28,9 @@ from my_pa.application.project_document_register import (
     FactsRequest,
     ProjectDocumentRegisterReads,
     RegisterRequest,
+)
+from my_pa.infrastructure.persistence.project_document_enrichment import (
+    SqlProjectDocumentEnrichmentStore,
 )
 from my_pa.infrastructure.persistence.project_document_register import (
     SqlProjectDocumentRegister,
@@ -346,12 +349,28 @@ def test_the_facts_read_filters_ranks_and_pages(eworld: EWorld) -> None:
     )
     assert {item["value"] for item in identifiers["facts"]} == {"A-101", "A-102"}
     first = _call(engine, "facts", FactsRequest.build(project_id=project_id, limit=2))
-    # A new enrichment generation refuses an old cursor.
+    # A claim and its release (lease churn) leave the content, and the cursor, valid.
+    key = tuple(jobs[1][name] for name in _KEY[1:])
+    clock = eworld.x.world.clock
+    with engine.begin() as connection:
+        store = SqlProjectDocumentEnrichmentStore(connection)
+        later = clock() + timedelta(minutes=5)
+        assert store.claim(PRINCIPAL, [key], lease_until=later + timedelta(hours=1), now=later)
+        assert store.release(PRINCIPAL, [key], later + timedelta(minutes=1)) == 1
+    after = next(j for j in _jobs(engine) if all(j[n] == jobs[1][n] for n in _KEY))
+    assert after["updated_at"] > jobs[1]["updated_at"]  # the old generation would conflict
+    resumed = _call(
+        engine,
+        "facts",
+        FactsRequest.build(project_id=project_id, limit=2, cursor=first["next_cursor"]),
+    )
+    assert resumed["facts"]
+    # A change of served content (a new enrichment generation) refuses an old cursor.
     with engine.begin() as connection:
         connection.execute(
             update(pdi_enrichment_jobs)
             .where(*(pdi_enrichment_jobs.c[name] == jobs[1][name] for name in _KEY))
-            .values(updated_at=pdi_enrichment_jobs.c.updated_at + text("interval '1 minute'"))
+            .values(content_at=pdi_enrichment_jobs.c.content_at + text("interval '1 minute'"))
         )
     with pytest.raises(ConflictError):
         _call(
@@ -359,6 +378,53 @@ def test_the_facts_read_filters_ranks_and_pages(eworld: EWorld) -> None:
             "facts",
             FactsRequest.build(project_id=project_id, limit=2, cursor=first["next_cursor"]),
         )
+
+
+def test_a_number_is_found_whatever_its_thousands_separators(eworld: EWorld) -> None:
+    engine, project_id, jobs = _enriched_world(eworld)
+    _plant(
+        engine,
+        jobs[0],
+        [
+            {"kind": "amount", "subject": "Contract sum", "value": "$1,250,000"},
+            {"kind": "amount", "subject": "Allowance", "value": "1250000"},
+            {"kind": "amount", "subject": "Bond", "value": "$12,500"},
+        ],
+    )
+    for query in ("1250000", "1,250,000", "$1,250,000"):
+        found = _call(engine, "facts", FactsRequest.build(project_id=project_id, query=query))
+        values = list(dict.fromkeys(item["value"] for item in found["facts"]))
+        assert sorted(values) == ["$1,250,000", "1250000"], query
+        # Both print the query's number exactly: an exact value ranks first either way.
+        assert found["facts"][0]["value"] in {"$1,250,000", "1250000"}
+
+
+def test_a_failed_job_serves_no_content(eworld: EWorld) -> None:
+    engine, project_id, jobs = _enriched_world(eworld)
+    _plant(engine, jobs[0], [{"kind": "identifier", "subject": "Sheet", "value": "F-404"}])
+    query = FactsRequest.build(project_id=project_id, query="F-404")
+    assert _call(engine, "facts", query)["facts"]
+    with engine.begin() as connection:
+        connection.execute(
+            update(pdi_enrichment_jobs)
+            .where(*(pdi_enrichment_jobs.c[name] == jobs[0][name] for name in _KEY))
+            .values(status="failed", reason="retries_exhausted", complete=False)
+        )
+    assert _call(engine, "facts", query)["facts"] == []
+    record = _record_of(_records(engine, project_id), jobs[0])
+    block = record["enrichment"]
+    assert block["status"] == "failed"
+    assert block["summary"] is None and block["facts"] == [] and block["topics"] == []
+    document = _call(
+        engine,
+        "document",
+        DocumentRequest.build(
+            project_id=project_id, drive_id=record["drive_id"], path=record["path"]
+        ),
+    )
+    served = document["enrichment"]
+    assert (served["status"], served["currentness"]) == ("failed", "current")
+    assert served["summary"] is None and served["facts"] == [] and served["sections"] == []
 
 
 def test_another_principal_sees_nothing_and_counts_nothing(eworld: EWorld) -> None:

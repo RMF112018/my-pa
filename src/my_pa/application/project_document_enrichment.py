@@ -43,6 +43,20 @@ until the prompt version or model changes. Any other fault is the job's counted
 failure. There is no cloud fallback: the only model this service reaches is the
 local-model port it is given.
 
+**One part never stops a document.** A notes call that fails (refused answer,
+or a failed call while the runtime answers) marks that part failed and the run
+goes on to the next part; the part is tried again at later passes, at most
+`MAX_PART_FAILURES` times, then the synthesis runs over the parts read and the
+gap is shown (`Coverage.chunks_failed`); the document is never `complete`. Two
+failed calls in a row end the run (the model may be failing as a whole), and a
+run that read nothing counts a model failure as above, so a model that answers
+nothing usable still gives up.
+
+**One job never stops the pass.** Anything raised after a job is started, in
+the enrichment or in recording it (`finish`), is that job's counted failure,
+recorded in a fresh transaction; the pass goes on to the next job and no job is
+left leased by it.
+
 `run(dry_run=True)` reads the queue and reports what would be enqueued and
 enriched, with the budgets; it writes nothing and calls no model.
 """
@@ -77,9 +91,11 @@ from my_pa.domain.project_documents.classification import (
     input_marker,
 )
 from my_pa.domain.project_documents.enrichment import (
+    BLOCK_SEPARATOR,
     ENRICHER_ID,
     ENRICHER_VERSION,
     Candidate,
+    Chunk,
     ChunkRecord,
     Coverage,
     EnrichmentKey,
@@ -104,6 +120,7 @@ from my_pa.domain.project_documents.enrichment import (
     units_chars,
 )
 from my_pa.domain.project_documents.enrichment_model import (
+    DIGEST_HEAD,
     DIGEST_SCHEMA,
     DIGEST_TASK,
     NOTES_SCHEMA,
@@ -121,6 +138,7 @@ from my_pa.domain.project_documents.enrichment_model import (
     shown_units,
     summary_prompt,
     summary_schema,
+    synthesis_notes_head,
     system_prompt,
 )
 from my_pa.domain.project_documents.extraction import (
@@ -257,6 +275,10 @@ class _Run:
     #: `call_failed` or `bad_output` (the run stops there).
     stop: str | None = None
     dropped: Counter[str] = field(default_factory=Counter)
+    #: Notes calls that failed (each part recorded failed), and the last reason.
+    part_failures: int = 0
+    in_a_row: int = 0
+    last_failure: str | None = None
 
 
 class _Stop(Exception):  # noqa: N818 - control flow, never escapes the service
@@ -511,8 +533,21 @@ class ProjectDocumentEnrichment:
             # Anything after `start` that raised is recorded, never a silent release.
             report.counts["enricher_raised"] += 1
             result = self._failed(candidate.job, started, clock)
-        with self._sessions() as session:
-            session.finish(principal_id, candidate.key, result)
+        try:
+            with self._sessions() as session:
+                session.finish(principal_id, candidate.key, result)
+        except Exception:
+            # Recording the run failed (its transaction rolled back): record the job's
+            # counted failure alone, in a fresh transaction, and go on to the next job.
+            report.counts["finish_raised"] += 1
+            result = self._failed(candidate.job, started, clock)
+            try:
+                with self._sessions() as session:
+                    session.finish(principal_id, candidate.key, result)
+            except Exception:
+                # Even that failed: the lease runs out and recovery counts the failure.
+                report.counts["failure_unrecorded"] += 1
+                return
         report.counts[f"job_{result.status.value}"] += 1
         if result.coverage is not None and result.coverage.complete:
             report.counts["job_complete"] += 1
@@ -563,7 +598,9 @@ class ProjectDocumentEnrichment:
         reset = job.plan_marker != plan.marker
         if reset:
             stored = []
-        notes = {record.index: record for record in stored if record.level == 1}
+        notes = {record.index: record for record in stored if record.level == 1 and record.read}
+        failed = {r.index: r for r in stored if r.level == 1 and not r.read}
+        unreadable = {index for index, record in failed.items() if record.unreadable}
         digests = {(r.level, r.index): r for r in stored if r.level >= 2}
         run = _Run(calls_left=min(settings.max_calls_per_document, state.calls_left))
         new_chunks: list[ChunkRecord] = []
@@ -571,27 +608,37 @@ class ProjectDocumentEnrichment:
         over_cap = total > settings.max_chunks_per_document
         synthesized_before = job.synthesized and not reset
         if plan.tier is Tier.HIERARCHICAL:
-            for index in plan.order:
-                if index in notes:
-                    continue
+            # Parts never tried first, then the failed parts still to be retried.
+            fresh = [i for i in plan.order if i not in notes and i not in failed]
+            retry = [i for i in plan.order if i in failed and i not in unreadable]
+            for index in (*fresh, *retry):
                 if (
                     over_cap
                     and not synthesized_before
-                    and len(notes) >= settings.max_chunks_per_document
+                    and len(notes) + len(unreadable) >= settings.max_chunks_per_document
                 ):
                     break
-                record = self._notes(plan, index, state, run, report)
+                record = self._notes(plan, index, failed.get(index), state, run, report)
                 if record is None:
                     break
-                notes[index] = record
                 new_chunks.append(record)
+                if record.read:
+                    notes[index] = record
+                    failed.pop(index, None)
+                else:
+                    failed[index] = record
+                    if record.unreadable:
+                        unreadable.add(index)
+                if run.stop is not None:
+                    break
+        settled = len(notes) + len(unreadable) == total
         want_summary = run.stop is None and (
             plan.tier is Tier.WHOLE
-            or len(notes) == total
+            or settled
             or (
                 over_cap
                 and not synthesized_before
-                and len(notes) >= settings.max_chunks_per_document
+                and len(notes) + len(unreadable) >= settings.max_chunks_per_document
             )
         )
         summary: Summary | None = None
@@ -606,11 +653,15 @@ class ProjectDocumentEnrichment:
         )
         if not complete and not reset and summary is None:
             complete = job.complete
-        coverage = coverage_of(plan, notes, synthesized=complete)
+        if run.stop is None and not run.successes and run.part_failures:
+            # A run that read nothing is the model's failure, as one stopped by it.
+            run.stop = run.last_failure
+        coverage = coverage_of(plan, notes, synthesized=complete, failed=unreadable)
         if summary is not None:
             summary = Summary(summary.text, coverage.scope, summary.evidence, summary.topics)
         facts = None
-        if new_chunks or summary is not None or reset:
+        # A failed part adds no fact: the stored facts (and the facts read's cursor) stand.
+        if any(record.read for record in new_chunks) or summary is not None or reset:
             chunk_facts = (fact for record in notes.values() for fact in record.facts)
             facts = merge_facts(key, (*chunk_facts, *whole_facts))
         return self._result(
@@ -618,6 +669,7 @@ class ProjectDocumentEnrichment:
             plan,
             coverage,
             run,
+            settled=summary is not None and settled,
             reset=reset,
             has_summary=summary is not None or synthesized_before,
             summary=summary,
@@ -635,6 +687,7 @@ class ProjectDocumentEnrichment:
         coverage: Coverage,
         run: _Run,
         *,
+        settled: bool,
         reset: bool,
         has_summary: bool,
         summary: Summary | None,
@@ -663,7 +716,8 @@ class ProjectDocumentEnrichment:
             else:
                 model_state = ModelState.RETRY
                 next_at = backoff(failures, now)
-        elif coverage.complete:
+        elif coverage.complete or settled:
+            # Every part read, or the parts left unreadable, and the synthesis stored.
             model_state = ModelState.DONE
         else:
             model_state = ModelState.PENDING
@@ -757,7 +811,9 @@ class ProjectDocumentEnrichment:
             system=system,
             user=user,
             json_schema=schema,
-            max_input_chars=max(1, len(user)),
+            # The planned bound, never the prompt's own length: a prompt longer than
+            # planned is cut by the runtime and reported (`input_truncated`), below.
+            max_input_chars=settings.chunk_chars,
             num_ctx=settings.num_ctx,
         )
         try:
@@ -784,10 +840,18 @@ class ProjectDocumentEnrichment:
         return answer
 
     def _notes(
-        self, plan: Plan, index: int, state: _Pass, run: _Run, report: EnrichmentReport
+        self,
+        plan: Plan,
+        index: int,
+        before: ChunkRecord | None,
+        state: _Pass,
+        run: _Run,
+        report: EnrichmentReport,
     ) -> ChunkRecord | None:
+        """The part's notes, or its failure record; `None` when the run stopped first."""
         chunk = plan.chunks[index]
         shown = shown_pieces(chunk.pieces)
+        failures = 0 if before is None else before.failures
         try:
             answer = self._judge(
                 NOTES_TASK,
@@ -799,13 +863,16 @@ class ProjectDocumentEnrichment:
             )
             parsed = parse_notes(answer.output, shown, model=self._settings.judge_model)
         except _Stop:
-            return None
+            if run.stop not in ("bad_output", "call_failed"):
+                return None
+            return self._part_failed(chunk, failures, run, report)
         except ModelOutputError:
             report.counts["model_parse_refused"] += 1
             run.stop = "bad_output"
-            return None
+            return self._part_failed(chunk, failures, run, report)
         report.counts["calls_notes"] += 1
         run.successes += 1
+        run.in_a_row = 0
         run.dropped.update(parsed.dropped)
         return ChunkRecord(
             level=1,
@@ -819,7 +886,36 @@ class ProjectDocumentEnrichment:
             prompt_version=PROMPT_VERSION,
             model=self._settings.judge_model,
             done_at=self._clock(),
+            failures=failures,
         )
+
+    def _part_failed(
+        self, chunk: Chunk, failures: int, run: _Run, report: EnrichmentReport
+    ) -> ChunkRecord:
+        """One part's failed notes call: recorded, and the run goes on unless it was the
+        second failure in a row (`run.stop` is kept set then)."""
+        reason = run.stop or "bad_output"
+        run.part_failures += 1
+        run.in_a_row += 1
+        run.last_failure = reason
+        run.stop = reason if run.in_a_row >= 2 else None
+        record = ChunkRecord(
+            level=1,
+            index=chunk.index,
+            first_ordinal=chunk.first_ordinal,
+            last_ordinal=chunk.last_ordinal,
+            chars=chunk.chars,
+            notes_text=None,
+            prompt_version=PROMPT_VERSION,
+            model=self._settings.judge_model,
+            done_at=self._clock(),
+            read=False,
+            failures=failures + 1,
+        )
+        report.counts[f"part_{reason}"] += 1
+        if record.unreadable:
+            report.counts["part_unreadable"] += 1
+        return record
 
     def _synthesis(
         self,
@@ -841,10 +937,17 @@ class ProjectDocumentEnrichment:
         else:
             units = chunk_units(notes.values())
             level = 1
-            while units_chars(units) > plan.chunk_chars and len(units) > 1:
+            # The synthesis prompt (outline, head and every unit) fits `chunk_chars`, and
+            # so does each digest prompt; a level that folds nothing ends the folding.
+            room = plan.chunk_chars - len(synthesis_notes_head(outline)) + len(BLOCK_SEPARATOR)
+            digest_room = plan.chunk_chars - len(DIGEST_HEAD) + len(BLOCK_SEPARATOR)
+            while units_chars(units) > room and len(units) > 1:
+                groups = digest_groups(units, digest_room)
+                if len(groups) == len(units):
+                    break
                 level += 1
                 folded: list[Unit] = []
-                for position, group in enumerate(digest_groups(units, plan.chunk_chars)):
+                for position, group in enumerate(groups):
                     covers = tuple(unit.label for unit in group)
                     record = digests.get((level, position))
                     if record is None or record.covers != covers:

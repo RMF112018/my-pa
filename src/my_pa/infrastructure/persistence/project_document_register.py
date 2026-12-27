@@ -37,7 +37,7 @@ from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentRegisterRepository
 from my_pa.domain.project_documents.classification import Evidence
-from my_pa.domain.project_documents.enrichment import ENRICHER_ID, ENRICHER_VERSION
+from my_pa.domain.project_documents.enrichment import ENRICHER_ID, ENRICHER_VERSION, JobState
 from my_pa.domain.project_documents.enrichment_reads import (
     KIND_PRIORITY,
     FactCandidate,
@@ -282,6 +282,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 enrichment_jobs.c.sections_read,
                 enrichment_jobs.c.chunks_total,
                 enrichment_jobs.c.chunks_done,
+                enrichment_jobs.c.chunks_failed,
                 enrichment_jobs.c.summary_text,
                 enrichment_jobs.c.summary_scope,
                 enrichment_jobs.c.summary_evidence,
@@ -383,6 +384,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 en.c.sections_read.label("en_sections_read"),
                 en.c.chunks_total.label("en_chunks_total"),
                 en.c.chunks_done.label("en_chunks_done"),
+                en.c.chunks_failed.label("en_chunks_failed"),
                 en.c.summary_text.label("en_summary"),
                 en.c.summary_scope.label("en_scope"),
                 en.c.summary_evidence.label("en_evidence"),
@@ -712,6 +714,8 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                         enrichment_jobs.c.enricher_id == ENRICHER_ID,
                         enrichment_jobs.c.enricher_version == ENRICHER_VERSION,
                         enrichment_jobs.c.input_marker == _marker(ej),
+                        # A failed job serves no content (`enrichment_reads.serves_content`).
+                        enrichment_jobs.c.status != JobState.FAILED.value,
                     ),
                 )
                 .join(
@@ -775,9 +779,11 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         ]
 
     def enrichment_generation(self, principal_id: str, project_id: str) -> str:
-        """A token that changes whenever the project's enrichment jobs change."""
+        """A token that changes whenever the served content of the project's enrichment
+        jobs changes (a job added or dropped, its facts, summary or input), never on a
+        claim, a release or a lease (`content_at`)."""
         row = self._connection.execute(
-            select(func.count(), func.max(enrichment_jobs.c.updated_at)).where(
+            select(func.count(), func.max(enrichment_jobs.c.content_at)).where(
                 self._mine(enrichment_jobs, principal_id, project_id),
                 enrichment_jobs.c.enricher_id == ENRICHER_ID,
                 enrichment_jobs.c.enricher_version == ENRICHER_VERSION,
@@ -849,6 +855,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 chars=row.chars,
                 notes=row.notes_text,
                 labels=tuple(str(label) for label in (row.notes_evidence or ())),
+                read=bool(row.read),
             )
             for row in rows
         ]
@@ -934,6 +941,7 @@ def _stored(row: Row[Any]) -> StoredEnrichment | None:
         sections_read=int(row.en_sections_read),
         chunks_total=int(row.en_chunks_total),
         chunks_done=int(row.en_chunks_done),
+        chunks_failed=int(row.en_chunks_failed),
         summary_text=row.en_summary,
         summary_scope=row.en_scope,
         summary_evidence=tuple(item for item in evidence if isinstance(item, dict)),
@@ -957,11 +965,17 @@ def _marker(ej: Any) -> ColumnElement[str]:  # noqa: ANN401
     return basis + literal(":") + sql_cast(func.coalesce(ej.c.staged_attempt, 0), Text)
 
 
+#: A thousands separator between digits (`enrichment_reads.number_form`'s rule).
+_THOUSANDS_SQL: Final = "([0-9])[,'\u00a0\u202f\u2009](?=[0-9]{3}(?![0-9]))"
+
+
 def _haystack() -> ColumnElement[str]:
-    """A fact's searchable text: subject, value, condition and evidence (quotes)."""
-    return func.concat_ws(
+    """A fact's searchable text: subject, value, condition and evidence (quotes), then
+    the same with thousands separators dropped, so `1250000` finds `$1,250,000`."""
+    text = func.concat_ws(
         " ", facts_.c.subject, facts_.c.value, facts_.c.condition, sql_cast(facts_.c.evidence, Text)
     )
+    return func.concat_ws(" ", text, func.regexp_replace(text, _THOUSANDS_SQL, "\\1", "g"))
 
 
 def _fact(row: Row[Any]) -> ServedFact:

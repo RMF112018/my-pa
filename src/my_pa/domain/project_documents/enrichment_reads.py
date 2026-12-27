@@ -11,11 +11,14 @@ reasoning: ranked, cited facts with coverage, currentness and conflicts marked.
 
 * `off` -- the enrichment switch is off and nothing is stored for this version;
 * `pending` -- the switch is on and nothing is read yet (or no record);
-* `partial` -- part of the document is read (notes in progress, or an
-  over-cap document summarised with a visible gap);
+* `partial` -- part of the document is read (notes in progress, an over-cap
+  document summarised with a visible gap, or one summarised with parts the
+  model could not read: `coverage.chunks_failed`);
 * `enriched` -- every part read and summarised;
 * `empty` -- the document has no usable passage;
-* `failed` -- the job gave up (`retries_exhausted`);
+* `failed` -- the job gave up (`retries_exhausted`). Like a stale record, a
+  failed one serves **no** summary, topics or facts: what it stored before it
+  failed is not vouched for as current;
 * `stale` -- a record exists but was built from another input than the current
   extraction's (`classification.input_marker`), or the file's observation is
   not current. A stale record serves **no** summary, topics or facts: stale
@@ -33,7 +36,10 @@ priority (`KIND_PRIORITY`), then stored order. A corpus search hit shows up to
 (`reads.parse_query`), strongest first (`match_strength`). The facts read ranks
 exact identifier and value matches first, then subject term matches, then the
 recency of the file's observation; ties fall to a stable digest of the file and
-the fact's stored order (`FactSortKey`).
+the fact's stored order (`FactSortKey`). Numbers match across their printed
+forms: thousands separators are dropped on both sides (`number_form`), so
+`1250000` finds `$1,250,000` and `1,250,000` finds `1250000`; an exact value
+compares the same way, currency symbols dropped too.
 
 Every model-written string (summary, topics, notes) and every document string
 (subject, value, quote, condition) is `private_local`; interaction capture
@@ -52,12 +58,18 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
+from functools import lru_cache
 from typing import Final
 
 from my_pa.domain.project_documents.citation import passage_citation
 from my_pa.domain.project_documents.classification import Evidence
 from my_pa.domain.project_documents.enrichment import FactKind, JobState
-from my_pa.domain.project_documents.reads import ParsedQuery, QueryGroup
+from my_pa.domain.project_documents.reads import (
+    ParsedQuery,
+    QueryGroup,
+    QueryRefusedError,
+    parse_query,
+)
 from my_pa.domain.project_documents.reads import _chunk_tokens as tokens_of
 
 __all__ = [
@@ -88,6 +100,7 @@ __all__ = [
     "match_strength",
     "matching_facts",
     "native_passage_citation",
+    "number_form",
     "parse_label",
     "served_status",
     "serves_content",
@@ -167,6 +180,8 @@ class StoredEnrichment:
     generated_at: datetime | None
     fact_count: int = 0
     conflict_count: int = 0
+    #: Parts the model could not read (a visible gap; never `complete`).
+    chunks_failed: int = 0
 
     @property
     def current(self) -> bool:
@@ -191,8 +206,9 @@ def served_status(record: StoredEnrichment | None, *, enabled: bool) -> ServedSt
 
 
 def serves_content(record: StoredEnrichment | None) -> bool:
-    """Only a current record's summary, topics and facts are ever served."""
-    return record is not None and record.current
+    """Only a current record's summary, topics and facts are ever served, and never a
+    failed one's (module docstring)."""
+    return record is not None and record.current and record.status != JobState.FAILED.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +263,8 @@ class NotesRecord:
     chars: int
     notes: str | None
     labels: tuple[str, ...]
+    #: False: the model could not read this part (yet); no notes.
+    read: bool = True
 
 
 def _name(path: str) -> str:
@@ -311,6 +329,7 @@ def coverage_payload(record: StoredEnrichment) -> dict[str, object]:
         "sections_read": record.sections_read,
         "chunks_total": record.chunks_total,
         "chunks_done": record.chunks_done,
+        "chunks_failed": record.chunks_failed,
     }
 
 
@@ -385,10 +404,30 @@ def conflict_groups(facts: Iterable[ServedFact]) -> list[dict[str, object]]:
 # --- matching -------------------------------------------------------------------------
 
 _SPACE: Final = re.compile(r"\s+")
+#: A thousands separator between digits (the SQL coarse filter drops the same).
+_THOUSANDS: Final = re.compile(r"(?<=\d)[,'\u00a0\u202f\u2009](?=\d{3}(?!\d))")
+_CURRENCY: Final = re.compile(r"[$\u20ac\u00a3\u00a5]")
 
 
 def _norm(value: str | None) -> str:
     return "" if value is None else _SPACE.sub(" ", value).strip().casefold()
+
+
+def number_form(text: str) -> str:
+    """`text` with thousands separators between digits dropped (`1,250,000` -> `1250000`)."""
+    return _THOUSANDS.sub("", text)
+
+
+def _exact_form(value: str | None) -> str:
+    return _norm(_CURRENCY.sub("", number_form(value or "")))
+
+
+def _tokens(text: str) -> tuple[str, ...]:
+    """The text's tokens, then its number form's when that differs (a separator
+    token never joins the two: the field is matched as one token sequence)."""
+    raw = tokens_of(text)
+    folded = tokens_of(number_form(text))
+    return raw if folded == raw else (*raw, "", *folded)
 
 
 def _contains(field: tuple[str, ...], form: tuple[str, ...]) -> bool:
@@ -419,19 +458,49 @@ class Strength:
     quote_groups: int
 
 
+@lru_cache(maxsize=256)
+def _variants(query: ParsedQuery) -> tuple[ParsedQuery, ...]:
+    """The query, then (when it differs) the query with its number forms folded."""
+    folded = number_form(query.text)
+    if folded == query.text:
+        return (query,)
+    try:
+        return (query, parse_query(folded))
+    except QueryRefusedError:
+        return (query,)
+
+
+def _best(fact: ServedFact, query: ParsedQuery) -> tuple[Strength, ParsedQuery] | None:
+    """The strongest match of `fact` to the query or its folded variant, and which."""
+    best: tuple[Strength, ParsedQuery] | None = None
+    for variant in _variants(query):
+        strength = _strength(fact, variant)
+        if strength is not None and (best is None or strength > best[0]):
+            best = (strength, variant)
+    return best
+
+
 def match_strength(fact: ServedFact, query: ParsedQuery) -> Strength | None:
-    """`None` unless every required group stands, as whole tokens, in the subject,
-    value, condition or a quote of `fact`; else how strongly it matches."""
-    value = tokens_of(fact.value)
-    subject = tokens_of(fact.subject)
-    quotes = tuple(token for quote in fact.quotes for token in (*tokens_of(quote), ""))
-    condition = tokens_of(fact.condition or "")
+    """`None` unless every required group of the query (or of its number-folded form,
+    `number_form`) stands, as whole tokens, in the subject, value, condition or a
+    quote of `fact`; else how strongly it matches."""
+    found = _best(fact, query)
+    return None if found is None else found[0]
+
+
+def _strength(fact: ServedFact, query: ParsedQuery) -> Strength | None:
+    value = _tokens(fact.value)
+    subject = _tokens(fact.subject)
+    quotes = tuple(token for quote in fact.quotes for token in (*_tokens(quote), ""))
+    condition = _tokens(fact.condition or "")
     fields = (value, subject, quotes, condition)
     for group in query.required:
         if not any(_group_in(group, field) for field in fields):
             return None
     exact = 0
-    if _norm(fact.value) == _norm(query.exact):
+    if _norm(fact.value) == _norm(query.exact) or (
+        _exact_form(fact.value) and _exact_form(fact.value) == _exact_form(query.exact)
+    ):
         exact = 2 if fact.kind == FactKind.IDENTIFIER.value else 1
     return Strength(
         exact=exact,
@@ -482,12 +551,13 @@ def fact_sort_key(
     stable = (file_digest(drive_id, path), fact.ordinal)
     if query is None:
         return (0, 0, -recency, *stable)
-    strength = match_strength(fact, query)
-    if strength is None:
+    found = _best(fact, query)
+    if found is None:
         return None
+    strength, query = found
     required = len(query.required)
-    value = tokens_of(fact.value)
-    subject = tokens_of(fact.subject)
+    value = _tokens(fact.value)
+    subject = _tokens(fact.subject)
     if strength.exact:
         tier = 2 - strength.exact
     elif all(_group_in(group, value) for group in query.required) and required:

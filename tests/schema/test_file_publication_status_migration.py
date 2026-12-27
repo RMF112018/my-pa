@@ -29,13 +29,15 @@ TABLE: Final = "file_publication_snapshots"
 (MIGRATION,) = (ROOT / "migrations" / "versions").glob(f"*_{REVISION}_*.py")
 _NAMESPACE: dict[str, object] = {}
 exec(compile(MIGRATION.read_text(), str(MIGRATION), "exec"), _NAMESPACE)  # noqa: S102
-#: The next revision's (WP7): its name, and what it adds to this table.
-LATER: Final = "files.publication.monitor"
+#: Names later revisions admit: WP7's, and EIX-2's two enrichment reads.
+LATER: Final = frozenset(
+    {"files.publication.monitor", "project_documents.facts", "project_documents.document"}
+)
 PREVIOUS: Final = str(_NAMESPACE["down_revision"])
 NEW: Final = {
     *(name.value for name in Capability if name.value.startswith("files.publication.")),
     *(name.value for name in Purpose if name.value.startswith("file_publication_")),
-} - {LATER}
+} - LATER
 
 
 def test_the_revision_is_frozen_and_grants_nothing() -> None:
@@ -117,7 +119,7 @@ def test_the_vocabulary_and_the_table_come_and_go_together(engine: Engine) -> No
     assert _there(engine)
     assert {name for each in after for name in after[each] - before[each]} == NEW
     assert all(before[each] <= after[each] for each in before)
-    assert after["capability_is_known"] >= {name.value for name in Capability} - {LATER}
+    assert after["capability_is_known"] >= {name.value for name in Capability} - LATER
     assert after["purpose_is_known"] >= {name.value for name in Purpose}
 
     command.downgrade(_config(), PREVIOUS)

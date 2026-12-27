@@ -29125,6 +29125,7 @@ pdi_enrichment_jobs = Table(
     Column("passages_read", Integer, nullable=False),
     Column("chunks_total", Integer, nullable=False),
     Column("chunks_done", Integer, nullable=False),
+    Column("chunks_failed", Integer, nullable=False),
     Column("sections_total", Integer, nullable=False),
     Column("sections_read", Integer, nullable=False),
     Column("complete", Boolean, nullable=False),
@@ -29136,6 +29137,9 @@ pdi_enrichment_jobs = Table(
     Column("dropped", JSONB, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    #: When the job's served content (summary, facts, input) last changed; a claim
+    #: or a release never moves it (the facts read's cursor generation).
+    Column("content_at", DateTime(timezone=True), nullable=False),
     Column("started_at", DateTime(timezone=True)),
     Column("finished_at", DateTime(timezone=True)),
     Column("enriched_at", DateTime(timezone=True)),
@@ -29168,6 +29172,9 @@ pdi_enrichment_chunks = Table(
     Column("prompt_version", Text, nullable=False),
     Column("model_name", Text, nullable=False),
     Column("done_at", DateTime(timezone=True), nullable=False),
+    #: False: the part's notes call failed `failures` times (no notes, no facts).
+    Column("read", Boolean, nullable=False),
+    Column("failures", Integer, nullable=False),
     PrimaryKeyConstraint(
         *_ENRICHMENT_JOB_KEY, "level", "chunk_index", name="pdi_enrichment_chunks_pkey"
     ),

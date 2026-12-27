@@ -483,7 +483,7 @@ def test_notes_too_long_for_one_call_are_folded_into_digests() -> None:
 def test_an_over_cap_document_is_summarised_with_a_visible_gap_then_finished() -> None:
     world = World()
     key = world.store.add(1, _pages(8))
-    world.run(chunk_chars=800, max_chunks_per_document=2, max_calls_per_document=3)
+    world.run(chunk_chars=900, max_chunks_per_document=2, max_calls_per_document=3)
     job = world.job(key)
     assert (job.status, job.complete, job.chunks_done, job.chunks_total) == (
         JobState.ENRICHED,
@@ -493,7 +493,7 @@ def test_an_over_cap_document_is_summarised_with_a_visible_gap_then_finished() -
     )
     summary = world.stored(key).summary
     assert summary is not None and summary.scope.endswith("2 of 4 parts not yet read")
-    world.run(chunk_chars=800, max_chunks_per_document=2, max_calls_per_document=3)
+    world.run(chunk_chars=900, max_chunks_per_document=2, max_calls_per_document=3)
     job = world.job(key)
     assert (job.status, job.complete, job.model_state) == (
         JobState.ENRICHED,
@@ -726,3 +726,186 @@ def test_status_reports_counts_and_budgets() -> None:
         "pdi-enrich-v1",
         "pdi-enrich-prompt-v1",
     )
+
+
+# --- one bad part, one bad job, and the prompt bound (review R01) ------------------------
+
+
+@dataclass
+class OneBadPart(ScriptedModel):
+    """Every notes call over the part holding `label` is refused (bad output)."""
+
+    label: str = "[P3]"
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        if request.task == "pdi_document_notes" and self.label in request.user:
+            self.calls.append(request)
+            raise LocalModelBadOutput
+        return super().judge(request)
+
+
+def test_one_part_that_always_fails_never_stops_the_rest_of_the_document() -> None:
+    world = World(model=OneBadPart())
+    key = world.store.add(1, _pages(10))
+    plan = plan_document(_pages(10), 1000)
+    bad = next(c.index for c in plan.chunks if any(p.label == "P3" for p in c.pieces))
+    assert len(plan.chunks) == 5
+    counts = world.run(chunk_chars=1000)
+    job = world.job(key)
+    # The first pass reads every other part; the bad one is recorded failed, once.
+    assert (job.status, job.model_state, job.chunks_done) == (
+        JobState.PARTIAL,
+        ModelState.PENDING,
+        4,
+    )
+    assert counts["part_bad_output"] == 1 and job.model_failures == 0
+    record = world.stored(key).chunks[(1, bad)]
+    assert (record.read, record.failures, record.notes_text, record.facts) == (
+        False,
+        1,
+        None,
+        (),
+    )
+    # A run whose only call is the failing part read nothing: a counted model failure
+    # with backoff, never an immediate retry at every pass.
+    world.clock.tick(timedelta(days=5))
+    world.run(chunk_chars=1000)
+    job = world.job(key)
+    assert (job.model_state, job.model_failures) == (ModelState.RETRY, 1)
+    assert job.model_next_attempt_at is not None
+    for _ in range(5):
+        world.clock.tick(timedelta(days=5))
+        world.run(chunk_chars=1000)
+    job = world.job(key)
+    tries = [r for r in world.model.calls if r.task == "pdi_document_notes" and "[P3]" in r.user]
+    assert len(tries) == 3  # MAX_PART_FAILURES, then never again
+    assert (job.status, job.model_state, job.complete, job.chunks_done) == (
+        JobState.ENRICHED,
+        ModelState.DONE,
+        False,
+        4,
+    )
+    assert world.stored(key).chunks[(1, bad)].unreadable
+    summary = world.stored(key).summary
+    assert summary is not None and summary.text == "A synthetic document."
+    assert summary.scope.endswith("; 1 of 5 parts could not be read")
+    assert world.model.tasks().count("summary") == 1
+    # Settled: never due again until the input, prompt or model changes.
+    assert world.run(chunk_chars=1000)["due"] == 0
+
+
+def test_a_part_read_at_its_retry_is_read_and_the_document_complete() -> None:
+    model = OneBadPart()
+    world = World(model=model)
+    key = world.store.add(1, _pages(10))
+    world.run(chunk_chars=1000)
+    model.label = "[never]"
+    world.clock.tick(timedelta(days=1))
+    world.run(chunk_chars=1000)
+    job = world.job(key)
+    assert (job.status, job.complete, job.chunks_done) == (JobState.ENRICHED, True, 5)
+    summary = world.stored(key).summary
+    assert summary is not None and summary.scope == "Based on 100% of 10 passages"
+
+
+def test_a_model_that_answers_nothing_usable_still_gives_up() -> None:
+    world = World(model=OneBadPart(label="[P"))
+    key = world.store.add(1, _pages(10))
+    states = []
+    for _ in range(4):
+        counts = world.run(chunk_chars=1000)
+        job = world.job(key)
+        states.append((job.model_state.value, job.model_failures))
+        world.clock.tick(timedelta(days=5))
+    # Two failed parts in a row end each run; three runs that read nothing give up.
+    assert counts["due"] == 0
+    assert states == [("retry", 1), ("retry", 2), ("bad_output", 3), ("bad_output", 3)]
+    assert len(world.model.calls) == 6 and world.job(key).chunks_done == 0
+
+
+class FailingFinish(FakeStore):
+    """`finish` raises for the jobs in `refuse` (once each, or always)."""
+
+    def __init__(self, refuse: set[EnrichmentKey], *, always: bool = False) -> None:
+        super().__init__()
+        self.refuse = refuse
+        self.always = always
+
+    def finish(self, principal_id: str, key: EnrichmentKey, result: RunResult) -> None:
+        if key in self.refuse:
+            if not self.always:
+                self.refuse.discard(key)
+            raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+        super().finish(principal_id, key, result)
+
+
+def test_a_job_whose_record_cannot_be_written_never_stops_the_pass() -> None:
+    store = FailingFinish(set())
+    world = World(store=store)
+    first = store.add(1, _pages(3))
+    second = store.add(2, _pages(3))
+    store.refuse.add(first)
+    counts = world.run()
+    assert counts["finish_raised"] == 1 and counts["job_enriched"] == 1
+    # The first job's run is recorded as its counted failure; it holds no lease.
+    job = world.job(first)
+    assert (job.status, job.failures) == (JobState.QUEUED, 1)
+    assert world.job(second).status is JobState.ENRICHED and world.job(second).complete
+    store.always, store.refuse = True, {second}
+    world.store.rows[second].job = replace(
+        world.job(second), complete=False, model_state=ModelState.PENDING
+    )
+    assert world.run()["failure_unrecorded"] == 1
+
+
+def test_every_prompt_fits_chunk_chars_and_a_cut_would_be_reported() -> None:
+    passages = [
+        Passage(
+            n,
+            f"Synthetic/very/long/member/path/for/an/archive/file-{n}.txt#page 1",
+            "a short passage of text " + str(n),
+        )
+        for n in range(1, 700)
+    ]
+    world = World()
+    key = world.store.add(1, passages)
+    for _ in range(4):
+        world.run(chunk_chars=4000, max_calls_per_document=40, max_calls=60)
+    assert world.job(key).complete
+    assert {"notes", "summary"} <= set(world.model.tasks())
+    for request in world.model.calls:
+        # The runtime is told the planned bound, never the prompt's own length.
+        assert request.max_input_chars == 4000
+        assert len(request.user) <= 4000, request.task
+
+
+@dataclass
+class LongNotes(ScriptedModel):
+    """Notes and digests as long as the schema allows (700 characters)."""
+
+    def _answer(self, request: JudgeRequest) -> Mapping[str, object]:
+        answer = dict(super()._answer(request))
+        if request.task in ("pdi_document_notes", "pdi_document_digest"):
+            notes = answer["notes"]
+            assert isinstance(notes, Mapping)
+            answer["notes"] = {**notes, "text": "n" * 700}
+        return answer
+
+
+def test_long_notes_and_a_long_outline_still_fit_every_prompt() -> None:
+    passages = [
+        Passage(
+            n,
+            f"page {n}",
+            f"SECTION 0{n % 10} {n:02d} 00 - CAST IN PLACE CONCRETE PART {n}\nPART 1 GENERAL\n"
+            f"1.1 SUMMARY\nA. Section includes work {n}. " + "text " * 40,
+        )
+        for n in range(1, 60)
+    ]
+    world = World(model=LongNotes())
+    key = world.store.add(1, passages)
+    world.run(chunk_chars=5000, max_calls_per_document=40)
+    assert world.job(key).complete
+    tasks = world.model.tasks()
+    assert "digest" in tasks and tasks[-1] == "summary"
+    assert max(len(request.user) for request in world.model.calls) <= 5000

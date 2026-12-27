@@ -578,6 +578,10 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         # WP-NIX-5 stacks the MasterFormat CSI catalog.
         "masterformat_editions",
         "masterformat_codes",
+        # EIX-1 stacks the document enrichment queue, its notes and its facts.
+        "pdi_enrichment_jobs",
+        "pdi_enrichment_chunks",
+        "pdi_enrichment_facts",
     }
 )
 

@@ -9,16 +9,29 @@ of the document's characters, passages, parts and sections the model read.
 
 **Every section is read** (owner rule: size limits pace the work across passes
 and never cut content). The planner (`plan_document`) cuts the usable passages,
-in ordinal order, into chunks of at most `chunk_chars` characters; a passage
-longer than that is split on whitespace (`content.split_passage`, the indexing
-splitter), each part labelled `P<ordinal>.<part>`, every other passage
-`P<ordinal>`. Two tiers:
+in ordinal order, into chunks whose **whole prompt** is at most `chunk_chars`
+characters: each passage is shown as a block (`passage_block`: the
+`[label] (locator)` line, then its text) and the planner counts the head,
+every block and every separator, so no prompt it plans is longer (the calls
+send `chunk_chars` as the runtime's input bound, so a cut input is reported,
+never silent). A passage too long for one prompt is split on whitespace
+(`content.split_passage`, the indexing splitter), each part labelled
+`P<ordinal>.<part>`, every other passage `P<ordinal>`. Two tiers:
 
-* *whole* -- the document fits one chunk: one synthesis call reads all of it;
+* *whole* -- the document and its outline fit one synthesis prompt: one call
+  reads all of it;
 * *hierarchical* -- every chunk gets a notes call, then one synthesis call reads
   every chunk's notes (labelled `C<n>`, each mapped to its passages) and the
   deterministic outline. Notes too long for one call are first folded into
   digests (`G<level>.<n>`, `digest_groups`), level by level, never cut.
+
+**A part the model cannot read** (its notes answer is refused or the call
+fails while the runtime answers) does not stop the document: the part is
+recorded as failed (`ChunkRecord.read` false, its `failures` counted) and the
+other parts are read. It is tried again at later passes, at most
+`MAX_PART_FAILURES` times; then it is *unreadable*, the synthesis runs over the
+parts that were read, and the gap is shown (`Coverage.chunks_failed`, the scope
+line). Such a document is never `complete`.
 
 Notes calls run in a **balanced order** (`balanced_order`): across the
 document's sections (`section_of`: a page group, sheet, slide group, table,
@@ -31,9 +44,11 @@ read, with its unread part a visible gap (`Coverage.scope`), and again when the
 rest is read.
 
 **Facts** are merged (`merge_facts`): the same kind, subject, value, unit and
-condition is one fact with every evidence span; the same kind, subject and
-condition with different values are each kept and share a `conflict_group`.
-Nothing reconciles them.
+condition is one fact with every evidence span. For a single-valued kind
+(`SINGLE_VALUED`: an amount, date, percentage, duration, quantity or
+identifier), the same kind, subject and condition with different values are
+each kept and share a `conflict_group`; several parties, places or
+requirements of one subject are not a conflict. Nothing reconciles them.
 
 Nothing here reads a file, the database or a model. Staged text is untrusted
 evidence: it is matched, never interpreted or executed.
@@ -61,11 +76,15 @@ from my_pa.domain.project_documents.classification import (
 from my_pa.domain.project_documents.content import split_passage
 
 __all__ = [
+    "BLOCK_SEPARATOR",
     "CLAIMABLE",
     "ENRICHER_ID",
     "ENRICHER_VERSION",
     "MAX_OUTLINE_CHARS",
+    "MAX_PART_FAILURES",
+    "PASSAGES_HEAD",
     "SECTION_WINDOW",
+    "SINGLE_VALUED",
     "Candidate",
     "Chunk",
     "ChunkRecord",
@@ -92,7 +111,9 @@ __all__ = [
     "due",
     "fact_id",
     "merge_facts",
+    "outline_block",
     "outline_of",
+    "passage_block",
     "plan_document",
     "schedule",
     "section_of",
@@ -109,6 +130,12 @@ SECTION_WINDOW: Final = 20
 PAGES_PER_SECTION: Final = 10
 #: The most characters of deterministic outline one synthesis call is shown.
 MAX_OUTLINE_CHARS: Final = 4000
+#: How many failed notes calls one part gets before it is unreadable.
+MAX_PART_FAILURES: Final = 3
+#: The head of a prompt that shows passages (notes, and the whole tier's synthesis).
+PASSAGES_HEAD: Final = "Passages:\n\n"
+#: Between two shown blocks.
+BLOCK_SEPARATOR: Final = "\n\n"
 
 #: `(project_id, sha256, extractor_id, extractor_version, enricher_id, enricher_version)`.
 type EnrichmentKey = tuple[str, str, str, str, str, str]
@@ -183,6 +210,21 @@ class Modality(StrEnum):
 class Polarity(StrEnum):
     AFFIRMED = "affirmed"
     NEGATED = "negated"
+
+
+#: The kinds one subject (under one condition) has one value of: two different
+#: values are a conflict. A subject may have many parties, places, requirements
+#: or other facts, so those never conflict.
+SINGLE_VALUED: Final = frozenset(
+    {
+        FactKind.AMOUNT,
+        FactKind.DATE,
+        FactKind.PERCENTAGE,
+        FactKind.DURATION,
+        FactKind.QUANTITY,
+        FactKind.IDENTIFIER,
+    }
+)
 
 
 # --- sections and the planner ---------------------------------------------------------
@@ -297,6 +339,21 @@ def _heading(text: str) -> str:
     return ""
 
 
+def passage_block(label: str, locator: str, text: str) -> str:
+    """How one passage piece is shown in a prompt (the planner counts exactly this)."""
+    return f"[{label}] ({locator})\n{text}"
+
+
+def _cost(piece: Piece) -> int:
+    """The prompt characters one piece takes: its block and one separator."""
+    return len(passage_block(piece.label, piece.locator, piece.text)) + len(BLOCK_SEPARATOR)
+
+
+#: A prompt of shown blocks is its head and the blocks joined by separators: the
+#: head minus the one separator the last block does not have, plus every cost.
+_PROMPT_BASE: Final = len(PASSAGES_HEAD) - len(BLOCK_SEPARATOR)
+
+
 def _pieces(passages: Sequence[Passage], chunk_chars: int) -> list[Piece]:
     found: list[Piece] = []
     for passage in sorted(passages, key=lambda p: p.ordinal):
@@ -304,7 +361,8 @@ def _pieces(passages: Sequence[Passage], chunk_chars: int) -> list[Piece]:
             continue
         section = section_of(passage.locator, passage.ordinal)
         heading = _heading(passage.text)
-        if len(passage.text) <= chunk_chars:
+        whole = len(passage_block(f"P{passage.ordinal}", passage.locator, passage.text))
+        if len(PASSAGES_HEAD) + whole <= chunk_chars:
             found.append(
                 Piece(
                     f"P{passage.ordinal}",
@@ -318,7 +376,12 @@ def _pieces(passages: Sequence[Passage], chunk_chars: int) -> list[Piece]:
                 )
             )
             continue
-        for part, (start, end) in enumerate(split_passage(passage.text, chunk_chars), 1):
+        # A part's label is at most `P<ordinal>.<len(text)>` long: its text gets what the
+        # head and that block line leave (a locator is at most 300 characters, and the
+        # configured `chunk_chars` at least 4,000, so there is always room).
+        widest = len(passage_block(f"P{passage.ordinal}.{len(passage.text)}", passage.locator, ""))
+        room = max(1, chunk_chars - len(PASSAGES_HEAD) - widest)
+        for part, (start, end) in enumerate(split_passage(passage.text, room), 1):
             found.append(
                 Piece(
                     f"P{passage.ordinal}.{part}",
@@ -363,21 +426,30 @@ def balanced_order(chunks: Sequence[Chunk]) -> tuple[int, ...]:
 
 
 def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
-    """The plan for one document's usable passages (module docstring)."""
+    """The plan for one document's usable passages (module docstring).
+
+    Each chunk's notes prompt (`PASSAGES_HEAD` and its blocks) is at most
+    `chunk_chars` characters. The document is *whole* when the synthesis prompt
+    (the outline block, then the same passages) fits `chunk_chars` too.
+    """
     if chunk_chars < 1:
         raise ValueError("chunk_chars must be positive")
     pieces = _pieces(passages, chunk_chars)
     chunks: list[Chunk] = []
     current: list[Piece] = []
-    size = 0
+    size = _PROMPT_BASE
     for piece in pieces:
-        if current and size + len(piece.text) > chunk_chars:
+        if current and size + _cost(piece) > chunk_chars:
             chunks.append(Chunk(len(chunks), tuple(current)))
-            current, size = [], 0
+            current, size = [], _PROMPT_BASE
         current.append(piece)
-        size += len(piece.text)
+        size += _cost(piece)
     if current:
         chunks.append(Chunk(len(chunks), tuple(current)))
+    whole = len(chunks) == 1 and (
+        len(outline_block(outline_of(passages))) + _PROMPT_BASE + sum(map(_cost, pieces))
+        <= chunk_chars
+    )
     passage_chunks: dict[int, set[int]] = {}
     section_passages: dict[str, set[int]] = {}
     for chunk in chunks:
@@ -386,7 +458,7 @@ def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
             section_passages.setdefault(piece.section, set()).add(piece.ordinal)
     total = sum(len(piece.text) for piece in pieces)
     return Plan(
-        tier=Tier.WHOLE if len(chunks) <= 1 else Tier.HIERARCHICAL,
+        tier=Tier.WHOLE if whole or not chunks else Tier.HIERARCHICAL,
         chunk_chars=chunk_chars,
         chunks=tuple(chunks),
         order=balanced_order(chunks),
@@ -415,6 +487,11 @@ def outline_of(passages: Sequence[Passage]) -> tuple[str, ...]:
     return tuple(lines)
 
 
+def outline_block(outline: Sequence[str]) -> str:
+    """How the outline heads a synthesis prompt (the planner and the synthesis count it)."""
+    return "Outline:\n" + ("\n".join(f"- {line}" for line in outline) or "(none)") + "\n\n"
+
+
 # --- coverage -------------------------------------------------------------------------
 
 
@@ -433,10 +510,13 @@ class Coverage:
     sections_read: int
     #: Every chunk read and the synthesis over all of them stored.
     complete: bool
+    #: Parts the model could not read (`MAX_PART_FAILURES` failed calls each).
+    chunks_failed: int = 0
 
     @property
     def unread_chunks(self) -> int:
-        return self.chunks_total - self.chunks_done
+        """Parts not read yet and still to be tried (the unreadable ones excluded)."""
+        return self.chunks_total - self.chunks_done - self.chunks_failed
 
     @property
     def scope(self) -> str:
@@ -445,15 +525,21 @@ class Coverage:
             noun = "passage" if self.passages_total == 1 else "passages"
             return f"Based on 100% of {self.passages_total} {noun}"
         share = 0 if self.chars_total == 0 else (self.chars_read * 100) // self.chars_total
-        return (
-            f"Based on {min(share, 99)}% of the document; {self.unread_chunks} of "
-            f"{self.chunks_total} parts not yet read"
-        )
+        gaps: list[str] = []
+        if self.unread_chunks or not self.chunks_failed:
+            gaps.append(f"{self.unread_chunks} of {self.chunks_total} parts not yet read")
+        if self.chunks_failed:
+            gaps.append(f"{self.chunks_failed} of {self.chunks_total} parts could not be read")
+        return f"Based on {min(share, 99)}% of the document; " + "; ".join(gaps)
 
 
-def coverage_of(plan: Plan, done: Iterable[int], *, synthesized: bool) -> Coverage:
-    """Coverage of `plan` with the chunks `done` read (a whole-tier plan reads at synthesis)."""
+def coverage_of(
+    plan: Plan, done: Iterable[int], *, synthesized: bool, failed: Iterable[int] = ()
+) -> Coverage:
+    """Coverage of `plan` with the chunks `done` read (a whole-tier plan reads at synthesis)
+    and the chunks `failed` given up as unreadable."""
     read = set(done)
+    unreadable = set(failed) - read
     if plan.tier is Tier.WHOLE:
         read = {chunk.index for chunk in plan.chunks} if synthesized else set()
     chars = sum(plan.chunks[index].chars for index in read if index < len(plan.chunks))
@@ -473,6 +559,7 @@ def coverage_of(plan: Plan, done: Iterable[int], *, synthesized: bool) -> Covera
         sections_total=len(plan.sections),
         sections_read=sections_read,
         complete=complete,
+        chunks_failed=len(unreadable) if plan.tier is Tier.HIERARCHICAL else 0,
     )
 
 
@@ -508,8 +595,9 @@ def units_chars(units: Sequence[Unit]) -> int:
 
 
 def chunk_units(records: Iterable[ChunkRecord]) -> tuple[Unit, ...]:
-    """The level-1 notes units, in document order (a chunk with no kept notes says so)."""
-    found = sorted((r for r in records if r.level == 1), key=lambda r: r.index)
+    """The level-1 notes units of the parts read, in document order (a read chunk with
+    no kept notes says so; an unread or unreadable part is no unit)."""
+    found = sorted((r for r in records if r.level == 1 and r.read), key=lambda r: r.index)
     return tuple(
         Unit(
             f"C{record.index + 1}",
@@ -646,8 +734,9 @@ def fact_id(key: EnrichmentKey, fact: Fact) -> str:
 def merge_facts(key: EnrichmentKey, facts: Iterable[Fact]) -> tuple[StoredFact, ...]:
     """Deduplicate on identity keeping every evidence span; mark conflicting values.
 
-    The same (kind, subject, condition) with different values keeps each value
-    and gives them one `conflict_group`; nothing chooses between them.
+    The same (kind, subject, condition) of a `SINGLE_VALUED` kind with different
+    values keeps each value and gives them one `conflict_group`; nothing chooses
+    between them.
     """
     merged: dict[str, Fact] = {}
     for fact in facts:
@@ -665,6 +754,8 @@ def merge_facts(key: EnrichmentKey, facts: Iterable[Fact]) -> tuple[StoredFact, 
         merged[identity] = _with_evidence(kept, tuple(spans))
     groups: dict[str, set[str]] = {}
     for identity, fact in merged.items():
+        if fact.kind not in SINGLE_VALUED:
+            continue
         topic = _digest([*key, fact.kind.value, _norm(fact.subject), _norm(fact.condition)])
         groups.setdefault(topic, set()).add(identity)
     conflict: dict[str, str] = {}
@@ -706,7 +797,12 @@ def _first_passage(fact: Fact) -> tuple[int, int]:
 
 @dataclass(frozen=True, slots=True)
 class ChunkRecord:
-    """One stored notes call (level 1) or digest (level 2 and up)."""
+    """One stored notes call (level 1) or digest (level 2 and up).
+
+    A level-1 record with `read` false is a part whose notes call failed
+    `failures` times (no notes, no facts); at `MAX_PART_FAILURES` it is
+    unreadable and is not tried again under this plan.
+    """
 
     level: int
     index: int
@@ -721,6 +817,13 @@ class ChunkRecord:
     prompt_version: str = ""
     model: str = ""
     done_at: datetime | None = None
+    read: bool = True
+    #: The failed notes calls of this part (kept once it is read).
+    failures: int = 0
+
+    @property
+    def unreadable(self) -> bool:
+        return not self.read and self.failures >= MAX_PART_FAILURES
 
 
 @dataclass(frozen=True, slots=True)

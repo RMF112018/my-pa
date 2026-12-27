@@ -766,12 +766,13 @@ def test_one_part_that_always_fails_never_stops_the_rest_of_the_document() -> No
         None,
         (),
     )
-    # A run whose only call is the failing part read nothing: a counted model failure
-    # with backoff, never an immediate retry at every pass.
+    # A run whose only call is the failing part read nothing: the document has notes, so
+    # this is no failure of the document (the part is bounded), but a retry with backoff,
+    # never an immediate retry at every pass.
     world.clock.tick(timedelta(days=5))
     world.run(chunk_chars=1000)
     job = world.job(key)
-    assert (job.model_state, job.model_failures) == (ModelState.RETRY, 1)
+    assert (job.model_state, job.model_failures) == (ModelState.RETRY, 0)
     assert job.model_next_attempt_at is not None
     for _ in range(5):
         world.clock.tick(timedelta(days=5))
@@ -909,3 +910,48 @@ def test_long_notes_and_a_long_outline_still_fit_every_prompt() -> None:
     tasks = world.model.tasks()
     assert "digest" in tasks and tasks[-1] == "summary"
     assert max(len(request.user) for request in world.model.calls) <= 5000
+
+
+class _BadPages(ScriptedModel):
+    """Answers every notes call that shows one of `bad` pages with unusable output."""
+
+    def __init__(self, bad: set[int]) -> None:
+        super().__init__()
+        self.bad = bad
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        if request.task == "pdi_document_notes" and any(
+            f"[P{n}]" in request.user for n in self.bad
+        ):
+            self.calls.append(request)
+            raise LocalModelBadOutput("unusable")
+        return super().judge(request)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (3,),
+        (3, 9, 15),
+        (3, 9, 15, 21, 27),
+        (3, 9, 15, 21, 27, 33, 39),
+        (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    ],
+    ids=["one", "three_scattered", "five_scattered", "seven_scattered", "ten_adjacent"],
+)
+def test_failing_parts_of_a_document_with_notes_never_give_up_on_its_summary(
+    bad: tuple[int, ...],
+) -> None:
+    model = _BadPages(set(bad))
+    world = World(model=model)
+    pages = _pages(60)
+    key = world.store.add(1, pages)
+    for _ in range(40):
+        world.run(chunk_chars=1000)
+        world.clock.tick(timedelta(days=5))
+        if world.job(key).model_state not in (ModelState.PENDING, ModelState.RETRY):
+            break
+    job = world.job(key)
+    assert job.synthesized and job.model_state is ModelState.DONE
+    assert not job.complete
+    assert job.chunks_done < job.chunks_total

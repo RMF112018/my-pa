@@ -265,8 +265,8 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8, CITE +1, NIX-2 +2
-    assert len(desired) == 220
+    # PDI-3 +8, CITE +1, NIX-2 +2, EIX-2 +2
+    assert len(desired) == 222
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -290,8 +290,8 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8, CITE +1, NIX-2 +2
-    assert len(desired) == 154
+    # PDI-3 +8, CITE +1, NIX-2 +2, EIX-2 +2
+    assert len(desired) == 156
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1609,9 +1609,11 @@ RECORDS_CITE_PROFILE = "chatllm-data-v36"
 NATIVE_REGISTER_PROFILE = "chatllm-data-v37"
 #: BWFP WP6: v37 + five `files.publication.*`.
 FILE_PUBLICATION_PROFILE = "chatllm-data-v38"
-#: BWFP WP7: the current profile, v38 + `files.publication.monitor`.
+#: BWFP WP7: v38 + `files.publication.monitor`.
 OBSERVER_PROFILE = "chatllm-data-v39"
-CURRENT_PROFILE = OBSERVER_PROFILE
+#: EIX-2: the current profile, v39 + `project_documents.facts` and `.document`.
+ENRICHMENT_READS_PROFILE = "chatllm-data-v40"
+CURRENT_PROFILE = ENRICHMENT_READS_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2390,7 +2392,7 @@ def test_a_v36_converged_client_plans_exactly_the_two_native_register_adds() -> 
 
 def test_v38_and_v39_add_exactly_the_six_publication_names_only_with_both_switches() -> None:
     """Withheld without the publication switch, and without a files workspace."""
-    assert FILE_PUBLICATION_PROFILE < CHATLLM_DATA_PROFILE_VERSION == OBSERVER_PROFILE
+    assert FILE_PUBLICATION_PROFILE < OBSERVER_PROFILE < CHATLLM_DATA_PROFILE_VERSION
     assert len(FILE_PUBLICATION_CAPABILITIES) == 6
     for capability in FILE_PUBLICATION_CAPABILITIES:
         policy = CHATLLM_CAPABILITY_POLICY[capability]
@@ -2415,3 +2417,59 @@ def test_v38_and_v39_add_exactly_the_six_publication_names_only_with_both_switch
     for workspace, publication in ((True, False), (False, True), (False, False)):
         seen = desired(workspace=workspace, publication=publication)
         assert not seen & FILE_PUBLICATION_CAPABILITIES
+
+
+# ---- EIX-2 (chatllm-data-v40 = v39 + the two enrichment reads) ----
+
+_ENRICHMENT_READS = frozenset(
+    {Capability.PROJECT_DOCUMENTS_FACTS, Capability.PROJECT_DOCUMENTS_DOCUMENT}
+)
+
+
+def test_v40_adds_exactly_the_two_enrichment_reads_on_every_composition() -> None:
+    """chatllm-data-v40 = v39 + `project_documents.facts` and `.document`.
+
+    `DATA_REQUIRED`, no switch, reads under `project_documents_read`. One profile
+    serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here,
+    applied by the integrator.
+    """
+    assert OBSERVER_PROFILE < CHATLLM_DATA_PROFILE_VERSION == ENRICHMENT_READS_PROFILE
+    for capability in _ENRICHMENT_READS:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is Purpose.PROJECT_DOCUMENTS_READ
+        assert resolve_remote_purpose(capability, None) is Purpose.PROJECT_DOCUMENTS_READ
+        assert not is_write_capability(capability)
+    for planes in (_DEFAULT_PLANES, _FULL_PLANES):
+        v40 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v39 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _ENRICHMENT_READS, planes)
+        )
+        assert v40 - v39 == _ENRICHMENT_READS, planes
+
+
+def test_a_v39_converged_client_plans_exactly_the_two_enrichment_read_adds() -> None:
+    """A client converged on v39 needs exactly the two new read grants, nothing else."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _ENRICHMENT_READS
+    grants = tuple(_grant(capability) for capability in desired - _ENRICHMENT_READS)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == CURRENT_PROFILE
+    assert diff.add == _ENRICHMENT_READS
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == dict.fromkeys(_ENRICHMENT_READS, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))

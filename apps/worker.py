@@ -252,6 +252,15 @@ accept.
     `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` (which requires
     `MY_PA_LOCAL_MODEL_ENABLED`). It reads no file and never writes a legacy
     ENRICHMENT row.
+  - the Project Document Intelligence enrichment step
+    (`MY_PA_PDI_ENRICHMENT_ENABLED`, EIX-1, which requires
+    `MY_PA_LOCAL_MODEL_ENABLED`): every `MY_PA_PDI_ENRICHMENT_SECONDS` (default
+    300, and at once on start), under its own lock (`PDI_ENRICHMENT_LOCK_KEY`, the
+    one `project_document_enrichment run-once` takes), one pass bounded by
+    documents, model calls and wall clock that writes each staged document's cited
+    model summary, key facts and coverage, reading every section across passes
+    (`application.project_document_enrichment`), with one counts-only
+    `pdi_enrichment.run` line. It reads no file.
   - the Project Document Intelligence native CONTENT writer
     (`MY_PA_PDI_CONTENT_WRITER_ENABLED`, WP-PDI-12): every
     `MY_PA_PDI_CONTENT_WRITER_SECONDS` (default 900, and at once on start), under
@@ -396,6 +405,7 @@ from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
 from my_pa.application.project_document_classification import ProjectDocumentClassification
 from my_pa.application.project_document_content_writer import ProjectDocumentContentWriter
+from my_pa.application.project_document_enrichment import ProjectDocumentEnrichment
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
 from my_pa.application.project_document_relations import ProjectDocumentRelationPass
@@ -455,6 +465,10 @@ from my_pa.bootstrap.project_document_classification import (
 from my_pa.bootstrap.project_document_content_writer import (
     PDI_CONTENT_WRITER_LOCK_KEY,
     project_document_content_writer,
+)
+from my_pa.bootstrap.project_document_enrichment import (
+    PDI_ENRICHMENT_LOCK_KEY,
+    project_document_enrichment,
 )
 from my_pa.bootstrap.project_document_extraction import (
     PDI_EXTRACTION_LOCK_KEY,
@@ -1563,6 +1577,7 @@ PDI_QUIET_STEPS: Final = frozenset(
         "pdi_mirror",
         "pdi_extraction",
         "pdi_classification",
+        "pdi_enrichment",
         "pdi_content_writer",
         "pdi_semantic",
         "pdi_relations",
@@ -1683,6 +1698,34 @@ def pdi_classification_step(
         name="pdi_classification",
         event="pdi_classification",
         lock_key=PDI_CLASSIFICATION_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
+def pdi_enrichment_step(
+    service: ProjectDocumentEnrichment, principal_id: str, seconds: int
+) -> IntervalStep:
+    """EIX-1: one bounded enrichment pass per interval, under its own lock.
+
+    Never fails the plane: each document's failure is recorded on its job inside
+    the pass, a sleeping model only defers the work, and an unexpected error is
+    one closed line (`pdi_enrichment.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_enrichment.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "pdi_enrichment.run", "counts": dict(sorted(report.counts.items()))})
+        return True
+
+    return IntervalStep(
+        name="pdi_enrichment",
+        event="pdi_enrichment",
+        lock_key=PDI_ENRICHMENT_LOCK_KEY,
         interval_seconds=seconds,
         run_once=run_once,
     )
@@ -1877,6 +1920,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.pdi_mirror_reconcile_enabled
         or settings.pdi_extraction_enabled
         or settings.pdi_classification_enabled
+        or settings.pdi_enrichment_enabled
         or settings.pdi_content_writer_enabled
         or settings.entity_proposals_enabled
         or settings.entity_proposals_apply_enabled
@@ -2080,6 +2124,14 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     project_document_classification(settings, engine),
                     local_principal().principal_id,
                     settings.pdi_classification_seconds,
+                )
+            )
+        if settings.pdi_enrichment_enabled:
+            steps.append(
+                pdi_enrichment_step(
+                    project_document_enrichment(settings, engine),
+                    local_principal().principal_id,
+                    settings.pdi_enrichment_seconds,
                 )
             )
         if settings.pdi_content_writer_enabled:

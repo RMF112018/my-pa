@@ -32,6 +32,8 @@ _NAMESPACE: dict[str, object] = {}
 exec(compile(MIGRATION.read_text(), str(MIGRATION), "exec"), _NAMESPACE)  # noqa: S102
 PREVIOUS: Final = str(_NAMESPACE["down_revision"])
 NEW: Final = {"files.publication.monitor"}
+#: Names later revisions admit (EIX-2's two enrichment reads).
+LATER: Final = {"project_documents.facts", "project_documents.document"}
 
 
 def test_the_revision_is_frozen_and_grants_nothing() -> None:
@@ -113,7 +115,7 @@ def test_the_vocabulary_and_the_table_come_and_go_together(engine: Engine) -> No
     assert _there(engine)
     assert {name for each in after for name in after[each] - before[each]} == NEW
     assert all(before[each] <= after[each] for each in before)
-    assert after["capability_is_known"] >= {name.value for name in Capability}
+    assert after["capability_is_known"] >= {name.value for name in Capability} - LATER
     assert after["purpose_is_known"] >= {name.value for name in Purpose}
 
     command.downgrade(_config(), PREVIOUS)

@@ -258,8 +258,15 @@ _PROJECT_DOCUMENT_READS = frozenset(
     capability.value
     for capability in Capability
     if capability.value.startswith("project_documents.")
-    # WP-NIX-2's two reads join the family under v37 (their own test below).
-    and capability.value not in ("project_documents.register", "project_documents.corpus_search")
+    # WP-NIX-2's two reads join the family under v37, EIX-2's two under v40 (their
+    # own tests below).
+    and capability.value
+    not in (
+        "project_documents.register",
+        "project_documents.corpus_search",
+        "project_documents.facts",
+        "project_documents.document",
+    )
 )
 
 
@@ -318,6 +325,36 @@ def test_the_native_register_reads_are_discoverable_reads_under_v37() -> None:
         "project_documents.corpus_search": {"project_id": "prj_" + "d0c5" * 8, "query": "slump"},
     }
     for name in sorted(native):
+        canonical, arguments = prepare_compact_call(
+            READ_TOOL,
+            {"capability": name, "arguments": arguments_for[name]},
+            allowed_canonical=granted,
+        )
+        assert canonical == name and arguments is not None
+
+
+def test_the_enrichment_reads_are_discoverable_reads_under_v40() -> None:
+    """EIX-2: `project_documents.facts` and `.document` are `read` kind, listed under
+    the `project_documents` family for a client granted them (chatllm-data-v40,
+    identical for all four clients) and routed by `my_pa_read`."""
+    enrichment = frozenset({"project_documents.facts", "project_documents.document"})
+    granted = frozenset({Capability.CAPABILITIES_GET.value}) | enrichment
+    for name in enrichment:
+        assert facade_kind(Capability(name)) == "read"
+    listed = json.loads(
+        render_describe({"feature": "project_documents", "limit": 50}, allowed_canonical=granted)
+    )
+    assert {item["capability"] for item in listed["items"]} == enrichment
+    project = "prj_" + "d0c5" * 8
+    arguments_for = {
+        "project_documents.facts": {"project_id": project, "query": "A-101"},
+        "project_documents.document": {
+            "project_id": project,
+            "drive_id": "nas_synthetic",
+            "path": "Specs/a.pdf",
+        },
+    }
+    for name in sorted(enrichment):
         canonical, arguments = prepare_compact_call(
             READ_TOOL,
             {"capability": name, "arguments": arguments_for[name]},

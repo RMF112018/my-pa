@@ -1932,6 +1932,9 @@ def build_gateway_runtime(
             ),
             # WP-PDI-6: project documents in semantic search, context and prep.
             pdi_context_enabled=settings.pdi_context_enabled,
+            # EIX-2: the enrichment switch, which only tells a register file's
+            # enrichment `off` from `pending` (stored enrichment is read either way).
+            pdi_enrichment_enabled=settings.pdi_enrichment_enabled,
             semantic_index=(
                 index_reader(work_engine)
                 if settings.local_model_enabled and data_engine is None

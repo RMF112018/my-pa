@@ -319,6 +319,8 @@ from my_pa.application.commands import (
     ReadProjectDocument,
     ReadProjectDocumentChanges,
     ReadProjectDocumentCoverage,
+    ReadProjectDocumentEnrichment,
+    ReadProjectDocumentFacts,
     ReadProjectDocumentFamily,
     ReadProjectDocumentRegister,
     ReadProjectDocumentStatus,
@@ -3557,6 +3559,11 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
             **payload
         ),
         Capability.PROJECT_DOCUMENTS_CORPUS_SEARCH: lambda payload: SearchProjectDocumentCorpus(
+            **payload
+        ),
+        # EIX-2: the enrichment facts and one document's enrichment.
+        Capability.PROJECT_DOCUMENTS_FACTS: lambda payload: ReadProjectDocumentFacts(**payload),
+        Capability.PROJECT_DOCUMENTS_DOCUMENT: lambda payload: ReadProjectDocumentEnrichment(
             **payload
         ),
         # WP-CITE: record citations; the ids array becomes a tuple.

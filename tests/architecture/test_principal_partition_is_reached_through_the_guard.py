@@ -185,6 +185,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # the same shape: `_mine` or `partition_criterion`, joins through
         # `matching_partition_criterion`, inserts through `principal_bound_values`.
         "infrastructure/persistence/project_document_classification.py",
+        # EIX-1's enrichment queue, chunk notes and key facts, and its reads, in the
+        # same shape: `_mine` or `partition_criterion`, joins through
+        # `matching_partition_criterion`, inserts through `principal_bound_values`.
+        "infrastructure/persistence/project_document_enrichment.py",
         # WP-PDI-12's CONTENT writer records and reads, in the same shape: `_mine` or
         # `partition_criterion`, joins through `matching_partition_criterion`,
         # inserts through `principal_bound_values`.
@@ -719,6 +723,15 @@ PER_MODULE_ONLY: Final = {
         "`principal_bound_values`. The job insert's `ON CONFLICT` target is a key that "
         "includes `principal_id`. Per module because the predicate is composed by local helpers."
     ),
+    "infrastructure/persistence/project_document_enrichment.py": (
+        "EIX-1: every SELECT, UPDATE and DELETE over an enrichment, extraction, mirror or "
+        "catalog table composes `partition_criterion`, through the inherited `_mine` helper "
+        "(which also names the project) or `_all` for the Principal's whole queue; every join "
+        "(extraction jobs, passages, observations, roots, bindings) adds "
+        "`matching_partition_criterion`; every INSERT is stamped through "
+        "`principal_bound_values`. The job insert's `ON CONFLICT` target is a key that "
+        "includes `principal_id`. Per module because the predicate is composed by local helpers."
+    ),
     "infrastructure/persistence/project_document_extraction.py": (
         "WP-PDI-10: every SELECT and UPDATE over an extraction, mirror or catalog table "
         "composes `partition_criterion`, through the inherited `_mine` helper (which also "
@@ -733,7 +746,10 @@ PER_MODULE_ONLY: Final = {
         "names (observations, roots, extraction jobs, classification jobs and values, "
         "staged passages), through the module's `_current` helper or the LATERAL and CTE "
         "builders, or the inherited `_mine` for the root listing; roots join observations "
-        "through `matching_partition_criterion`. It writes nothing. Per module because the "
+        "through `matching_partition_criterion`. EIX-2 adds the enrichment jobs, chunks "
+        "and facts the same way: `partition_criterion` or `_mine` per table, and the "
+        "facts read joins jobs to observations and facts to jobs through "
+        "`matching_partition_criterion`. It writes nothing. Per module because the "
         "predicate is composed by local helpers."
     ),
     "infrastructure/persistence/project_document_mirror.py": (

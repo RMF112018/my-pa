@@ -297,6 +297,9 @@ def test_capability_names_match_the_published_contract() -> None:
         "project_documents.status",
         "project_documents.register",
         "project_documents.corpus_search",
+        # EIX-2: the enrichment reads.
+        "project_documents.facts",
+        "project_documents.document",
         # BWFP WP6.
         "files.publication.begin",
         "files.publication.stage",

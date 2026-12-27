@@ -13484,7 +13484,8 @@ class _GeneralReports(GeneralReportRepository):
 class _NoProjectDocumentRegister(ProjectDocumentRegisterRepository):
     """WP-NIX-2 register and corpus search over a `World` (FAST tier only).
 
-    A FAST world owns no project, so both reads are `not_found`. The SQL
+    A FAST world owns no project, so both reads (and EIX-2's facts and document
+    reads) are `not_found`. The SQL
     repository is proved in `tests/database/test_project_document_register.py`.
     """
 
@@ -13504,6 +13505,31 @@ class _NoProjectDocumentRegister(ProjectDocumentRegisterRepository):
 
     def native_search(self, *args: object, **kwargs: object) -> list[Any]:
         return []
+
+    # EIX-2 enrichment reads: a project nobody owns is refused before these.
+    def top_facts(self, *args: object, **kwargs: object) -> dict[Any, Any]:
+        return {}
+
+    def facts_mentioning(self, *args: object, **kwargs: object) -> dict[Any, Any]:
+        return {}
+
+    def fact_candidates(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+    def enrichment_generation(self, principal_id: str, project_id: str) -> str:
+        return "0:"
+
+    def document_facts(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+    def conflicting_facts(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+    def document_notes(self, *args: object, **kwargs: object) -> list[Any]:
+        return []
+
+    def passage_locators(self, *args: object, **kwargs: object) -> dict[Any, Any]:
+        return {}
 
 
 class _ProjectDocuments(ProjectDocumentReadRepository):

@@ -587,6 +587,14 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
             for name in ("project_documents.register", "project_documents.corpus_search")
             for field in ("drive_id", "path_prefix")
         ),
+        # EIX-2: the facts read's same two filters, and the document read's
+        # `drive_id` and exact `path`, compared by equality against the caller's
+        # own stored observations (as the register shows them); never resolved,
+        # opened or fetched, and an unknown one is `not_found`.
+        ("project_documents.facts", "drive_id"),
+        ("project_documents.facts", "path_prefix"),
+        ("project_documents.document", "drive_id"),
+        ("project_documents.document", "path"),
     }
 )
 
@@ -916,7 +924,8 @@ def test_the_location_scan_would_catch_one() -> None:
     # Plus WP-PDI-6's same `drive_id` in the prep run submit's document evidence.
     # Plus WP-NIX-2's `drive_id` and `path_prefix` filters on its 2 reads.
     # Plus BWFP WP6's `destination_root` and `relative_path` on the begin.
-    assert len(EXEMPT_PROPERTIES) == 117
+    # Plus EIX-2's `drive_id`/`path_prefix` (facts) and `drive_id`/`path` (document).
+    assert len(EXEMPT_PROPERTIES) == 121
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

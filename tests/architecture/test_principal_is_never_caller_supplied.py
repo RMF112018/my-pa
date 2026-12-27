@@ -276,6 +276,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # WP-PDI-10's extraction operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_document_extraction.py": (("local_principal", "principal_id"),),
     "bootstrap/project_document_classification.py": (("local_principal", "principal_id"),),
+    # EIX-1's enrichment operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/project_document_enrichment.py": (("local_principal", "principal_id"),),
     # WP-PDI-12's CONTENT writer operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_document_content_writer.py": (("local_principal", "principal_id"),),
     # WP-PDI-4's passage semantic index operator CLI, in the same shape.

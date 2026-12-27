@@ -184,10 +184,19 @@ from my_pa.application.project_document_reads import RelatedRequest as PdiRelate
 from my_pa.application.project_document_reads import SearchRequest as PdiSearchRequest
 from my_pa.application.project_document_reads import StatusRequest as PdiStatusRequest
 from my_pa.application.project_document_register import (
+    DEFAULT_FACTS_LIMIT as NIX_DEFAULT_FACTS_LIMIT,
+)
+from my_pa.application.project_document_register import (
     DEFAULT_SEARCH_LIMIT as NIX_DEFAULT_SEARCH_LIMIT,
 )
 from my_pa.application.project_document_register import (
     MAX_CURSOR_CHARS as NIX_MAX_CURSOR_CHARS,
+)
+from my_pa.application.project_document_register import (
+    MAX_FACTS_LIMIT as NIX_MAX_FACTS_LIMIT,
+)
+from my_pa.application.project_document_register import (
+    MAX_PATH_CHARS as NIX_MAX_PATH_CHARS,
 )
 from my_pa.application.project_document_register import (
     MAX_QUERY_CHARS as NIX_MAX_QUERY_CHARS,
@@ -198,6 +207,8 @@ from my_pa.application.project_document_register import (
 from my_pa.application.project_document_register import (
     CorpusSearchRequest as NixCorpusSearchRequest,
 )
+from my_pa.application.project_document_register import DocumentRequest as NixDocumentRequest
+from my_pa.application.project_document_register import FactsRequest as NixFactsRequest
 from my_pa.application.project_document_register import RegisterRequest as NixRegisterRequest
 from my_pa.application.project_reports_reads import (
     DEFAULT_COMPARE_LIMIT as PROJECT_REPORTS_DEFAULT_COMPARE_LIMIT,
@@ -522,6 +533,7 @@ from my_pa.domain.project_controls.sync import (
     NormalizedExternalConstraintRow,
     validate_digest,
 )
+from my_pa.domain.project_documents.enrichment import FactKind
 from my_pa.domain.project_documents.reads import (
     DEFAULT_CONTENT_LIMIT as PDI_DEFAULT_CONTENT_LIMIT,
 )
@@ -878,6 +890,8 @@ __all__ = [
     "ReadProjectDocument",
     "ReadProjectDocumentChanges",
     "ReadProjectDocumentCoverage",
+    "ReadProjectDocumentEnrichment",
+    "ReadProjectDocumentFacts",
     "ReadProjectDocumentFamily",
     "ReadProjectDocumentRegister",
     "ReadProjectDocumentStatus",
@@ -16500,6 +16514,13 @@ class SearchProjectDocumentCorpus:
             "path_prefix": _NIX_PREFIX,
             "limit": _pdi_page(NIX_DEFAULT_SEARCH_LIMIT, NIX_MAX_SEARCH_LIMIT),
             "cursor": _NIX_CURSOR,
+            "include_enrichment": {
+                "type": "boolean",
+                "default": True,
+                "description": (
+                    "Each hit's document summary and up to 5 matching key facts (false: lean hits)."
+                ),
+            },
         }
     )
 
@@ -16509,6 +16530,7 @@ class SearchProjectDocumentCorpus:
     path_prefix: str | None = None
     limit: int = NIX_DEFAULT_SEARCH_LIMIT
     cursor: str | None = None
+    include_enrichment: bool = True
 
     def __post_init__(self) -> None:
         self.read_request()
@@ -16521,6 +16543,128 @@ class SearchProjectDocumentCorpus:
             drive_id=self.drive_id,
             path_prefix=self.path_prefix,
             limit=self.limit,
+            cursor=self.cursor,
+            include_enrichment=self.include_enrichment,
+        )
+
+
+_NIX_DATE: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "string", "format": "date", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentFacts:
+    """Search the key facts My PA's local model found in a project's documents.
+
+    Literal values (amounts, dates, quantities, identifiers, parties, places,
+    requirements, durations, percentages), each with the exact quoted passage
+    and its citation, from current enrichments only. Exact value and identifier
+    matches rank first, then subject matches, then the newest files. Facts are
+    model-selected: verify against the cited passages.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_FACTS
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _NIX_PROJECT,
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": NIX_MAX_QUERY_CHARS,
+                "description": "Words, numbers or identifiers to find in fact subjects and values.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": [member.value for member in FactKind],
+                "description": "Only facts of this kind.",
+            },
+            "drive_id": _NIX_DRIVE,
+            "path_prefix": _NIX_PREFIX,
+            "date_from": {**_NIX_DATE, "description": "Only facts dated on or after (yyyy-mm-dd)."},
+            "date_to": {**_NIX_DATE, "description": "Only facts dated on or before (yyyy-mm-dd)."},
+            "limit": _pdi_page(NIX_DEFAULT_FACTS_LIMIT, NIX_MAX_FACTS_LIMIT),
+            "cursor": _NIX_CURSOR,
+        }
+    )
+
+    project_id: str
+    query: str | None = None
+    kind: str | None = None
+    drive_id: str | None = None
+    path_prefix: str | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    limit: int = NIX_DEFAULT_FACTS_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> NixFactsRequest:
+        """The validated request this command states."""
+        return NixFactsRequest.build(
+            project_id=self.project_id,
+            query=self.query,
+            kind=self.kind,
+            drive_id=self.drive_id,
+            path_prefix=self.path_prefix,
+            date_from=self.date_from,
+            date_to=self.date_to,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentEnrichment:
+    """Everything My PA's local model read in one document, so no file read is needed.
+
+    The register record (types, CSI, outline), the labelled model summary with
+    its coverage line and citations, every section's notes, all key facts (200
+    a page), conflicting values grouped, coverage and unread gaps. Only a
+    current enrichment is served; otherwise the status says why.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_DOCUMENT
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _NIX_PROJECT,
+            "drive_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "The file's root (`drive_id` of its register record).",
+            },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": NIX_MAX_PATH_CHARS,
+                "description": "The file's workspace path, exactly as its register record shows.",
+            },
+            "cursor": {
+                **_NIX_CURSOR,
+                "description": "The previous page's `next_cursor` (more facts), same request.",
+            },
+        }
+    )
+
+    project_id: str
+    drive_id: str
+    path: str
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> NixDocumentRequest:
+        """The validated request this command states."""
+        return NixDocumentRequest.build(
+            project_id=self.project_id,
+            drive_id=self.drive_id,
+            path=self.path,
             cursor=self.cursor,
         )
 
@@ -24024,6 +24168,8 @@ type Command = (
     | SearchProjectDocumentContent
     | SearchProjectDocumentCorpus
     | ReadProjectDocumentRegister
+    | ReadProjectDocumentFacts
+    | ReadProjectDocumentEnrichment
     | SearchProjectDocuments
     | PackStandupSignals
     | ListStandupSignals

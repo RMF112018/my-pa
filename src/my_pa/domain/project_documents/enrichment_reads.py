@@ -1,0 +1,611 @@
+"""Client reads of whole-document enrichment, the pure half (EIX-2, PDI 7f).
+
+EIX-1 (`domain.project_documents.enrichment`) stores, per extraction job of one
+observed file, a model summary with its deterministic scope line, topics, the
+key facts (literal values, each tied to the exact passage spans printing it),
+the per-chunk notes and the coverage of what the model read. This module turns
+those stored records into **organized evidence** for clients, who do the
+reasoning: ranked, cited facts with coverage, currentness and conflicts marked.
+
+**Status** (`served_status`), one closed value per file:
+
+* `off` -- the enrichment switch is off and nothing is stored for this version;
+* `pending` -- the switch is on and nothing is read yet (or no record);
+* `partial` -- part of the document is read (notes in progress, an over-cap
+  document summarised with a visible gap, or one summarised with parts the
+  model could not read: `coverage.chunks_failed`);
+* `enriched` -- every part read and summarised;
+* `empty` -- the document has no usable passage;
+* `failed` -- the job gave up (`retries_exhausted`). Like a stale record, a
+  failed one serves **no** summary, topics or facts: what it stored before it
+  failed is not vouched for as current;
+* `stale` -- a record exists but was built from another input than the current
+  extraction's (`classification.input_marker`), or the file's observation is
+  not current. A stale record serves **no** summary, topics or facts: stale
+  content is never served as current.
+
+**Facts** are served with their citations in the platform's server-built form
+(`domain.project_documents.citation`, WP-CITE): a native register file has no
+Graph item or web URL, so its identity form is ``[{drive_id}/{path} |
+file_{name} | {locator}]``, the register row's own identity (drive and path)
+in the id part. Nothing here invents a format.
+
+**Ranking.** The register shows a file's first `REGISTER_FACTS` facts by kind
+priority (`KIND_PRIORITY`), then stored order. A corpus search hit shows up to
+`HIT_FACTS` facts of the same file matching the query's groups
+(`reads.parse_query`), strongest first (`match_strength`). The facts read ranks
+exact identifier and value matches first, then subject term matches, then the
+recency of the file's observation; ties fall to a stable digest of the file and
+the fact's stored order (`FactSortKey`). Numbers match across their printed
+forms: thousands separators are dropped on both sides (`number_form`), so
+`1250000` finds `$1,250,000` and `1,250,000` finds `1250000`; an exact value
+compares the same way, currency symbols dropped too.
+
+Every model-written string (summary, topics, notes) and every document string
+(subject, value, quote, condition) is `private_local`; interaction capture
+omits them (`adapters.mcp_interaction_capture`). Nothing here reads a file, the
+database or a model.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import StrEnum
+from functools import lru_cache
+from typing import Final
+
+from my_pa.domain.project_documents.citation import passage_citation
+from my_pa.domain.project_documents.classification import Evidence
+from my_pa.domain.project_documents.enrichment import FactKind, JobState
+from my_pa.domain.project_documents.reads import (
+    ParsedQuery,
+    QueryGroup,
+    QueryRefusedError,
+    parse_query,
+)
+from my_pa.domain.project_documents.reads import _chunk_tokens as tokens_of
+
+__all__ = [
+    "DOCUMENT_FACT_PAGE",
+    "ENRICHMENT_LABEL",
+    "ENRICHMENT_METHOD",
+    "HIT_FACTS",
+    "KIND_PRIORITY",
+    "MAX_SERVED_SUMMARY",
+    "REGISTER_FACTS",
+    "FactCandidate",
+    "FactPosition",
+    "FactSortKey",
+    "NotesRecord",
+    "ServedFact",
+    "ServedStatus",
+    "StoredEnrichment",
+    "Strength",
+    "conflict_groups",
+    "coverage_payload",
+    "decode_position",
+    "encode_position",
+    "enrichment_block",
+    "fact_payload",
+    "fact_sort_key",
+    "file_digest",
+    "kind_rank",
+    "match_strength",
+    "matching_facts",
+    "native_passage_citation",
+    "number_form",
+    "parse_label",
+    "served_status",
+    "serves_content",
+    "top_facts",
+]
+
+#: How many facts a register row shows; how many a corpus search hit shows.
+REGISTER_FACTS: Final = 12
+HIT_FACTS: Final = 5
+#: The facts one `project_documents.document` page serves.
+DOCUMENT_FACT_PAGE: Final = 200
+#: The longest summary served (the model writes at most `enrichment_model.MAX_SUMMARY`).
+MAX_SERVED_SUMMARY: Final = 1500
+#: The one method EIX-1 writes.
+ENRICHMENT_METHOD: Final = "local_model"
+#: The label every served enrichment carries.
+ENRICHMENT_LABEL: Final = "model-generated summary and literal facts; verify against cited passages"
+
+#: Most useful first: what identifies, costs and dates a document, then the rest.
+KIND_PRIORITY: Final[tuple[FactKind, ...]] = (
+    FactKind.IDENTIFIER,
+    FactKind.AMOUNT,
+    FactKind.DATE,
+    FactKind.QUANTITY,
+    FactKind.REQUIREMENT,
+    FactKind.DURATION,
+    FactKind.PERCENTAGE,
+    FactKind.PARTY,
+    FactKind.PLACE,
+    FactKind.OTHER,
+)
+_KIND_RANK: Final[Mapping[str, int]] = {kind.value: rank for rank, kind in enumerate(KIND_PRIORITY)}
+
+
+def kind_rank(kind: str) -> int:
+    """The kind's place in `KIND_PRIORITY` (an unknown kind sorts last)."""
+    return _KIND_RANK.get(kind, len(KIND_PRIORITY))
+
+
+class ServedStatus(StrEnum):
+    """One file's served enrichment status (module docstring)."""
+
+    ENRICHED = "enriched"
+    PARTIAL = "partial"
+    PENDING = "pending"
+    EMPTY = "empty"
+    FAILED = "failed"
+    OFF = "off"
+    STALE = "stale"
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEnrichment:
+    """One stored enrichment job of the file's newest extraction, as a read sees it."""
+
+    status: str
+    input_marker: str
+    #: The extraction job's current `input_marker`; `None` when the file's
+    #: observation is not current (not hashed), which makes the record stale.
+    current_marker: str | None
+    tier: str | None
+    complete: bool
+    chars_total: int
+    chars_read: int
+    passages_total: int
+    passages_read: int
+    sections_total: int
+    sections_read: int
+    chunks_total: int
+    chunks_done: int
+    summary_text: str | None
+    summary_scope: str | None
+    summary_evidence: tuple[Mapping[str, object], ...]
+    topics: tuple[str, ...]
+    model_name: str | None
+    prompt_version: str | None
+    generated_at: datetime | None
+    fact_count: int = 0
+    conflict_count: int = 0
+    #: Parts the model could not read (a visible gap; never `complete`).
+    chunks_failed: int = 0
+
+    @property
+    def current(self) -> bool:
+        return self.current_marker is not None and self.input_marker == self.current_marker
+
+
+def served_status(record: StoredEnrichment | None, *, enabled: bool) -> ServedStatus:
+    """The file's status (module docstring); `stale` before anything else a record says."""
+    if record is None:
+        return ServedStatus.PENDING if enabled else ServedStatus.OFF
+    if not record.current:
+        return ServedStatus.STALE
+    if record.status == JobState.EMPTY.value:
+        return ServedStatus.EMPTY
+    if record.status == JobState.FAILED.value:
+        return ServedStatus.FAILED
+    if record.summary_scope is not None:
+        return ServedStatus.ENRICHED if record.complete else ServedStatus.PARTIAL
+    if record.chunks_done > 0 or record.fact_count > 0:
+        return ServedStatus.PARTIAL
+    return ServedStatus.PENDING
+
+
+def serves_content(record: StoredEnrichment | None) -> bool:
+    """Only a current record's summary, topics and facts are ever served, and never a
+    failed one's (module docstring)."""
+    return record is not None and record.current and record.status != JobState.FAILED.value
+
+
+@dataclass(frozen=True, slots=True)
+class ServedFact:
+    """One stored, merged key fact of a job."""
+
+    fact_id: str
+    ordinal: int
+    kind: str
+    subject: str
+    value: str
+    unit: str | None
+    date: date | None
+    condition: str | None
+    modality: str
+    polarity: str
+    conflict_group: str | None
+    evidence: tuple[Evidence, ...]
+
+    @property
+    def quotes(self) -> tuple[str, ...]:
+        return tuple(ref.quote for ref in self.evidence if ref.quote)
+
+
+@dataclass(frozen=True, slots=True)
+class FactCandidate:
+    """One fact of a current enrichment, with its file's identity (the facts read)."""
+
+    drive_id: str
+    root_name: str
+    root_kind: str
+    workspace_id: str
+    path: str
+    version: str
+    sha256: str
+    observed_at: datetime | None
+    extractor_id: str
+    extractor_version: str
+    enrichment_status: str
+    summary_scope: str | None
+    complete: bool
+    fact: ServedFact
+
+
+@dataclass(frozen=True, slots=True)
+class NotesRecord:
+    """One stored chunk's notes: the passages it read and the labels the notes cite."""
+
+    chunk_index: int
+    first_ordinal: int
+    last_ordinal: int
+    chars: int
+    notes: str | None
+    labels: tuple[str, ...]
+    #: False: the model could not read this part (yet); no notes.
+    read: bool = True
+
+
+def _name(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def native_passage_citation(drive_id: str, path: str, locator: str) -> str:
+    """The WP-CITE passage citation of a register file (module docstring)."""
+    return passage_citation(
+        web_url=None, drive_id=drive_id, item_id=path, name=_name(path), locator=locator
+    )
+
+
+def _citations(fact: ServedFact, drive_id: str, path: str) -> list[dict[str, object]]:
+    return [
+        {
+            "locator": ref.locator,
+            "quote": ref.quote,
+            "passage": ref.passage,
+            "citation": native_passage_citation(drive_id, path, ref.locator)
+            if ref.locator
+            else None,
+        }
+        for ref in fact.evidence
+    ]
+
+
+def fact_payload(fact: ServedFact, *, drive_id: str, path: str) -> dict[str, object]:
+    """One served fact: its literal fields, every evidence span and its citations."""
+    citations = _citations(fact, drive_id, path)
+    first = next((item["citation"] for item in citations if item["citation"]), None)
+    return {
+        "fact_id": fact.fact_id,
+        "kind": fact.kind,
+        "subject": fact.subject,
+        "value": fact.value,
+        "unit": fact.unit,
+        "date": None if fact.date is None else fact.date.isoformat(),
+        "condition": fact.condition,
+        "modality": fact.modality,
+        "polarity": fact.polarity,
+        "conflict_group": fact.conflict_group,
+        "citations": citations,
+        "citation": first,
+    }
+
+
+def top_facts(facts: Iterable[ServedFact], limit: int = REGISTER_FACTS) -> list[ServedFact]:
+    """The first `limit` facts by kind priority, then stored order."""
+    return sorted(facts, key=lambda fact: (kind_rank(fact.kind), fact.ordinal))[:limit]
+
+
+def coverage_payload(record: StoredEnrichment) -> dict[str, object]:
+    return {
+        "tier": record.tier,
+        "complete": record.complete,
+        "chars_total": record.chars_total,
+        "chars_read": record.chars_read,
+        "passages_total": record.passages_total,
+        "passages_read": record.passages_read,
+        "sections_total": record.sections_total,
+        "sections_read": record.sections_read,
+        "chunks_total": record.chunks_total,
+        "chunks_done": record.chunks_done,
+        "chunks_failed": record.chunks_failed,
+    }
+
+
+def _empty_block(status: ServedStatus) -> dict[str, object]:
+    return {
+        "status": status.value,
+        "summary": None,
+        "summary_scope": None,
+        "topics": [],
+        "facts": [],
+        "fact_count": 0,
+        "conflict_count": 0,
+        "coverage": None,
+        "method": None,
+        "model": None,
+        "prompt_version": None,
+        "generated_at": None,
+        "label": None,
+    }
+
+
+def enrichment_block(
+    record: StoredEnrichment | None,
+    facts: Sequence[ServedFact],
+    *,
+    enabled: bool,
+    drive_id: str,
+    path: str,
+    limit: int = REGISTER_FACTS,
+) -> dict[str, object]:
+    """A file's served `enrichment` block: content only when current (module docstring)."""
+    status = served_status(record, enabled=enabled)
+    if record is None or not serves_content(record):
+        return _empty_block(status)
+    summary = record.summary_text[:MAX_SERVED_SUMMARY] if record.summary_text else None
+    return {
+        "status": status.value,
+        "summary": summary,
+        "summary_scope": record.summary_scope,
+        "topics": list(record.topics),
+        "facts": [
+            fact_payload(fact, drive_id=drive_id, path=path) for fact in top_facts(facts, limit)
+        ],
+        "fact_count": record.fact_count,
+        "conflict_count": record.conflict_count,
+        "coverage": coverage_payload(record),
+        "method": ENRICHMENT_METHOD,
+        "model": record.model_name,
+        "prompt_version": record.prompt_version,
+        "generated_at": None if record.generated_at is None else record.generated_at.isoformat(),
+        "label": ENRICHMENT_LABEL,
+    }
+
+
+def conflict_groups(facts: Iterable[ServedFact]) -> list[dict[str, object]]:
+    """Each conflict group with its facts' ids, in stored order (nothing reconciles them)."""
+    groups: dict[str, list[ServedFact]] = {}
+    for fact in facts:
+        if fact.conflict_group is not None:
+            groups.setdefault(fact.conflict_group, []).append(fact)
+    return [
+        {
+            "conflict_group": group,
+            "fact_ids": [fact.fact_id for fact in sorted(members, key=lambda f: f.ordinal)],
+        }
+        for group, members in sorted(
+            groups.items(), key=lambda item: min(f.ordinal for f in item[1])
+        )
+    ]
+
+
+# --- matching -------------------------------------------------------------------------
+
+_SPACE: Final = re.compile(r"\s+")
+#: A thousands separator between digits (the SQL coarse filter drops the same).
+_THOUSANDS: Final = re.compile(r"(?<=\d)[,'\u00a0\u202f\u2009](?=\d{3}(?!\d))")
+_CURRENCY: Final = re.compile(r"[$\u20ac\u00a3\u00a5]")
+
+
+def _norm(value: str | None) -> str:
+    return "" if value is None else _SPACE.sub(" ", value).strip().casefold()
+
+
+def number_form(text: str) -> str:
+    """`text` with thousands separators between digits dropped (`1,250,000` -> `1250000`)."""
+    return _THOUSANDS.sub("", text)
+
+
+def _exact_form(value: str | None) -> str:
+    return _norm(_CURRENCY.sub("", number_form(value or "")))
+
+
+def _tokens(text: str) -> tuple[str, ...]:
+    """The text's tokens, then its number form's when that differs (a separator
+    token never joins the two: the field is matched as one token sequence)."""
+    raw = tokens_of(text)
+    folded = tokens_of(number_form(text))
+    return raw if folded == raw else (*raw, "", *folded)
+
+
+def _contains(field: tuple[str, ...], form: tuple[str, ...]) -> bool:
+    width = len(form)
+    if not width or width > len(field):
+        return False
+    return any(field[at : at + width] == form for at in range(len(field) - width + 1))
+
+
+def _group_in(group: QueryGroup, field: tuple[str, ...]) -> bool:
+    if any(_contains(field, form) for form in group.forms):
+        return True
+    return bool(group.parts) and all(
+        any(_contains(field, form) for form in part) for part in group.parts
+    )
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Strength:
+    """How strongly one fact matches a query; greater is stronger."""
+
+    #: 2: the value is the query exactly and the fact an identifier; 1: the value
+    #: is the query exactly; 0: neither.
+    exact: int
+    #: Query groups found in the value, in the subject, in the quotes.
+    value_groups: int
+    subject_groups: int
+    quote_groups: int
+
+
+@lru_cache(maxsize=256)
+def _variants(query: ParsedQuery) -> tuple[ParsedQuery, ...]:
+    """The query, then (when it differs) the query with its number forms folded."""
+    folded = number_form(query.text)
+    if folded == query.text:
+        return (query,)
+    try:
+        return (query, parse_query(folded))
+    except QueryRefusedError:
+        return (query,)
+
+
+def _best(fact: ServedFact, query: ParsedQuery) -> tuple[Strength, ParsedQuery] | None:
+    """The strongest match of `fact` to the query or its folded variant, and which."""
+    best: tuple[Strength, ParsedQuery] | None = None
+    for variant in _variants(query):
+        strength = _strength(fact, variant)
+        if strength is not None and (best is None or strength > best[0]):
+            best = (strength, variant)
+    return best
+
+
+def match_strength(fact: ServedFact, query: ParsedQuery) -> Strength | None:
+    """`None` unless every required group of the query (or of its number-folded form,
+    `number_form`) stands, as whole tokens, in the subject, value, condition or a
+    quote of `fact`; else how strongly it matches."""
+    found = _best(fact, query)
+    return None if found is None else found[0]
+
+
+def _strength(fact: ServedFact, query: ParsedQuery) -> Strength | None:
+    value = _tokens(fact.value)
+    subject = _tokens(fact.subject)
+    quotes = tuple(token for quote in fact.quotes for token in (*_tokens(quote), ""))
+    condition = _tokens(fact.condition or "")
+    fields = (value, subject, quotes, condition)
+    for group in query.required:
+        if not any(_group_in(group, field) for field in fields):
+            return None
+    exact = 0
+    if _norm(fact.value) == _norm(query.exact) or (
+        _exact_form(fact.value) and _exact_form(fact.value) == _exact_form(query.exact)
+    ):
+        exact = 2 if fact.kind == FactKind.IDENTIFIER.value else 1
+    return Strength(
+        exact=exact,
+        value_groups=sum(1 for group in query.groups if _group_in(group, value)),
+        subject_groups=sum(1 for group in query.groups if _group_in(group, subject)),
+        quote_groups=sum(1 for group in query.groups if _group_in(group, quotes)),
+    )
+
+
+def matching_facts(
+    facts: Iterable[ServedFact], query: ParsedQuery, limit: int = HIT_FACTS
+) -> list[ServedFact]:
+    """The facts matching `query`, strongest first, then stored order; at most `limit`."""
+    scored = [(strength, fact) for fact in facts if (strength := match_strength(fact, query))]
+    scored.sort(key=lambda item: (item[0], -item[1].ordinal), reverse=True)
+    return [fact for _strength, fact in scored[:limit]]
+
+
+# --- the facts read's order and cursor ------------------------------------------------
+
+
+def file_digest(drive_id: str, path: str) -> str:
+    """A stable, compact tie-breaker for one file (never shown as an identity)."""
+    return hashlib.sha256(f"{drive_id}\x00{path}".encode()).hexdigest()[:24]
+
+
+#: `(tier, -subject groups, -observed microseconds, file digest, fact ordinal)`;
+#: ascending is the served order.
+type FactSortKey = tuple[int, int, int, str, int]
+
+
+def fact_sort_key(
+    fact: ServedFact,
+    query: ParsedQuery | None,
+    *,
+    observed_at: datetime | None,
+    drive_id: str,
+    path: str,
+) -> FactSortKey | None:
+    """The facts read's order (module docstring); `None` when `fact` does not match.
+
+    Tiers: 0 an identifier whose value is the query, 1 another exact value, 2 every
+    query group in the value, 3 every group in the subject, 4 the groups spread
+    over the subject, value, condition and quotes; without a query every fact is
+    tier 0 and the order is recency.
+    """
+    recency = 0 if observed_at is None else int(observed_at.timestamp() * 1_000_000)
+    stable = (file_digest(drive_id, path), fact.ordinal)
+    if query is None:
+        return (0, 0, -recency, *stable)
+    found = _best(fact, query)
+    if found is None:
+        return None
+    strength, query = found
+    required = len(query.required)
+    value = _tokens(fact.value)
+    subject = _tokens(fact.subject)
+    if strength.exact:
+        tier = 2 - strength.exact
+    elif all(_group_in(group, value) for group in query.required) and required:
+        tier = 2
+    elif all(_group_in(group, subject) for group in query.required) and required:
+        tier = 3
+    else:
+        tier = 4
+    return (tier, -strength.subject_groups, -recency, *stable)
+
+
+@dataclass(frozen=True, slots=True)
+class FactPosition:
+    """A facts-read cursor: the request's digest and the last served sort key."""
+
+    digest: str
+    key: FactSortKey
+
+
+def encode_position(position: FactPosition) -> str:
+    raw = json.dumps([position.digest, *position.key], separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def decode_position(value: str) -> FactPosition | None:
+    """The cursor, or `None` when it is not one this module wrote."""
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        parts = json.loads(base64.urlsafe_b64decode(padded.encode()).decode())
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parts, list) or len(parts) != 6:
+        return None
+    digest, tier, hits, recency, stable, ordinal = parts
+    if not (isinstance(digest, str) and isinstance(stable, str)):
+        return None
+    numbers = (tier, hits, recency, ordinal)
+    if not all(type(number) is int for number in numbers):
+        return None
+    return FactPosition(digest=digest, key=(tier, hits, recency, stable, ordinal))
+
+
+# --- notes labels ---------------------------------------------------------------------
+
+_PASSAGE_LABEL: Final = re.compile(r"\AP([0-9]+)(?:\.[0-9]+)?\Z")
+
+
+def parse_label(label: str) -> int | None:
+    """The passage ordinal a `P<ordinal>` or `P<ordinal>.<part>` label names, else `None`."""
+    found = _PASSAGE_LABEL.match(label)
+    return None if found is None else int(found.group(1))

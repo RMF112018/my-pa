@@ -827,6 +827,10 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "4e8d21b7c06f": frozenset({"file_publication_snapshots"}),
     # BWFP WP7: who may watch a publication.
     "3013c0589d52": frozenset({"file_publication_observers"}),
+    # EIX-1: whole-document enrichment (jobs, per-chunk notes, grounded key facts).
+    "c7e4a1d9b263": frozenset(
+        {"pdi_enrichment_jobs", "pdi_enrichment_chunks", "pdi_enrichment_facts"}
+    ),
     # WP-NIX-5: the MasterFormat CSI reference catalog (global, operator-loaded).
     "ec898bdc44f6": frozenset({"masterformat_editions", "masterformat_codes"}),
 }

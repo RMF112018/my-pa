@@ -51,14 +51,56 @@ checked on its own and dropped, with a counted closed reason, never stored:
   that only reads day first (`25/12/2026`) supports that reading. An
   unsupported date is the model's: it is cleared (and counted) and the fact
   kept, as a unit is;
-* its `unit` appears in the quote or the passage (`unit_not_in_quote`: cleared
-  and counted, the fact kept);
-* its `subject` has a content word in the quote or in the passage's heading or
-  locator (`subject_unsupported`);
+* its `unit` appears in the quote's row or its table's header (`unit_not_in_quote`:
+  cleared and counted, the fact kept; EIX-1b below);
+* its `subject` has a content word in the quote's row, its table's header or the
+  passage's heading (`subject_unsupported`; EIX-1b below);
 * no summary, notes, subject or value asserts a decision (classification's
   `_ASSERTION`, `assertion_refused`);
 * summaries, notes and topics are within their lengths (`summary_bounds`,
   `notes_bounds`, `topic_bounds`).
+
+**EIX-1b (`pdi-enrich-prompt-v2`): binding, force, time and qualifier.** A fact
+is checked against its *row* (the quote's own line; for a worksheet every cell
+of the quote's row), its table's *header* line (`Piece.header`) and the passage
+heading, and against its *clause* (the sentence(s) of the row the quote
+stands in, read without quoted text and examples). A refusal drops the fact
+and counts its closed code; a downgrade keeps the fact and counts it:
+
+* *instantiation* -- a value that is a template placeholder (a merge or field
+  token, only underscores, dots or x's, an all-zero or masked date or number),
+  one the quote encloses in a merge token, or a field label the quote leaves
+  blank is refused (`not_instantiated`); a value next to an option mark is kept
+  only when exactly that option of the row is marked and no mark is unreadable,
+  and a bare Yes/No pair with no marks is refused (`option_unselected`);
+* *subject* -- the subject needs a content word of the row, the header or the
+  heading; anywhere else in the passage is not enough (`subject_unsupported`;
+  this reverses the EIX-1 relaxation for subjects); a schedule row's subject
+  must name its task or activity (a name word or an id of the same row:
+  `subject_unanchored`);
+* *unit* -- the unit stands in the row or the header, else it is cleared
+  (`unit_not_in_quote`); a compound unit (`per`, `/`) that does not stand there
+  in full, or a value whose row or column header carries a compound basis the
+  unit lacks, is refused (`unit_basis`);
+* *force* -- kind `requirement` needs a normative cue in the clause (shall,
+  must, required, is to, are to, may not, prohibited, mandatory, minimum or
+  maximum of, not to exceed), else it is refused (`requirement_unsupported`); a
+  requirement modality without one, a `stated` modality with one, and a
+  `stated` modality in a clause that looks ahead or back (will, planned,
+  proposed, anticipated, estimated, target, expected, was, were, previously)
+  are downgraded to `unknown` (`modality_downgraded`); a modal inside quoted
+  text or an example is not a cue;
+* *qualifier* -- a clause with a qualifier (if, unless, except, provided, only
+  when, subject to, where, when, until, in the event) needs a condition whose
+  content words stand in the clause, any condition needs its words there, and
+  a `conditional_requirement` needs a condition (`condition_lost`);
+* *polarity* -- a negation (not, no, never, without, except, excluding) in the
+  three words before the value refuses an `affirmed` fact
+  (`polarity_mismatch`); `No.` as a number sign and bounds such as `not to
+  exceed` or `no later than` are not negations;
+* *OCR* -- an identifier or amount read from an OCR'd passage is kept but
+  marked `withheld` (`ocr_unverified`): stored, never served, until a second
+  independent reading confirms it.
 """
 
 from __future__ import annotations
@@ -80,14 +122,17 @@ from my_pa.domain.project_documents.classification_model import (
 )
 from my_pa.domain.project_documents.enrichment import (
     BLOCK_SEPARATOR,
+    CELL_LINE,
     PASSAGES_HEAD,
     Fact,
     FactKind,
     Modality,
     Piece,
     Polarity,
+    Quality,
     Tier,
     Unit,
+    header_text,
     outline_block,
     passage_block,
 )
@@ -104,6 +149,7 @@ __all__ = [
     "NOTES_TASK",
     "PROMPT_VERSION",
     "SUMMARY_TASK",
+    "FactCounts",
     "ModelOutputError",
     "ParsedNotes",
     "ParsedSummary",
@@ -124,7 +170,7 @@ __all__ = [
 NOTES_TASK: Final = "pdi_document_notes"
 DIGEST_TASK: Final = "pdi_document_digest"
 SUMMARY_TASK: Final = "pdi_document_summary"
-PROMPT_VERSION: Final = "pdi-enrich-prompt-v1"
+PROMPT_VERSION: Final = "pdi-enrich-prompt-v2"
 
 MAX_NOTES: Final = 800
 MAX_SUMMARY: Final = 1500
@@ -225,11 +271,32 @@ class Shown:
     start: int = 0
     heading: str = field(default="", repr=False)
     passage: bool = True
+    #: EIX-1b: the table header line(s), whether the block shows them, the text
+    #: quality, whether the passage was OCR'd and the document's family.
+    header: tuple[str, ...] = field(default=(), repr=False)
+    shows_header: bool = False
+    quality: Quality = Quality.HIGH
+    ocr: bool = False
+    family: str = "other"
 
 
 def shown_pieces(pieces: Sequence[Piece]) -> tuple[Shown, ...]:
     return tuple(
-        Shown(p.label, p.ordinal, p.ordinal, p.locator, p.text, p.start, p.heading) for p in pieces
+        Shown(
+            p.label,
+            p.ordinal,
+            p.ordinal,
+            p.locator,
+            p.text,
+            p.start,
+            p.heading,
+            header=p.header,
+            shows_header=p.shows_header,
+            quality=p.quality,
+            ocr=p.ocr,
+            family=p.family,
+        )
+        for p in pieces
     )
 
 
@@ -351,6 +418,30 @@ _FACT_RULES: Final = (
     "...') or null; modality; polarity (negated when the passage says it does not "
     f"hold); quote: at most {MAX_QUOTE} characters copied exactly from ONE cited "
     "passage, containing the value; evidence: the label(s) of that passage.\n"
+    "Only facts the document actually states. Never take a fact from a blank form "
+    "field, a template placeholder (such as \u00abName\u00bb, {{field}}, [Name], "
+    "<date>, ____ or XX/XX/XXXX), an option whose box is not marked, or an "
+    "instruction to fill something in.\n"
+    "Binding: in a table, the subject names the value's own row and column (shown "
+    "in the row's cells or the (column headers) line); keep a compound basis (per "
+    "unit, per day, /SF, rates) in unit in full. For a schedule row, the subject "
+    "names that row's task or activity by its name or id.\n"
+    "Force: modality requirement (or conditional_requirement) only when the text "
+    "itself obliges (shall, must, required, is to, are to, may not, prohibited, "
+    "mandatory, minimum or maximum of), and kind requirement only for such an "
+    "obligation; planned, proposed or historical when the text looks ahead or back "
+    "(will, planned, proposed, anticipated, estimated, target, expected, was, were, "
+    "previously); stated only for a plain present statement; unknown otherwise. A "
+    "modal word inside a quoted example or a hypothetical is not an obligation.\n"
+    "Qualifier: when the sentence holds if, unless, except, provided, only when, "
+    "subject to, where, when, until or in the event, copy that qualifier's words "
+    "into condition. Polarity is negated when the text says the value does not "
+    "apply (not, no, never, without, except, excluding).\n"
+)
+_QUALITY_RULE: Final = (
+    "A passage marked (text quality: low) is noisy extracted text: never describe "
+    "the noise as the document's content, and take no fact from text you cannot "
+    "read clearly.\n"
 )
 
 
@@ -360,9 +451,11 @@ def system_prompt(task: str) -> str:
         return (
             "You take notes on one part of a document from the labelled passages shown.\n"
             + _HYGIENE
+            + _QUALITY_RULE
             + "Answer with one JSON object with exactly the keys notes and facts.\n"
             f"notes.text: at most {MAX_NOTES} characters on what this part says, "
-            "citing passage labels (P1, P2.1, ...) in notes.evidence.\n" + _FACT_RULES
+            "citing passage labels (P1, P2.1, ...) in notes.evidence. Say when this "
+            "part is a blank form or template.\n" + _FACT_RULES
         )
     if task == "digest":
         return (
@@ -372,7 +465,8 @@ def system_prompt(task: str) -> str:
             f"notes.text: at most {MAX_NOTES} characters covering every part shown, "
             "citing the part labels in notes.evidence.\n"
         )
-    whole = task == "summary_whole"
+    strict = task.endswith("_strict")
+    whole = task.removesuffix("_strict") == "summary_whole"
     keys = "summary, topics and facts" if whole else "summary and topics"
     source = (
         "the whole document's labelled passages"
@@ -382,11 +476,24 @@ def system_prompt(task: str) -> str:
     text = (
         f"You summarise one document from {source} and its outline.\n"
         + _HYGIENE
+        + _QUALITY_RULE
         + f"Answer with one JSON object with exactly the keys {keys}.\n"
-        f"summary.text: at most {MAX_SUMMARY} characters describing what the whole "
-        "document is and says, citing labels in summary.evidence.\n"
+        f"summary.text: at most {MAX_SUMMARY} characters, citing labels in "
+        "summary.evidence. First say what kind of document this is and its main "
+        "purpose; a blank or reusable form or template must be called a form or "
+        "template, never a filled-in instrument. Then describe its dominant content, "
+        "in proportion to how much of the document it fills. Say only what the cited "
+        "passages say: no inferred purpose, status or outcome. When the parts list "
+        "says some parts were not read, say the summary covers only the parts read.\n"
         f"topics: up to {MAX_TOPICS} short phrases naming what the document covers.\n"
     )
+    if strict:
+        text += (
+            "Your previous summary was refused. Write plain sentences, at most "
+            f"{MAX_SUMMARY - 300} characters, cite only labels shown, and never say "
+            "whether anything was approved, accepted, rejected, signed, awarded, "
+            "executed or decided.\n"
+        )
     return text + _FACT_RULES if whole else text
 
 
@@ -395,8 +502,18 @@ DIGEST_HEAD: Final = "Notes:\n\n"
 _SYNTHESIS_NOTES: Final = "Notes of every part:\n\n"
 
 
+def _block(item: Shown) -> str:
+    return passage_block(
+        item.label,
+        item.locator,
+        item.text,
+        header=header_text(item.header) if item.shows_header else "",
+        low_quality=item.quality is Quality.LOW,
+    )
+
+
 def _blocks(shown: Sequence[Shown]) -> str:
-    return BLOCK_SEPARATOR.join(passage_block(s.label, s.locator, s.text) for s in shown)
+    return BLOCK_SEPARATOR.join(_block(s) for s in shown)
 
 
 def notes_prompt(shown: Sequence[Shown]) -> str:
@@ -408,17 +525,24 @@ def digest_prompt(units: Sequence[Unit]) -> str:
     return DIGEST_HEAD + BLOCK_SEPARATOR.join(unit.block for unit in units)
 
 
-def synthesis_notes_head(outline: Sequence[str]) -> str:
-    """What a hierarchical synthesis prompt shows before its units."""
-    return outline_block(outline) + _SYNTHESIS_NOTES
+def synthesis_notes_head(outline: Sequence[str], inventory: str = "") -> str:
+    """What a hierarchical synthesis prompt shows before its units (EIX-1b: the
+    outline, then the part inventory, `enrichment.inventory_block`)."""
+    return outline_block(outline) + inventory + _SYNTHESIS_NOTES
 
 
 def summary_prompt(
-    tier: Tier, outline: Sequence[str], shown: Sequence[Shown], units: Sequence[Unit] = ()
+    tier: Tier,
+    outline: Sequence[str],
+    shown: Sequence[Shown],
+    units: Sequence[Unit] = (),
+    inventory: str = "",
 ) -> str:
     if tier is Tier.WHOLE:
-        return outline_block(outline) + PASSAGES_HEAD + _blocks(shown)
-    return synthesis_notes_head(outline) + BLOCK_SEPARATOR.join(unit.block for unit in units)
+        return outline_block(outline) + inventory + PASSAGES_HEAD + _blocks(shown)
+    return synthesis_notes_head(outline, inventory) + BLOCK_SEPARATOR.join(
+        unit.block for unit in units
+    )
 
 
 # --- parsing --------------------------------------------------------------------------
@@ -525,6 +649,254 @@ def _words(text: str) -> set[str]:
     }
 
 
+# --- EIX-1b: the binding, force, time and qualifier checks -----------------------------
+
+#: A merge or field token: `\u00abName\u00bb`, `{{field}}`, `[Name]`, `<date>`.
+_MERGE_TOKEN: Final = re.compile(
+    # A bracketed token is two characters or more: `[X]` is a check mark, not a field.
+    r"\u00ab[^\u00bb]{0,80}\u00bb|\{\{[^}]{0,80}\}\}|\[[A-Za-z][A-Za-z0-9 _/.#-]{1,60}\]"
+    r"|<[A-Za-z][A-Za-z0-9 _/.#-]{1,60}>"
+)
+_OPENERS: Final = "\u00ab{[<"
+_CLOSERS: Final = "\u00bb}]>"
+#: Only underscores, dots or x's (spaces and dashes between them).
+_BLANK: Final = re.compile(r"[\s_.\u2026-]*[_.\u2026][\s_.\u2026-]*|[\s-]*[xX]{2,}[\s-]*")
+#: A masked date or number (`XX/XX/XXXX`, `##-###`, `$X,XXX.XX`, `***`).
+_MASKED: Final = re.compile(r"[$\u20ac\u00a3]?[0-9xX#*]+(?:[/.:, -][0-9xX#*]+)*")
+#: A label the quote leaves blank: followed by a fill-in line or a merge token.
+_BLANK_AFTER: Final = re.compile(
+    r"\s*[:#]?\s*(?:_{3,}|\.{4,}|\u2026|" + _MERGE_TOKEN.pattern + r")"
+)
+
+_MARKED: Final = (
+    r"[\u2611\u2612\u25a0\u2713\u2714\u2717\u2718\u22a0]|\[[xX\u2713\u2714]\]|\([xX\u2713\u2714]\)"
+)
+_UNMARKED: Final = r"[\u2610\u25a1\u25a2]|\[ ?\]|\( ?\)"
+_UNREADABLE: Final = r"\ufffd|\[[^\w\s\]]\]|\([^\w\s)]\)"
+_MARK: Final = re.compile(
+    f"(?P<marked>{_MARKED})|(?P<unmarked>{_UNMARKED})|(?P<unreadable>{_UNREADABLE})"
+)
+_YES_NO: Final = frozenset({"yes", "no", "y", "n"})
+
+#: A normative cue (EIX-1b C1), searched in the clause without quoted text or examples.
+_NORMATIVE: Final = re.compile(
+    r"\b(?:shall|must|required|requires?|is\s+to|are\s+to|may\s+not|prohibited|mandatory"
+    r"|minimum\s+of|maximum\s+of|not\s+to\s+exceed)\b",
+    re.IGNORECASE,
+)
+#: A qualifier (EIX-1b C3).
+_QUALIFIER: Final = re.compile(
+    r"\b(?:if|unless|except|provided|only\s+when|subject\s+to|where|when|until"
+    r"|in\s+the\s+event)\b",
+    re.IGNORECASE,
+)
+#: A prospective or retrospective cue (EIX-1b C4).
+_TENSE: Final = re.compile(
+    r"\b(?:will|planned|proposed|anticipated|estimated|target|expected|was|were|previously)\b",
+    re.IGNORECASE,
+)
+#: A negation (EIX-1b C5), and what after it makes it a bound or a number sign.
+_NEGATION: Final = re.compile(r"\b(?:not|no|never|without|except|excluding)\b", re.IGNORECASE)
+_NOT_A_NEGATION: Final = re.compile(
+    r"\s*[.:#]|\s+(?:to\s+exceed|more|less|later|earlier|fewer|greater|sooner)\b",
+    re.IGNORECASE,
+)
+_NEGATION_WINDOW: Final = 3
+#: An example or a quotation: not evidence of force (EIX-1b C6).
+_QUOTED: Final = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d")
+_EXAMPLE: Final = re.compile(
+    r"\((?:e\.g\.|for example|for instance)[^)]*\)"
+    r"|\b(?:e\.g\.|for example|for instance|such as)\b.*$",
+    re.IGNORECASE,
+)
+#: A compound basis (EIX-1b B3): `/SF`, `per LF`.
+_COMPOUND: Final = re.compile(r"/\s*[A-Za-z]|\bper\b", re.IGNORECASE)
+_BASIS_AFTER: Final = re.compile(
+    r"\s*[A-Za-z$%.]{0,8}\s*(?:/\s*[A-Za-z]|per\s+[A-Za-z])", re.IGNORECASE
+)
+#: A schedule row's task identity fields (MPXJ and P6 XER layouts).
+_SCHEDULE_FIELD: Final = re.compile(r"(?:^|\|)\s*([a-z_]+)=([^|]*)")
+_SCHEDULE_NAMES: Final = frozenset({"name", "task_name"})
+_SCHEDULE_IDS: Final = frozenset(
+    {"unique_id", "id", "task_code", "task_id", "wbs", "outline_number", "activity_id"}
+)
+#: Words a sentence break never follows.
+_ABBREVIATIONS: Final = frozenset(
+    {
+        "no",
+        "nos",
+        "e.g",
+        "i.e",
+        "etc",
+        "approx",
+        "inc",
+        "co",
+        "ltd",
+        "st",
+        "mr",
+        "ms",
+        "dr",
+        "vs",
+        "ref",
+        "sec",
+        "art",
+        "fig",
+        "para",
+        "min",
+        "max",
+        "ea",
+        "qty",
+    }
+)
+_SENTENCE_BREAK: Final = re.compile(r"[.;!?]\s+")
+
+
+def _placeholder(value: str) -> bool:
+    """A template placeholder (EIX-1b A1), never an instantiated value."""
+    text = value.strip()
+    if _MERGE_TOKEN.fullmatch(text) or _BLANK.fullmatch(text):
+        return True
+    if _MASKED.fullmatch(text):
+        if re.search(r"[xX#*]", text):
+            return True
+        digits = re.findall(r"[0-9]+", text)
+        return len(digits) >= 2 and all(set(group) == {"0"} for group in digits)
+    return False
+
+
+def _locate(value: str, text: str, start: int, end: int) -> tuple[int, int]:
+    """The value's span inside `text[start:end]` (whole tokens), else the quote's span."""
+    parts = value.split()
+    if parts:
+        pattern = _NUMBER_BEFORE + r"\s+".join(re.escape(part) for part in parts) + _NUMBER_AFTER
+        found = re.compile(pattern, re.IGNORECASE).search(text, start, end)
+        if found is not None:
+            return found.start(), found.end()
+    return start, end
+
+
+def _line_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    first = text.rfind("\n", 0, start) + 1
+    last = text.find("\n", max(start, end - 1))
+    return first, len(text) if last < 0 else last
+
+
+def _row(text: str, start: int, end: int) -> str:
+    """The quote's own row: its line(s), or every cell line of its worksheet row."""
+    first, last = _line_bounds(text, start, end)
+    line = text[first:last]
+    cell = CELL_LINE.match(line)
+    if cell is None:
+        return line
+    row = cell.group("row")
+    cells = [
+        found.string
+        for found in (CELL_LINE.match(candidate) for candidate in text.splitlines())
+        if found is not None and found.group("row") == row
+    ]
+    return " | ".join(cells) if cells else line
+
+
+def _clause(text: str, start: int, end: int) -> str:
+    """The sentence(s) of the quote's line that the quote stands in."""
+    first, last = _line_bounds(text, start, end)
+    line = text[first:last]
+    cuts = [0]
+    for found in _SENTENCE_BREAK.finditer(line):
+        word = re.search(r"([A-Za-z.]+)[.;!?]$", line[: found.start() + 1])
+        if word is not None and word.group(1).rstrip(".").casefold() in _ABBREVIATIONS:
+            continue
+        cuts.append(found.end())
+    cuts.append(len(line))
+    lo, hi = start - first, end - first
+    pieces = [
+        line[cuts[i] : cuts[i + 1]]
+        for i in range(len(cuts) - 1)
+        if cuts[i] < hi and cuts[i + 1] > lo
+    ]
+    return " ".join(pieces) or line
+
+
+def _without_examples(clause: str) -> str:
+    return _EXAMPLE.sub(" ", _QUOTED.sub(" ", clause))
+
+
+def _option_refused(line: str, vstart: int, vend: int, value: str) -> bool:
+    """EIX-1b A2: a value next to an option mark needs exactly that option marked."""
+    marks = list(_MARK.finditer(line))
+    if not marks:
+        lowered = {word.casefold() for word in re.findall(r"[A-Za-z]+", line)}
+        return value.strip().casefold() in _YES_NO and {"yes", "no"} <= lowered
+    after = marks[-1].end() >= len(line.rstrip())
+    adjacent = None
+    for mark in marks:
+        if after and mark.start() >= vend and re.fullmatch(r"[\s:]*", line[vend : mark.start()]):
+            adjacent = mark
+            break
+        if (
+            not after
+            and mark.end() <= vstart
+            and re.fullmatch(r"[\s:]*", line[mark.end() : vstart])
+        ):
+            adjacent = mark
+    if adjacent is None:
+        return False
+    if any(mark.group("unreadable") for mark in marks):
+        return True
+    marked = [mark for mark in marks if mark.group("marked")]
+    return not (len(marked) == 1 and adjacent.group("marked") is not None)
+
+
+def _negated(line: str, vstart: int) -> bool:
+    """EIX-1b C5: a negation among the few words before the value."""
+    before = line[:vstart]
+    words = list(re.finditer(r"[\w.]+", before))
+    window = words[-_NEGATION_WINDOW:]
+    if not window:
+        return False
+    for found in _NEGATION.finditer(before, window[0].start()):
+        if _NOT_A_NEGATION.match(line, found.end()):
+            continue
+        return True
+    return False
+
+
+def _column_header(row_line: str, header: Sequence[str], vstart: int) -> str:
+    """The header cell above the value: the same worksheet column, or the same
+    delimited cell position."""
+    cell = CELL_LINE.match(row_line)
+    if cell is not None:
+        for line in header:
+            found = CELL_LINE.match(line)
+            if found is not None and found.group("column") == cell.group("column"):
+                return line
+        return ""
+    if not header:
+        return ""
+    for delimiter in ("\t", " | ", "|", ";", ","):
+        if delimiter in row_line and delimiter in header[0]:
+            position = row_line[:vstart].count(delimiter)
+            cells = header[0].split(delimiter)
+            return cells[position] if position < len(cells) else ""
+    return ""
+
+
+def _schedule_unanchored(subject: str, row: str) -> bool:
+    """EIX-1b B4: a schedule row with a task identity must be named by the subject."""
+    names: list[str] = []
+    ids: list[str] = []
+    for key, value in _SCHEDULE_FIELD.findall(row):
+        if key in _SCHEDULE_NAMES and value.strip():
+            names.append(value.strip())
+        elif key in _SCHEDULE_IDS and value.strip():
+            ids.append(value.strip())
+    if not names and not ids:
+        return False
+    if any(_words(subject) & _words(name) for name in names):
+        return False
+    return not any(_whole_tokens(code, subject) for code in ids)
+
+
 class _Checker:
     """Counts dropped values by closed reason; turns shown labels into spans."""
 
@@ -533,6 +905,11 @@ class _Checker:
         self.model = model
         self.prompt_version = prompt_version
         self.dropped: Counter[str] = Counter()
+        #: EIX-1b: the fact refusals, downgrades and withholdings, and the facts kept.
+        self.refused: Counter[str] = Counter()
+        self.downgraded: Counter[str] = Counter()
+        self.withheld: Counter[str] = Counter()
+        self.admitted = 0
 
     def refs(self, labels: Sequence[str]) -> list[Shown] | None:
         if not labels:
@@ -580,6 +957,22 @@ class _Checker:
         return found[0] if len(found) == 1 else None
 
     def fact(self, raw: _RawFact) -> Fact | None:
+        """One fact's checks; a refusal counts its code under `refused` too."""
+        before = Counter(self.dropped)
+        found = self._fact(raw)
+        if found is None:
+            self.refused.update(self.dropped - before)
+        else:
+            self.admitted += 1
+            if found.withheld is not None:
+                self.withheld[found.withheld] += 1
+        return found
+
+    def _downgrade(self, code: str) -> None:
+        self.dropped[code] += 1
+        self.downgraded[code] += 1
+
+    def _fact(self, raw: _RawFact) -> Fact | None:
         texts = (raw.subject, raw.value, raw.unit, raw.condition, raw.quote, raw.date)
         if any(text is not None and _UNSTORABLE.search(text) for text in texts):
             self.dropped["unstorable_text"] += 1
@@ -632,21 +1025,44 @@ class _Checker:
             # it is cleared (and counted), the fact is kept (as a unit is, below).
             stamp = _iso_date(raw.date.strip())
             if stamp is None:
-                self.dropped["date_invalid"] += 1
+                self._downgrade("date_invalid")
             elif not _date_in(stamp, exact):
-                self.dropped["date_not_in_quote"] += 1
+                self._downgrade("date_not_in_quote")
                 stamp = None
-        # A table prints its unit and names its rows in headers outside the quoted
-        # cell: the unit and the subject may stand anywhere in the quoted passage.
-        if unit is not None and not (_unit_in(unit, exact) or _unit_in(unit, shown.text)):
-            # The value is the document's own text; a unit the passage never prints is
-            # the model's addition: it is cleared (and counted), the fact is kept.
-            self.dropped["unit_not_in_quote"] += 1
-            unit = None
-        context = f"{shown.text} {shown.heading} {shown.locator}"
-        if not _words(subject) & _words(context):
-            self.dropped["subject_unsupported"] += 1
+        bound = self._bound(raw, kind, modality, polarity, shown, start, end, subject, value)
+        if bound is None:
             return None
+        modality = bound
+        # EIX-1b B2: the unit stands in the quote's row or its table's header line.
+        text = shown.text
+        row = _row(text, start, end)
+        header = header_text(shown.header)
+        line_start, line_end = _line_bounds(text, start, end)
+        vstart, vend = _locate(value, text, start, end)
+        if unit is not None and not (_unit_in(unit, row) or (header and _unit_in(unit, header))):
+            if _COMPOUND.search(unit):
+                # A compound basis the row and header do not print in full is no basis.
+                self.dropped["unit_basis"] += 1
+                return None
+            # The value is the document's own text; a unit the row never prints is the
+            # model's addition: it is cleared (and counted), the fact is kept.
+            self._downgrade("unit_not_in_quote")
+            unit = None
+        line = text[line_start:line_end]
+        column = _column_header(line, shown.header, vstart - line_start)
+        basis = _BASIS_AFTER.match(line, vend - line_start) is not None or bool(
+            _COMPOUND.search(column.partition(":")[2] if CELL_LINE.match(column) else column)
+        )
+        if basis and (unit is None or not _COMPOUND.search(unit)):
+            # The row or its column prints a rate (`/SF`, `per day`): a unit without
+            # that basis flattens it into an aggregate.
+            self.dropped["unit_basis"] += 1
+            return None
+        withheld = (
+            "ocr_unverified"
+            if shown.ocr and kind in (FactKind.IDENTIFIER, FactKind.AMOUNT)
+            else None
+        )
         evidence = Evidence(
             passage=shown.first_ordinal,
             locator=shown.locator,
@@ -666,7 +1082,74 @@ class _Checker:
             evidence=(evidence,),
             model=self.model,
             prompt_version=self.prompt_version,
+            withheld=withheld,
         )
+
+    def _bound(
+        self,
+        raw: _RawFact,
+        kind: FactKind,
+        modality: Modality,
+        polarity: Polarity,
+        shown: Shown,
+        start: int,
+        end: int,
+        subject: str,
+        value: str,
+    ) -> Modality | None:
+        """EIX-1b A-C: instantiation, subject, force and qualifier; the (possibly
+        downgraded) modality, or `None` when the fact is refused (counted)."""
+        text = shown.text
+        line_start, line_end = _line_bounds(text, start, end)
+        line = text[line_start:line_end]
+        vstart, vend = _locate(value, text, start, end)
+        before = text[vstart - 1] if vstart > 0 else ""
+        after = text[vend] if vend < len(text) else ""
+        if (
+            _placeholder(value)
+            or (before and before in _OPENERS and after and after in _CLOSERS)
+            or _BLANK_AFTER.match(text, vend) is not None
+        ):
+            self.dropped["not_instantiated"] += 1
+            return None
+        if _option_refused(line, vstart - line_start, vend - line_start, value):
+            self.dropped["option_unselected"] += 1
+            return None
+        # EIX-1b B2: the subject is supported by the quote's own row or by the table's
+        # header or the passage's heading line, never by text elsewhere in the passage.
+        row = _row(text, start, end)
+        support = f"{row} {header_text(shown.header)} {shown.heading}"
+        if not _words(subject) & _words(support):
+            self.dropped["subject_unsupported"] += 1
+            return None
+        if shown.family == "schedule" and _schedule_unanchored(subject, row):
+            self.dropped["subject_unanchored"] += 1
+            return None
+        clause = _clause(text, start, end)
+        plain = _without_examples(clause)
+        normative = _NORMATIVE.search(plain) is not None
+        if kind is FactKind.REQUIREMENT and not normative:
+            self.dropped["requirement_unsupported"] += 1
+            return None
+        condition = (raw.condition or "").strip() or None
+        qualified = _QUALIFIER.search(plain) is not None
+        if (
+            (qualified and condition is None)
+            or (condition is not None and not _words(condition) <= _words(clause))
+            or (modality is Modality.CONDITIONAL_REQUIREMENT and condition is None)
+        ):
+            self.dropped["condition_lost"] += 1
+            return None
+        if polarity is Polarity.AFFIRMED and _negated(line, vstart - line_start):
+            self.dropped["polarity_mismatch"] += 1
+            return None
+        requirement = modality in (Modality.REQUIREMENT, Modality.CONDITIONAL_REQUIREMENT)
+        if (requirement and not normative) or (
+            modality is Modality.STATED and (normative or _TENSE.search(plain) is not None)
+        ):
+            self._downgrade("modality_downgraded")
+            return Modality.UNKNOWN
+        return modality
 
 
 def _find_quote(quote: str, refs: Sequence[Shown]) -> tuple[Shown, int, int] | None:
@@ -753,6 +1236,25 @@ def _unit_in(unit: str, quote: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class FactCounts:
+    """EIX-1b: what the checks did with one answer's facts (counts only)."""
+
+    admitted: int = 0
+    refused: Mapping[str, int] = field(default_factory=dict)
+    downgraded: Mapping[str, int] = field(default_factory=dict)
+    withheld: Mapping[str, int] = field(default_factory=dict)
+
+
+def _counts(check: _Checker) -> FactCounts:
+    return FactCounts(
+        admitted=check.admitted,
+        refused=dict(sorted(check.refused.items())),
+        downgraded=dict(sorted(check.downgraded.items())),
+        withheld=dict(sorted(check.withheld.items())),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedNotes:
     """A notes or digest answer: the kept notes (or none), facts, and drop counts."""
 
@@ -760,6 +1262,7 @@ class ParsedNotes:
     evidence: tuple[str, ...]
     facts: tuple[Fact, ...]
     dropped: Mapping[str, int]
+    counts: FactCounts = field(default_factory=FactCounts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -771,6 +1274,7 @@ class ParsedSummary:
     topics: tuple[str, ...]
     facts: tuple[Fact, ...]
     dropped: Mapping[str, int]
+    counts: FactCounts = field(default_factory=FactCounts)
 
 
 def parse_notes(
@@ -792,6 +1296,7 @@ def parse_notes(
         () if kept is None else kept[1],
         tuple(found),
         dict(sorted(check.dropped.items())),
+        _counts(check),
     )
 
 
@@ -849,4 +1354,5 @@ def parse_summary(
         tuple(kept_topics),
         tuple(found),
         dict(sorted(check.dropped.items())),
+        _counts(check),
     )

@@ -59,6 +59,17 @@ left leased by it.
 
 `run(dry_run=True)` reads the queue and reports what would be enqueued and
 enriched, with the budgets; it writes nothing and calls no model.
+
+**EIX-1b.** The plan carries the document's family, its tables' headers, each
+passage's text quality and the part inventory (the extraction's gaps among
+them). A synthesis whose text is refused (bounds, assertion or unstorable text)
+is asked once more under the stricter prompt; refused again, the document rests
+`summary_unavailable` (its facts stand, it is never `complete`, the scope line
+says so). An identifier or amount read by OCR is kept in its part's notes record
+but never merged into the served facts (`ocr_unverified`). Every run records its
+telemetry (counts only): facts admitted, refused, downgraded and withheld by
+code, summary retries and unavailability, passages per text-quality band and
+parts per read status (`RunResult.telemetry`, and the pass report's counts).
 """
 
 from __future__ import annotations
@@ -113,8 +124,12 @@ from my_pa.domain.project_documents.enrichment import (
     coverage_of,
     digest_groups,
     due,
+    family_of,
+    inventory_block,
+    inventory_room,
     merge_facts,
     outline_of,
+    part_statuses,
     plan_document,
     schedule,
     units_chars,
@@ -127,7 +142,9 @@ from my_pa.domain.project_documents.enrichment_model import (
     NOTES_TASK,
     PROMPT_VERSION,
     SUMMARY_TASK,
+    FactCounts,
     ModelOutputError,
+    ParsedSummary,
     Shown,
     digest_prompt,
     notes_prompt,
@@ -286,6 +303,18 @@ class _Run:
     last_failure: str | None = None
     #: The run was stopped by its parts' failures (two in a row), not by another call.
     part_stop: bool = False
+    #: EIX-1b: the run's telemetry (counts only; `RunResult.telemetry`).
+    telemetry: Counter[str] = field(default_factory=Counter)
+
+    def count_facts(self, counts: FactCounts) -> None:
+        self.telemetry["facts.admitted"] += counts.admitted
+        for prefix, found in (
+            ("facts.refused", counts.refused),
+            ("facts.downgraded", counts.downgraded),
+            ("facts.withheld", counts.withheld),
+        ):
+            for code, count in found.items():
+                self.telemetry[f"{prefix}.{code}"] += count
 
 
 class _Stop(Exception):  # noqa: N818 - control flow, never escapes the service
@@ -514,6 +543,7 @@ class ProjectDocumentEnrichment:
                     verified=any(f.verified for f in files),
                     fresh=any(f.fresh for f in files),
                     seen_at=min(f.seen_at for f in files),
+                    gaps=tuple(source.gaps),
                 )
             )
         return schedule(found)
@@ -560,6 +590,8 @@ class ProjectDocumentEnrichment:
             report.counts["job_complete"] += 1
         for code, count in result.dropped.items():
             report.counts[f"model_dropped_{code}"] += count
+        for name, count in result.telemetry.items():
+            report.counts[f"telemetry_{name.replace('.', '_')}"] += count
 
     def _failed(self, job: JobRow, started: datetime, clock: float) -> RunResult:
         finished = max(self._clock(), started)
@@ -599,7 +631,9 @@ class ProjectDocumentEnrichment:
         with self._sessions() as session:
             passages = session.passages(principal_id, extraction_key)
             stored = session.chunks(principal_id, key)
-        plan = plan_document(passages, settings.chunk_chars)
+        plan = plan_document(
+            passages, settings.chunk_chars, family=family_of(key[2]), gaps=candidate.gaps
+        )
         if not plan.chunks:
             return self._empty(started, clock)
         reset = job.plan_marker != plan.marker
@@ -651,13 +685,17 @@ class ProjectDocumentEnrichment:
         summary: Summary | None = None
         whole_facts: tuple[Fact, ...] = ()
         used: set[tuple[int, int]] = set()
+        unavailable = False
         if want_summary:
-            built = self._synthesis(plan, passages, notes, digests, used, new_chunks, state, run)
+            built = self._synthesis(
+                plan, passages, notes, digests, unreadable, used, new_chunks, state, run
+            )
             if built is not None:
-                summary, whole_facts = built
-        complete = (summary is not None and len(notes) == total) or (
+                summary, whole_facts, unavailable = built
+        synthesized = (summary is not None and len(notes) == total) or (
             plan.tier is Tier.WHOLE and summary is not None
         )
+        complete = synthesized and not unavailable
         if not complete and not reset and summary is None:
             complete = job.complete
         if (
@@ -673,22 +711,38 @@ class ProjectDocumentEnrichment:
         elif run.stop is None and not run.successes and run.part_failures:
             # A run that read nothing is the model's failure, as one stopped by it.
             run.stop = run.last_failure
-        coverage = coverage_of(plan, notes, synthesized=complete, failed=unreadable)
+        coverage = coverage_of(
+            plan,
+            notes,
+            synthesized=complete or (synthesized and unavailable),
+            failed=unreadable,
+            summary_available=not unavailable,
+        )
         if summary is not None:
             summary = Summary(summary.text, coverage.scope, summary.evidence, summary.topics)
         facts = None
         # A failed part adds no fact: the stored facts (and the facts read's cursor) stand.
         if any(record.read for record in new_chunks) or summary is not None or reset:
             chunk_facts = (fact for record in notes.values() for fact in record.facts)
-            facts = merge_facts(key, (*chunk_facts, *whole_facts))
+            # EIX-1b E: an OCR'd identifier or amount stays in its part's notes record
+            # (stored, unverified) and is never merged into the served facts.
+            facts = merge_facts(
+                key, (f for f in (*chunk_facts, *whole_facts) if f.withheld is None)
+            )
+        self._snapshot(plan, coverage, run)
+        if unavailable:
+            run.telemetry["summary.unavailable"] += 1
         return self._result(
             job,
             plan,
             coverage,
             run,
-            settled=summary is not None and settled,
+            # A whole-tier read has no notes: its one synthesis settles it.
+            settled=summary is not None and (settled or plan.tier is Tier.WHOLE),
             reset=reset,
             has_summary=summary is not None or synthesized_before,
+            unavailable=unavailable
+            or (summary is None and not reset and job.status is JobState.SUMMARY_UNAVAILABLE),
             summary=summary,
             chunks=tuple(new_chunks),
             keep=frozenset(used) if summary is not None else None,
@@ -696,6 +750,20 @@ class ProjectDocumentEnrichment:
             started=started,
             clock=clock,
         )
+
+    @staticmethod
+    def _snapshot(plan: Plan, coverage: Coverage, run: _Run) -> None:
+        """EIX-1b G: passages per text-quality band and parts per read status."""
+        bands = Counter(
+            piece.quality.value
+            for chunk in plan.chunks
+            for piece in chunk.pieces
+            if piece.start == 0
+        )
+        for band, count in bands.items():
+            run.telemetry[f"quality.{band}"] = count
+        for status, count in coverage.part_counts:
+            run.telemetry[f"parts.{status.replace(' ', '_')}"] = count
 
     def _result(
         self,
@@ -708,6 +776,7 @@ class ProjectDocumentEnrichment:
         reset: bool,
         has_summary: bool,
         summary: Summary | None,
+        unavailable: bool = False,
         chunks: tuple[ChunkRecord, ...],
         keep: frozenset[tuple[int, int]] | None,
         facts: tuple[StoredFact, ...] | None,
@@ -741,7 +810,10 @@ class ProjectDocumentEnrichment:
             model_state = ModelState.DONE
         else:
             model_state = ModelState.PENDING
-        if has_summary:
+        if unavailable and (summary is None or summary.text is None):
+            # EIX-1b D1: the synthesis text was refused twice: no silent empty summary.
+            status = JobState.SUMMARY_UNAVAILABLE
+        elif has_summary:
             status = JobState.ENRICHED
         elif coverage.chunks_done:
             status = JobState.PARTIAL
@@ -752,9 +824,12 @@ class ProjectDocumentEnrichment:
             identity = self._identity
         elif reset:
             identity = (None, None)
+        reason = run.stop if run.stop not in (None, "budget") else None
+        if reason is None and status is JobState.SUMMARY_UNAVAILABLE:
+            reason = "summary_unavailable"
         return RunResult(
             status=status,
-            reason=run.stop if run.stop not in (None, "budget") else None,
+            reason=reason,
             model_state=model_state,
             model_failures=failures,
             model_outages=outages,
@@ -772,6 +847,7 @@ class ProjectDocumentEnrichment:
             facts=facts,
             summary=summary,
             dropped=dict(sorted(run.dropped.items())),
+            telemetry=dict(sorted(run.telemetry.items())),
             calls=run.calls,
             model_ms=run.model_ms,
             started_at=started,
@@ -894,6 +970,7 @@ class ProjectDocumentEnrichment:
         run.successes += 1
         run.in_a_row = 0
         run.dropped.update(parsed.dropped)
+        run.count_facts(parsed.counts)
         return ChunkRecord(
             level=1,
             index=index,
@@ -944,23 +1021,48 @@ class ProjectDocumentEnrichment:
         passages: Sequence[Passage],
         notes: Mapping[int, ChunkRecord],
         digests: Mapping[tuple[int, int], ChunkRecord],
+        unreadable: set[int],
         used: set[tuple[int, int]],
         new_chunks: list[ChunkRecord],
         state: _Pass,
         run: _Run,
-    ) -> tuple[Summary, tuple[Fact, ...]] | None:
-        """Digests as needed, then the synthesis; `None` if a call stopped the run."""
-        model = self._settings.judge_model
+    ) -> tuple[Summary, tuple[Fact, ...], bool] | None:
+        """Digests as needed, then the synthesis; `None` if a call stopped the run.
+
+        EIX-1b D1: a refused summary text is asked for once more under the stricter
+        prompt; refused again, the third element is true (`summary_unavailable`).
+        """
         outline = outline_of(passages)
         units: tuple[Unit, ...] = ()
+        shown: tuple[Shown, ...]
         if plan.tier is Tier.WHOLE:
-            shown: tuple[Shown, ...] = shown_pieces(plan.chunks[0].pieces)
+            read_ordinals = {piece.ordinal for piece in plan.chunks[0].pieces}
+            failed_ordinals: set[int] = set()
+        else:
+            read_ordinals = {
+                piece.ordinal for index in notes for piece in plan.chunks[index].pieces
+            }
+            failed_ordinals = {
+                piece.ordinal for index in unreadable for piece in plan.chunks[index].pieces
+            }
+        inventory = inventory_block(
+            plan.parts,
+            part_statuses(plan, read_ordinals - failed_ordinals, failed_ordinals),
+            inventory_room(plan.chunk_chars),
+        )
+        if plan.tier is Tier.WHOLE:
+            shown = shown_pieces(plan.chunks[0].pieces)
         else:
             units = chunk_units(notes.values())
             level = 1
-            # The synthesis prompt (outline, head and every unit) fits `chunk_chars`, and
-            # so does each digest prompt; a level that folds nothing ends the folding.
-            room = plan.chunk_chars - len(synthesis_notes_head(outline)) + len(BLOCK_SEPARATOR)
+            # The synthesis prompt (outline, inventory, head and every unit) fits
+            # `chunk_chars`, and so does each digest prompt; a level that folds nothing
+            # ends the folding.
+            room = (
+                plan.chunk_chars
+                - len(synthesis_notes_head(outline, inventory))
+                + len(BLOCK_SEPARATOR)
+            )
             digest_room = plan.chunk_chars - len(DIGEST_HEAD) + len(BLOCK_SEPARATOR)
             while units_chars(units) > room and len(units) > 1:
                 groups = digest_groups(units, digest_room)
@@ -990,23 +1092,21 @@ class ProjectDocumentEnrichment:
                     )
                 units = tuple(folded)
             shown = shown_units(units)
-        try:
-            answer = self._judge(
-                SUMMARY_TASK,
-                system_prompt("summary_whole" if plan.tier is Tier.WHOLE else "summary_notes"),
-                summary_prompt(plan.tier, outline, shown, units),
-                summary_schema(plan.tier),
-                state,
-                run,
-            )
-            parsed = parse_summary(answer.output, shown, plan.tier, model=model)
-        except _Stop:
+        task = "summary_whole" if plan.tier is Tier.WHOLE else "summary_notes"
+        user = summary_prompt(plan.tier, outline, shown, units, inventory)
+        parsed = self._summary_call(task, user, shown, plan.tier, state, run)
+        if parsed is None:
             return None
-        except ModelOutputError:
-            run.stop = "bad_output"
-            return None
-        run.successes += 1
-        run.dropped.update(parsed.dropped)
+        unavailable = False
+        if parsed.text is None:
+            # The text was refused (bounds, assertion, unstorable or empty): once more
+            # under the stricter prompt, never a silent empty summary.
+            run.telemetry["summary.retried"] += 1
+            retried = self._summary_call(f"{task}_strict", user, shown, plan.tier, state, run)
+            if retried is None:
+                return None
+            parsed = retried
+            unavailable = parsed.text is None
         by_label = {item.label: item for item in shown}
         evidence = tuple(
             {
@@ -1016,7 +1116,39 @@ class ProjectDocumentEnrichment:
             }
             for label in parsed.evidence
         )
-        return Summary(parsed.text, "", evidence, parsed.topics), parsed.facts
+        if unavailable:
+            return Summary(None, "", (), ()), parsed.facts, True
+        return Summary(parsed.text, "", evidence, parsed.topics), parsed.facts, False
+
+    def _summary_call(
+        self,
+        task: str,
+        user: str,
+        shown: Sequence[Shown],
+        tier: Tier,
+        state: _Pass,
+        run: _Run,
+    ) -> ParsedSummary | None:
+        """One synthesis call and its parse; `None` when the run stopped."""
+        try:
+            answer = self._judge(
+                SUMMARY_TASK,
+                system_prompt(task),
+                user,
+                summary_schema(tier),
+                state,
+                run,
+            )
+            parsed = parse_summary(answer.output, shown, tier, model=self._settings.judge_model)
+        except _Stop:
+            return None
+        except ModelOutputError:
+            run.stop = "bad_output"
+            return None
+        run.successes += 1
+        run.dropped.update(parsed.dropped)
+        run.count_facts(parsed.counts)
+        return parsed
 
     def _digest(
         self, level: int, position: int, group: Sequence[Unit], state: _Pass, run: _Run
@@ -1055,7 +1187,12 @@ class ProjectDocumentEnrichment:
 
 
 #: The resting states a job is reset from when its input or model changes.
-_RESTING: Final = (JobState.QUEUED, JobState.PARTIAL, JobState.ENRICHED)
+_RESTING: Final = (
+    JobState.QUEUED,
+    JobState.PARTIAL,
+    JobState.ENRICHED,
+    JobState.SUMMARY_UNAVAILABLE,
+)
 
 
 def _ready(job: ExtractionJob) -> bool:

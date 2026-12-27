@@ -277,7 +277,7 @@ def test_a_grounded_fact_is_kept_with_its_exact_span() -> None:
     assert ref.passage == 1 and ref.locator == "page 1"
     assert ref.start is not None and ref.end is not None
     assert BID[ref.start : ref.end] == ref.quote == "Contract sum: $1,500,000"
-    assert (fact.model, fact.prompt_version) == (MODEL, "pdi-enrich-prompt-v1")
+    assert (fact.model, fact.prompt_version) == (MODEL, "pdi-enrich-prompt-v2")
 
 
 def test_a_split_passage_span_is_an_offset_in_the_whole_passage() -> None:
@@ -291,6 +291,8 @@ def test_a_split_passage_span_is_an_offset_in_the_whole_passage() -> None:
         subject="Retainage",
         value="10%",
         unit=None,
+        # EIX-1b C3: the qualifier of the quote's sentence travels with the fact.
+        condition="unless waived",
         quote="Retainage 10%",
         evidence=[label],
     )
@@ -333,7 +335,13 @@ def test_each_check_drops_the_fact_with_its_code(override: dict[str, object], co
         ({"date": "03/04/2026"}, "date_invalid"),
         ({"date": "20260304"}, "date_invalid"),
         (
-            {"value": "2026-03-04", "date": "2026-03-05", "quote": "Bid due 2026-03-04"},
+            {
+                "subject": "Bid due",
+                "unit": None,
+                "value": "2026-03-04",
+                "date": "2026-03-05",
+                "quote": "Bid due 2026-03-04",
+            },
             "date_not_in_quote",
         ),
     ],
@@ -443,17 +451,20 @@ def test_a_quote_two_other_passages_print_is_ambiguous_and_dropped() -> None:
 def test_a_table_header_supports_the_unit_and_subject_outside_the_quoted_cell() -> None:
     table = "Item | Unit price (USD)\nConcrete footing | 1,250"
     fact = _fact(subject="Concrete footing unit price", value="1,250", unit="USD", quote="1,250")
-    parsed = parse_notes(_notes(fact), _shown(table), model=MODEL)
+    # EIX-1b B1: the header is the table's (a word-processor table's row 1).
+    parsed = parse_notes(_notes(fact), _shown(table, locator="table 1 rows 1-2"), model=MODEL)
     assert parsed.dropped == {}
     (kept,) = parsed.facts
     assert kept.evidence[0].quote == "1,250"
 
 
-def test_a_row_name_outside_the_quote_and_heading_supports_the_subject() -> None:
+def test_a_row_name_outside_the_quote_and_heading_never_supports_the_subject() -> None:
+    # EIX-1b B2 reverses EIX-1's relaxation (R02 SUBJ_WRONG_REFERENT): a name on
+    # another line of the passage is another row's.
     table = "SCHEDULE OF VALUES\nLine 4: Concrete footings\nScheduled value 48,000"
     fact = _fact(subject="Concrete footings", value="48,000", unit=None, quote="value 48,000")
     parsed = parse_notes(_notes(fact), _shown(table), model=MODEL)
-    assert parsed.dropped == {} and len(parsed.facts) == 1
+    assert parsed.dropped == {"subject_unsupported": 1} and parsed.facts == ()
 
 
 def test_a_unit_the_passage_never_prints_is_cleared_and_the_fact_kept() -> None:
@@ -603,7 +614,9 @@ def test_one_malformed_fact_is_dropped_alone(bad: object) -> None:
 
 
 def test_facts_past_the_bound_are_dropped_and_counted() -> None:
-    retainage = _fact(kind="percentage", subject="Retainage", value="10%", unit=None)
+    retainage = _fact(
+        kind="percentage", subject="Retainage", value="10%", unit=None, condition="unless waived"
+    )
     retainage["quote"] = "Retainage 10%"
     facts = [retainage, *[_fact()] * (MAX_FACTS + 1)]
     parsed = parse_notes(_notes(*facts), _shown(), model=MODEL)

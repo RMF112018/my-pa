@@ -1135,6 +1135,7 @@ from my_pa.domain.project_controls.relationship import ConstraintRelationshipErr
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
 from my_pa.domain.project_controls.sync import ConstraintSyncAction, NormalizedExternalConstraintRow
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
+from my_pa.domain.project_documents.enrichment_reads import ServingPolicy
 from my_pa.domain.project_documents.reads import SearchMode
 from my_pa.domain.project_documents.relations import NATIVE_ID_KINDS as PDI_NATIVE_ID_KINDS
 from my_pa.domain.record_events import (
@@ -5413,6 +5414,7 @@ class ApplicationService:
         pdi_semantic_enabled: bool = False,
         pdi_context_enabled: bool = False,
         pdi_enrichment_enabled: bool = False,
+        pdi_enrichment_serving: ServingPolicy | None = None,
     ) -> None:
         self._unit_of_work = unit_of_work
         #: WP-PDI-6: `MY_PA_PDI_CONTEXT_ENABLED` (default off). On, project documents
@@ -5423,6 +5425,9 @@ class ApplicationService:
         self._pdi_context_enabled = pdi_context_enabled
         #: EIX-2: `MY_PA_PDI_ENRICHMENT_ENABLED`, for the register's `off` status only.
         self._pdi_enrichment_enabled = pdi_enrichment_enabled
+        #: EIX-1b: the serving gates (`MY_PA_PDI_ENRICHMENT_SERVE_*`; the conservative
+        #: defaults when not given).
+        self._pdi_enrichment_serving = pdi_enrichment_serving
         #: WP-PDI-4: `MY_PA_PDI_SEMANTIC_ENABLED` (default off). With a local
         #: model composed, `project_documents.content_search` scores passages
         #: semantically; otherwise semantic answers `semantic_unavailable` and
@@ -19210,6 +19215,7 @@ class ApplicationService:
             unit_of_work.project_document_register,
             principal_id=authorization.principal.principal_id,
             enrichment_enabled=self._pdi_enrichment_enabled,
+            serving=self._pdi_enrichment_serving,
             grants=None
             if grants is None
             else tuple(

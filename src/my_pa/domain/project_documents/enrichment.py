@@ -50,6 +50,29 @@ identifier), the same kind, subject and condition with different values are
 each kept and share a `conflict_group`; several parties, places or
 requirements of one subject are not a conflict. Nothing reconciles them.
 
+**EIX-1b (the corrective for the GPT review's FAIL).** An exact quote proves only
+that a fact came from the document, not that it means what is claimed, so the
+binding of every fact is carried into the prompt and checked:
+
+* *table headers* (`table_headers`): a sheet's header row, a word-processor
+  table's first row and a delimited text file's first line are shown with every
+  passage of that table (`Piece.header`, one `(column headers) ...` line under
+  the block's label), so each part of a split table repeats its header;
+* *text quality* (`text_quality`): a deterministic garble band per passage
+  (letters against odd symbols, word-like token share, stray single letters);
+  a `low` passage is marked `(text quality: low)` in its block line and the scope
+  line says `readable text limited` when a quarter of what was read is low;
+* *the part inventory* (`Part`, `part_inventory`): archive members, message
+  attachments and worksheets, and the parts the extraction could not read (its
+  gaps), each with its read status, shown to the synthesis call; the scope line
+  names how many parts were not read;
+* *families* (`family_of`): the closed packet families a document's extractor id
+  maps to (one documented mapping), which the serving gates use.
+
+A synthesis whose text is refused twice leaves the document
+`summary_unavailable` (`JobState.SUMMARY_UNAVAILABLE`, never `complete`), never a
+silent empty summary.
+
 Nothing here reads a file, the database or a model. Staged text is untrusted
 evidence: it is matched, never interpreted or executed.
 """
@@ -59,10 +82,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.project_documents.classification import (
@@ -74,17 +99,24 @@ from my_pa.domain.project_documents.classification import (
     _outline_values as outline_values,
 )
 from my_pa.domain.project_documents.content import split_passage
+from my_pa.domain.project_documents.extraction import EXTRACTORS
 
 __all__ = [
     "BLOCK_SEPARATOR",
+    "CELL_LINE",
     "CLAIMABLE",
     "ENRICHER_ID",
     "ENRICHER_VERSION",
+    "EXTRACTOR_IDS",
+    "FAMILIES",
+    "FAMILY_BY_EXTRACTOR",
+    "LOW_QUALITY_SHARE",
     "MAX_OUTLINE_CHARS",
     "MAX_PART_FAILURES",
     "PASSAGES_HEAD",
     "SECTION_WINDOW",
     "SINGLE_VALUED",
+    "TELEMETRY_SNAPSHOT_PREFIXES",
     "Candidate",
     "Chunk",
     "ChunkRecord",
@@ -96,9 +128,12 @@ __all__ = [
     "JobState",
     "Modality",
     "ModelState",
+    "Part",
+    "PartStatus",
     "Piece",
     "Plan",
     "Polarity",
+    "Quality",
     "RunResult",
     "StoredFact",
     "Summary",
@@ -110,13 +145,22 @@ __all__ = [
     "digest_groups",
     "due",
     "fact_id",
+    "family_of",
+    "header_text",
+    "inventory_block",
+    "inventory_room",
     "merge_facts",
     "outline_block",
     "outline_of",
+    "part_inventory",
+    "part_statuses",
     "passage_block",
+    "piece_block",
     "plan_document",
     "schedule",
     "section_of",
+    "table_headers",
+    "text_quality",
     "units_chars",
 ]
 
@@ -154,6 +198,9 @@ class JobState(StrEnum):
     PARTIAL = "partial"
     #: Summarised (`complete`, or an over-cap document with a visible gap).
     ENRICHED = "enriched"
+    #: EIX-1b: every part settled, but the synthesis text was refused twice (the
+    #: second time under the stricter prompt): no summary, never `complete`.
+    SUMMARY_UNAVAILABLE = "summary_unavailable"
     #: No usable passage: nothing for the model to read.
     EMPTY = "empty"
     #: The job itself failed `MAX_FAILURES` times (`retries_exhausted`).
@@ -161,7 +208,12 @@ class JobState(StrEnum):
 
 
 #: The resting states a pass may claim.
-CLAIMABLE: Final = (JobState.QUEUED, JobState.PARTIAL, JobState.ENRICHED)
+CLAIMABLE: Final = (
+    JobState.QUEUED,
+    JobState.PARTIAL,
+    JobState.ENRICHED,
+    JobState.SUMMARY_UNAVAILABLE,
+)
 
 
 class ModelState(StrEnum):
@@ -227,6 +279,219 @@ SINGLE_VALUED: Final = frozenset(
 )
 
 
+# --- families -------------------------------------------------------------------------
+
+#: The closed packet families (the review packet's), which the serving gates name.
+FAMILIES: Final = ("email", "image", "other", "pdf", "schedule", "sheet", "text", "word", "zip")
+
+#: The one documented mapping from an extractor id to its family. A `.csv` file is
+#: read by the `text` extractor, so it is in the `text` family: the family follows
+#: the extractor id, never the file name. Presentations, sniffed text, application
+#: data and the `none` extractor are `other`; an id not listed is `other` too.
+FAMILY_BY_EXTRACTOR: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "eml": "email",
+        "msg": "email",
+        "image": "image",
+        "gif": "image",
+        "heif": "image",
+        "pdf": "pdf",
+        "mpp": "schedule",
+        "xer": "schedule",
+        "xlsx": "sheet",
+        "xls": "sheet",
+        "xlsm": "sheet",
+        "xlsb": "sheet",
+        "text": "text",
+        "markup": "text",
+        "html": "text",
+        "docx": "word",
+        "doc": "word",
+        "docm": "word",
+        "zip": "zip",
+        "pptx": "other",
+        "pptm": "other",
+        "ppt": "other",
+        "sniff": "other",
+        "appdata": "other",
+        "none": "other",
+    }
+)
+
+
+def family_of(extractor_id: str) -> str:
+    """The packet family of a document read by `extractor_id` (`FAMILY_BY_EXTRACTOR`)."""
+    return FAMILY_BY_EXTRACTOR.get(extractor_id, "other")
+
+
+#: Every extractor id the families map (the serving gates turn families into ids).
+EXTRACTOR_IDS: Final = tuple(sorted(EXTRACTORS))
+
+
+# --- text quality ---------------------------------------------------------------------
+
+
+class Quality(StrEnum):
+    """A passage's deterministic text-quality band (`text_quality`)."""
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+#: The share of the characters read in `low` passages from which the scope line
+#: says the readable text is limited.
+LOW_QUALITY_SHARE: Final = 0.25
+#: Punctuation a clean document, table or record prints: never counted as odd.
+_PLAIN_PUNCTUATION: Final = frozenset(".,:;!?'\"()[]{}-/$%&#@+=*_|<>\u2013\u2014\u2019\u201c\u201d")
+#: A word: letters not joined to digits (a cell reference such as `A1` is no word).
+_ALPHA_TOKEN: Final = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]+(?![A-Za-z0-9])")
+_VOWEL: Final = re.compile(r"[aeiouyAEIOUY]")
+_CONSONANT_RUN: Final = re.compile(r"[b-df-hj-np-tv-xzB-DF-HJ-NP-TV-XZ]{5,}")
+#: Too little text to judge: never `low`.
+_QUALITY_MIN_LETTERS: Final = 40
+
+
+def _wordlike(token: str) -> bool:
+    if len(token) < 2 or _VOWEL.search(token) is None or _CONSONANT_RUN.search(token):
+        return False
+    return token.islower() or token.isupper() or (token[0].isupper() and token[1:].islower())
+
+
+def text_quality(text: str) -> Quality:
+    """The garble band of one passage (deterministic; no dictionary, no model).
+
+    Three signals over the passage's own characters: odd symbols (neither a
+    letter, digit, space nor plain punctuation) against letters; the share of
+    alphabetic tokens that look like words (a vowel, no run of five consonants,
+    one case pattern); and the share of stray single letters. Digits are neither
+    letters nor odd, so a numeric table is never `low` for its numbers.
+    """
+    letters = sum(1 for char in text if char.isalpha())
+    if letters < _QUALITY_MIN_LETTERS:
+        return Quality.HIGH
+    odd = sum(
+        1 for char in text if not (char.isalnum() or char.isspace() or char in _PLAIN_PUNCTUATION)
+    )
+    tokens = _ALPHA_TOKEN.findall(text)
+    singles = sum(1 for token in tokens if len(token) == 1 and token not in ("a", "A", "I"))
+    longer = [token for token in tokens if len(token) >= 2]
+    wordlike = sum(1 for token in longer if _wordlike(token)) / len(longer) if longer else 1.0
+    odd_share = odd / (letters + odd)
+    single_share = singles / max(1, len(tokens))
+    if odd_share > 0.10 or wordlike < 0.5 or single_share > 0.35:
+        return Quality.LOW
+    if odd_share > 0.04 or wordlike < 0.7 or single_share > 0.2:
+        return Quality.MEDIUM
+    return Quality.HIGH
+
+
+# --- table headers --------------------------------------------------------------------
+
+#: A worksheet range locator (`Sheet!A1:F20`, behind an optional `member#`).
+_SHEET_RANGE: Final = re.compile(
+    r"^(?P<sheet>.+)!\$?[A-Z]{1,3}\$?(?P<row>\d+):\$?[A-Z]{1,3}\$?\d+$"
+)
+#: One worksheet cell line (`C5: 12.50`, the OOXML and XLSB readers' layout).
+CELL_LINE: Final = re.compile(r"^(?P<column>[A-Z]{1,3})(?P<row>\d+):(?: |$)")
+#: A word-processor table's rows (`table 2 rows 1-40`), the DOCX reader's layout.
+_TABLE_ROWS: Final = re.compile(r"^table (?P<table>\d+) rows? (?P<first>\d+)(?:-\d+)?$")
+#: A text file's lines (`lines 1-200`), the text reader's layout.
+_TEXT_LINES: Final = re.compile(r"^lines? (?P<first>\d+)(?:-\d+)?$")
+_DELIMITERS: Final = ("\t", " | ", "|", ";", ",")
+
+
+def _split_member(locator: str) -> tuple[str, str]:
+    member, _, inner = locator.rpartition("#")
+    return (f"{member}#" if member else ""), inner.strip()
+
+
+def _delimiter(line: str) -> str | None:
+    for delimiter in _DELIMITERS:
+        if line.count(delimiter) >= 1 and len([c for c in line.split(delimiter) if c.strip()]) >= 2:
+            return delimiter
+    return None
+
+
+def _sheet_header(text: str) -> tuple[str, ...]:
+    """The first row of a sheet's first passage with two cells holding words."""
+    rows: dict[int, list[str]] = {}
+    for line in text.splitlines():
+        found = CELL_LINE.match(line)
+        if found is not None:
+            rows.setdefault(int(found.group("row")), []).append(line.strip())
+    for row in sorted(rows):
+        cells = rows[row]
+        worded = [c for c in cells if re.search(r"[A-Za-z]{2,}", c.partition(":")[2])]
+        if len(worded) >= 2:
+            return tuple(cells)
+    return ()
+
+
+def table_headers(passages: Sequence[Passage]) -> dict[int, tuple[str, ...]]:
+    """Per passage ordinal, the header line(s) of the table it belongs to (EIX-1b B1).
+
+    From the extractors' own layouts (no new extraction): a worksheet's header is
+    the first row of its first passage that has two worded cells (each cell is a
+    `C5: value` line); a word-processor table's header is its row 1 (`table K rows
+    1-..`); a delimited text file's header is its line 1 (`lines 1-..`) when that
+    line and most lines of the passage are cells of one delimiter. Schedules
+    (`key=value` cells) and PDF schedule rows (`header: value` cells) label their
+    own cells and get none.
+    """
+    ordered = sorted(passages, key=lambda p: p.ordinal)
+    found: dict[int, tuple[str, ...]] = {}
+    sheets: dict[tuple[str, str], tuple[str, ...]] = {}
+    tables: dict[tuple[str, str], tuple[str, ...]] = {}
+    files: dict[str, tuple[str, str] | None] = {}
+    for passage in ordered:
+        prefix, inner = _split_member(passage.locator)
+        sheet = _SHEET_RANGE.match(inner)
+        if sheet is not None:
+            key = (prefix, sheet.group("sheet"))
+            if key not in sheets:
+                sheets[key] = _sheet_header(passage.text)
+            if sheets[key]:
+                found[passage.ordinal] = sheets[key]
+            continue
+        table = _TABLE_ROWS.match(inner)
+        if table is not None:
+            key = (prefix, table.group("table"))
+            if key not in tables and table.group("first") == "1":
+                first = _heading_line(passage.text)
+                tables[key] = (first,) if first and _delimiter(first) else ()
+            if tables.get(key):
+                found[passage.ordinal] = tables[key]
+            continue
+        lines = _TEXT_LINES.match(inner)
+        if lines is not None:
+            if prefix not in files and lines.group("first") == "1":
+                first = _heading_line(passage.text)
+                delimiter = _delimiter(first) if first else None
+                files[prefix] = None if delimiter is None else (first, delimiter)
+            header = files.get(prefix)
+            if header is not None and _mostly(passage.text, header[1]):
+                found[passage.ordinal] = (header[0],)
+    return found
+
+
+def _heading_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _mostly(text: str, delimiter: str) -> bool:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and sum(1 for line in lines if delimiter in line) * 2 >= len(lines)
+
+
+def header_text(lines: Sequence[str]) -> str:
+    """A header as one shown line (a worksheet's cells joined)."""
+    return " | ".join(lines)
+
+
 # --- sections and the planner ---------------------------------------------------------
 
 _PAGE: Final = re.compile(r"^(?:image )?pages? (\d+)")
@@ -279,6 +544,19 @@ class Piece:
     text: str = field(repr=False)
     #: The passage's first non-empty line (its heading, for subject support).
     heading: str = field(default="", repr=False)
+    #: EIX-1b: the header line(s) of the table the passage belongs to (`table_headers`).
+    header: tuple[str, ...] = field(default=(), repr=False)
+    #: EIX-1b: the passage's text-quality band (`text_quality`).
+    quality: Quality = Quality.HIGH
+    #: EIX-1b: the passage was read by OCR (its identifiers and amounts are withheld).
+    ocr: bool = False
+    #: EIX-1b: the document's packet family (`family_of`).
+    family: str = "other"
+
+    @property
+    def shows_header(self) -> bool:
+        """The header is shown above the text unless the text starts with it."""
+        return bool(self.header) and not self.text.lstrip().startswith(self.header[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +601,11 @@ class Plan:
     #: The passages of each section, and the chunks each passage's pieces are in.
     passage_chunks: Mapping[int, frozenset[int]] = field(repr=False)
     section_passages: Mapping[str, frozenset[int]] = field(repr=False)
+    #: EIX-1b: the document's family and its part inventory (`part_inventory`).
+    family: str = "other"
+    parts: tuple[Part, ...] = field(default=(), repr=False)
+    #: Characters per quality band over the usable passages (`text_quality`).
+    quality_chars: Mapping[str, int] = field(default_factory=dict, repr=False)
 
     @property
     def marker(self) -> str:
@@ -339,14 +622,33 @@ def _heading(text: str) -> str:
     return ""
 
 
-def passage_block(label: str, locator: str, text: str) -> str:
-    """How one passage piece is shown in a prompt (the planner counts exactly this)."""
-    return f"[{label}] ({locator})\n{text}"
+def passage_block(
+    label: str, locator: str, text: str, *, header: str = "", low_quality: bool = False
+) -> str:
+    """How one passage piece is shown in a prompt (the planner counts exactly this).
+
+    EIX-1b: a low-quality passage says so on its label line, and a table passage
+    shows its table's header line above its text.
+    """
+    mark = " (text quality: low)" if low_quality else ""
+    head = f"(column headers) {header}\n" if header else ""
+    return f"[{label}] ({locator}){mark}\n{head}{text}"
+
+
+def piece_block(piece: Piece) -> str:
+    """One piece's block (`passage_block` with its header and quality)."""
+    return passage_block(
+        piece.label,
+        piece.locator,
+        piece.text,
+        header=header_text(piece.header) if piece.shows_header else "",
+        low_quality=piece.quality is Quality.LOW,
+    )
 
 
 def _cost(piece: Piece) -> int:
     """The prompt characters one piece takes: its block and one separator."""
-    return len(passage_block(piece.label, piece.locator, piece.text)) + len(BLOCK_SEPARATOR)
+    return len(piece_block(piece)) + len(BLOCK_SEPARATOR)
 
 
 #: A prompt of shown blocks is its head and the blocks joined by separators: the
@@ -354,46 +656,84 @@ def _cost(piece: Piece) -> int:
 _PROMPT_BASE: Final = len(PASSAGES_HEAD) - len(BLOCK_SEPARATOR)
 
 
-def _pieces(passages: Sequence[Passage], chunk_chars: int) -> list[Piece]:
+#: The most characters of a table header shown with one passage (a header is a
+#: reading aid; a longer one is cut at a cell boundary, never the passage).
+MAX_HEADER_CHARS: Final = 600
+
+
+def _bounded_header(lines: tuple[str, ...]) -> tuple[str, ...]:
+    kept: list[str] = []
+    size = 0
+    for line in lines:
+        size += len(line) + 3
+        if size > MAX_HEADER_CHARS:
+            break
+        kept.append(line)
+    return tuple(kept)
+
+
+def _is_ocr(method: str) -> bool:
+    return method.startswith("ocr_")
+
+
+def _pieces(passages: Sequence[Passage], chunk_chars: int, family: str) -> list[Piece]:
     found: list[Piece] = []
+    headers = table_headers(passages)
     for passage in sorted(passages, key=lambda p: p.ordinal):
         if not passage.text.strip():
             continue
         section = section_of(passage.locator, passage.ordinal)
         heading = _heading(passage.text)
-        whole = len(passage_block(f"P{passage.ordinal}", passage.locator, passage.text))
-        if len(PASSAGES_HEAD) + whole <= chunk_chars:
-            found.append(
-                Piece(
-                    f"P{passage.ordinal}",
-                    passage.ordinal,
-                    passage.locator,
-                    0,
-                    len(passage.text),
-                    section,
-                    passage.text,
-                    heading,
-                )
+        header = _bounded_header(headers.get(passage.ordinal, ()))
+        quality = text_quality(passage.text)
+        ocr = _is_ocr(passage.method)
+
+        def piece(
+            label: str,
+            start: int,
+            end: int,
+            passage: Passage = passage,
+            section: str = section,
+            heading: str = heading,
+            header: tuple[str, ...] = header,
+            quality: Quality = quality,
+            ocr: bool = ocr,
+        ) -> Piece:
+            return Piece(
+                label,
+                passage.ordinal,
+                passage.locator,
+                start,
+                end,
+                section,
+                passage.text[start:end],
+                heading,
+                header,
+                quality,
+                ocr,
+                family,
             )
+
+        whole = piece(f"P{passage.ordinal}", 0, len(passage.text))
+        if len(PASSAGES_HEAD) + len(piece_block(whole)) <= chunk_chars:
+            found.append(whole)
             continue
         # A part's label is at most `P<ordinal>.<len(text)>` long: its text gets what the
-        # head and that block line leave (a locator is at most 300 characters, and the
-        # configured `chunk_chars` at least 4,000, so there is always room).
-        widest = len(passage_block(f"P{passage.ordinal}.{len(passage.text)}", passage.locator, ""))
+        # head, that block line and the header leave (a locator is at most 300
+        # characters, a header at most `MAX_HEADER_CHARS`, and the configured
+        # `chunk_chars` at least 4,000, so there is always room).
+        widest = len(
+            passage_block(
+                f"P{passage.ordinal}.{len(passage.text)}",
+                passage.locator,
+                "",
+                header=header_text(header),
+                low_quality=quality is Quality.LOW,
+            )
+        )
         room = max(1, chunk_chars - len(PASSAGES_HEAD) - widest)
         for part, (start, end) in enumerate(split_passage(passage.text, room), 1):
-            found.append(
-                Piece(
-                    f"P{passage.ordinal}.{part}",
-                    passage.ordinal,
-                    passage.locator,
-                    start,
-                    end,
-                    section,
-                    passage.text[start:end],
-                    heading,
-                )
-            )
+            found.append(piece(f"P{passage.ordinal}.{part}", start, end))
     return found
 
 
@@ -425,16 +765,24 @@ def balanced_order(chunks: Sequence[Chunk]) -> tuple[int, ...]:
     return tuple(order)
 
 
-def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
+def plan_document(
+    passages: Sequence[Passage],
+    chunk_chars: int,
+    *,
+    family: str = "other",
+    gaps: Sequence[str] = (),
+) -> Plan:
     """The plan for one document's usable passages (module docstring).
 
     Each chunk's notes prompt (`PASSAGES_HEAD` and its blocks) is at most
     `chunk_chars` characters. The document is *whole* when the synthesis prompt
-    (the outline block, then the same passages) fits `chunk_chars` too.
+    (the outline block, the part inventory, then the same passages) fits
+    `chunk_chars` too. `gaps` are the extraction job's recorded gaps (the parts
+    it could not read, for the inventory).
     """
     if chunk_chars < 1:
         raise ValueError("chunk_chars must be positive")
-    pieces = _pieces(passages, chunk_chars)
+    pieces = _pieces(passages, chunk_chars, family)
     chunks: list[Chunk] = []
     current: list[Piece] = []
     size = _PROMPT_BASE
@@ -446,8 +794,18 @@ def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
         size += _cost(piece)
     if current:
         chunks.append(Chunk(len(chunks), tuple(current)))
+    parts = part_inventory(pieces, gaps)
+    # The whole tier reads everything at synthesis: its inventory is known now.
+    inventory = inventory_block(
+        parts,
+        {part.name: _settled_status(part) for part in parts},
+        inventory_room(chunk_chars),
+    )
     whole = len(chunks) == 1 and (
-        len(outline_block(outline_of(passages))) + _PROMPT_BASE + sum(map(_cost, pieces))
+        len(outline_block(outline_of(passages)))
+        + len(inventory)
+        + _PROMPT_BASE
+        + sum(map(_cost, pieces))
         <= chunk_chars
     )
     passage_chunks: dict[int, set[int]] = {}
@@ -457,6 +815,9 @@ def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
             passage_chunks.setdefault(piece.ordinal, set()).add(chunk.index)
             section_passages.setdefault(piece.section, set()).add(piece.ordinal)
     total = sum(len(piece.text) for piece in pieces)
+    quality: dict[str, int] = {}
+    for piece in pieces:
+        quality[piece.quality.value] = quality.get(piece.quality.value, 0) + len(piece.text)
     return Plan(
         tier=Tier.WHOLE if whole or not chunks else Tier.HIERARCHICAL,
         chunk_chars=chunk_chars,
@@ -467,7 +828,173 @@ def plan_document(passages: Sequence[Passage], chunk_chars: int) -> Plan:
         sections=tuple(section_passages),
         passage_chunks={k: frozenset(v) for k, v in passage_chunks.items()},
         section_passages={k: frozenset(v) for k, v in section_passages.items()},
+        family=family,
+        parts=parts,
+        quality_chars=quality,
     )
+
+
+# --- the part inventory ---------------------------------------------------------------
+
+
+class PartStatus(StrEnum):
+    """One part's read status in the inventory (EIX-1b D4)."""
+
+    READ = "read"
+    UNREAD = "not yet read"
+    UNREADABLE = "could not be read"
+    NOT_EXTRACTED = "not extracted"
+
+
+@dataclass(frozen=True, slots=True)
+class Part:
+    """One archive member, message attachment or worksheet of a document."""
+
+    name: str
+    #: The usable passages of the part (none for a part the extraction did not read).
+    ordinals: frozenset[int] = frozenset()
+    #: The extraction's gap code for a part it did not read.
+    reason: str | None = None
+
+
+_ATTACHMENT: Final = re.compile(r"^(attachment[:-]\d+)")
+#: A gap's place that is the whole document, a page or a slide: not a part.
+_NOT_A_PART: Final = re.compile(
+    r"^(document|message|body|header|subject|(?:image )?pages? \d+|slides? \d+)$", re.IGNORECASE
+)
+
+
+def _part_of(locator: str) -> str | None:
+    """The part a passage belongs to: the outermost archive member or attachment, else
+    a worksheet; `None` for a single-part document's passage."""
+    if "#" in locator:
+        return locator.split("#", 1)[0].strip() or None
+    stripped = locator.strip()
+    attachment = _ATTACHMENT.match(stripped.lower())
+    if attachment is not None:
+        return attachment.group(1)
+    sheet = _SHEET_RANGE.match(stripped)
+    if sheet is not None:
+        return f"sheet {sheet.group('sheet')}"
+    return None
+
+
+def _gap_part(gap: str) -> tuple[str, str] | None:
+    """A recorded gap `place: code` naming a part (a member, attachment or sheet)."""
+    place, separator, code = gap.rpartition(": ")
+    if not separator or not place.strip() or _NOT_A_PART.match(place.strip()):
+        return None
+    name = place.strip()
+    if name.startswith("zip:"):
+        name = name[4:]
+    if "#" in name:
+        name = name.split("#", 1)[0]
+    found = _ATTACHMENT.match(name.lower())
+    if found is not None:
+        name = found.group(1)
+    return name, code.strip()
+
+
+def part_inventory(pieces: Sequence[Piece], gaps: Sequence[str] = ()) -> tuple[Part, ...]:
+    """The document's parts, when it has several or the extraction missed one.
+
+    A part is an archive member, a message attachment or a worksheet (from the
+    passages' locators), or a part a recorded gap names that no passage reads
+    (`not extracted`, with the gap's code). A single-part document with no part
+    gap has no inventory: its scope line is the coverage alone.
+    """
+    ordinals: dict[str, set[int]] = {}
+    for piece in pieces:
+        name = _part_of(piece.locator)
+        if name is not None:
+            ordinals.setdefault(name, set()).add(piece.ordinal)
+    if any(_part_of(piece.locator) is None for piece in pieces) and ordinals:
+        for piece in pieces:
+            if _part_of(piece.locator) is None:
+                ordinals.setdefault("main text", set()).add(piece.ordinal)
+    missing: dict[str, str] = {}
+    for gap in gaps:
+        found = _gap_part(gap)
+        if found is not None and found[0] not in ordinals:
+            missing.setdefault(found[0], found[1])
+    if len(ordinals) < 2 and not missing:
+        return ()
+    parts = [Part(name, frozenset(found)) for name, found in ordinals.items()]
+    parts.extend(Part(name, frozenset(), reason) for name, reason in sorted(missing.items()))
+    return tuple(parts)
+
+
+def _settled_status(part: Part) -> PartStatus:
+    return PartStatus.NOT_EXTRACTED if not part.ordinals else PartStatus.READ
+
+
+def part_statuses(
+    plan: Plan, read_ordinals: Iterable[int], failed_ordinals: Iterable[int]
+) -> dict[str, PartStatus]:
+    """Each inventory part's status: read when every passage of it was read."""
+    read = set(read_ordinals)
+    failed = set(failed_ordinals)
+    statuses: dict[str, PartStatus] = {}
+    for part in plan.parts:
+        if not part.ordinals:
+            statuses[part.name] = PartStatus.NOT_EXTRACTED
+        elif part.ordinals <= read:
+            statuses[part.name] = PartStatus.READ
+        elif part.ordinals & failed:
+            statuses[part.name] = PartStatus.UNREADABLE
+        else:
+            statuses[part.name] = PartStatus.UNREAD
+    return statuses
+
+
+#: The most parts one inventory block lists (the rest are counted).
+MAX_INVENTORY_PARTS: Final = 40
+_MAX_PART_NAME: Final = 80
+
+
+#: The share of `chunk_chars` an inventory block may take (`inventory_room`).
+INVENTORY_SHARE: Final = 8
+
+
+def inventory_room(chunk_chars: int) -> int:
+    """The most characters the part inventory takes in one synthesis prompt."""
+    return chunk_chars // INVENTORY_SHARE
+
+
+def inventory_block(
+    parts: Sequence[Part], statuses: Mapping[str, PartStatus], max_chars: int | None = None
+) -> str:
+    """How the inventory heads a synthesis prompt; empty for a single-part document.
+
+    At most `MAX_INVENTORY_PARTS` parts are listed and, under `max_chars`, as many
+    as fit; the rest are one line of counts by status. Empty when not even that fits.
+    """
+    if not parts:
+        return ""
+
+    def status_of(part: Part) -> PartStatus:
+        return statuses.get(part.name, PartStatus.UNREAD)
+
+    def render(listed: int) -> str:
+        lines = []
+        for part in parts[:listed]:
+            status = status_of(part)
+            reason = (
+                f" ({part.reason})" if part.reason and status is PartStatus.NOT_EXTRACTED else ""
+            )
+            lines.append(f"- {part.name[-_MAX_PART_NAME:]}: {status.value}{reason}")
+        rest = parts[listed:]
+        if rest:
+            counts = Counter(status_of(part).value for part in rest)
+            tally = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+            lines.append(f"- and {len(rest)} more parts ({tally})")
+        return "Parts of the document:\n" + "\n".join(lines) + "\n\n"
+
+    for listed in range(min(len(parts), MAX_INVENTORY_PARTS), -1, -1):
+        block = render(listed)
+        if max_chars is None or len(block) <= max_chars:
+            return block
+    return ""
 
 
 def outline_of(passages: Sequence[Passage]) -> tuple[str, ...]:
@@ -512,6 +1039,16 @@ class Coverage:
     complete: bool
     #: Parts the model could not read (`MAX_PART_FAILURES` failed calls each).
     chunks_failed: int = 0
+    #: EIX-1b: every part settled but the summary was refused twice (never complete).
+    summary_unavailable: bool = False
+    #: EIX-1b: the inventory's parts (members, attachments, sheets) and how many of
+    #: them were not (wholly) read, by the extraction or the model.
+    parts_total: int = 0
+    parts_not_read: int = 0
+    #: EIX-1b: a quarter or more of the characters read are low quality.
+    low_quality: bool = False
+    #: EIX-1b: the inventory's parts per read status (`PartStatus` values).
+    part_counts: tuple[tuple[str, int], ...] = ()
 
     @property
     def unread_chunks(self) -> int:
@@ -520,24 +1057,44 @@ class Coverage:
 
     @property
     def scope(self) -> str:
-        """The deterministic scope line stored with a summary; never written by the model."""
-        if self.complete:
-            noun = "passage" if self.passages_total == 1 else "passages"
-            return f"Based on 100% of {self.passages_total} {noun}"
-        share = 0 if self.chars_total == 0 else (self.chars_read * 100) // self.chars_total
-        gaps: list[str] = []
-        if self.unread_chunks or not self.chunks_failed:
-            gaps.append(f"{self.unread_chunks} of {self.chunks_total} parts not yet read")
-        if self.chunks_failed:
-            gaps.append(f"{self.chunks_failed} of {self.chunks_total} parts could not be read")
-        return f"Based on {min(share, 99)}% of the document; " + "; ".join(gaps)
+        """The deterministic scope line stored with a summary; never written by the model.
+
+        EIX-1b: it names the summary as unavailable, the inventory's parts not read
+        and a low-quality text, so the stated extent is never wider than what was
+        read.
+        """
+        noun = "passage" if self.passages_total == 1 else "passages"
+        everything = self.chunks_done == self.chunks_total and self.chunks_failed == 0
+        if self.complete or (self.summary_unavailable and everything):
+            line = f"Based on 100% of {self.passages_total} {noun}"
+        else:
+            share = 0 if self.chars_total == 0 else (self.chars_read * 100) // self.chars_total
+            gaps: list[str] = []
+            if self.unread_chunks or not self.chunks_failed:
+                gaps.append(f"{self.unread_chunks} of {self.chunks_total} parts not yet read")
+            if self.chunks_failed:
+                gaps.append(f"{self.chunks_failed} of {self.chunks_total} parts could not be read")
+            line = f"Based on {min(share, 99)}% of the document; " + "; ".join(gaps)
+        if self.parts_not_read:
+            line += f"; {self.parts_not_read} of {self.parts_total} document parts not read"
+        if self.low_quality:
+            line += "; readable text limited"
+        if self.summary_unavailable:
+            line += "; summary unavailable"
+        return line
 
 
 def coverage_of(
-    plan: Plan, done: Iterable[int], *, synthesized: bool, failed: Iterable[int] = ()
+    plan: Plan,
+    done: Iterable[int],
+    *,
+    synthesized: bool,
+    failed: Iterable[int] = (),
+    summary_available: bool = True,
 ) -> Coverage:
     """Coverage of `plan` with the chunks `done` read (a whole-tier plan reads at synthesis)
-    and the chunks `failed` given up as unreadable."""
+    and the chunks `failed` given up as unreadable. `summary_available` false: the
+    synthesis ran but its text was refused (EIX-1b), so nothing is `complete`."""
     read = set(done)
     unreadable = set(failed) - read
     if plan.tier is Tier.WHOLE:
@@ -547,7 +1104,16 @@ def coverage_of(
     sections_read = sum(
         1 for ordinals in plan.section_passages.values() if ordinals <= passages_read
     )
-    complete = synthesized and len(read) == len(plan.chunks)
+    complete = synthesized and summary_available and len(read) == len(plan.chunks)
+    failed_ordinals = {piece.ordinal for index in unreadable for piece in plan.chunks[index].pieces}
+    statuses = part_statuses(plan, passages_read, failed_ordinals)
+    low_chars = sum(
+        len(piece.text)
+        for index in read
+        if index < len(plan.chunks)
+        for piece in plan.chunks[index].pieces
+        if piece.quality is Quality.LOW
+    )
     return Coverage(
         tier=plan.tier,
         chars_total=plan.chars_total,
@@ -560,6 +1126,11 @@ def coverage_of(
         sections_read=sections_read,
         complete=complete,
         chunks_failed=len(unreadable) if plan.tier is Tier.HIERARCHICAL else 0,
+        summary_unavailable=synthesized and not summary_available,
+        parts_total=len(plan.parts),
+        parts_not_read=sum(1 for status in statuses.values() if status is not PartStatus.READ),
+        low_quality=chars > 0 and low_chars >= LOW_QUALITY_SHARE * chars,
+        part_counts=tuple(sorted(Counter(status.value for status in statuses.values()).items())),
     )
 
 
@@ -650,6 +1221,8 @@ class Fact:
     evidence: tuple[Evidence, ...]
     model: str
     prompt_version: str
+    #: EIX-1b: why the fact is stored but never served (`ocr_unverified`), else `None`.
+    withheld: str | None = None
 
     def __post_init__(self) -> None:
         if not self.evidence:
@@ -668,6 +1241,7 @@ class Fact:
             "evidence": [ref.to_json() for ref in self.evidence],
             "model": self.model,
             "prompt_version": self.prompt_version,
+            **({} if self.withheld is None else {"withheld": self.withheld}),
         }
 
     @classmethod
@@ -694,6 +1268,7 @@ class Fact:
             ),
             model=str(raw["model"]),
             prompt_version=str(raw["prompt_version"]),
+            withheld=text("withheld"),
         )
 
 
@@ -784,6 +1359,7 @@ def _with_evidence(fact: Fact, evidence: tuple[Evidence, ...]) -> Fact:
         evidence,
         fact.model,
         fact.prompt_version,
+        fact.withheld,
     )
 
 
@@ -890,6 +1466,8 @@ class Candidate:
     verified: bool
     fresh: bool
     seen_at: datetime
+    #: EIX-1b: the extraction job's recorded gaps (the part inventory reads them).
+    gaps: tuple[str, ...] = ()
 
     @property
     def library(self) -> tuple[str, str]:
@@ -938,6 +1516,14 @@ class Summary:
     topics: tuple[str, ...] = ()
 
 
+#: EIX-1b telemetry keys (counts only). Cumulative over a job's runs: `facts.admitted`,
+#: `facts.refused.<code>`, `facts.downgraded.<code>`, `facts.withheld.<code>`,
+#: `summary.retried`, `summary.unavailable`. A snapshot of the latest run (replaced,
+#: never added): `quality.<band>` (passages per text-quality band) and
+#: `parts.<status>` (inventory parts per read status).
+TELEMETRY_SNAPSHOT_PREFIXES: Final = ("quality.", "parts.")
+
+
 @dataclass(frozen=True, slots=True)
 class RunResult:
     """One finished run of a job: its new state, the work it stored, and its timing."""
@@ -966,6 +1552,8 @@ class RunResult:
     #: `None`: the stored summary stands.
     summary: Summary | None = field(default=None, repr=False)
     dropped: Mapping[str, int] = field(default_factory=dict)
+    #: EIX-1b: the run's telemetry (counts only, `TELEMETRY_KEYS` prefixes).
+    telemetry: Mapping[str, int] = field(default_factory=dict)
     calls: int = 0
     model_ms: int = 0
     started_at: datetime | None = None

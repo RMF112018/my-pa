@@ -29,6 +29,7 @@ from my_pa.application.project_document_register import (
     ProjectDocumentRegisterReads,
     RegisterRequest,
 )
+from my_pa.domain.project_documents.enrichment_reads import ServingPolicy
 from my_pa.infrastructure.persistence.project_document_enrichment import (
     SqlProjectDocumentEnrichmentStore,
 )
@@ -59,14 +60,21 @@ NAMES: Final = frozenset({"project_documents.facts", "project_documents.document
 
 
 def _reads(
-    engine: Engine, principal: str = PRINCIPAL, *, enabled: bool = True
+    engine: Engine,
+    principal: str = PRINCIPAL,
+    *,
+    enabled: bool = True,
+    serving: ServingPolicy | None = None,
 ) -> tuple[Any, ProjectDocumentRegisterReads]:
+    """EIX-2's reads under every serving gate open (they stay the earlier controls);
+    EIX-1b's gate tests pass a policy."""
     connection = engine.connect()
     return connection, ProjectDocumentRegisterReads(
         SqlProjectDocumentRegister(connection),
         principal_id=principal,
         enrichment_enabled=enabled,
         grants=(("project_documents.facts", "project_documents_read"),),
+        serving=serving if serving is not None else ServingPolicy.everything(),
     )
 
 
@@ -579,3 +587,62 @@ def test_the_revision_admits_the_two_names_and_refuses_a_downgrade_with_history(
     assert "files.publication.monitor" in definition
     with pytest.raises(DBAPIError):
         _audit(empty_engine, capability="project_documents.facts", purpose="project_documents_read")
+
+
+# --- EIX-1b: the serving gates in SQL ----------------------------------------------------
+
+
+def test_the_repository_filters_fact_kinds_and_families_in_sql(eworld: EWorld) -> None:
+    engine, project_id, jobs = _enriched_world(eworld)
+    _plant(
+        engine,
+        jobs[0],
+        [
+            {"kind": "identifier", "subject": "Sheet", "value": "A-101"},
+            {"kind": "amount", "subject": "Contract sum", "value": "$1,250,000"},
+            {"kind": "quantity", "subject": "Copies", "value": "3", "group": "1" * 32},
+            {"kind": "amount", "subject": "Copies", "value": "4", "group": "1" * 32},
+        ],
+    )
+    key = (jobs[0]["sha256"], jobs[0]["extractor_id"], jobs[0]["extractor_version"])
+    kinds = ["identifier", "quantity"]
+    with engine.connect() as connection:
+        sql = SqlProjectDocumentRegister(connection)
+        top = sql.top_facts(PRINCIPAL, project_id, [key], 10, kinds=kinds)
+        assert sorted(f.kind for f in top[key]) == ["identifier", "quantity"]
+        assert len(sql.top_facts(PRINCIPAL, project_id, [key], 10)[key]) == 4
+        mentioning = sql.facts_mentioning(PRINCIPAL, project_id, [key], ["copies"], 10, kinds=kinds)
+        assert [f.kind for f in mentioning[key]] == ["quantity"]
+        page = sql.document_facts(PRINCIPAL, project_id, key, after=None, limit=10, kinds=kinds)
+        assert sorted(f.kind for f in page) == ["identifier", "quantity"]
+        conflicting = sql.conflicting_facts(PRINCIPAL, project_id, key, kinds=kinds)
+        assert [f.kind for f in conflicting] == ["quantity"]
+        candidates: dict[str, Any] = {
+            "drive_id": None,
+            "path_prefix": None,
+            "kind": None,
+            "date_from": None,
+            "date_to": None,
+            "required": [],
+            "limit": 100,
+        }
+        found = sql.fact_candidates(PRINCIPAL, project_id, kinds=kinds, **candidates)
+        assert found and {c.fact.kind for c in found} <= set(kinds)
+        other = [e for e in ("pdf", "text") if e != key[1]]
+        none = sql.fact_candidates(PRINCIPAL, project_id, extractor_ids=other, **candidates)
+        assert all(c.extractor_id != key[1] for c in none)
+
+
+def test_the_default_gates_withhold_an_unqualified_family_end_to_end(eworld: EWorld) -> None:
+    engine, project_id, jobs = _enriched_world(eworld)
+    _plant(engine, jobs[0], [{"kind": "identifier", "subject": "Sheet", "value": "A-101"}])
+    closed = ServingPolicy.parse("", "", "")
+    records = _records(engine, project_id, serving=closed)
+    current = [r for r in records if r["enrichment"]["status"] == "withheld"]
+    assert current, "a current enrichment under closed gates is withheld"
+    for record in current:
+        block = record["enrichment"]
+        assert block["reason"] == "not_qualified" and block["summary"] is None
+        assert block["facts"] == [] and block["topics"] == []
+    facts = _call(engine, "facts", FactsRequest.build(project_id=project_id), serving=closed)
+    assert facts["facts"] == []

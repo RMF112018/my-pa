@@ -6909,7 +6909,8 @@ class ProjectDocumentRegisterRepository(ABC):
 
     # EIX-2: the enrichment of those files (`domain.project_documents.enrichment_reads`).
     # A job is named within the project by (sha256, extractor id, extractor version)
-    # under the current enricher version.
+    # under the current enricher version. EIX-1b: `kinds` (when given) are the only
+    # fact kinds served (the serving gates); `None` serves every kind.
 
     @abstractmethod
     def top_facts(
@@ -6918,6 +6919,8 @@ class ProjectDocumentRegisterRepository(ABC):
         project_id: str,
         keys: Sequence[tuple[str, str, str]],
         per_key: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]: ...
 
     @abstractmethod
@@ -6928,6 +6931,8 @@ class ProjectDocumentRegisterRepository(ABC):
         keys: Sequence[tuple[str, str, str]],
         terms: Sequence[str],
         limit: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]: ...
 
     @abstractmethod
@@ -6943,6 +6948,8 @@ class ProjectDocumentRegisterRepository(ABC):
         date_to: date | None,
         required: Sequence[Sequence[str]],
         limit: int,
+        kinds: Sequence[str] | None = None,
+        extractor_ids: Sequence[str] | None = None,
     ) -> Sequence[FactCandidate]: ...
 
     @abstractmethod
@@ -6957,11 +6964,17 @@ class ProjectDocumentRegisterRepository(ABC):
         *,
         after: int | None,
         limit: int,
+        kinds: Sequence[str] | None = None,
     ) -> Sequence[ServedFact]: ...
 
     @abstractmethod
     def conflicting_facts(
-        self, principal_id: str, project_id: str, key: tuple[str, str, str]
+        self,
+        principal_id: str,
+        project_id: str,
+        key: tuple[str, str, str],
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Sequence[ServedFact]: ...
 
     @abstractmethod

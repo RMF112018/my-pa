@@ -566,12 +566,16 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
 
     # --- EIX-2: enrichment reads ---------------------------------------------------
 
-    def _job_facts(self, principal_id: str, project_id: str) -> ColumnElement[bool]:
-        """The project's facts under the current enricher, in the caller's partition."""
+    def _job_facts(
+        self, principal_id: str, project_id: str, kinds: Sequence[str] | None = None
+    ) -> ColumnElement[bool]:
+        """The project's facts under the current enricher, in the caller's partition;
+        EIX-1b: of the served `kinds` only, when given."""
         return and_(
             self._mine(facts_, principal_id, project_id),
             facts_.c.enricher_id == ENRICHER_ID,
             facts_.c.enricher_version == ENRICHER_VERSION,
+            *(() if kinds is None else (facts_.c.kind.in_(list(kinds)),)),
         )
 
     def top_facts(
@@ -580,6 +584,8 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         project_id: str,
         keys: Sequence[tuple[str, str, str]],
         per_key: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> dict[tuple[str, str, str], list[ServedFact]]:
         """Per (sha256, extractor id, version): its first `per_key` facts by kind
         priority (`enrichment_reads.KIND_PRIORITY`), then stored order."""
@@ -607,7 +613,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
                 .label("place"),
             )
             .where(
-                self._job_facts(principal_id, project_id),
+                self._job_facts(principal_id, project_id, kinds),
                 tuple_(facts_.c.sha256, facts_.c.extractor_id, facts_.c.extractor_version).in_(
                     list(keys)
                 ),
@@ -635,6 +641,8 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         keys: Sequence[tuple[str, str, str]],
         terms: Sequence[str],
         limit: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> dict[tuple[str, str, str], list[ServedFact]]:
         """Per key: the facts whose subject, value, condition or evidence mentions any
         of `terms` (a coarse filter; `enrichment_reads.match_strength` decides)."""
@@ -643,7 +651,7 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         rows = self._connection.execute(
             select(facts_)
             .where(
-                self._job_facts(principal_id, project_id),
+                self._job_facts(principal_id, project_id, kinds),
                 tuple_(facts_.c.sha256, facts_.c.extractor_id, facts_.c.extractor_version).in_(
                     list(keys)
                 ),
@@ -673,6 +681,8 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         date_to: date | None,
         required: Sequence[Sequence[str]],
         limit: int,
+        kinds: Sequence[str] | None = None,
+        extractor_ids: Sequence[str] | None = None,
     ) -> list[FactCandidate]:
         """The facts of the project's **current** enrichments, newest observation first.
 
@@ -742,6 +752,11 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
             statement = statement.where(func.starts_with(observations.c.path, literal(path_prefix)))
         if kind is not None:
             statement = statement.where(facts_.c.kind == kind)
+        if kinds is not None:
+            # EIX-1b F: only the served kinds of the served families' documents.
+            statement = statement.where(facts_.c.kind.in_(list(kinds)))
+        if extractor_ids is not None:
+            statement = statement.where(facts_.c.extractor_id.in_(list(extractor_ids)))
         if date_from is not None:
             statement = statement.where(facts_.c.date >= date_from)
         if date_to is not None:
@@ -800,10 +815,11 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         *,
         after: int | None,
         limit: int,
+        kinds: Sequence[str] | None = None,
     ) -> list[ServedFact]:
         """One page of a job's facts in stored order, after ordinal `after`."""
         statement = select(facts_).where(
-            self._job_facts(principal_id, project_id),
+            self._job_facts(principal_id, project_id, kinds),
             facts_.c.sha256 == key[0],
             facts_.c.extractor_id == key[1],
             facts_.c.extractor_version == key[2],
@@ -814,13 +830,18 @@ class SqlProjectDocumentRegister(SqlProjectDocumentStore, ProjectDocumentRegiste
         return [_fact(row) for row in rows]
 
     def conflicting_facts(
-        self, principal_id: str, project_id: str, key: tuple[str, str, str]
+        self,
+        principal_id: str,
+        project_id: str,
+        key: tuple[str, str, str],
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> list[ServedFact]:
         """Every fact of a job that shares a conflict group, in stored order."""
         rows = self._connection.execute(
             select(facts_)
             .where(
-                self._job_facts(principal_id, project_id),
+                self._job_facts(principal_id, project_id, kinds),
                 facts_.c.sha256 == key[0],
                 facts_.c.extractor_id == key[1],
                 facts_.c.extractor_version == key[2],

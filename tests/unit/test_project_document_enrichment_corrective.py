@@ -935,3 +935,219 @@ def test_a_csv_rate_after_a_numeric_cell_keeps_its_column_basis() -> None:
     assert _refused(flattened, "unit_basis")
     kept = _check(text, locator="lines 1-2", unit="$/SF", quote="Carpet,12,4.25", **base)
     assert _kept(kept) and kept.facts[0].unit == "$/SF"
+
+
+# --- review R02: rows with no detected header, a second table, negation after ---------
+
+
+@pytest.mark.parametrize("delimiter", [",", "|", "\t", " | "], ids=["csv", "pipe", "tab", "spaced"])
+@pytest.mark.parametrize(
+    ("before", "locator"),
+    [
+        ("Door schedule\n", "lines 1-9"),  # a title line above the header
+        ("Door schedule\n\n", "lines 1-9"),  # a title and a blank line
+        ("", "section 1"),  # a locator with no table header
+        ("", "page 1"),
+    ],
+    ids=["title", "title_blank", "section", "page"],
+)
+@pytest.mark.parametrize(
+    ("kind", "subject", "value", "cells", "code"),
+    [
+        ("quantity", "Door D-102 quantity", "9", ("D-102", "9", "310.00"), None),
+        ("amount", "D-102 unit price", "310.00", ("D-102", "9", "310.00"), None),
+        ("quantity", "Door D-101 quantity", "9", ("D-102", "9", "310.00"), "subject_unsupported"),
+        (
+            "amount",
+            "Door D-102 quantity",
+            "310.00",
+            ("D-102", "9", "310.00"),
+            "subject_unsupported",
+        ),
+        (
+            "party",
+            "Vendor of door D-101",
+            "Best Glass",
+            ("310.00", "Best Glass"),
+            "subject_unsupported",
+        ),
+    ],
+    ids=["right_row", "right_price", "wrong_row", "wrong_column", "wrong_vendor"],
+)
+def test_a_row_is_bound_when_the_extractor_found_no_header(
+    delimiter: str,
+    before: str,
+    locator: str,
+    kind: str,
+    subject: str,
+    value: str,
+    cells: tuple[str, ...],
+    code: str | None,
+) -> None:
+    text = before + DOORS.replace(",", delimiter)
+    parsed = _check(
+        text, locator=locator, kind=kind, subject=subject, value=value, quote=delimiter.join(cells)
+    )
+    assert _kept(parsed) if code is None else _refused(parsed, code)
+
+
+TWO_TABLES: Final = "Door,Quantity\nD-101,4\n\nWindow,Area\nW-1,30\n"
+
+
+@pytest.mark.parametrize(
+    ("subject", "kept"),
+    [
+        ("W-1", True),
+        ("Window W-1 area", True),
+        ("W-1 quantity", False),  # the first table's column
+    ],
+)
+def test_a_second_table_is_read_under_its_own_header(subject: str, kept: bool) -> None:
+    parsed = _check(
+        TWO_TABLES,
+        locator="lines 1-5",
+        kind="quantity",
+        subject=subject,
+        value="30",
+        quote="W-1,30",
+    )
+    assert _kept(parsed) if kept else _refused(parsed, "subject_unsupported")
+
+
+@pytest.mark.parametrize("delimiter", [",", "|"], ids=["csv", "pipe"])
+@pytest.mark.parametrize(
+    ("subject", "quote", "code"),
+    [
+        ("D-102", ("D-102", "9", "Best"), None),
+        ("D-101", ("D-102", "9", "Best"), "subject_unsupported"),  # another row
+        ("D-102 quantity", ("D-102", "9", "Best"), "subject_unsupported"),  # no column known
+    ],
+)
+def test_a_row_with_no_header_line_names_no_column(
+    delimiter: str, subject: str, quote: tuple[str, ...], code: str | None
+) -> None:
+    text = "D-101,4,Acme\nD-102,9,Best\n".replace(",", delimiter)
+    parsed = _check(
+        text,
+        locator="page 1",
+        kind="quantity",
+        subject=subject,
+        value="9",
+        quote=delimiter.join(quote),
+    )
+    assert _kept(parsed) if code is None else _refused(parsed, code)
+
+
+def test_a_headerless_comma_row_that_may_hold_a_thousands_mark_is_prose() -> None:
+    # `9,310.00` may be one number: with no header line the row is not split, and a
+    # cell value is refused (a lost fact, never a wrong one).
+    parsed = _check(
+        "D-101,4,250.00\nD-102,9,310.00\n",
+        kind="quantity",
+        subject="D-102",
+        value="9",
+        quote="D-102,9,310.00",
+    )
+    assert _refused(parsed, "value_not_in_quote")
+
+
+def test_a_comma_prose_line_is_no_table() -> None:
+    # Wrapped prose with equal comma counts: still prose, so the clause runs on.
+    text = "The 12 anchors, as listed,\nare, per note, not required."
+    parsed = _check(text, kind="quantity", subject="anchors", value="12", quote="The 12 anchors")
+    assert _refused(parsed, "polarity_mismatch")
+    amounts = _check(
+        "Totals\n1,200\n3,400", kind="amount", subject="Totals", value="1,200", quote="1,200"
+    )
+    assert _kept(amounts)
+
+
+def test_a_header_row_quote_is_no_fact() -> None:
+    parsed = _check(
+        DOORS,
+        locator="lines 1-3",
+        kind="party",
+        subject="Door",
+        value="Vendor",
+        quote="Unit price,Vendor",
+    )
+    assert _refused(parsed, "subject_unsupported")
+    # A two-column table's first row is kept (a key and its value).
+    pair = _check(
+        "Owner | Acme Corp\nArchitect | Smith Design",
+        locator="table 1 rows 1-2",
+        kind="party",
+        subject="Owner",
+        value="Acme Corp",
+        quote="Owner | Acme Corp",
+    )
+    assert _kept(pair)
+
+
+def test_self_labelled_cells_are_no_table() -> None:
+    text = "Mark: D-1 | Width: 3 ft | Qty: 4\nMark: D-2 | Width: 4 ft | Qty: 6"
+    parsed = _check(
+        text,
+        kind="quantity",
+        subject="Door D-1 qty",
+        value="4",
+        quote="Mark: D-1 | Width: 3 ft | Qty: 4",
+    )
+    assert _kept(parsed)
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "subject", "condition", "kept"),
+    [
+        ("The 12 anchors are not required.", "12", "anchors", None, False),
+        ("A deposit of 5 percent shall not apply.", "5", "deposit", None, False),
+        ("The 12 anchors aren't required.", "12", "anchors", None, False),
+        ("The 12 anchors are no longer required.", "12", "anchors", None, False),
+        # kept controls: a bound, a qualifier's own negation, a noun's `no`, a number sign
+        ("Provide 12 anchors, not to exceed 14.", "12", "anchors", None, True),
+        ("Deliver 12 anchors not later than May 1.", "12", "anchors", None, True),
+        (
+            "Provide 12 anchors where the slab is not cracked.",
+            "12",
+            "anchors",
+            "where the slab is not cracked",
+            True,
+        ),
+        ("Provide 12 anchors, no washers.", "12", "anchors", None, True),
+        ("Provide 12 anchors as in detail No. 5.", "12", "anchors", None, True),
+    ],
+)
+def test_a_negation_after_the_value_is_never_affirmed(
+    text: str, value: str, subject: str, condition: str | None, kept: bool
+) -> None:
+    parsed = _check(
+        text,
+        kind="quantity",
+        subject=subject,
+        value=value,
+        condition=condition,
+        quote=text.rstrip("."),
+    )
+    assert _kept(parsed) if kept else _refused(parsed, "polarity_mismatch")
+    if not kept:
+        negated = _check(
+            text,
+            kind="quantity",
+            subject=subject,
+            value=value,
+            polarity="negated",
+            quote=text.rstrip("."),
+        )
+        assert _kept(negated)
+
+
+def test_a_negation_in_another_cell_is_another_column() -> None:
+    parsed = _check(
+        "Item | Qty | Note\nAnchors | 12 | not galvanized",
+        locator="table 1 rows 1-2",
+        kind="quantity",
+        subject="Anchors qty",
+        value="12",
+        quote="Anchors | 12 | not galvanized",
+    )
+    assert _kept(parsed) and parsed.facts[0].polarity is Polarity.AFFIRMED

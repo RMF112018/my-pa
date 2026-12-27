@@ -774,6 +774,31 @@ _ABBREVIATIONS: Final = frozenset(
     }
 )
 _SENTENCE_BREAK: Final = re.compile(r"[.;!?]\s+")
+#: Review R02: a negated verb after the value (`are not`, `shall never`, `isn't`),
+#: and what after it makes it a bound (`not to exceed`, `not later than`).
+_NEGATED_VERB: Final = re.compile(
+    r"\b(?:not|never|cannot|no\s+longer)\b|\b[A-Za-z]+n['\u2019]t\b", re.IGNORECASE
+)
+_BOUND_AFTER_NOT: Final = re.compile(
+    r"\s+(?:to\s+exceed|more|less|later|earlier|fewer|greater|sooner)\b", re.IGNORECASE
+)
+#: Review R02: a delimited row's cell delimiters, in the order they are tried.
+_CELL_DELIMITERS: Final = ("\t", " | ", "|", ";", ",")
+#: A cell that labels itself (`name=Pour deck`, `Mark: D-1`): schedule rows, no table.
+_SELF_LABELLED: Final = re.compile(r"\s*[A-Za-z_][^:=;|\t]{0,60}(?:=|:\s)")
+#: A comma between digits that may be a thousands separator (`9,310`).
+_THOUSANDS_LIKE: Final = re.compile(r"[0-9],[0-9]{3}(?![0-9])")
+#: A cell with a digit and no letter (`9`, `310.00`, `$1,200`, `10%`).
+_NUMERIC_CELL: Final = re.compile(r"[^A-Za-z]*[0-9][^A-Za-z]*")
+
+
+@dataclass(frozen=True, slots=True)
+class _Table:
+    """The table a quote's row stands in (review R02): its header line(s), empty when
+    none is found; its cell delimiter, `None` for worksheet cell lines (`C5: 12`)."""
+
+    header: tuple[str, ...]
+    delimiter: str | None
 
 
 def _placeholder(value: str) -> bool:
@@ -989,9 +1014,41 @@ def _negated(text: str, lo: int, vstart: int) -> bool:
     return False
 
 
-def _column_header(row_line: str, header: Sequence[str], vstart: int) -> str:
+def _negated_after(text: str, vend: int, hi: int) -> bool:
+    """Review R02: a negated verb after the value, at any distance in the clause
+    (`text[vend:hi]`): `The 12 anchors are not required.` A bound (`not to exceed`,
+    `not later than`) is none, and so is one inside a qualifier's words (`where the
+    slab is not cracked`). A noun's `no` or `without` after the value (`12 anchors,
+    no washers`) negates another thing, not the fact, and is not read here."""
+    clause = text[vend:hi]
+    governed = [
+        (found.start(), _governed_end(clause, found.end())) for found in _QUALIFIER.finditer(clause)
+    ]
+    for found in _NEGATED_VERB.finditer(clause):
+        if _BOUND_AFTER_NOT.match(clause, found.end()):
+            continue
+        if any(first <= found.start() < last for first, last in governed):
+            continue
+        return True
+    return False
+
+
+def _split_cells(line: str, delimiter: str) -> list[str]:
+    """A line's cells on `delimiter` (CSV quoting kept for a one-character delimiter)."""
+    if len(delimiter) == 1:
+        try:
+            return next(csv.reader([line], delimiter=delimiter), [])
+        except csv.Error:
+            return line.split(delimiter)
+    return line.split(delimiter)
+
+
+def _column_header(row_line: str, table: _Table | None, vstart: int) -> str:
     """The header cell above the value: the same worksheet column, or the same
     delimited cell position."""
+    if table is None or not table.header:
+        return ""
+    header = table.header
     cell = CELL_LINE.match(row_line)
     if cell is not None:
         for line in header:
@@ -999,14 +1056,12 @@ def _column_header(row_line: str, header: Sequence[str], vstart: int) -> str:
             if found is not None and found.group("column") == cell.group("column"):
                 return line
         return ""
-    if not header:
+    delimiter = table.delimiter
+    if delimiter is None or delimiter not in row_line or delimiter not in header[0]:
         return ""
-    for delimiter in ("\t", " | ", "|", ";", ","):
-        if delimiter in row_line and delimiter in header[0]:
-            position = row_line[:vstart].count(delimiter)
-            cells = header[0].split(delimiter)
-            return cells[position] if position < len(cells) else ""
-    return ""
+    position = max(0, len(_split_cells(row_line[:vstart], delimiter)) - 1)
+    cells = _split_cells(header[0], delimiter)
+    return cells[position] if 0 <= position < len(cells) else ""
 
 
 def _tokens(text: str) -> set[str]:
@@ -1028,33 +1083,152 @@ def _without_refs(text: str) -> str:
     return "\n".join(CELL_LINE.sub("", line.strip()) for line in text.splitlines())
 
 
-def _cells(line: str, header: Sequence[str]) -> list[str] | None:
-    """A delimited row's cells, split on its header's delimiter (CSV quoting kept)."""
-    if not header or CELL_LINE.match(line.strip()):
+def _cells(line: str, table: _Table) -> list[str] | None:
+    """A delimited row's cells, split on its table's delimiter (CSV quoting kept)."""
+    delimiter = table.delimiter
+    if delimiter is None or delimiter not in line or CELL_LINE.match(line.strip()):
         return None
-    for delimiter in ("\t", " | ", "|", ";", ","):
-        if delimiter in line and delimiter in header[0]:
-            if len(delimiter) == 1:
-                return next(csv.reader([line], delimiter=delimiter), [])
-            return line.split(delimiter)
+    return _split_cells(line, delimiter)
+
+
+def _header_like(cells: Sequence[str]) -> bool:
+    """A row of column names: two named cells or more, and no numeric cell."""
+    named = [cell.strip() for cell in cells if cell.strip()]
+    return len(named) >= 2 and all(
+        re.search(r"[A-Za-z]", cell) and not _NUMERIC_CELL.fullmatch(cell) for cell in named
+    )
+
+
+def _line_delimiter(line: str, header: Sequence[str]) -> tuple[str, bool] | None:
+    """The delimiter a line's cells are split on, and whether its table's header line
+    gave it (`Shown.header`); else the first that splits the line into two cells."""
+    if header and not CELL_LINE.match(header[0].strip()):
+        for delimiter in _CELL_DELIMITERS:
+            if delimiter in line and delimiter in header[0]:
+                return delimiter, True
+    for delimiter in _CELL_DELIMITERS:
+        if delimiter in line and len([c for c in _split_cells(line, delimiter) if c.strip()]) >= 2:
+            return delimiter, False
     return None
 
 
-def _table_unbound(shown: Shown, start: int, end: int, subject: str, value: str) -> str | None:
-    """EIX-1b B2 in a passage with a table header: the refusal code, else `None`.
+def _data_run(run: Sequence[str], delimiter: str, named: bool) -> bool:
+    """A comma or semicolon run with no header from the extractor is a table: two
+    lines or more, a numeric cell in every row below its header line, and, with no
+    header line, no `9,310` that may be a thousands separator (prose otherwise)."""
+    body = run[1:] if named else run
+    return (
+        len(run) >= 2
+        and bool(body)
+        and all(
+            any(_NUMERIC_CELL.fullmatch(cell.strip()) for cell in _split_cells(row, delimiter))
+            for row in body
+        )
+        and (named or not any(_THOUSANDS_LIKE.search(row) for row in run))
+    )
+
+
+def _table_of(shown: Shown, start: int, end: int) -> _Table | None:
+    """Review R02: the table the quote's row stands in, else `None` (prose).
+
+    A worksheet row keeps the sheet's header (`Shown.header`). A delimited row's
+    table is the run of adjacent lines with as many cells on the same delimiter; its
+    header is the passage's table header when the run opens the passage, else the
+    run's first line when that line names columns (below a title line, or a second
+    table in the passage), else none: such a row is still bound, with no column
+    words (`_table_unbound`). With no header from the extractor, a comma or
+    semicolon row is a table only in a data run (`_data_run`), and a row of
+    self-labelled cells (`name=...`, `Mark: D-1`) is no table.
+    """
+    text, header = shown.text, shown.header
+    first, last = _line_bounds(text, start, end)
+    quoted = [line for line in text[first:last].splitlines() if line.strip()]
+    if not quoted:
+        return None
+    if any(CELL_LINE.match(line.strip()) for line in quoted):
+        return _Table(header, None) if header else None
+    found = _line_delimiter(quoted[0], header)
+    if found is None:
+        # A line of a table passage with no delimiter: bound as before R02.
+        return _Table(header, None) if header else None
+    delimiter, from_header = found
+    width = len(_split_cells(quoted[0], delimiter))
+
+    def same(line: str) -> bool:
+        stripped = line.strip()
+        return (
+            bool(stripped)
+            and CELL_LINE.match(stripped) is None
+            and delimiter in line
+            and len(_split_cells(line, delimiter)) == width
+        )
+
+    lines = text.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    top = next(i for i in range(len(lines)) if offsets[i + 1] > first)
+    bottom = next(i for i in range(top, len(lines)) if offsets[i + 1] > last)
+    if not from_header:
+        cells = _split_cells(quoted[0], delimiter)
+        labelled = [cell for cell in cells if cell.strip() and _SELF_LABELLED.match(cell)]
+        if len(labelled) * 2 >= len([cell for cell in cells if cell.strip()]):
+            return None
+    if not all(same(line) for line in lines[top : bottom + 1] if line.strip()):
+        # Quoted lines of different widths: no run to read a header from.
+        if from_header:
+            return _Table(header, delimiter)
+        return None if delimiter in (";", ",") else _Table((), delimiter)
+    while top > 0 and same(lines[top - 1]):
+        top -= 1
+    while bottom + 1 < len(lines) and same(lines[bottom + 1]):
+        bottom += 1
+    run = [line.strip() for line in lines[top : bottom + 1]]
+    named = len(run) >= 2 and _header_like(_split_cells(run[0], delimiter))
+    if not from_header and delimiter in (";", ",") and not _data_run(run, delimiter, named):
+        return None
+    opens = not any(line.strip() for line in lines[:top])
+    if header and opens and from_header:
+        own = len(_split_cells(header[0], delimiter))
+        if run[0] == header[0].strip() or not named or own == width:
+            return _Table(header, delimiter)
+    if named:
+        return _Table((run[0],), delimiter)
+    return _Table((), delimiter)
+
+
+def _cell_end(text: str, vend: int, hi: int, table: _Table | None) -> int:
+    """Where the words after the value that bear on it end: the clause's end, or in a
+    delimited row the end of the value's own cell (another cell is another column)."""
+    if table is None or table.delimiter is None:
+        return hi
+    found = text.find(table.delimiter, vend, hi)
+    return hi if found < 0 else found
+
+
+def _table_unbound(
+    shown: Shown, table: _Table, start: int, end: int, subject: str, value: str
+) -> str | None:
+    """EIX-1b B2 in a table: the refusal code, else `None`.
 
     The value stands in one cell of the row (never two cells joined); the subject
     names this row with a token of the row outside the value; no subject token
     stands only in another row; and a subject that uses header words includes the
-    value's own column.
+    value's own column. A row with no header found (review R02) is bound the same
+    way, and a subject word beyond the row and the passage heading names a column
+    that cannot be checked: it is refused. A quote that is only the header row of
+    three columns or more names columns, no row: it is refused.
     """
-    text, header = shown.text, shown.header
+    text, header = shown.text, table.header
     first, last = _line_bounds(text, start, end)
     lines = text[first:last].splitlines()
     heads = {line.strip() for line in header}
-    if any(line.strip() in heads for line in lines):
-        return None  # the quote is the header row itself
-    rows = [_cells(line, header) or [] for line in lines]
+    data = [line for line in lines if line.strip() and line.strip() not in heads]
+    if not data:
+        # The quote is the header row itself (review R02 item 3).
+        names = header if table.delimiter is None else _split_cells(header[0], table.delimiter)
+        return "subject_unsupported" if len(names) >= 3 else None
+    rows = [_cells(line, table) or [] for line in data]
     norm = _number_norm(value)
     matches = [
         index
@@ -1064,7 +1238,7 @@ def _table_unbound(shown: Shown, start: int, end: int, subject: str, value: str)
     ]
     if any(rows) and not matches:
         return "value_not_in_quote"
-    row = _row(text, start, end)
+    row = _row(text, start, end) if table.delimiter is None else "\n".join(data)
     row_tokens = _tokens(_without_refs(row))
     head = _tokens(_without_refs("\n".join(header)))
     own = _tokens(subject)
@@ -1087,31 +1261,34 @@ def _table_unbound(shown: Shown, start: int, end: int, subject: str, value: str)
             continue
         others.append(stripped)
     heading = shown.heading
-    titled = set() if _table_line(heading) or _cells(heading, header) else _tokens(heading)
+    titled = set() if _table_line(heading) or _cells(heading, table) else _tokens(heading)
     if (own & _tokens(_without_refs("\n".join(others)))) - row_tokens - head - titled:
         return "subject_unsupported"
+    if not header:
+        # No header: a column word cannot be checked (review R02 item 1).
+        return "subject_unsupported" if own - row_tokens - titled else None
     if own & head:
         if any(rows):
             # A delimited row: the value's column is its cell's position.
-            names = _cells(header[0], header) or []
+            names = _cells(header[0], table) or []
             columns = [names[index] for index in matches if index < len(names)]
         else:
             vstart, vend = _locate(value, text, start, end)
             line_start, line_end = _line_bounds(text, vstart, vend)
-            columns = [_column_header(text[line_start:line_end], header, vstart - line_start)]
+            columns = [_column_header(text[line_start:line_end], table, vstart - line_start)]
         if not any(own & _tokens(_without_refs(column)) for column in columns):
             return "subject_unsupported"
     return None
 
 
-def _in_cells(value: str, quote: str, header: Sequence[str]) -> bool:
+def _in_cells(value: str, quote: str, table: _Table) -> bool:
     """The value is one cell of a delimited table quote: a comma between cells is
     never a thousands separator (`D-102,9,310.00` prints `9`)."""
     norm = _number_norm(value)
     return any(
         _whole_tokens(norm, _number_norm(cell))
         for line in quote.splitlines()
-        for cell in (_cells(line, header) or [])
+        for cell in (_cells(line, table) or [])
     )
 
 
@@ -1250,8 +1427,9 @@ class _Checker:
             return None
         shown, start, end = span
         exact = shown.text[start:end]
+        table = _table_of(shown, start, end)
         if not _whole_tokens(_number_norm(value), _number_norm(exact)) and not (
-            shown.header and _in_cells(value, exact, shown.header)
+            table is not None and _in_cells(value, exact, table)
         ):
             self.dropped["value_not_in_quote"] += 1
             return None
@@ -1265,14 +1443,14 @@ class _Checker:
             elif not _date_in(stamp, exact):
                 self._downgrade("date_not_in_quote")
                 stamp = None
-        bound = self._bound(raw, kind, modality, polarity, shown, start, end, subject, value)
+        bound = self._bound(raw, kind, modality, polarity, shown, table, start, end, subject, value)
         if bound is None:
             return None
         modality = bound
         # EIX-1b B2: the unit stands in the quote's row or its table's header line.
         text = shown.text
         row = _row(text, start, end)
-        header = header_text(shown.header)
+        header = header_text(shown.header if table is None else table.header)
         line_start, line_end = _line_bounds(text, start, end)
         vstart, vend = _locate(value, text, start, end)
         if unit is not None and not (_unit_in(unit, row) or (header and _unit_in(unit, header))):
@@ -1285,7 +1463,7 @@ class _Checker:
             self._downgrade("unit_not_in_quote")
             unit = None
         line = text[line_start:line_end]
-        column = _column_header(line, shown.header, vstart - line_start)
+        column = _column_header(line, table, vstart - line_start)
         basis = _BASIS_AFTER.match(line, vend - line_start) is not None or bool(
             _COMPOUND.search(column.partition(":")[2] if CELL_LINE.match(column) else column)
         )
@@ -1328,6 +1506,7 @@ class _Checker:
         modality: Modality,
         polarity: Polarity,
         shown: Shown,
+        table: _Table | None,
         start: int,
         end: int,
         subject: str,
@@ -1354,13 +1533,19 @@ class _Checker:
         # EIX-1b B2: the subject is supported by the quote's own row or by the table's
         # header or the passage's heading line, never by text elsewhere in the passage.
         row = _row(text, start, end)
-        support = f"{row} {header_text(shown.header)} {shown.heading}"
-        if not _words(subject) & _words(support):
+        header = shown.header if table is None else table.header
+        support = f"{row} {header_text(header)} {shown.heading}"
+        # In a table a code of the row names it too (`W-1`); `_table_unbound` binds it.
+        if not _words(subject) & _words(support) and not (
+            table is not None and _tokens(subject) & (_tokens(_without_refs(row)) - _tokens(value))
+        ):
             self.dropped["subject_unsupported"] += 1
             return None
         # In a table, the subject names this row and the value's column, never
         # another row; the value is one cell (EIX-1b B2, review R01).
-        unbound = _table_unbound(shown, start, end, subject, value) if shown.header else None
+        unbound = (
+            _table_unbound(shown, table, start, end, subject, value) if table is not None else None
+        )
         if unbound is not None:
             self.dropped[unbound] += 1
             return None
@@ -1368,9 +1553,9 @@ class _Checker:
             self.dropped["subject_unanchored"] += 1
             return None
         # The clause runs across wrapped lines in prose, never across table rows.
-        table = bool(shown.header) or _table_line(line)
-        clause_start, _ = _clause_span(text, start, end, table)
-        clause = _clause(text, start, end, table)
+        in_table = table is not None or bool(shown.header) or _table_line(line)
+        clause_start, clause_end = _clause_span(text, start, end, in_table)
+        clause = _clause(text, start, end, in_table)
         plain = _without_examples(clause)
         normative = _NORMATIVE.search(plain) is not None
         if kind is FactKind.REQUIREMENT and not normative:
@@ -1382,7 +1567,10 @@ class _Checker:
         ):
             self.dropped["condition_lost"] += 1
             return None
-        if polarity is Polarity.AFFIRMED and _negated(text, clause_start, vstart):
+        if polarity is Polarity.AFFIRMED and (
+            _negated(text, clause_start, vstart)
+            or _negated_after(text, vend, _cell_end(text, vend, clause_end, table))
+        ):
             self.dropped["polarity_mismatch"] += 1
             return None
         requirement = modality in (Modality.REQUIREMENT, Modality.CONDITIONAL_REQUIREMENT)

@@ -6,6 +6,7 @@
 # /volume1/homes; the gateway's MY_PA_UID needs read-write ACL on it first (runbook step 2).
 services:
   gateway:
+    group_add: ["100"]  # DSM `users`, the group of the MCP folder: runbook section 2
     environment:
       MY_PA_FILES_WORKSPACE_ROOT: /srv/my-pa/workspaces/mcp
       MY_PA_FILES_WORKSPACE_ID: mcp

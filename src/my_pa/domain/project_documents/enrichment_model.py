@@ -51,18 +51,73 @@ checked on its own and dropped, with a counted closed reason, never stored:
   that only reads day first (`25/12/2026`) supports that reading. An
   unsupported date is the model's: it is cleared (and counted) and the fact
   kept, as a unit is;
-* its `unit` appears in the quote or the passage (`unit_not_in_quote`: cleared
-  and counted, the fact kept);
-* its `subject` has a content word in the quote or in the passage's heading or
-  locator (`subject_unsupported`);
+* its `unit` appears in the quote's row or its table's header (`unit_not_in_quote`:
+  cleared and counted, the fact kept; EIX-1b below);
+* its `subject` has a content word in the quote's row, its table's header or the
+  passage's heading (`subject_unsupported`; EIX-1b below);
 * no summary, notes, subject or value asserts a decision (classification's
   `_ASSERTION`, `assertion_refused`);
 * summaries, notes and topics are within their lengths (`summary_bounds`,
   `notes_bounds`, `topic_bounds`).
+
+**EIX-1b (`pdi-enrich-prompt-v2`): binding, force, time and qualifier.** A fact
+is checked against its *row* (the quote's own line; for a worksheet every cell
+of the quote's row), its table's *header* line (`Piece.header`) and the passage
+heading, and against its *clause* (the sentence(s) the quote stands in, read
+without quoted text and examples: within the row in a table, and in prose across
+wrapped lines up to a blank line, a list item, a field line or a table row). A
+refusal drops the fact and counts its closed code; a downgrade keeps the fact
+and counts it:
+
+* *instantiation* -- a value that is a template placeholder (a merge or field
+  token, only underscores, dots or x's, a date or number of three all-zero
+  groups, or a mask: mask characters with no digit or repeated, so `2x4`, `#5`
+  and `0.00` are values),
+  one the quote encloses in a merge token, or a field label the quote leaves
+  blank is refused (`not_instantiated`); a value next to an option mark is kept
+  only when exactly that option of the row is marked and no mark is unreadable,
+  and a bare Yes/No pair with no marks is refused (`option_unselected`);
+* *subject* -- the subject needs a content word of the row, the header or the
+  heading; anywhere else in the passage is not enough (`subject_unsupported`;
+  this reverses the EIX-1 relaxation for subjects); in a passage with a table
+  header the value is one cell of the row (`value_not_in_quote`), and the subject
+  names the row with a token of it outside the value, has no token found only in
+  another row, and, when it uses header words, includes the value's own column
+  (`subject_unsupported`); a schedule row's subject
+  must name its task or activity (a name word or an id of the same row:
+  `subject_unanchored`);
+* *unit* -- the unit stands in the row or the header, else it is cleared
+  (`unit_not_in_quote`); a compound unit (`per`, `/`) that does not stand there
+  in full, or a value whose row or column header carries a compound basis the
+  unit lacks, is refused (`unit_basis`);
+* *force* -- kind `requirement` needs a normative cue in the clause (shall,
+  must, required, is to, are to, may not, prohibited, mandatory, minimum or
+  maximum of, not to exceed), else it is refused (`requirement_unsupported`); a
+  requirement modality without one, a `stated` modality with one, and a
+  `stated` modality in a clause that looks ahead or back (will, planned,
+  proposed, anticipated, estimated, target, expected, was, were, previously)
+  are downgraded to `unknown` (`modality_downgraded`); a modal inside quoted
+  text or an example is not a cue;
+* *qualifier* -- a clause with a qualifier (if, unless, except, provided, only
+  when, subject to, where, when, until, in the event) needs a condition; a
+  condition needs a non-empty set of content words (the qualifier words aside),
+  all standing in the clause and covering every word a qualifier of the clause
+  governs (up to the next clause mark or qualifier); a bare qualifier (`if any`)
+  stands only where the qualifier governs no content word; and a
+  `conditional_requirement` needs a condition (`condition_lost`);
+* *polarity* -- a negation (not, no, never, without, except, excluding)
+  anywhere in the clause before the value refuses an `affirmed` fact
+  (`polarity_mismatch`); `No.` as a number sign, bounds such as `not to exceed`
+  or `no later than`, and a negation inside a qualifier's words that close
+  before the value (it governs the condition) are not negations;
+* *OCR* -- an identifier or amount read from an OCR'd passage is kept but
+  marked `withheld` (`ocr_unverified`): stored, never served, until a second
+  independent reading confirms it.
 """
 
 from __future__ import annotations
 
+import csv
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -80,14 +135,17 @@ from my_pa.domain.project_documents.classification_model import (
 )
 from my_pa.domain.project_documents.enrichment import (
     BLOCK_SEPARATOR,
+    CELL_LINE,
     PASSAGES_HEAD,
     Fact,
     FactKind,
     Modality,
     Piece,
     Polarity,
+    Quality,
     Tier,
     Unit,
+    header_text,
     outline_block,
     passage_block,
 )
@@ -104,6 +162,7 @@ __all__ = [
     "NOTES_TASK",
     "PROMPT_VERSION",
     "SUMMARY_TASK",
+    "FactCounts",
     "ModelOutputError",
     "ParsedNotes",
     "ParsedSummary",
@@ -124,7 +183,7 @@ __all__ = [
 NOTES_TASK: Final = "pdi_document_notes"
 DIGEST_TASK: Final = "pdi_document_digest"
 SUMMARY_TASK: Final = "pdi_document_summary"
-PROMPT_VERSION: Final = "pdi-enrich-prompt-v1"
+PROMPT_VERSION: Final = "pdi-enrich-prompt-v2"
 
 MAX_NOTES: Final = 800
 MAX_SUMMARY: Final = 1500
@@ -225,11 +284,32 @@ class Shown:
     start: int = 0
     heading: str = field(default="", repr=False)
     passage: bool = True
+    #: EIX-1b: the table header line(s), whether the block shows them, the text
+    #: quality, whether the passage was OCR'd and the document's family.
+    header: tuple[str, ...] = field(default=(), repr=False)
+    shows_header: bool = False
+    quality: Quality = Quality.HIGH
+    ocr: bool = False
+    family: str = "other"
 
 
 def shown_pieces(pieces: Sequence[Piece]) -> tuple[Shown, ...]:
     return tuple(
-        Shown(p.label, p.ordinal, p.ordinal, p.locator, p.text, p.start, p.heading) for p in pieces
+        Shown(
+            p.label,
+            p.ordinal,
+            p.ordinal,
+            p.locator,
+            p.text,
+            p.start,
+            p.heading,
+            header=p.header,
+            shows_header=p.shows_header,
+            quality=p.quality,
+            ocr=p.ocr,
+            family=p.family,
+        )
+        for p in pieces
     )
 
 
@@ -351,6 +431,30 @@ _FACT_RULES: Final = (
     "...') or null; modality; polarity (negated when the passage says it does not "
     f"hold); quote: at most {MAX_QUOTE} characters copied exactly from ONE cited "
     "passage, containing the value; evidence: the label(s) of that passage.\n"
+    "Only facts the document actually states. Never take a fact from a blank form "
+    "field, a template placeholder (such as \u00abName\u00bb, {{field}}, [Name], "
+    "<date>, ____ or XX/XX/XXXX), an option whose box is not marked, or an "
+    "instruction to fill something in.\n"
+    "Binding: in a table, the subject names the value's own row and column (shown "
+    "in the row's cells or the (column headers) line); keep a compound basis (per "
+    "unit, per day, /SF, rates) in unit in full. For a schedule row, the subject "
+    "names that row's task or activity by its name or id.\n"
+    "Force: modality requirement (or conditional_requirement) only when the text "
+    "itself obliges (shall, must, required, is to, are to, may not, prohibited, "
+    "mandatory, minimum or maximum of), and kind requirement only for such an "
+    "obligation; planned, proposed or historical when the text looks ahead or back "
+    "(will, planned, proposed, anticipated, estimated, target, expected, was, were, "
+    "previously); stated only for a plain present statement; unknown otherwise. A "
+    "modal word inside a quoted example or a hypothetical is not an obligation.\n"
+    "Qualifier: when the sentence holds if, unless, except, provided, only when, "
+    "subject to, where, when, until or in the event, copy that qualifier's words "
+    "into condition. Polarity is negated when the text says the value does not "
+    "apply (not, no, never, without, except, excluding).\n"
+)
+_QUALITY_RULE: Final = (
+    "A passage marked (text quality: low) is noisy extracted text: never describe "
+    "the noise as the document's content, and take no fact from text you cannot "
+    "read clearly.\n"
 )
 
 
@@ -360,9 +464,11 @@ def system_prompt(task: str) -> str:
         return (
             "You take notes on one part of a document from the labelled passages shown.\n"
             + _HYGIENE
+            + _QUALITY_RULE
             + "Answer with one JSON object with exactly the keys notes and facts.\n"
             f"notes.text: at most {MAX_NOTES} characters on what this part says, "
-            "citing passage labels (P1, P2.1, ...) in notes.evidence.\n" + _FACT_RULES
+            "citing passage labels (P1, P2.1, ...) in notes.evidence. Say when this "
+            "part is a blank form or template.\n" + _FACT_RULES
         )
     if task == "digest":
         return (
@@ -372,7 +478,8 @@ def system_prompt(task: str) -> str:
             f"notes.text: at most {MAX_NOTES} characters covering every part shown, "
             "citing the part labels in notes.evidence.\n"
         )
-    whole = task == "summary_whole"
+    strict = task.endswith("_strict")
+    whole = task.removesuffix("_strict") == "summary_whole"
     keys = "summary, topics and facts" if whole else "summary and topics"
     source = (
         "the whole document's labelled passages"
@@ -382,11 +489,24 @@ def system_prompt(task: str) -> str:
     text = (
         f"You summarise one document from {source} and its outline.\n"
         + _HYGIENE
+        + _QUALITY_RULE
         + f"Answer with one JSON object with exactly the keys {keys}.\n"
-        f"summary.text: at most {MAX_SUMMARY} characters describing what the whole "
-        "document is and says, citing labels in summary.evidence.\n"
+        f"summary.text: at most {MAX_SUMMARY} characters, citing labels in "
+        "summary.evidence. First say what kind of document this is and its main "
+        "purpose; a blank or reusable form or template must be called a form or "
+        "template, never a filled-in instrument. Then describe its dominant content, "
+        "in proportion to how much of the document it fills. Say only what the cited "
+        "passages say: no inferred purpose, status or outcome. When the parts list "
+        "says some parts were not read, say the summary covers only the parts read.\n"
         f"topics: up to {MAX_TOPICS} short phrases naming what the document covers.\n"
     )
+    if strict:
+        text += (
+            "Your previous summary was refused. Write plain sentences, at most "
+            f"{MAX_SUMMARY - 300} characters, cite only labels shown, and never say "
+            "whether anything was approved, accepted, rejected, signed, awarded, "
+            "executed or decided.\n"
+        )
     return text + _FACT_RULES if whole else text
 
 
@@ -395,8 +515,18 @@ DIGEST_HEAD: Final = "Notes:\n\n"
 _SYNTHESIS_NOTES: Final = "Notes of every part:\n\n"
 
 
+def _block(item: Shown) -> str:
+    return passage_block(
+        item.label,
+        item.locator,
+        item.text,
+        header=header_text(item.header) if item.shows_header else "",
+        low_quality=item.quality is Quality.LOW,
+    )
+
+
 def _blocks(shown: Sequence[Shown]) -> str:
-    return BLOCK_SEPARATOR.join(passage_block(s.label, s.locator, s.text) for s in shown)
+    return BLOCK_SEPARATOR.join(_block(s) for s in shown)
 
 
 def notes_prompt(shown: Sequence[Shown]) -> str:
@@ -408,17 +538,24 @@ def digest_prompt(units: Sequence[Unit]) -> str:
     return DIGEST_HEAD + BLOCK_SEPARATOR.join(unit.block for unit in units)
 
 
-def synthesis_notes_head(outline: Sequence[str]) -> str:
-    """What a hierarchical synthesis prompt shows before its units."""
-    return outline_block(outline) + _SYNTHESIS_NOTES
+def synthesis_notes_head(outline: Sequence[str], inventory: str = "") -> str:
+    """What a hierarchical synthesis prompt shows before its units (EIX-1b: the
+    outline, then the part inventory, `enrichment.inventory_block`)."""
+    return outline_block(outline) + inventory + _SYNTHESIS_NOTES
 
 
 def summary_prompt(
-    tier: Tier, outline: Sequence[str], shown: Sequence[Shown], units: Sequence[Unit] = ()
+    tier: Tier,
+    outline: Sequence[str],
+    shown: Sequence[Shown],
+    units: Sequence[Unit] = (),
+    inventory: str = "",
 ) -> str:
     if tier is Tier.WHOLE:
-        return outline_block(outline) + PASSAGES_HEAD + _blocks(shown)
-    return synthesis_notes_head(outline) + BLOCK_SEPARATOR.join(unit.block for unit in units)
+        return outline_block(outline) + inventory + PASSAGES_HEAD + _blocks(shown)
+    return synthesis_notes_head(outline, inventory) + BLOCK_SEPARATOR.join(
+        unit.block for unit in units
+    )
 
 
 # --- parsing --------------------------------------------------------------------------
@@ -525,6 +662,675 @@ def _words(text: str) -> set[str]:
     }
 
 
+# --- EIX-1b: the binding, force, time and qualifier checks -----------------------------
+
+#: A merge or field token: `\u00abName\u00bb`, `{{field}}`, `[Name]`, `<date>`.
+_MERGE_TOKEN: Final = re.compile(
+    # A bracketed token is two characters or more: `[X]` is a check mark, not a field.
+    r"\u00ab[^\u00bb]{0,80}\u00bb|\{\{[^}]{0,80}\}\}|\[[A-Za-z][A-Za-z0-9 _/.#-]{1,60}\]"
+    r"|<[A-Za-z][A-Za-z0-9 _/.#-]{1,60}>"
+)
+_OPENERS: Final = "\u00ab{[<"
+_CLOSERS: Final = "\u00bb}]>"
+#: Only underscores, dots or x's (spaces and dashes between them).
+_BLANK: Final = re.compile(r"[\s_.\u2026-]*[_.\u2026][\s_.\u2026-]*|[\s-]*[xX]{2,}[\s-]*")
+#: A masked date or number (`XX/XX/XXXX`, `##-###`, `$X,XXX.XX`, `***`).
+_MASKED: Final = re.compile(r"[$\u20ac\u00a3]?[0-9xX#*]+(?:[/.:, -][0-9xX#*]+)*")
+#: A label the quote leaves blank: followed by a fill-in line or a merge token.
+_BLANK_AFTER: Final = re.compile(
+    r"\s*[:#]?\s*(?:_{3,}|\.{4,}|\u2026|" + _MERGE_TOKEN.pattern + r")"
+)
+
+_MARKED: Final = (
+    r"[\u2611\u2612\u25a0\u2713\u2714\u2717\u2718\u22a0]|\[[xX\u2713\u2714]\]|\([xX\u2713\u2714]\)"
+)
+_UNMARKED: Final = r"[\u2610\u25a1\u25a2]|\[ ?\]|\( ?\)"
+_UNREADABLE: Final = r"\ufffd|\[[^\w\s\]]\]|\([^\w\s)]\)"
+_MARK: Final = re.compile(
+    f"(?P<marked>{_MARKED})|(?P<unmarked>{_UNMARKED})|(?P<unreadable>{_UNREADABLE})"
+)
+_YES_NO: Final = frozenset({"yes", "no", "y", "n"})
+
+#: A normative cue (EIX-1b C1), searched in the clause without quoted text or examples.
+_NORMATIVE: Final = re.compile(
+    r"\b(?:shall|must|required|requires?|is\s+to|are\s+to|may\s+not|prohibited|mandatory"
+    r"|minimum\s+of|maximum\s+of|not\s+to\s+exceed)\b",
+    re.IGNORECASE,
+)
+#: A qualifier (EIX-1b C3).
+_QUALIFIER: Final = re.compile(
+    r"\b(?:if|unless|except|provided|only\s+when|subject\s+to|where|when|until"
+    r"|in\s+the\s+event)\b",
+    re.IGNORECASE,
+)
+#: A prospective or retrospective cue (EIX-1b C4).
+_TENSE: Final = re.compile(
+    r"\b(?:will|planned|proposed|anticipated|estimated|target|expected|was|were|previously)\b",
+    re.IGNORECASE,
+)
+#: A negation (EIX-1b C5), and what after it makes it a bound or a number sign.
+_NEGATION: Final = re.compile(r"\b(?:not|no|never|without|except|excluding)\b", re.IGNORECASE)
+_NOT_A_NEGATION: Final = re.compile(
+    r"\s*[.:#]|\s+(?:to\s+exceed|more|less|later|earlier|fewer|greater|sooner)\b",
+    re.IGNORECASE,
+)
+#: Where the words a qualifier governs end (a decimal or thousands mark is none).
+_GOVERNED_STOP: Final = re.compile(r"[,;:.!?](?=\s|$)|[()]")
+_QUALIFIER_WORDS: Final = frozenset(
+    {"unless", "except", "provided", "only", "when", "subject", "where", "until", "event"}
+)
+#: A line that starts a new item, not a wrapped line: a bullet, a list number or
+#: letter, or a field label (`Permit: ...`).
+_ITEM_START: Final = re.compile(
+    r"\s*(?:[-*\u2022\u2013\u25aa]\s|\(?[0-9]{1,3}[.)]\s|\(?[A-Za-z][.)]\s"
+    r"|[A-Z][\w /#&'-]{0,40}:\s)"
+)
+#: A content token: a word, a code or a number (`D-102`, `310.00`).
+_TOKEN: Final = re.compile(r"[A-Za-z0-9]+(?:[-./][A-Za-z0-9]+)*")
+#: An example or a quotation: not evidence of force (EIX-1b C6).
+_QUOTED: Final = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d")
+_EXAMPLE: Final = re.compile(
+    r"\((?:e\.g\.|for example|for instance)[^)]*\)"
+    r"|\b(?:e\.g\.|for example|for instance|such as)\b.*$",
+    re.IGNORECASE,
+)
+#: A compound basis (EIX-1b B3): `/SF`, `per LF`.
+_COMPOUND: Final = re.compile(r"/\s*[A-Za-z]|\bper\b", re.IGNORECASE)
+_BASIS_AFTER: Final = re.compile(
+    r"\s*[A-Za-z$%.]{0,8}\s*(?:/\s*[A-Za-z]|per\s+[A-Za-z])", re.IGNORECASE
+)
+#: A schedule row's task identity fields (MPXJ and P6 XER layouts).
+_SCHEDULE_FIELD: Final = re.compile(r"(?:^|\|)\s*([a-z_]+)=([^|]*)")
+_SCHEDULE_NAMES: Final = frozenset({"name", "task_name"})
+_SCHEDULE_IDS: Final = frozenset(
+    {"unique_id", "id", "task_code", "task_id", "wbs", "outline_number", "activity_id"}
+)
+#: Words a sentence break never follows.
+_ABBREVIATIONS: Final = frozenset(
+    {
+        "no",
+        "nos",
+        "e.g",
+        "i.e",
+        "etc",
+        "approx",
+        "inc",
+        "co",
+        "ltd",
+        "st",
+        "mr",
+        "ms",
+        "dr",
+        "vs",
+        "ref",
+        "sec",
+        "art",
+        "fig",
+        "para",
+        "min",
+        "max",
+        "ea",
+        "qty",
+    }
+)
+_SENTENCE_BREAK: Final = re.compile(r"[.;!?]\s+")
+#: Review R02: a negated verb after the value (`are not`, `shall never`, `isn't`),
+#: and what after it makes it a bound (`not to exceed`, `not later than`).
+_NEGATED_VERB: Final = re.compile(
+    r"\b(?:not|never|cannot|no\s+longer)\b|\b[A-Za-z]+n['\u2019]t\b", re.IGNORECASE
+)
+_BOUND_AFTER_NOT: Final = re.compile(
+    r"\s+(?:to\s+exceed|more|less|later|earlier|fewer|greater|sooner)\b", re.IGNORECASE
+)
+#: Review R02: a delimited row's cell delimiters, in the order they are tried.
+_CELL_DELIMITERS: Final = ("\t", " | ", "|", ";", ",")
+#: A cell that labels itself (`name=Pour deck`, `Mark: D-1`): schedule rows, no table.
+_SELF_LABELLED: Final = re.compile(r"\s*[A-Za-z_][^:=;|\t]{0,60}(?:=|:\s)")
+#: A comma between digits that may be a thousands separator (`9,310`).
+_THOUSANDS_LIKE: Final = re.compile(r"[0-9],[0-9]{3}(?![0-9])")
+#: A cell with a digit and no letter (`9`, `310.00`, `$1,200`, `10%`).
+_NUMERIC_CELL: Final = re.compile(r"[^A-Za-z]*[0-9][^A-Za-z]*")
+
+
+@dataclass(frozen=True, slots=True)
+class _Table:
+    """The table a quote's row stands in (review R02): its header line(s), empty when
+    none is found; its cell delimiter, `None` for worksheet cell lines (`C5: 12`)."""
+
+    header: tuple[str, ...]
+    delimiter: str | None
+
+
+def _placeholder(value: str) -> bool:
+    """A template placeholder (EIX-1b A1), never an instantiated value."""
+    text = value.strip()
+    if _MERGE_TOKEN.fullmatch(text) or _BLANK.fullmatch(text):
+        return True
+    if _MASKED.fullmatch(text):
+        # A mask is mask characters with no real digit group, or repeated ones
+        # (`XX/XX/2026`); a single `x` or `#` beside digits is a value (`2x4`, `#5`).
+        masks = re.findall(r"[xX#*]+", text)
+        digits = re.findall(r"[0-9]+", text)
+        if masks and (not digits or any(len(mask) >= 2 for mask in masks)):
+            return True
+        # An all-zero date or number of three groups (`00/00/0000`); `0.00` is a value.
+        return len(digits) >= 3 and all(set(group) == {"0"} for group in digits)
+    return False
+
+
+def _locate(value: str, text: str, start: int, end: int) -> tuple[int, int]:
+    """The value's span inside `text[start:end]` (whole tokens), else the quote's span."""
+    parts = value.split()
+    if parts:
+        body = r"\s+".join(re.escape(part) for part in parts)
+        pattern = _NUMBER_BEFORE + body + _NUMBER_AFTER
+        found = re.compile(pattern, re.IGNORECASE).search(text, start, end)
+        if found is not None:
+            return found.start(), found.end()
+        # A whole delimited cell (`D-102,9,310.00` prints `9`): a comma between cells
+        # is no thousands separator.
+        cell = re.compile(
+            r"(?:^|(?<=[,;\t|]))[ \"]*(" + body + r")[ \"]*(?=[,;\t|]|$)",
+            re.IGNORECASE | re.MULTILINE,
+        ).search(text, start, end)
+        if cell is not None:
+            return cell.start(1), cell.end(1)
+    return start, end
+
+
+def _line_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    first = text.rfind("\n", 0, start) + 1
+    last = text.find("\n", max(start, end - 1))
+    return first, len(text) if last < 0 else last
+
+
+def _row(text: str, start: int, end: int) -> str:
+    """The quote's own row: its line(s), or every cell line of its worksheet row."""
+    first, last = _line_bounds(text, start, end)
+    line = text[first:last]
+    cell = CELL_LINE.match(line)
+    if cell is None:
+        return line
+    row = cell.group("row")
+    cells = [
+        found.string
+        for found in (CELL_LINE.match(candidate) for candidate in text.splitlines())
+        if found is not None and found.group("row") == row
+    ]
+    return " | ".join(cells) if cells else line
+
+
+def _table_line(line: str) -> bool:
+    return CELL_LINE.match(line.strip()) is not None or "\t" in line or "|" in line
+
+
+def _soft_break(before: str, after: str) -> bool:
+    """A single line break inside prose: a wrapped line, not a new item, row or
+    paragraph (EIX-1b C3, C5)."""
+    if not before.strip() or not after.strip():
+        return False
+    if _table_line(before) or _table_line(after):
+        return False
+    return _ITEM_START.match(after) is None
+
+
+def _block_bounds(text: str, start: int, end: int, table: bool) -> tuple[int, int]:
+    """The quote's line(s); in prose, extended across soft line breaks (wrapped lines)
+    up to a blank line, a list item, a field line or a table row."""
+    first, last = _line_bounds(text, start, end)
+    if table:
+        return first, last
+    top = text.find("\n", first)
+    top = last if top < 0 or top > last else top
+    while first > 0:
+        previous = text.rfind("\n", 0, first - 1) + 1
+        if not _soft_break(text[previous : first - 1], text[first:top]):
+            break
+        first, top = previous, first - 1
+    bottom = max(first, text.rfind("\n", first, last) + 1)
+    while last < len(text):
+        following = text.find("\n", last + 1)
+        following = len(text) if following < 0 else following
+        if not _soft_break(text[bottom:last], text[last + 1 : following]):
+            break
+        bottom, last = last + 1, following
+    return first, last
+
+
+def _clause_span(text: str, start: int, end: int, table: bool = False) -> tuple[int, int]:
+    """The sentence(s) the quote stands in, as a span of `text`: within the quote's
+    line in a table, across wrapped lines in prose (`_block_bounds`)."""
+    first, last = _block_bounds(text, start, end, table)
+    block = text[first:last].replace("\n", " ")
+    cuts = [0]
+    for found in _SENTENCE_BREAK.finditer(block):
+        word = re.search(r"([A-Za-z.]+)[.;!?]$", block[: found.start() + 1])
+        if word is not None and word.group(1).rstrip(".").casefold() in _ABBREVIATIONS:
+            continue
+        cuts.append(found.end())
+    cuts.append(len(block))
+    lo, hi = start - first, end - first
+    kept = [i for i in range(len(cuts) - 1) if cuts[i] < hi and cuts[i + 1] > lo]
+    if not kept:
+        return first, last
+    return first + cuts[kept[0]], first + cuts[kept[-1] + 1]
+
+
+def _clause(text: str, start: int, end: int, table: bool = False) -> str:
+    """The sentence(s) the quote stands in (`_clause_span`), line breaks as spaces."""
+    lo, hi = _clause_span(text, start, end, table)
+    return text[lo:hi].replace("\n", " ")
+
+
+def _governed_end(clause: str, start: int) -> int:
+    """Where the words a qualifier at `start` governs end: the next clause punctuation
+    (`,` `;` `:` `.` before a space, a bracket) or the next qualifier."""
+    stops = [
+        found.start()
+        for found in (_GOVERNED_STOP.search(clause, start), _QUALIFIER.search(clause, start))
+        if found is not None
+    ]
+    return min(stops, default=len(clause))
+
+
+def _governed(plain: str) -> list[set[str]]:
+    """Per qualifier of the clause, the content words it governs (EIX-1b C3)."""
+    return [
+        _words(plain[found.end() : _governed_end(plain, found.end())]) - _QUALIFIER_WORDS
+        for found in _QUALIFIER.finditer(plain)
+    ]
+
+
+def _condition_lost(condition: str | None, clause: str, plain: str) -> bool:
+    """EIX-1b C3: a clause with a qualifier needs a condition; a condition needs a
+    non-empty set of content words, all standing in the clause, covering every word
+    a qualifier of the clause governs. A bare qualifier (`if any`) stands only for
+    a qualifier that governs no content word, as the clause prints it."""
+    governed = _governed(plain)
+    if condition is None:
+        return bool(governed)
+    words = _words(condition)
+    if not words <= _words(clause):
+        return True
+    content = words - _QUALIFIER_WORDS
+    if content:
+        return not all(own <= content for own in governed)
+    phrase = " ".join(condition.casefold().split())
+    return not (
+        governed
+        and not any(governed)
+        and _QUALIFIER.search(phrase) is not None
+        and phrase in " ".join(plain.casefold().split())
+    )
+
+
+def _without_examples(clause: str) -> str:
+    return _EXAMPLE.sub(" ", _QUOTED.sub(" ", clause))
+
+
+def _option_refused(line: str, vstart: int, vend: int, value: str) -> bool:
+    """EIX-1b A2: a value next to an option mark needs exactly that option marked."""
+    marks = list(_MARK.finditer(line))
+    if not marks:
+        lowered = {word.casefold() for word in re.findall(r"[A-Za-z]+", line)}
+        return value.strip().casefold() in _YES_NO and {"yes", "no"} <= lowered
+    after = marks[-1].end() >= len(line.rstrip())
+    adjacent = None
+    for mark in marks:
+        if after and mark.start() >= vend and re.fullmatch(r"[\s:]*", line[vend : mark.start()]):
+            adjacent = mark
+            break
+        if (
+            not after
+            and mark.end() <= vstart
+            and re.fullmatch(r"[\s:]*", line[mark.end() : vstart])
+        ):
+            adjacent = mark
+    if adjacent is None:
+        return False
+    if any(mark.group("unreadable") for mark in marks):
+        return True
+    marked = [mark for mark in marks if mark.group("marked")]
+    return not (len(marked) == 1 and adjacent.group("marked") is not None)
+
+
+def _negated(text: str, lo: int, vstart: int) -> bool:
+    """EIX-1b C5: a negation in the clause (`text[lo:]`) before the value, at any
+    distance. A bound or number sign (`not to exceed`, `No.`) is none, and so is one
+    inside a qualifier's words that close before the value (`except as noted, ...`,
+    `where the slab is not cracked, ...`): it governs the condition, not the fact."""
+    clause = text[lo:vstart]
+    closed = [
+        (found.start(), end)
+        for found in _QUALIFIER.finditer(clause)
+        if (end := _governed_end(clause, found.end())) < len(clause)
+    ]
+    for found in _NEGATION.finditer(clause):
+        if _NOT_A_NEGATION.match(text, lo + found.end()):
+            continue
+        if any(first <= found.start() < last for first, last in closed):
+            continue
+        return True
+    return False
+
+
+def _negated_after(text: str, vend: int, hi: int) -> bool:
+    """Review R02: a negated verb after the value, at any distance in the clause
+    (`text[vend:hi]`): `The 12 anchors are not required.` A bound (`not to exceed`,
+    `not later than`) is none, and so is one inside a qualifier's words (`where the
+    slab is not cracked`). A noun's `no` or `without` after the value (`12 anchors,
+    no washers`) negates another thing, not the fact, and is not read here."""
+    clause = text[vend:hi]
+    governed = [
+        (found.start(), _governed_end(clause, found.end())) for found in _QUALIFIER.finditer(clause)
+    ]
+    for found in _NEGATED_VERB.finditer(clause):
+        if _BOUND_AFTER_NOT.match(clause, found.end()):
+            continue
+        if any(first <= found.start() < last for first, last in governed):
+            continue
+        return True
+    return False
+
+
+def _split_cells(line: str, delimiter: str) -> list[str]:
+    """A line's cells on `delimiter` (CSV quoting kept for a one-character delimiter)."""
+    if len(delimiter) == 1:
+        try:
+            return next(csv.reader([line], delimiter=delimiter), [])
+        except csv.Error:
+            return line.split(delimiter)
+    return line.split(delimiter)
+
+
+def _column_header(row_line: str, table: _Table | None, vstart: int) -> str:
+    """The header cell above the value: the same worksheet column, or the same
+    delimited cell position."""
+    if table is None or not table.header:
+        return ""
+    header = table.header
+    cell = CELL_LINE.match(row_line)
+    if cell is not None:
+        for line in header:
+            found = CELL_LINE.match(line)
+            if found is not None and found.group("column") == cell.group("column"):
+                return line
+        return ""
+    delimiter = table.delimiter
+    if delimiter is None or delimiter not in row_line or delimiter not in header[0]:
+        return ""
+    position = max(0, len(_split_cells(row_line[:vstart], delimiter)) - 1)
+    cells = _split_cells(header[0], delimiter)
+    return cells[position] if 0 <= position < len(cells) else ""
+
+
+def _tokens(text: str) -> set[str]:
+    """Content tokens: the words `_words` keeps, and codes and numbers (`D-102`, `310.00`)."""
+    found: set[str] = set()
+    for token in _TOKEN.findall(text):
+        word = token.casefold()
+        if word.isalpha():
+            if len(word) < 3 or word in _STOPWORDS:
+                continue
+            if len(word) > 3 and word.endswith("s"):
+                word = word[:-1]
+        found.add(word)
+    return found
+
+
+def _without_refs(text: str) -> str:
+    """Text without worksheet cell references (`C5: 12` reads `12`)."""
+    return "\n".join(CELL_LINE.sub("", line.strip()) for line in text.splitlines())
+
+
+def _cells(line: str, table: _Table) -> list[str] | None:
+    """A delimited row's cells, split on its table's delimiter (CSV quoting kept)."""
+    delimiter = table.delimiter
+    if delimiter is None or delimiter not in line or CELL_LINE.match(line.strip()):
+        return None
+    return _split_cells(line, delimiter)
+
+
+def _header_like(cells: Sequence[str]) -> bool:
+    """A row of column names: two named cells or more, and no numeric cell."""
+    named = [cell.strip() for cell in cells if cell.strip()]
+    return len(named) >= 2 and all(
+        re.search(r"[A-Za-z]", cell) and not _NUMERIC_CELL.fullmatch(cell) for cell in named
+    )
+
+
+def _line_delimiter(line: str, header: Sequence[str]) -> tuple[str, bool] | None:
+    """The delimiter a line's cells are split on, and whether its table's header line
+    gave it (`Shown.header`); else the first that splits the line into two cells."""
+    if header and not CELL_LINE.match(header[0].strip()):
+        for delimiter in _CELL_DELIMITERS:
+            if delimiter in line and delimiter in header[0]:
+                return delimiter, True
+    for delimiter in _CELL_DELIMITERS:
+        if delimiter in line and len([c for c in _split_cells(line, delimiter) if c.strip()]) >= 2:
+            return delimiter, False
+    return None
+
+
+def _data_run(run: Sequence[str], delimiter: str, named: bool) -> bool:
+    """A comma or semicolon run with no header from the extractor is a table: two
+    lines or more, a numeric cell in every row below its header line, and, with no
+    header line, no `9,310` that may be a thousands separator (prose otherwise).
+    Review R03: a words-only run is a table too (`_word_run`)."""
+    body = run[1:] if named else run
+    if (named or not any(_THOUSANDS_LIKE.search(row) for row in run)) and _word_run(run, delimiter):
+        return True
+    return (
+        len(run) >= 2
+        and bool(body)
+        and all(
+            any(_NUMERIC_CELL.fullmatch(cell.strip()) for cell in _split_cells(row, delimiter))
+            for row in body
+        )
+        and (named or not any(_THOUSANDS_LIKE.search(row) for row in run))
+    )
+
+
+#: Review R03: the most words a cell of a words-only table holds (longer is prose).
+_WORD_RUN_CELL_WORDS: Final = 6
+
+
+def _word_run(run: Sequence[str], delimiter: str) -> bool:
+    """Review R03: three adjacent lines or more with as many cells, every cell short
+    and filled, and no line ending a sentence, are a table (a contact or door list
+    with no numbers); wrapped prose ends its sentence or runs a long cell."""
+    if len(run) < 3:
+        return False
+    for row in run:
+        stripped = row.rstrip()
+        if not stripped or stripped[-1] in ".!?:":
+            return False
+        cells = _split_cells(row, delimiter)
+        if any(not cell.strip() or len(cell.split()) > _WORD_RUN_CELL_WORDS for cell in cells):
+            return False
+    return True
+
+
+def _table_of(shown: Shown, start: int, end: int) -> _Table | None:
+    """Review R02: the table the quote's row stands in, else `None` (prose).
+
+    A worksheet row keeps the sheet's header (`Shown.header`). A delimited row's
+    table is the run of adjacent lines with as many cells on the same delimiter; its
+    header is the passage's table header when the run opens the passage, else the
+    run's first line when that line names columns (below a title line, or a second
+    table in the passage), else none: such a row is still bound, with no column
+    words (`_table_unbound`). With no header from the extractor, a comma or
+    semicolon row is a table only in a data run (`_data_run`), and a row of
+    self-labelled cells (`name=...`, `Mark: D-1`) is no table.
+    """
+    text, header = shown.text, shown.header
+    first, last = _line_bounds(text, start, end)
+    quoted = [line for line in text[first:last].splitlines() if line.strip()]
+    if not quoted:
+        return None
+    if any(CELL_LINE.match(line.strip()) for line in quoted):
+        return _Table(header, None) if header else None
+    found = _line_delimiter(quoted[0], header)
+    if found is None:
+        # A line of a table passage with no delimiter: bound as before R02.
+        return _Table(header, None) if header else None
+    delimiter, from_header = found
+    width = len(_split_cells(quoted[0], delimiter))
+
+    def same(line: str) -> bool:
+        stripped = line.strip()
+        return (
+            bool(stripped)
+            and CELL_LINE.match(stripped) is None
+            and delimiter in line
+            and len(_split_cells(line, delimiter)) == width
+        )
+
+    lines = text.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    top = next(i for i in range(len(lines)) if offsets[i + 1] > first)
+    bottom = next(i for i in range(top, len(lines)) if offsets[i + 1] > last)
+    if not from_header:
+        cells = _split_cells(quoted[0], delimiter)
+        labelled = [cell for cell in cells if cell.strip() and _SELF_LABELLED.match(cell)]
+        if len(labelled) * 2 >= len([cell for cell in cells if cell.strip()]):
+            return None
+    if not all(same(line) for line in lines[top : bottom + 1] if line.strip()):
+        # Quoted lines of different widths: no run to read a header from.
+        if from_header:
+            return _Table(header, delimiter)
+        return None if delimiter in (";", ",") else _Table((), delimiter)
+    while top > 0 and same(lines[top - 1]):
+        top -= 1
+    while bottom + 1 < len(lines) and same(lines[bottom + 1]):
+        bottom += 1
+    run = [line.strip() for line in lines[top : bottom + 1]]
+    named = len(run) >= 2 and _header_like(_split_cells(run[0], delimiter))
+    if not from_header and delimiter in (";", ",") and not _data_run(run, delimiter, named):
+        return None
+    opens = not any(line.strip() for line in lines[:top])
+    if header and opens and from_header:
+        own = len(_split_cells(header[0], delimiter))
+        if run[0] == header[0].strip() or not named or own == width:
+            return _Table(header, delimiter)
+    if named:
+        return _Table((run[0],), delimiter)
+    return _Table((), delimiter)
+
+
+def _cell_end(text: str, vend: int, hi: int, table: _Table | None) -> int:
+    """Where the words after the value that bear on it end: the clause's end, or in a
+    delimited row the end of the value's own cell (another cell is another column)."""
+    if table is None or table.delimiter is None:
+        return hi
+    found = text.find(table.delimiter, vend, hi)
+    return hi if found < 0 else found
+
+
+def _table_unbound(
+    shown: Shown, table: _Table, start: int, end: int, subject: str, value: str
+) -> str | None:
+    """EIX-1b B2 in a table: the refusal code, else `None`.
+
+    The value stands in one cell of the row (never two cells joined); the subject
+    names this row with a token of the row outside the value; no subject token
+    stands only in another row; and a subject that uses header words includes the
+    value's own column. A row with no header found (review R02) is bound the same
+    way, and a subject word beyond the row and the passage heading names a column
+    that cannot be checked: it is refused. A quote that is only the header row of
+    three columns or more names columns, no row: it is refused.
+    """
+    text, header = shown.text, table.header
+    first, last = _line_bounds(text, start, end)
+    lines = text[first:last].splitlines()
+    heads = {line.strip() for line in header}
+    data = [line for line in lines if line.strip() and line.strip() not in heads]
+    if not data:
+        # The quote is the header row itself (review R02 item 3).
+        names = header if table.delimiter is None else _split_cells(header[0], table.delimiter)
+        return "subject_unsupported" if len(names) >= 3 else None
+    rows = [_cells(line, table) or [] for line in data]
+    norm = _number_norm(value)
+    matches = [
+        index
+        for cells in rows
+        for index, cell in enumerate(cells)
+        if _whole_tokens(norm, _number_norm(cell))
+    ]
+    if any(rows) and not matches:
+        return "value_not_in_quote"
+    row = _row(text, start, end) if table.delimiter is None else "\n".join(data)
+    row_tokens = _tokens(_without_refs(row))
+    head = _tokens(_without_refs("\n".join(header)))
+    own = _tokens(subject)
+    if not own & (row_tokens - _tokens(value)):
+        return "subject_unsupported"
+    sheet_rows = {
+        found.group("row")
+        for found in (CELL_LINE.match(line.strip()) for line in row.split(" | "))
+        if found is not None
+    }
+    others: list[str] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        here, offset = offset, offset + len(line)
+        stripped = line.strip()
+        if not stripped or stripped in heads or (here < last and offset > first):
+            continue
+        cell = CELL_LINE.match(stripped)
+        if cell is not None and cell.group("row") in sheet_rows:
+            continue
+        others.append(stripped)
+    heading = shown.heading
+    titled = set() if _table_line(heading) or _cells(heading, table) else _tokens(heading)
+    if (own & _tokens(_without_refs("\n".join(others)))) - row_tokens - head - titled:
+        return "subject_unsupported"
+    if not header:
+        # No header: a column word cannot be checked (review R02 item 1).
+        return "subject_unsupported" if own - row_tokens - titled else None
+    if own & head:
+        if any(rows):
+            # A delimited row: the value's column is its cell's position.
+            names = _cells(header[0], table) or []
+            columns = [names[index] for index in matches if index < len(names)]
+        else:
+            vstart, vend = _locate(value, text, start, end)
+            line_start, line_end = _line_bounds(text, vstart, vend)
+            columns = [_column_header(text[line_start:line_end], table, vstart - line_start)]
+        if not any(own & _tokens(_without_refs(column)) for column in columns):
+            return "subject_unsupported"
+    return None
+
+
+def _in_cells(value: str, quote: str, table: _Table) -> bool:
+    """The value is one cell of a delimited table quote: a comma between cells is
+    never a thousands separator (`D-102,9,310.00` prints `9`)."""
+    norm = _number_norm(value)
+    return any(
+        _whole_tokens(norm, _number_norm(cell))
+        for line in quote.splitlines()
+        for cell in (_cells(line, table) or [])
+    )
+
+
+def _schedule_unanchored(subject: str, row: str) -> bool:
+    """EIX-1b B4: a schedule row with a task identity must be named by the subject."""
+    names: list[str] = []
+    ids: list[str] = []
+    for key, value in _SCHEDULE_FIELD.findall(row):
+        if key in _SCHEDULE_NAMES and value.strip():
+            names.append(value.strip())
+        elif key in _SCHEDULE_IDS and value.strip():
+            ids.append(value.strip())
+    if not names and not ids:
+        return False
+    if any(_words(subject) & _words(name) for name in names):
+        return False
+    return not any(_whole_tokens(code, subject) for code in ids)
+
+
 class _Checker:
     """Counts dropped values by closed reason; turns shown labels into spans."""
 
@@ -533,6 +1339,11 @@ class _Checker:
         self.model = model
         self.prompt_version = prompt_version
         self.dropped: Counter[str] = Counter()
+        #: EIX-1b: the fact refusals, downgrades and withholdings, and the facts kept.
+        self.refused: Counter[str] = Counter()
+        self.downgraded: Counter[str] = Counter()
+        self.withheld: Counter[str] = Counter()
+        self.admitted = 0
 
     def refs(self, labels: Sequence[str]) -> list[Shown] | None:
         if not labels:
@@ -580,6 +1391,22 @@ class _Checker:
         return found[0] if len(found) == 1 else None
 
     def fact(self, raw: _RawFact) -> Fact | None:
+        """One fact's checks; a refusal counts its code under `refused` too."""
+        before = Counter(self.dropped)
+        found = self._fact(raw)
+        if found is None:
+            self.refused.update(self.dropped - before)
+        else:
+            self.admitted += 1
+            if found.withheld is not None:
+                self.withheld[found.withheld] += 1
+        return found
+
+    def _downgrade(self, code: str) -> None:
+        self.dropped[code] += 1
+        self.downgraded[code] += 1
+
+    def _fact(self, raw: _RawFact) -> Fact | None:
         texts = (raw.subject, raw.value, raw.unit, raw.condition, raw.quote, raw.date)
         if any(text is not None and _UNSTORABLE.search(text) for text in texts):
             self.dropped["unstorable_text"] += 1
@@ -623,7 +1450,10 @@ class _Checker:
             return None
         shown, start, end = span
         exact = shown.text[start:end]
-        if not _whole_tokens(_number_norm(value), _number_norm(exact)):
+        table = _table_of(shown, start, end)
+        if not _whole_tokens(_number_norm(value), _number_norm(exact)) and not (
+            table is not None and _in_cells(value, exact, table)
+        ):
             self.dropped["value_not_in_quote"] += 1
             return None
         stamp: date | None = None
@@ -632,21 +1462,44 @@ class _Checker:
             # it is cleared (and counted), the fact is kept (as a unit is, below).
             stamp = _iso_date(raw.date.strip())
             if stamp is None:
-                self.dropped["date_invalid"] += 1
+                self._downgrade("date_invalid")
             elif not _date_in(stamp, exact):
-                self.dropped["date_not_in_quote"] += 1
+                self._downgrade("date_not_in_quote")
                 stamp = None
-        # A table prints its unit and names its rows in headers outside the quoted
-        # cell: the unit and the subject may stand anywhere in the quoted passage.
-        if unit is not None and not (_unit_in(unit, exact) or _unit_in(unit, shown.text)):
-            # The value is the document's own text; a unit the passage never prints is
-            # the model's addition: it is cleared (and counted), the fact is kept.
-            self.dropped["unit_not_in_quote"] += 1
-            unit = None
-        context = f"{shown.text} {shown.heading} {shown.locator}"
-        if not _words(subject) & _words(context):
-            self.dropped["subject_unsupported"] += 1
+        bound = self._bound(raw, kind, modality, polarity, shown, table, start, end, subject, value)
+        if bound is None:
             return None
+        modality = bound
+        # EIX-1b B2: the unit stands in the quote's row or its table's header line.
+        text = shown.text
+        row = _row(text, start, end)
+        header = header_text(shown.header if table is None else table.header)
+        line_start, line_end = _line_bounds(text, start, end)
+        vstart, vend = _locate(value, text, start, end)
+        if unit is not None and not (_unit_in(unit, row) or (header and _unit_in(unit, header))):
+            if _COMPOUND.search(unit):
+                # A compound basis the row and header do not print in full is no basis.
+                self.dropped["unit_basis"] += 1
+                return None
+            # The value is the document's own text; a unit the row never prints is the
+            # model's addition: it is cleared (and counted), the fact is kept.
+            self._downgrade("unit_not_in_quote")
+            unit = None
+        line = text[line_start:line_end]
+        column = _column_header(line, table, vstart - line_start)
+        basis = _BASIS_AFTER.match(line, vend - line_start) is not None or bool(
+            _COMPOUND.search(column.partition(":")[2] if CELL_LINE.match(column) else column)
+        )
+        if basis and (unit is None or not _COMPOUND.search(unit)):
+            # The row or its column prints a rate (`/SF`, `per day`): a unit without
+            # that basis flattens it into an aggregate.
+            self.dropped["unit_basis"] += 1
+            return None
+        withheld = (
+            "ocr_unverified"
+            if shown.ocr and kind in (FactKind.IDENTIFIER, FactKind.AMOUNT)
+            else None
+        )
         evidence = Evidence(
             passage=shown.first_ordinal,
             locator=shown.locator,
@@ -666,7 +1519,90 @@ class _Checker:
             evidence=(evidence,),
             model=self.model,
             prompt_version=self.prompt_version,
+            withheld=withheld,
         )
+
+    def _bound(
+        self,
+        raw: _RawFact,
+        kind: FactKind,
+        modality: Modality,
+        polarity: Polarity,
+        shown: Shown,
+        table: _Table | None,
+        start: int,
+        end: int,
+        subject: str,
+        value: str,
+    ) -> Modality | None:
+        """EIX-1b A-C: instantiation, subject, force and qualifier; the (possibly
+        downgraded) modality, or `None` when the fact is refused (counted)."""
+        text = shown.text
+        line_start, line_end = _line_bounds(text, start, end)
+        line = text[line_start:line_end]
+        vstart, vend = _locate(value, text, start, end)
+        before = text[vstart - 1] if vstart > 0 else ""
+        after = text[vend] if vend < len(text) else ""
+        if (
+            _placeholder(value)
+            or (before and before in _OPENERS and after and after in _CLOSERS)
+            or _BLANK_AFTER.match(text, vend) is not None
+        ):
+            self.dropped["not_instantiated"] += 1
+            return None
+        if _option_refused(line, vstart - line_start, vend - line_start, value):
+            self.dropped["option_unselected"] += 1
+            return None
+        # EIX-1b B2: the subject is supported by the quote's own row or by the table's
+        # header or the passage's heading line, never by text elsewhere in the passage.
+        row = _row(text, start, end)
+        header = shown.header if table is None else table.header
+        support = f"{row} {header_text(header)} {shown.heading}"
+        # In a table a code of the row names it too (`W-1`); `_table_unbound` binds it.
+        if not _words(subject) & _words(support) and not (
+            table is not None and _tokens(subject) & (_tokens(_without_refs(row)) - _tokens(value))
+        ):
+            self.dropped["subject_unsupported"] += 1
+            return None
+        # In a table, the subject names this row and the value's column, never
+        # another row; the value is one cell (EIX-1b B2, review R01).
+        unbound = (
+            _table_unbound(shown, table, start, end, subject, value) if table is not None else None
+        )
+        if unbound is not None:
+            self.dropped[unbound] += 1
+            return None
+        if shown.family == "schedule" and _schedule_unanchored(subject, row):
+            self.dropped["subject_unanchored"] += 1
+            return None
+        # The clause runs across wrapped lines in prose, never across table rows.
+        in_table = table is not None or bool(shown.header) or _table_line(line)
+        clause_start, clause_end = _clause_span(text, start, end, in_table)
+        clause = _clause(text, start, end, in_table)
+        plain = _without_examples(clause)
+        normative = _NORMATIVE.search(plain) is not None
+        if kind is FactKind.REQUIREMENT and not normative:
+            self.dropped["requirement_unsupported"] += 1
+            return None
+        condition = (raw.condition or "").strip() or None
+        if _condition_lost(condition, clause, plain) or (
+            modality is Modality.CONDITIONAL_REQUIREMENT and condition is None
+        ):
+            self.dropped["condition_lost"] += 1
+            return None
+        if polarity is Polarity.AFFIRMED and (
+            _negated(text, clause_start, vstart)
+            or _negated_after(text, vend, _cell_end(text, vend, clause_end, table))
+        ):
+            self.dropped["polarity_mismatch"] += 1
+            return None
+        requirement = modality in (Modality.REQUIREMENT, Modality.CONDITIONAL_REQUIREMENT)
+        if (requirement and not normative) or (
+            modality is Modality.STATED and (normative or _TENSE.search(plain) is not None)
+        ):
+            self._downgrade("modality_downgraded")
+            return Modality.UNKNOWN
+        return modality
 
 
 def _find_quote(quote: str, refs: Sequence[Shown]) -> tuple[Shown, int, int] | None:
@@ -753,6 +1689,25 @@ def _unit_in(unit: str, quote: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class FactCounts:
+    """EIX-1b: what the checks did with one answer's facts (counts only)."""
+
+    admitted: int = 0
+    refused: Mapping[str, int] = field(default_factory=dict)
+    downgraded: Mapping[str, int] = field(default_factory=dict)
+    withheld: Mapping[str, int] = field(default_factory=dict)
+
+
+def _counts(check: _Checker) -> FactCounts:
+    return FactCounts(
+        admitted=check.admitted,
+        refused=dict(sorted(check.refused.items())),
+        downgraded=dict(sorted(check.downgraded.items())),
+        withheld=dict(sorted(check.withheld.items())),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedNotes:
     """A notes or digest answer: the kept notes (or none), facts, and drop counts."""
 
@@ -760,6 +1715,7 @@ class ParsedNotes:
     evidence: tuple[str, ...]
     facts: tuple[Fact, ...]
     dropped: Mapping[str, int]
+    counts: FactCounts = field(default_factory=FactCounts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -771,6 +1727,7 @@ class ParsedSummary:
     topics: tuple[str, ...]
     facts: tuple[Fact, ...]
     dropped: Mapping[str, int]
+    counts: FactCounts = field(default_factory=FactCounts)
 
 
 def parse_notes(
@@ -792,6 +1749,7 @@ def parse_notes(
         () if kept is None else kept[1],
         tuple(found),
         dict(sorted(check.dropped.items())),
+        _counts(check),
     )
 
 
@@ -849,4 +1807,5 @@ def parse_summary(
         tuple(kept_topics),
         tuple(found),
         dict(sorted(check.dropped.items())),
+        _counts(check),
     )

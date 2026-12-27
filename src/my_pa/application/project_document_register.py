@@ -36,6 +36,13 @@ and conflicts marked (`domain.project_documents.enrichment_reads`):
   outline, types and CSI, summary, every section's notes with citations, all
   facts (200 a page), conflicts grouped, coverage and gaps.
 
+**EIX-1b (serving gates).** The reads serve only the qualified families' facts
+and summaries and the qualified fact kinds (`enrichment_reads.ServingPolicy`,
+from `MY_PA_PDI_ENRICHMENT_SERVE_*`); a file whose family qualifies neither half
+shows `status: withheld`, reason `not_qualified`, and no content; the facts
+read serves only qualified families and kinds (asking for another kind is
+`withheld`, `not_qualified`). Nothing stored is dropped.
+
 Only a **current** enrichment is served: its input marker must equal the
 current extraction's and the observation must be current, else the status is
 `stale` and nothing of it is served. With the switch off and nothing stored the
@@ -67,10 +74,13 @@ from my_pa.domain.project_documents.enrichment_reads import (
     HIT_FACTS,
     MAX_SERVED_SUMMARY,
     REGISTER_FACTS,
+    WITHHELD_REASON,
     FactPosition,
     FactSortKey,
     NotesRecord,
     ServedFact,
+    ServedStatus,
+    ServingPolicy,
     StoredEnrichment,
     conflict_groups,
     coverage_payload,
@@ -410,12 +420,19 @@ class ProjectDocumentRegisterReads:
         principal_id: str,
         enrichment_enabled: bool = False,
         grants: Sequence[tuple[str, str | None]] | None = None,
+        serving: ServingPolicy | None = None,
     ) -> None:
         self._repository = repository
         self._principal = principal_id
         #: EIX-2: `MY_PA_PDI_ENRICHMENT_ENABLED` (only tells `off` from `pending`).
         self._enrichment_enabled = enrichment_enabled
         self._grants = _grants_digest(grants)
+        #: EIX-1b: the serving gates (the conservative defaults unless configured).
+        self._serving = serving if serving is not None else ServingPolicy.parse()
+
+    @property
+    def _kinds(self) -> list[str]:
+        return list(self._serving.served_kinds)
 
     def _owned(self, project_id: str) -> None:
         if not self._repository.owns_project(self._principal, project_id):
@@ -478,10 +495,12 @@ class ProjectDocumentRegisterReads:
         keys = [
             row.enrichment_key
             for row in page
-            if row.enrichment_key is not None and serves_content(row.enrichment)
+            if row.enrichment_key is not None
+            and serves_content(row.enrichment)
+            and self._serving.facts_served(row.extractor_id)
         ]
         facts = self._repository.top_facts(
-            self._principal, request.project_id, keys, REGISTER_FACTS
+            self._principal, request.project_id, keys, REGISTER_FACTS, kinds=self._kinds
         )
         records: list[dict[str, object]] = []
         for row in page:
@@ -492,6 +511,8 @@ class ProjectDocumentRegisterReads:
                 enabled=self._enrichment_enabled,
                 drive_id=row.drive_id,
                 path=row.path,
+                extractor_id=row.extractor_id,
+                policy=self._serving,
             )
             records.append(record)
         return {
@@ -579,31 +600,54 @@ class ProjectDocumentRegisterReads:
         keys = [
             row.enrichment_key
             for row in rows
-            if row.enrichment_key is not None and serves_content(row.enrichment)
+            if row.enrichment_key is not None
+            and serves_content(row.enrichment)
+            and self._serving.facts_served(row.extractor_id)
         ]
         found: Mapping[tuple[str, str, str], Sequence[ServedFact]] = {}
         if query is not None and keys:
             found = self._repository.facts_mentioning(
-                self._principal, request.project_id, keys, query.terms, MAX_HIT_FACT_CANDIDATES
+                self._principal,
+                request.project_id,
+                keys,
+                query.terms,
+                MAX_HIT_FACT_CANDIDATES,
+                kinds=self._kinds,
             )
         for (drive_id, path), hit in zip(files, hits, strict=True):
             row = by_file.get((drive_id, path))
             record = None if row is None else row.enrichment
             current = serves_content(record) and row is not None
             status = served_status(record, enabled=self._enrichment_enabled)
+            withheld = self._serving.withheld(None if row is None else row.extractor_id)
+            if current and len(withheld) == 2:
+                status = ServedStatus.WITHHELD
+            summarised = current and "summary" not in withheld
             summary = (
                 record.summary_text[:MAX_SERVED_SUMMARY]
-                if current and record is not None and record.summary_text
+                if summarised and record is not None and record.summary_text
                 else None
             )
             hit["document"] = {
                 "summary": summary,
-                "summary_scope": record.summary_scope if current and record is not None else None,
+                "summary_scope": record.summary_scope
+                if current and record is not None and status is not ServedStatus.WITHHELD
+                else None,
                 "enrichment_status": status.value,
-                "label": ENRICHMENT_LABEL if current else None,
+                "reason": WITHHELD_REASON if current and withheld else None,
+                "withheld": withheld if current else [],
+                "label": ENRICHMENT_LABEL
+                if current and status is not ServedStatus.WITHHELD
+                else None,
             }
             facts: Sequence[ServedFact] = ()
-            if current and query is not None and row is not None and row.enrichment_key:
+            if (
+                current
+                and "facts" not in withheld
+                and query is not None
+                and row is not None
+                and row.enrichment_key
+            ):
                 facts = matching_facts(found.get(row.enrichment_key, ()), query, HIT_FACTS)
             hit["facts"] = [fact_payload(fact, drive_id=drive_id, path=path) for fact in facts]
 
@@ -611,7 +655,10 @@ class ProjectDocumentRegisterReads:
         """Ranked facts of the project's current enrichments (module docstring)."""
         self._owned(request.project_id)
         generation = self._repository.enrichment_generation(self._principal, request.project_id)
-        digest = request.digest(generation=generation, grants=self._grants)
+        # EIX-1b: a cursor is bound to the serving gates too (a widened gate re-pages).
+        digest = request.digest(
+            generation=f"{generation}|{self._serving.marker}", grants=self._grants
+        )
         position: FactPosition | None = None
         if request.cursor is not None:
             position = decode_position(request.cursor)
@@ -622,6 +669,21 @@ class ProjectDocumentRegisterReads:
         query = _query(request.query)
         if request.query is not None and query is None:
             raise InvalidRequestError(SafeDetail.QUERY)
+        if request.kind is not None and not self._serving.kind_served(request.kind):
+            # EIX-1b F: a kind not qualified is withheld; nothing of it is served.
+            return {
+                "project_id": request.project_id,
+                "query": request.query,
+                "kind": request.kind,
+                "facts": [],
+                "next_cursor": None,
+                "candidates_capped": False,
+                "current_only": True,
+                "status": ServedStatus.WITHHELD.value,
+                "reason": WITHHELD_REASON,
+                "served_kinds": list(self._serving.served_kinds),
+                "label": ENRICHMENT_LABEL,
+            }
         candidates = self._repository.fact_candidates(
             self._principal,
             request.project_id,
@@ -632,6 +694,10 @@ class ProjectDocumentRegisterReads:
             date_to=request.date_to,
             required=[] if query is None else _required_tokens(query),
             limit=MAX_FACT_CANDIDATES + 1,
+            kinds=self._kinds,
+            extractor_ids=None
+            if self._serving.fact_extractors is None
+            else list(self._serving.fact_extractors),
         )
         capped = len(candidates) > MAX_FACT_CANDIDATES
         ranked: list[tuple[FactSortKey, int]] = []
@@ -685,6 +751,9 @@ class ProjectDocumentRegisterReads:
             "next_cursor": next_cursor,
             "candidates_capped": capped,
             "current_only": True,
+            "status": None,
+            "reason": None,
+            "served_kinds": list(self._serving.served_kinds),
             "label": ENRICHMENT_LABEL,
         }
 
@@ -707,7 +776,12 @@ class ProjectDocumentRegisterReads:
         status = served_status(record, enabled=self._enrichment_enabled)
         identity = row.payload()
         key = row.enrichment_key
-        if record is None or key is None or not serves_content(record):
+        withheld = self._serving.withheld(row.extractor_id)
+        served = record is not None and key is not None and serves_content(record)
+        if served and len(withheld) == 2:
+            # EIX-1b F: neither half of this family is qualified: no content.
+            status = ServedStatus.WITHHELD
+        if record is None or key is None or not served or status is ServedStatus.WITHHELD:
             if request.cursor is not None:
                 raise ConflictError(SafeDetail.CURSOR)
             return {
@@ -715,6 +789,8 @@ class ProjectDocumentRegisterReads:
                 "file": identity,
                 "enrichment": {
                     "status": status.value,
+                    "reason": WITHHELD_REASON if status is ServedStatus.WITHHELD else None,
+                    "withheld": withheld if status is ServedStatus.WITHHELD else [],
                     "currentness": "none"
                     if record is None
                     else ("current" if record.current else "stale"),
@@ -745,6 +821,7 @@ class ProjectDocumentRegisterReads:
             None if record.generated_at is None else record.generated_at.isoformat(),
             record.fact_count,
             self._grants,
+            self._serving.marker,
         )
         cursor = _decoded(request.cursor, digest)
         after: int | None = None
@@ -752,10 +829,21 @@ class ProjectDocumentRegisterReads:
             if not cursor.path.isdigit():
                 raise InvalidRequestError(SafeDetail.CURSOR)
             after = int(cursor.path)
-        facts = list(
-            self._repository.document_facts(
-                self._principal, request.project_id, key, after=after, limit=DOCUMENT_FACT_PAGE + 1
+        facts_served = "facts" not in withheld
+        summarised = "summary" not in withheld
+        facts = (
+            list(
+                self._repository.document_facts(
+                    self._principal,
+                    request.project_id,
+                    key,
+                    after=after,
+                    limit=DOCUMENT_FACT_PAGE + 1,
+                    kinds=self._kinds,
+                )
             )
+            if facts_served
+            else []
         )
         page = facts[:DOCUMENT_FACT_PAGE]
         next_cursor = None
@@ -766,12 +854,16 @@ class ProjectDocumentRegisterReads:
         first = cursor is None
         notes = (
             self._repository.document_notes(self._principal, request.project_id, key)
-            if first
+            if first and summarised
             else ()
         )
         conflicts = (
             conflict_groups(
-                self._repository.conflicting_facts(self._principal, request.project_id, key)
+                self._repository.conflicting_facts(
+                    self._principal, request.project_id, key, kinds=self._kinds
+                )
+                if facts_served
+                else ()
             )
             if first
             else None
@@ -789,15 +881,17 @@ class ProjectDocumentRegisterReads:
             "file": identity if first else None,
             "enrichment": {
                 "status": status.value,
+                "reason": WITHHELD_REASON if withheld else None,
+                "withheld": withheld,
                 "currentness": "current",
                 "summary": (record.summary_text or "")[:MAX_SERVED_SUMMARY] or None
-                if first
+                if first and summarised
                 else None,
                 "summary_scope": record.summary_scope,
                 "summary_citations": _summary_citations(record, locators, drive, path)
-                if first
+                if first and summarised
                 else [],
-                "topics": list(record.topics) if first else [],
+                "topics": list(record.topics) if first and summarised else [],
                 "sections": [_section(item, locators, drive, path) for item in notes],
                 "facts": [fact_payload(fact, drive_id=drive, path=path) for fact in page],
                 "fact_count": record.fact_count,

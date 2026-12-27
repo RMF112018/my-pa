@@ -8,6 +8,11 @@ three `pdi_enrichment_*` tables. It never writes a classification row, a legacy
 ENRICHMENT row, a head or the current projection. No read port serves the
 tables yet (EIX-2); every model text in them is `private_local`.
 
+EIX-1b (revision 8b3d5f1e9c27): a job may rest `summary_unavailable`, and each
+job keeps its `telemetry` (counts only: cumulative fact and summary counts, the
+latest run's quality bands and part statuses). The passages it reads carry
+their extraction method (an OCR'd identifier or amount is withheld).
+
 Every statement is partitioned as the WP-PDI-1 catalog's are: reads and updates
 through `partition_criterion` (the inherited `_mine`, or directly for the
 Principal's whole queue), inserts through `principal_bound_values`.
@@ -34,6 +39,7 @@ from my_pa.domain.project_documents.enrichment import (
     CLAIMABLE,
     ENRICHER_ID,
     ENRICHER_VERSION,
+    TELEMETRY_SNAPSHOT_PREFIXES,
     ChunkRecord,
     EnrichmentKey,
     Fact,
@@ -175,8 +181,27 @@ _CLEARED: Final[Mapping[str, object]] = {
     "summary_evidence": [],
     "topics": [],
     "dropped": {},
+    "telemetry": {},
     "enriched_at": None,
 }
+
+
+def _telemetry(stored: Mapping[str, object], run: Mapping[str, int]) -> dict[str, int]:
+    """The job's telemetry after a run: counts added; a snapshot family the run
+    measured anew (`enrichment.TELEMETRY_SNAPSHOT_PREFIXES`) replaces the stored one."""
+    fresh = {
+        prefix for prefix in TELEMETRY_SNAPSHOT_PREFIXES for name in run if name.startswith(prefix)
+    }
+    kept: Counter[str] = Counter(
+        {
+            str(name): count
+            for name, count in stored.items()
+            if isinstance(count, int) and not str(name).startswith(tuple(fresh))
+        }
+    )
+    for name, count in run.items():
+        kept[name] += count
+    return dict(sorted(kept.items()))
 
 
 class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
@@ -212,7 +237,12 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
         """Every staged passage of one extraction job, in order (never a held page's marker)."""
         project, sha, extractor, version = key
         rows = self._connection.execute(
-            select(passages.c.ordinal, passages.c.locator, passages.c.text)
+            select(
+                passages.c.ordinal,
+                passages.c.locator,
+                passages.c.text,
+                passages.c.extraction_method,
+            )
             .where(
                 self._mine(passages, principal_id, project),
                 passages.c.sha256 == sha,
@@ -223,7 +253,12 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
             .order_by(passages.c.ordinal)
         ).all()
         return [
-            Passage(row._mapping["ordinal"], row._mapping["locator"], row._mapping["text"])
+            Passage(
+                row._mapping["ordinal"],
+                row._mapping["locator"],
+                row._mapping["text"],
+                row._mapping["extraction_method"] or "",
+            )
             for row in rows
         ]
 
@@ -637,6 +672,9 @@ class SqlProjectDocumentEnrichmentStore(SqlProjectDocumentStore):
             dropped = Counter()
         dropped.update(result.dropped)
         values["dropped"] = dict(sorted(dropped.items()))
+        values["telemetry"] = _telemetry(
+            {} if result.reset_chunks else (mapping["telemetry"] or {}), result.telemetry
+        )
         self._connection.execute(
             update(jobs).where(self._of(jobs, principal_id, key)).values(values)
         )

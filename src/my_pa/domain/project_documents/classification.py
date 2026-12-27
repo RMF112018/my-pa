@@ -454,6 +454,9 @@ class Passage:
     ordinal: int
     locator: str
     text: str = field(repr=False)
+    #: The staged passage's extraction method (EIX-1b: an OCR'd passage's identifiers
+    #: and amounts are withheld from serving); empty when the reader does not need it.
+    method: str = ""
 
 
 @dataclass(frozen=True, slots=True)

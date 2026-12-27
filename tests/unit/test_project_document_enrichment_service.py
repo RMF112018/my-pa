@@ -75,6 +75,8 @@ class _Stored:
     claimed_from: JobState | None = None
     lease_until: datetime | None = None
     dropped: Counter[str] = field(default_factory=Counter)
+    #: EIX-1b: the job's telemetry as the SQL store keeps it (counts added).
+    telemetry: Counter[str] = field(default_factory=Counter)
 
 
 class FakeStore:
@@ -185,7 +187,12 @@ class FakeStore:
         found: set[EnrichmentKey] = set()
         for key in keys:
             stored = self.rows[key]
-            if stored.job.status in (JobState.QUEUED, JobState.PARTIAL, JobState.ENRICHED):
+            if stored.job.status in (
+                JobState.QUEUED,
+                JobState.PARTIAL,
+                JobState.ENRICHED,
+                JobState.SUMMARY_UNAVAILABLE,
+            ):
                 stored.claimed_from = stored.job.status
                 stored.lease_until = lease_until
                 stored.job = replace(stored.job, status=JobState.CLAIMED)
@@ -229,6 +236,7 @@ class FakeStore:
         if result.summary is not None:
             stored.summary = result.summary
         stored.dropped.update(result.dropped)
+        stored.telemetry.update(result.telemetry)
         coverage = result.coverage
         stored.job = replace(
             job,
@@ -279,6 +287,8 @@ class ScriptedModel:
     down_after: int | None = None
     #: The runtime reports it cut the input (it never may: the request sizes it).
     truncated: bool = False
+    #: EIX-1b: this many summary answers assert a decision (their text is refused).
+    refuse_summaries: int = 0
     calls: list[JudgeRequest] = field(default_factory=list)
 
     def available(self, *, fresh: bool = False) -> bool:
@@ -318,10 +328,11 @@ class ScriptedModel:
                         "kind": "amount",
                         "subject": "Liquidated damages",
                         "value": "$2,500",
-                        "unit": "USD",
+                        # EIX-1b B3: a rate keeps its printed basis as its unit.
+                        "unit": "per calendar day",
                         "date": None,
-                        "condition": "per calendar day",
-                        "modality": "requirement",
+                        "condition": None,
+                        "modality": "stated",
                         "polarity": "affirmed",
                         "quote": "Liquidated damages: $2,500 per calendar day",
                         "evidence": [label],
@@ -333,6 +344,9 @@ class ScriptedModel:
         if request.task == "pdi_document_digest":
             return {"notes": cited}
         summary = {"text": "A synthetic document.", "evidence": labels[:2]}
+        if self.refuse_summaries > 0:
+            self.refuse_summaries -= 1
+            summary = {"text": "The document is approved.", "evidence": labels[:2]}
         if "Passages:" in request.user:
             return {"summary": summary, "topics": ["synthetic"], "facts": facts}
         return {"summary": summary, "topics": ["synthetic"]}
@@ -724,7 +738,7 @@ def test_status_reports_counts_and_budgets() -> None:
     assert isinstance(budgets, dict)
     assert (budgets["enricher_version"], budgets["prompt_version"]) == (
         "pdi-enrich-v1",
-        "pdi-enrich-prompt-v1",
+        "pdi-enrich-prompt-v2",
     )
 
 
@@ -955,3 +969,106 @@ def test_failing_parts_of_a_document_with_notes_never_give_up_on_its_summary(
     assert job.synthesized and job.model_state is ModelState.DONE
     assert not job.complete
     assert job.chunks_done < job.chunks_total
+
+
+# --- EIX-1b: the summary retry, summary_unavailable and telemetry ------------------------
+
+
+def test_a_refused_summary_is_asked_for_once_more_under_the_strict_prompt() -> None:
+    world = World(model=ScriptedModel(refuse_summaries=1))
+    key = world.store.add(1, _pages(3))
+    counts = world.run()
+    assert world.model.tasks() == ["summary", "summary"]
+    first, second = world.model.calls
+    refused = "Your previous summary was refused."
+    assert refused not in first.system and refused in second.system
+    job = world.job(key)
+    assert (job.status, job.complete) == (JobState.ENRICHED, True)
+    summary = world.stored(key).summary
+    assert summary is not None and summary.text == "A synthetic document."
+    assert world.stored(key).telemetry["summary.retried"] == 1
+    assert counts["telemetry_summary_retried"] == 1
+
+
+def test_a_summary_refused_twice_is_summary_unavailable_never_complete() -> None:
+    world = World(model=ScriptedModel(refuse_summaries=2))
+    key = world.store.add(1, _pages(3))
+    counts = world.run()
+    assert world.model.tasks() == ["summary", "summary"]
+    job = world.job(key)
+    assert (job.status, job.complete, job.model_state) == (
+        JobState.SUMMARY_UNAVAILABLE,
+        False,
+        ModelState.DONE,
+    )
+    summary = world.stored(key).summary
+    assert summary is not None and summary.text is None
+    assert summary.scope == "Based on 100% of 3 passages; summary unavailable"
+    stored = world.stored(key)
+    assert stored.dropped["assertion_refused"] == 2
+    assert stored.telemetry["summary.unavailable"] == 1
+    assert counts["telemetry_summary_unavailable"] == 1
+    # Settled: the next pass has nothing due, and makes no call.
+    assert world.run()["due"] == 0 and len(world.model.calls) == 2
+
+
+def test_an_unavailable_summary_is_enriched_again_when_its_input_changes() -> None:
+    world = World(model=ScriptedModel(refuse_summaries=2))
+    key = world.store.add(1, _pages(3))
+    world.run()
+    assert world.job(key).status is JobState.SUMMARY_UNAVAILABLE
+    world.store.texts[key[:4]] = _pages(4)
+    world.store.restage(key[:4], 2)
+    world.run()
+    job = world.job(key)
+    assert (job.status, job.complete) == (JobState.ENRICHED, True)
+
+
+def test_the_telemetry_counts_admitted_refused_and_downgraded_facts() -> None:
+    world = World()
+    key = world.store.add(1, _pages(2, plant_last=True))
+    world.run()
+    telemetry = world.stored(key).telemetry
+    assert telemetry["facts.admitted"] == 1
+    assert telemetry["quality.high"] == 2
+    # Every count is a non-negative integer; no content is kept in telemetry.
+    assert all(isinstance(v, int) and v >= 0 for v in telemetry.values())
+    assert all(k.split(".")[0] in {"facts", "quality", "parts", "summary"} for k in telemetry)
+
+
+def test_an_ocr_amount_stays_in_its_notes_and_is_never_a_served_fact() -> None:
+    world = World()
+    passages = [replace(p, method="ocr_tesseract_v1") for p in _pages(40, plant_last=True)]
+    key = world.store.add(1, passages)
+    for _ in range(3):
+        world.run(chunk_chars=2000)
+    stored = world.stored(key)
+    assert stored.job.complete and stored.facts == ()
+    kept = [fact for record in stored.chunks.values() for fact in record.facts]
+    assert [(f.value, f.withheld) for f in kept] == [("$2,500", "ocr_unverified")]
+    assert stored.telemetry["facts.withheld.ocr_unverified"] == 1
+
+
+def test_a_summary_refused_twice_beside_an_unreadable_part_says_so_in_the_scope() -> None:
+    # Review R01 item 5: an unreadable part never hides the unavailable summary.
+    world = World(model=OneBadPart(refuse_summaries=2))
+    key = world.store.add(1, _pages(10))
+    for _ in range(8):
+        world.run(chunk_chars=1000)
+        world.clock.tick(timedelta(days=5))
+    job = world.job(key)
+    assert (job.status, job.complete) == (JobState.SUMMARY_UNAVAILABLE, False)
+    summary = world.stored(key).summary
+    assert summary is not None and summary.text is None
+    assert summary.scope.endswith("; 1 of 5 parts could not be read; summary unavailable")
+
+
+def test_a_retried_summary_counts_only_the_kept_answers_facts() -> None:
+    # Review R01 item 6: the first answer's facts are discarded, never counted admitted.
+    world = World(model=ScriptedModel(refuse_summaries=1))
+    key = world.store.add(1, _pages(2, plant_last=True))
+    world.run()
+    assert world.model.tasks() == ["summary", "summary"]
+    stored = world.stored(key)
+    assert len(stored.facts) == 1
+    assert stored.telemetry["facts.admitted"] == 1

@@ -29143,6 +29143,8 @@ pdi_enrichment_jobs = Table(
     Column("started_at", DateTime(timezone=True)),
     Column("finished_at", DateTime(timezone=True)),
     Column("enriched_at", DateTime(timezone=True)),
+    #: EIX-1b (revision 8b3d5f1e9c27): the job's telemetry, counts only.
+    Column("telemetry", JSONB, nullable=False),
     PrimaryKeyConstraint(*_ENRICHMENT_JOB_KEY, name="pdi_enrichment_jobs_pkey"),
     Index("pdi_enrichment_jobs_by_status", "principal_id", "status", "model_state"),
     Index("pdi_enrichment_jobs_by_project", "principal_id", "project_id", "status"),

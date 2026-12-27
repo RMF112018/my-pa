@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any, Final
 
@@ -190,7 +190,7 @@ def test_one_pass_enriches_every_staged_document_and_writes_nothing_else(
         assert job["chars_read"] == job["chars_total"] > 0
         assert job["passages_read"] == job["passages_total"] > 0
         assert job["summary_evidence"] and job["topics"] == ["synthetic"]
-        assert (job["prompt_version"], job["model_name"]) == ("pdi-enrich-prompt-v1", JUDGE)
+        assert (job["prompt_version"], job["model_name"]) == ("pdi-enrich-prompt-v2", JUDGE)
         assert job["lease_until"] is None and job["claimed_from"] is None
     assert eworld.count(project_document_enrichment_rows) == legacy
     assert eworld.count(project_document_classification_jobs) == classified
@@ -494,7 +494,9 @@ def test_an_answer_with_text_postgresql_cannot_store_never_stops_the_pass(
     jobs = eworld.jobs()
     assert counts["model_dropped_unstorable_text"] == 2
     assert all(job["status"] == "enriched" and job["complete"] for job in jobs)
-    [bad] = [job for job in jobs if job["summary_text"] is None]
+    # EIX-1b D1: the refused text is asked for once more and the retry is stored.
+    assert all(job["summary_text"] for job in jobs)
+    [bad] = [job for job in jobs if job["telemetry"].get("summary.retried")]
     assert bad["summary_scope"].startswith("Based on 100% of ") and bad["topics"] == ["synthetic"]
     assert bad["dropped"] == {"unstorable_text": 2}
 
@@ -570,3 +572,59 @@ def test_an_unreadable_part_is_stored_shown_and_never_complete(eworld: EWorld) -
         ).all()
     [row] = failed
     assert (row.failures, row.notes_text, row.facts, row.notes_evidence) == (3, None, [], [])
+
+
+# --- EIX-1b: summary_unavailable and telemetry, through the real store -------------------
+
+
+class _RefusedSummary(ScriptedModel):
+    """Every summary answer asserts a decision: its text is refused, twice."""
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        result = super().judge(request)
+        if request.task in ("pdi_document_notes", "pdi_document_digest"):
+            return result
+        output = dict(result.output)
+        output["summary"] = {"text": "The document is approved.", "evidence": ["P1"]}
+        return replace(result, output=output)
+
+
+def test_a_summary_refused_twice_rests_summary_unavailable_with_its_telemetry(
+    eworld: EWorld,
+) -> None:
+    eworld.model = _RefusedSummary()
+    eworld.run(max_calls=500, max_documents=100)
+    jobs = eworld.jobs()
+    assert jobs
+    for job in jobs:
+        assert (job["status"], job["model_state"], job["complete"]) == (
+            "summary_unavailable",
+            "done",
+            False,
+        ), job["extractor_id"]
+        assert job["summary_text"] is None and job["reason"] == "summary_unavailable"
+        assert job["summary_scope"].endswith("; summary unavailable")
+        assert job["dropped"]["assertion_refused"] >= 2
+        telemetry = job["telemetry"]
+        assert telemetry["summary.retried"] == 1 and telemetry["summary.unavailable"] == 1
+        assert sum(v for k, v in telemetry.items() if k.startswith("quality.")) >= 1
+    # Settled: the next pass has nothing due and makes no call.
+    calls = len(eworld.model.calls)
+    again = eworld.run()
+    assert again.get("due", 0) == 0 and len(eworld.model.calls) == calls
+
+
+def test_telemetry_accumulates_counts_and_replaces_snapshots(eworld: EWorld) -> None:
+    sha, extractor = _lengthen_the_report(eworld, 6)
+    budgets = {"chunk_chars": 300, "max_calls": 500, "max_calls_per_document": 2}
+    eworld.run(**budgets)
+    [first] = [j for j in eworld.jobs() if (j["sha256"], j["extractor_id"]) == (sha, extractor)]
+    assert first["status"] == "partial"
+    bands = {k: v for k, v in first["telemetry"].items() if k.startswith("quality.")}
+    assert bands and all(isinstance(v, int) for v in first["telemetry"].values())
+    for _ in range(6):
+        eworld.run(**budgets)
+    [last] = [j for j in eworld.jobs() if (j["sha256"], j["extractor_id"]) == (sha, extractor)]
+    assert last["status"] == "enriched"
+    # A snapshot (passages per band) is replaced, never added across passes.
+    assert {k: v for k, v in last["telemetry"].items() if k.startswith("quality.")} == bands

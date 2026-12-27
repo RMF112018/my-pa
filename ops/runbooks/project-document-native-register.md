@@ -6,7 +6,8 @@ none of them:
 
 * applying migrations `7c1698fa0d84`, `9d4e1b6a2c70`, `be18c51d7e0f` and
   `f2d04ef568b7` (WP-NIX-6: the extractor CHECKs admit `heif` and `appdata`),
-  EIX-1's `c7e4a1d9b263` and EIX-2's `3f2f8e7a54d9` (provisional identifiers);
+  EIX-1's `c7e4a1d9b263`, EIX-2's `3f2f8e7a54d9` and EIX-1b's `8b3d5f1e9c27`
+  (provisional identifiers);
 * registering or enabling a root;
 * granting the two reads, and EIX-2's two (`chatllm-data-v40`);
 * unpausing `my-pa-remote-mcp-my-pa-cycle-scheduler-1`;
@@ -214,6 +215,26 @@ like `stale`, it serves no summary, topic, note or fact), `stale` (above),
 `off` (switch off and nothing stored). `MY_PA_PDI_ENRICHMENT_ENABLED` only tells `off` from `pending`: stored
 current enrichment is served whether the switch is on or off.
 
+**EIX-1b corrective (prompt `pdi-enrich-prompt-v2`, migration `8b3d5f1e9c27`).**
+A synthesis whose text is refused is asked for once more under a stricter
+prompt; refused again, the job rests `summary_unavailable` (every part read, its
+facts stand, no summary, never `complete`; the scope line ends `; summary
+unavailable`). Each job keeps `telemetry` (counts only: facts admitted,
+refused, downgraded and withheld by code; passages per text-quality band; parts
+per read status; summary retries). OCR'd identifiers and amounts stay in the
+chunk notes as unverified and are never served (`ocr_unverified`).
+
+**Serving gates (EIX-1b).** `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES` (default
+`text,other`), `MY_PA_PDI_ENRICHMENT_SERVE_KINDS` (default
+`identifier,quantity,party`) and `MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES`
+(default `text,other`) name what the reads serve; families follow the extractor
+(`email`, `image`, `other`, `pdf`, `schedule`, `sheet`, `text` -- csv included,
+`word`, `zip`). A file whose family qualifies neither half shows `status:
+withheld`, `reason: not_qualified`, and no content; one half withheld is named
+in `withheld`. An unknown name qualifies nothing. Stored data is kept: widening
+a gate needs no re-run (it does re-bind open facts cursors). The defaults are
+conservative placeholders the owner widens after the next review.
+
 **Fields.**
 
 * `project_documents.register`: each record gains `enrichment` -- `status`,
@@ -288,6 +309,9 @@ project is `not_found` on every read.
 * `ec898bdc44f6` drops both catalog tables (their rows are a copy of the
   owner's file; reload it after a re-upgrade). Classifier v2 code without the
   tables would fail its pass, so roll the image back first.
+* `8b3d5f1e9c27` (EIX-1b) downgrades only while no job is, or was claimed
+  from, `summary_unavailable`; it then drops `telemetry` (counts only). Roll the
+  image back first.
 * `3f2f8e7a54d9` (EIX-2) downgrades only while no audit event names
   `project_documents.facts` or `.document`; it deletes nothing. Roll the image
   back first.

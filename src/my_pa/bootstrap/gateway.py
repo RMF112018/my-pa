@@ -254,6 +254,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
 from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_review import parse_self_review_platforms
 from my_pa.domain.policy.decision import POLICY_VERSION
+from my_pa.domain.project_documents.enrichment_reads import ServingPolicy
 from my_pa.domain.schedule.p6_import import P6AdmissionLimits
 from my_pa.domain.schedule.p6_reads import MAX_P6_IMPORTS_PER_DAY, MAX_P6_IMPORTS_PER_HOUR
 from my_pa.domain.source.registry import issue_identifier
@@ -1935,6 +1936,12 @@ def build_gateway_runtime(
             # EIX-2: the enrichment switch, which only tells a register file's
             # enrichment `off` from `pending` (stored enrichment is read either way).
             pdi_enrichment_enabled=settings.pdi_enrichment_enabled,
+            # EIX-1b: the serving gates of the enrichment reads.
+            pdi_enrichment_serving=ServingPolicy.parse(
+                settings.pdi_enrichment_serve_families,
+                settings.pdi_enrichment_serve_kinds,
+                settings.pdi_enrichment_serve_summary_families,
+            ),
             semantic_index=(
                 index_reader(work_engine)
                 if settings.local_model_enabled and data_engine is None

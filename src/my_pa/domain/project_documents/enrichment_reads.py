@@ -41,6 +41,18 @@ forms: thousands separators are dropped on both sides (`number_form`), so
 `1250000` finds `$1,250,000` and `1,250,000` finds `1250000`; an exact value
 compares the same way, currency symbols dropped too.
 
+**Serving gates (EIX-1b F).** A `ServingPolicy` names the packet families whose
+facts are served, the fact kinds served and the families whose summaries (and
+notes) are served (`MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES`, `..._SERVE_KINDS`,
+`..._SERVE_SUMMARY_FAMILIES`; conservative defaults until the owner qualifies
+more after the next review). A document's family follows its extractor id
+(`enrichment.family_of`). What is not qualified is never served: a file
+neither of whose halves is qualified shows `status: withheld` with the reason
+`not_qualified` and no content; a file with one half qualified names the
+other in `withheld`. Stored data is kept, so qualifying a family or kind
+later needs no re-run. A `summary_unavailable` document (the summary refused
+twice) shows that status, its facts and no summary.
+
 Every model-written string (summary, topics, notes) and every document string
 (subject, value, quote, condition) is `private_local`; interaction capture
 omits them (`adapters.mcp_interaction_capture`). Nothing here reads a file, the
@@ -63,7 +75,13 @@ from typing import Final
 
 from my_pa.domain.project_documents.citation import passage_citation
 from my_pa.domain.project_documents.classification import Evidence
-from my_pa.domain.project_documents.enrichment import FactKind, JobState
+from my_pa.domain.project_documents.enrichment import (
+    EXTRACTOR_IDS,
+    FAMILIES,
+    FactKind,
+    JobState,
+    family_of,
+)
 from my_pa.domain.project_documents.reads import (
     ParsedQuery,
     QueryGroup,
@@ -80,12 +98,17 @@ __all__ = [
     "KIND_PRIORITY",
     "MAX_SERVED_SUMMARY",
     "REGISTER_FACTS",
+    "SERVE_FAMILIES_DEFAULT",
+    "SERVE_KINDS_DEFAULT",
+    "SERVE_SUMMARY_FAMILIES_DEFAULT",
+    "WITHHELD_REASON",
     "FactCandidate",
     "FactPosition",
     "FactSortKey",
     "NotesRecord",
     "ServedFact",
     "ServedStatus",
+    "ServingPolicy",
     "StoredEnrichment",
     "Strength",
     "conflict_groups",
@@ -150,6 +173,97 @@ class ServedStatus(StrEnum):
     FAILED = "failed"
     OFF = "off"
     STALE = "stale"
+    #: EIX-1b: every part read, the summary refused twice; facts served, no summary.
+    SUMMARY_UNAVAILABLE = "summary_unavailable"
+    #: EIX-1b: neither the facts nor the summary of this family are qualified.
+    WITHHELD = "withheld"
+
+
+#: EIX-1b F: the reason a withheld half is not served.
+WITHHELD_REASON: Final = "not_qualified"
+#: EIX-1b F: the serving gates' defaults (conservative placeholders; the owner
+#: widens them after the next review).
+SERVE_FAMILIES_DEFAULT: Final = "text,other"
+SERVE_KINDS_DEFAULT: Final = "identifier,quantity,party"
+SERVE_SUMMARY_FAMILIES_DEFAULT: Final = "text,other"
+
+
+def _names(raw: str, known: Sequence[str]) -> frozenset[str]:
+    """Comma- or space-separated names; an unknown name qualifies nothing (fail closed)."""
+    return frozenset(name for name in re.split(r"[\s,]+", raw.strip().casefold()) if name in known)
+
+
+@dataclass(frozen=True, slots=True)
+class ServingPolicy:
+    """Which families' facts and summaries, and which fact kinds, the reads serve."""
+
+    families: frozenset[str]
+    kinds: frozenset[str]
+    summary_families: frozenset[str]
+
+    @classmethod
+    def parse(
+        cls,
+        families: str = SERVE_FAMILIES_DEFAULT,
+        kinds: str = SERVE_KINDS_DEFAULT,
+        summary_families: str = SERVE_SUMMARY_FAMILIES_DEFAULT,
+    ) -> ServingPolicy:
+        """The policy from its settings; an unknown name is ignored (it qualifies nothing)."""
+        return cls(
+            families=_names(families, FAMILIES),
+            kinds=_names(kinds, [kind.value for kind in FactKind]),
+            summary_families=_names(summary_families, FAMILIES),
+        )
+
+    @classmethod
+    def everything(cls) -> ServingPolicy:
+        """Every family and kind qualified (tests and an owner who widens everything)."""
+        return cls(
+            families=frozenset(FAMILIES),
+            kinds=frozenset(kind.value for kind in FactKind),
+            summary_families=frozenset(FAMILIES),
+        )
+
+    def facts_served(self, extractor_id: str | None) -> bool:
+        return family_of(extractor_id or "none") in self.families
+
+    def summary_served(self, extractor_id: str | None) -> bool:
+        return family_of(extractor_id or "none") in self.summary_families
+
+    def kind_served(self, kind: str) -> bool:
+        return kind in self.kinds
+
+    @property
+    def served_kinds(self) -> tuple[str, ...]:
+        return tuple(sorted(self.kinds))
+
+    @property
+    def fact_extractors(self) -> tuple[str, ...] | None:
+        """The extractor ids whose documents' facts are served; `None` when every
+        family is (an id outside the extractor registry is served only then)."""
+        if self.families >= frozenset(FAMILIES):
+            return None
+        return tuple(e for e in EXTRACTOR_IDS if family_of(e) in self.families)
+
+    @property
+    def marker(self) -> str:
+        """The policy's identity (a cursor is bound to it)."""
+        return "|".join(
+            (
+                ",".join(sorted(self.families)),
+                ",".join(sorted(self.kinds)),
+                ",".join(sorted(self.summary_families)),
+            )
+        )
+
+    def withheld(self, extractor_id: str | None) -> list[str]:
+        """The halves of a file's enrichment not served (`facts`, `summary`)."""
+        out = []
+        if not self.facts_served(extractor_id):
+            out.append("facts")
+        if not self.summary_served(extractor_id):
+            out.append("summary")
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +312,8 @@ def served_status(record: StoredEnrichment | None, *, enabled: bool) -> ServedSt
         return ServedStatus.EMPTY
     if record.status == JobState.FAILED.value:
         return ServedStatus.FAILED
+    if record.status == JobState.SUMMARY_UNAVAILABLE.value:
+        return ServedStatus.SUMMARY_UNAVAILABLE
     if record.summary_scope is not None:
         return ServedStatus.ENRICHED if record.complete else ServedStatus.PARTIAL
     if record.chunks_done > 0 or record.fact_count > 0:
@@ -333,9 +449,13 @@ def coverage_payload(record: StoredEnrichment) -> dict[str, object]:
     }
 
 
-def _empty_block(status: ServedStatus) -> dict[str, object]:
+def _empty_block(
+    status: ServedStatus, *, reason: str | None = None, withheld: Sequence[str] = ()
+) -> dict[str, object]:
     return {
         "status": status.value,
+        "reason": reason,
+        "withheld": list(withheld),
         "summary": None,
         "summary_scope": None,
         "topics": [],
@@ -359,19 +479,34 @@ def enrichment_block(
     drive_id: str,
     path: str,
     limit: int = REGISTER_FACTS,
+    extractor_id: str | None = None,
+    policy: ServingPolicy | None = None,
 ) -> dict[str, object]:
-    """A file's served `enrichment` block: content only when current (module docstring)."""
+    """A file's served `enrichment` block: content only when current and qualified
+    (module docstring)."""
     status = served_status(record, enabled=enabled)
     if record is None or not serves_content(record):
         return _empty_block(status)
-    summary = record.summary_text[:MAX_SERVED_SUMMARY] if record.summary_text else None
+    gate = policy if policy is not None else ServingPolicy.everything()
+    withheld = gate.withheld(extractor_id)
+    if len(withheld) == 2:
+        return _empty_block(ServedStatus.WITHHELD, reason=WITHHELD_REASON, withheld=withheld)
+    summarised = "summary" not in withheld
+    served = (
+        [fact for fact in facts if gate.kind_served(fact.kind)] if "facts" not in withheld else []
+    )
+    summary = (
+        record.summary_text[:MAX_SERVED_SUMMARY] if summarised and record.summary_text else None
+    )
     return {
         "status": status.value,
+        "reason": WITHHELD_REASON if withheld else None,
+        "withheld": withheld,
         "summary": summary,
         "summary_scope": record.summary_scope,
-        "topics": list(record.topics),
+        "topics": list(record.topics) if summarised else [],
         "facts": [
-            fact_payload(fact, drive_id=drive_id, path=path) for fact in top_facts(facts, limit)
+            fact_payload(fact, drive_id=drive_id, path=path) for fact in top_facts(served, limit)
         ],
         "fact_count": record.fact_count,
         "conflict_count": record.conflict_count,

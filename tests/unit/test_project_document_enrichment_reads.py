@@ -31,6 +31,7 @@ from my_pa.domain.project_documents.enrichment_reads import (
     NotesRecord,
     ServedFact,
     ServedStatus,
+    ServingPolicy,
     StoredEnrichment,
     conflict_groups,
     decode_position,
@@ -190,6 +191,8 @@ def test_a_current_block_has_the_designed_shape_and_label() -> None:
     )
     assert set(block) == {
         "status",
+        "reason",
+        "withheld",
         "summary",
         "summary_scope",
         "topics",
@@ -476,9 +479,12 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         project_id: str,
         keys: Sequence[tuple[str, str, str]],
         per_key: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]:
         self.calls.append("top_facts")
-        return {KEY: top_facts(self.facts, per_key)} if KEY in keys else {}
+        found = _kinds(self.facts, kinds)
+        return {KEY: top_facts(found, per_key)} if KEY in keys else {}
 
     def facts_mentioning(
         self,
@@ -487,9 +493,11 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         keys: Sequence[tuple[str, str, str]],
         terms: Sequence[str],
         limit: int,
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Mapping[tuple[str, str, str], Sequence[ServedFact]]:
         self.calls.append("facts_mentioning")
-        return {KEY: self.facts} if KEY in keys else {}
+        return {KEY: _kinds(self.facts, kinds)} if KEY in keys else {}
 
     def fact_candidates(
         self,
@@ -503,13 +511,18 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         date_to: date | None,
         required: Sequence[Sequence[str]],
         limit: int,
+        kinds: Sequence[str] | None = None,
+        extractor_ids: Sequence[str] | None = None,
     ) -> Sequence[FactCandidate]:
         out = []
+        self.calls.append("fact_candidates")
         for row in self.rows:
             record = row.enrichment
             if record is None or not record.current:
                 continue
-            for fact in self.facts:
+            if extractor_ids is not None and row.extractor_id not in extractor_ids:
+                continue
+            for fact in _kinds(self.facts, kinds):
                 if kind is not None and fact.kind != kind:
                     continue
                 out.append(
@@ -543,15 +556,21 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         *,
         after: int | None,
         limit: int,
+        kinds: Sequence[str] | None = None,
     ) -> Sequence[ServedFact]:
         self.calls.append("document_facts")
-        ordered = sorted(self.facts, key=lambda f: f.ordinal)
+        ordered = sorted(_kinds(self.facts, kinds), key=lambda f: f.ordinal)
         return [f for f in ordered if after is None or f.ordinal > after][:limit]
 
     def conflicting_facts(
-        self, principal_id: str, project_id: str, key: tuple[str, str, str]
+        self,
+        principal_id: str,
+        project_id: str,
+        key: tuple[str, str, str],
+        *,
+        kinds: Sequence[str] | None = None,
     ) -> Sequence[ServedFact]:
-        return [f for f in self.facts if f.conflict_group is not None]
+        return [f for f in _kinds(self.facts, kinds) if f.conflict_group is not None]
 
     def document_notes(
         self, principal_id: str, project_id: str, key: tuple[str, str, str]
@@ -568,13 +587,28 @@ class FakeRegister(ProjectDocumentRegisterRepository):
         return {o: f"page {o}" for o in ordinals}
 
 
-def _reads(repository: FakeRegister, *, enabled: bool = True) -> Any:  # noqa: ANN401
-    """The reads, typed loosely so a test can index the payloads it asserts on."""
+def _kinds(facts: Sequence[ServedFact], kinds: Sequence[str] | None) -> list[ServedFact]:
+    """The repository's SQL kind filter (EIX-1b serving gates)."""
+    return [f for f in facts if kinds is None or f.kind in kinds]
+
+
+def _reads(
+    repository: FakeRegister,
+    *,
+    enabled: bool = True,
+    serving: ServingPolicy | None = None,
+) -> Any:  # noqa: ANN401
+    """The reads, typed loosely so a test can index the payloads it asserts on.
+
+    EIX-2's tests read under every gate open (`ServingPolicy.everything`), so they
+    stay the controls of the earlier behaviour; EIX-1b's gate tests pass a policy.
+    """
     return ProjectDocumentRegisterReads(
         repository,
         principal_id=PRINCIPAL,
         enrichment_enabled=enabled,
         grants=(("project_documents.facts", "project_documents_read"),),
+        serving=serving if serving is not None else ServingPolicy.everything(),
     )
 
 
@@ -624,6 +658,8 @@ def test_a_corpus_hit_gains_its_document_and_matching_facts_unless_lean() -> Non
         "summary": "A synthetic concrete specification [P1].",
         "summary_scope": "Based on 100% of 4 passages",
         "enrichment_status": "enriched",
+        "reason": None,
+        "withheld": [],
         "label": ENRICHMENT_LABEL,
     }
     assert [f["fact_id"] for f in first["facts"]] == ["f001", "f003"]
@@ -676,7 +712,9 @@ def test_the_facts_read_pages_by_keyset_and_binds_the_cursor() -> None:
         reads.facts(
             FactsRequest.build(project_id=PROJECT, kind="date", cursor=first["next_cursor"])
         )
-    other: Any = ProjectDocumentRegisterReads(repository, principal_id=PRINCIPAL, grants=())
+    other: Any = ProjectDocumentRegisterReads(
+        repository, principal_id=PRINCIPAL, grants=(), serving=ServingPolicy.everything()
+    )
     with pytest.raises(ConflictError):
         other.facts(FactsRequest.build(project_id=PROJECT, limit=3, cursor=first["next_cursor"]))
     repository.generation = "2:2026-12-21T00:00:00+00:00"
@@ -855,3 +893,250 @@ def test_a_number_matches_whatever_its_thousands_separators() -> None:
         assert sorted(f.ordinal for f in found) == [1, 2], query
         strengths = [match_strength(f, parse_query(query)) for f in (printed, plain)]
         assert all(s is not None and s.exact == 1 for s in strengths), query
+
+
+# --- EIX-1b: the serving gates ---------------------------------------------------------
+
+#: The defaults: text and other families' facts and summaries; three fact kinds.
+DEFAULTS: Final = ServingPolicy.parse()
+
+
+def test_the_serving_settings_parse_closed_and_fail_closed() -> None:
+    assert DEFAULTS.families == {"text", "other"}
+    assert DEFAULTS.kinds == {"identifier", "quantity", "party"}
+    assert DEFAULTS.summary_families == {"text", "other"}
+    odd = ServingPolicy.parse(" PDF, sheet  bogus ", "amount;date", "")
+    # Comma or space separated, case-insensitive; an unknown name qualifies nothing.
+    assert odd.families == {"pdf", "sheet"} and odd.kinds == frozenset()
+    assert odd.summary_families == frozenset()
+    assert ServingPolicy.parse("", "", "").withheld("text") == ["facts", "summary"]
+    everything = ServingPolicy.everything()
+    assert everything.fact_extractors is None and everything.withheld("pdf") == []
+    assert DEFAULTS.facts_served("text") and not DEFAULTS.facts_served("pdf")
+    # A row without an extractor id is the `other` family's (`family_of("none")`).
+    assert DEFAULTS.facts_served(None) and not ServingPolicy.parse("pdf").facts_served(None)
+    assert "pdf" not in (DEFAULTS.fact_extractors or ())
+    assert "text" in (DEFAULTS.fact_extractors or ())
+    assert DEFAULTS.marker != everything.marker
+
+
+def test_an_unqualified_family_is_withheld_with_no_content() -> None:
+    block = enrichment_block(
+        _record(),
+        [_fact(1)],
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id="pdf",
+        policy=DEFAULTS,
+    )
+    assert block["status"] == "withheld" and block["reason"] == "not_qualified"
+    assert block["withheld"] == ["facts", "summary"]
+    assert block["summary"] is None and block["facts"] == [] and block["topics"] == []
+    assert block["summary_scope"] is None and block["fact_count"] == 0
+    # A file with nothing current is never `withheld`: it keeps its own status.
+    stale = enrichment_block(
+        _record(input_marker="content:0"),
+        [],
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id="pdf",
+        policy=DEFAULTS,
+    )
+    assert stale["status"] == "stale" and stale["reason"] is None
+
+
+def test_only_the_qualified_kinds_and_halves_are_served() -> None:
+    facts = [_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")]
+    text = enrichment_block(
+        _record(),
+        facts,
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id="text",
+        policy=DEFAULTS,
+    )
+    assert text["status"] == "enriched" and text["reason"] is None and text["withheld"] == []
+    assert [f["kind"] for f in text["facts"]] == ["identifier"]
+    assert text["summary"] == "A synthetic concrete specification [P1]."
+    facts_only = ServingPolicy.parse("pdf", "amount,identifier", "")
+    pdf = enrichment_block(
+        _record(),
+        facts,
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id="pdf",
+        policy=facts_only,
+    )
+    assert pdf["status"] == "enriched" and pdf["reason"] == "not_qualified"
+    assert pdf["withheld"] == ["summary"]
+    assert pdf["summary"] is None and pdf["topics"] == []
+    assert sorted(f["fact_id"] for f in pdf["facts"]) == ["f001", "f002"]
+
+
+def test_the_register_withholds_an_unqualified_family_and_asks_for_no_facts() -> None:
+    repository = FakeRegister(
+        [_row("a.pdf", _record(), extractor_id="pdf")],
+        facts=[_fact(1, "identifier", "Spec section", "03 30 00")],
+    )
+    page = _reads(repository, serving=DEFAULTS).register(RegisterRequest.build(project_id=PROJECT))
+    block = page["records"][0]["enrichment"]
+    assert block["status"] == "withheld" and block["reason"] == "not_qualified"
+    assert block["facts"] == [] and block["summary"] is None
+    assert repository.calls.count("top_facts") <= 1
+
+
+def test_the_register_serves_a_qualified_family_s_qualified_kinds() -> None:
+    repository = FakeRegister(
+        [_row("a.csv", _record(), extractor_id="text")],
+        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
+    )
+    page = _reads(repository, serving=DEFAULTS).register(RegisterRequest.build(project_id=PROJECT))
+    block = page["records"][0]["enrichment"]
+    assert block["status"] == "enriched" and [f["fact_id"] for f in block["facts"]] == ["f002"]
+
+
+def _hit(extractor: str) -> NativeHit:
+    return NativeHit(
+        DRIVE, "r", "native", "ws", PATH, "v1", SHA, extractor, 2, "page 2", "slump", 0.5
+    )
+
+
+def test_a_withheld_hit_shows_withheld_and_no_content() -> None:
+    repository = FakeRegister(
+        [_row(PATH, _record(), extractor_id="pdf")],
+        facts=[_fact(1, "quantity", "Slump", "4 inches")],
+        hits=[_hit("pdf")],
+    )
+    found = _reads(repository, serving=DEFAULTS).corpus_search(
+        CorpusSearchRequest.build(project_id=PROJECT, query="slump")
+    )
+    hit = found["hits"][0]
+    assert hit["document"] == {
+        "summary": None,
+        "summary_scope": None,
+        "enrichment_status": "withheld",
+        "reason": "not_qualified",
+        "withheld": ["facts", "summary"],
+        "label": None,
+    }
+    assert hit["facts"] == [] and "facts_mentioning" not in repository.calls
+
+
+def test_a_qualified_hit_serves_only_qualified_kinds() -> None:
+    repository = FakeRegister(
+        [_row(PATH, _record(), extractor_id="text")],
+        facts=[_fact(1, "quantity", "Slump", "4 inches"), _fact(3, "other", "Slump", "max")],
+        hits=[_hit("text")],
+    )
+    found = _reads(repository, serving=DEFAULTS).corpus_search(
+        CorpusSearchRequest.build(project_id=PROJECT, query="slump")
+    )
+    hit = found["hits"][0]
+    assert hit["document"]["enrichment_status"] == "enriched"
+    assert [f["fact_id"] for f in hit["facts"]] == ["f001"]
+
+
+def test_the_facts_read_withholds_an_unqualified_kind_and_family() -> None:
+    repository = FakeRegister(
+        [
+            _row("a.pdf", _record(), extractor_id="pdf"),
+            _row("b.csv", _record(), extractor_id="text"),
+        ],
+        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
+    )
+    reads = _reads(repository, serving=DEFAULTS)
+    refused = reads.facts(FactsRequest.build(project_id=PROJECT, kind="amount"))
+    assert refused["status"] == "withheld" and refused["reason"] == "not_qualified"
+    assert refused["facts"] == [] and refused["served_kinds"] == ["identifier", "party", "quantity"]
+    assert "fact_candidates" not in repository.calls
+    served = reads.facts(FactsRequest.build(project_id=PROJECT))
+    assert served["status"] is None
+    assert [(f["fact_id"], f["file"]["path"]) for f in served["facts"]] == [("f002", "b.csv")]
+
+
+def test_a_facts_cursor_is_bound_to_the_serving_gates() -> None:
+    facts = [_fact(n, "identifier", "Spec section", f"0{n} 00 00") for n in range(1, 6)]
+    repository = FakeRegister([_row("b.csv", _record(), extractor_id="text")], facts=facts)
+    first = _reads(repository, serving=DEFAULTS).facts(
+        FactsRequest.build(project_id=PROJECT, limit=2)
+    )
+    assert first["next_cursor"]
+    wider = _reads(repository, serving=ServingPolicy.parse("text,other,pdf"))
+    with pytest.raises(ConflictError):
+        wider.facts(FactsRequest.build(project_id=PROJECT, limit=2, cursor=first["next_cursor"]))
+
+
+def test_the_document_read_withholds_an_unqualified_family() -> None:
+    repository = FakeRegister(
+        [_row(PATH, _record(), extractor_id="pdf")],
+        facts=[_fact(1)],
+        notes=[NotesRecord(0, 1, 2, 10, "notes [P1].", ("P1",))],
+    )
+    answer = _reads(repository, serving=DEFAULTS).document(
+        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+    )
+    enrichment = answer["enrichment"]
+    assert enrichment["status"] == "withheld" and enrichment["reason"] == "not_qualified"
+    assert enrichment["summary"] is None and enrichment["facts"] == []
+    assert enrichment["sections"] == [] and enrichment["topics"] == []
+    assert "document_facts" not in repository.calls
+
+
+def test_the_document_read_serves_facts_without_an_unqualified_summary() -> None:
+    repository = FakeRegister(
+        [_row(PATH, _record(), extractor_id="pdf")],
+        facts=[_fact(1), _fact(2, "identifier", "Spec section", "03 30 00")],
+        notes=[NotesRecord(0, 1, 2, 10, "notes [P1].", ("P1",))],
+    )
+    policy = ServingPolicy.parse("pdf", "identifier", "")
+    answer = _reads(repository, serving=policy).document(
+        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+    )
+    enrichment = answer["enrichment"]
+    assert enrichment["status"] == "enriched" and enrichment["withheld"] == ["summary"]
+    assert enrichment["summary"] is None and enrichment["topics"] == []
+    assert enrichment["summary_citations"] == [] and enrichment["sections"] == []
+    assert [f["fact_id"] for f in enrichment["facts"]] == ["f002"]
+
+
+def test_an_unavailable_summary_is_its_own_status_with_its_facts() -> None:
+    record = _record(
+        status="summary_unavailable",
+        complete=False,
+        summary_text=None,
+        summary_scope="Based on 100% of 4 passages; summary unavailable",
+        topics=(),
+    )
+    assert served_status(record, enabled=True) is ServedStatus.SUMMARY_UNAVAILABLE
+    block = enrichment_block(
+        record,
+        [_fact(2, "identifier", "Spec section", "03 30 00")],
+        enabled=True,
+        drive_id=DRIVE,
+        path=PATH,
+        extractor_id="text",
+        policy=DEFAULTS,
+    )
+    assert block["status"] == "summary_unavailable" and block["summary"] is None
+    assert block["summary_scope"] == "Based on 100% of 4 passages; summary unavailable"
+    assert [f["fact_id"] for f in block["facts"]] == ["f002"]
+
+
+def test_a_document_cursor_is_bound_to_the_serving_gates() -> None:
+    facts = [_fact(n, "identifier", "Spec section", f"{n:02d} 00 00") for n in range(1, 206)]
+    repository = FakeRegister([_row(PATH, _record(fact_count=205), extractor_id="text")], facts)
+    first = _reads(repository, serving=DEFAULTS).document(
+        DocumentRequest.build(project_id=PROJECT, drive_id=DRIVE, path=PATH)
+    )
+    assert first["next_cursor"]
+    wider = _reads(repository, serving=ServingPolicy.parse("text,other,pdf"))
+    with pytest.raises(ConflictError):
+        wider.document(
+            DocumentRequest.build(
+                project_id=PROJECT, drive_id=DRIVE, path=PATH, cursor=first["next_cursor"]
+            )
+        )

@@ -205,14 +205,14 @@
     "revision_files": 197
   },
   "census": {
-    "architecture": 13422,
-    "database": 9389,
+    "architecture": 13935,
+    "database": 9926,
     "evaluation": 58,
-    "fast_collected": 72731,
-    "fast_skipped": 142,
-    "mypy_files": 1115,
-    "src_modules": 863,
-    "test_modules": 1425
+    "fast_collected": 77058,
+    "fast_skipped": 59,
+    "mypy_files": 1174,
+    "src_modules": 910,
+    "test_modules": 1473
   },
   "chatllm": {
     "classes": {

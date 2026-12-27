@@ -1115,8 +1115,11 @@ def _line_delimiter(line: str, header: Sequence[str]) -> tuple[str, bool] | None
 def _data_run(run: Sequence[str], delimiter: str, named: bool) -> bool:
     """A comma or semicolon run with no header from the extractor is a table: two
     lines or more, a numeric cell in every row below its header line, and, with no
-    header line, no `9,310` that may be a thousands separator (prose otherwise)."""
+    header line, no `9,310` that may be a thousands separator (prose otherwise).
+    Review R03: a words-only run is a table too (`_word_run`)."""
     body = run[1:] if named else run
+    if (named or not any(_THOUSANDS_LIKE.search(row) for row in run)) and _word_run(run, delimiter):
+        return True
     return (
         len(run) >= 2
         and bool(body)
@@ -1126,6 +1129,26 @@ def _data_run(run: Sequence[str], delimiter: str, named: bool) -> bool:
         )
         and (named or not any(_THOUSANDS_LIKE.search(row) for row in run))
     )
+
+
+#: Review R03: the most words a cell of a words-only table holds (longer is prose).
+_WORD_RUN_CELL_WORDS: Final = 6
+
+
+def _word_run(run: Sequence[str], delimiter: str) -> bool:
+    """Review R03: three adjacent lines or more with as many cells, every cell short
+    and filled, and no line ending a sentence, are a table (a contact or door list
+    with no numbers); wrapped prose ends its sentence or runs a long cell."""
+    if len(run) < 3:
+        return False
+    for row in run:
+        stripped = row.rstrip()
+        if not stripped or stripped[-1] in ".!?:":
+            return False
+        cells = _split_cells(row, delimiter)
+        if any(not cell.strip() or len(cell.split()) > _WORD_RUN_CELL_WORDS for cell in cells):
+            return False
+    return True
 
 
 def _table_of(shown: Shown, start: int, end: int) -> _Table | None:

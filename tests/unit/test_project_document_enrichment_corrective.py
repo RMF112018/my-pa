@@ -1151,3 +1151,70 @@ def test_a_negation_in_another_cell_is_another_column() -> None:
         quote="Anchors | 12 | not galvanized",
     )
     assert _kept(parsed) and parsed.facts[0].polarity is Polarity.AFFIRMED
+
+
+_CONTACTS = (
+    "Project contacts\nRole,Company\nRoofing lead,Acme Doors\n"
+    "Glazing lead,Best Glass\nSteel lead,City Steel\n"
+)
+
+
+@pytest.mark.parametrize("delimiter", [",", ";"])
+def test_a_words_only_table_binds_its_row(delimiter: str) -> None:
+    # Review R03: a comma or semicolon list with no numbers, below a title line.
+    text = _CONTACTS.replace(",", delimiter)
+    quote = f"Glazing lead{delimiter}Best Glass"
+    right = _check(
+        text,
+        locator="lines 1-9",
+        kind="party",
+        subject="Glazing lead",
+        value="Best Glass",
+        quote=quote,
+    )
+    assert _kept(right)
+    wrong = _check(
+        text,
+        locator="lines 1-9",
+        kind="party",
+        subject="Roofing lead",
+        value="Best Glass",
+        quote=quote,
+    )
+    assert _refused(wrong, "subject_unsupported")
+
+
+def test_a_words_only_table_from_a_later_part_binds_its_row() -> None:
+    # The header line is in an earlier part: the rows alone still bind.
+    text = "D-101,Acme Doors\nD-102,Best Glass\nD-103,City Steel\n"
+    wrong = _check(
+        text,
+        locator="lines 40-60",
+        kind="party",
+        subject="Vendor of door D-101",
+        value="Best Glass",
+        quote="D-102,Best Glass",
+    )
+    assert wrong.facts == ()
+
+
+def test_wrapped_prose_with_one_comma_per_line_is_no_word_table() -> None:
+    # Wrapped prose ends its sentence, so the clause still runs across lines.
+    text = "Provide 12 anchors, as listed\nin the schedule, at each door\nand frame, not required."
+    parsed = _check(
+        text, kind="quantity", subject="anchors", value="12", quote="Provide 12 anchors"
+    )
+    assert _refused(parsed, "polarity_mismatch")
+
+
+def test_wrapped_prose_with_long_cells_and_no_sentence_end_is_no_word_table() -> None:
+    # No line ends a sentence, but each comma part runs long: prose, not a list.
+    text = (
+        "Provide 12 anchors at each door frame, as listed in the schedule\n"
+        "for the east wing and the west wing, which are not required\n"
+        "for the north wing or the south wing, by the owner"
+    )
+    parsed = _check(
+        text, kind="quantity", subject="anchors", value="12", quote="Provide 12 anchors"
+    )
+    assert _refused(parsed, "polarity_mismatch")

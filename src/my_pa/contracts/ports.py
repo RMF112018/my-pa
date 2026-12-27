@@ -18894,6 +18894,12 @@ class MeetingNotebookRepository(ABC):
         """Every row of that Meeting of a standup kind, any prep version (MPI-DDEP R02)."""
 
     @abstractmethod
+    def ordinary_deliveries(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[NotebookDeliveryRecord, ...]:
+        """Every row of that Meeting's ordinary notebook, the newest prep version first."""
+
+    @abstractmethod
     def last_upload(
         self, principal_id: str, meeting_id: str, remote_path: str
     ) -> NotebookDeliveryRecord | None:
@@ -18958,6 +18964,13 @@ class NotebookDeliveryPort(ABC):
     @abstractmethod
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         """Create the folder if missing, upload replacing any same-named document; its path."""
+
+    @abstractmethod
+    def create(self, folder: str, name: str, pdf: bytes) -> str:
+        """As `put`, but a document that already has the name is never replaced.
+
+        The cloud's refusal is a `NotebookDeliveryError` like any other failure.
+        """
 
     @abstractmethod
     def stat(self, path: str) -> RemoteDocument | None:

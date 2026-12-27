@@ -16,6 +16,16 @@ each one decides, builds, checks, copies to the NAS and uploads:
   ledger shows that one was delivered (`legacy_primary`) or may have been
   (`legacy_unresolved`), for any prep version, the Meeting gets no ordinary
   notebook and its rows are left alone (`_legacy_standup`).
+* **A standup notebook is kept** (owner decision 2026-12-27, `keep_series_id`): once
+  the ordinary notebook of a Meeting of that series is delivered, or may have been,
+  nothing replaces it and the Meeting gets no second one, whatever changes: prep,
+  citations, layout, title or start (`standup_kept`). It is never uploaded with
+  `--force`. An upload in doubt (cut short, or failed after it began) is settled by
+  asking the cloud for the path it went to, never by sending again: a document there
+  is kept, no clear answer changes nothing (`standup_unresolved`), and only the
+  cloud's own "does not exist" lets the first delivery be made. Nothing is written
+  for a kept notebook: no ledger row and no NAS copy. `held` is what the status
+  output shows.
 * **Ledger** (`meeting_notebook_deliveries`): one row per (Meeting, prep
   version, kind). Every row carries `input_sha256`, a digest of everything the
   notebook is built from (`input_digest`). When it equals the row's (or, for a
@@ -181,6 +191,18 @@ def has_other_attendee(meeting: NotebookMeetingInput, self_addresses: tuple[str,
     )
 
 
+def possibly_delivered(row: NotebookDeliveryRecord) -> bool:
+    """Whether an ordinary notebook's row says that a document may exist for it.
+
+    For a standup that is kept, a failure keeps the path once its upload had begun.
+    """
+    return (
+        row.status in (NotebookDeliveryStatus.DELIVERED, NotebookDeliveryStatus.UPLOADING)
+        or row.remote_path is not None
+        or row.remote_id is not None
+    )
+
+
 def reached_no_cloud(row: NotebookDeliveryRecord) -> bool:
     """Whether a ledger row proves that its notebook was never sent.
 
@@ -233,6 +255,8 @@ class NotebookSettings:
     tick_budget: timedelta = timedelta(seconds=90)
     #: Finding 4: no replace of a delivered notebook this close to the start.
     replace_cutoff: timedelta = timedelta(minutes=15)
+    #: The MeetingSeries whose delivered notebooks are never replaced; empty: none.
+    keep_series_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +329,8 @@ class MeetingNotebookDelivery:
         self._circuit_open_until: float | None = None
         #: Held Meetings already logged by this process.
         self._held_logged: set[str] = set()
+        #: Standups whose notebook in doubt this process has found in the cloud.
+        self._found: set[str] = set()
 
     # ---- the step -------------------------------------------------------------------
 
@@ -375,7 +401,9 @@ class MeetingNotebookDelivery:
         N2) bypasses only the same-inputs shortcut, so the cloud is asked again:
         a notebook deleted on the tablet is a first delivery, and an untouched
         one is replaced outside the cutoff. The cutoff, the identity check and
-        `has_ink` all still run.
+        `has_ink` all still run. A standup that is kept is never replaced here
+        either: `recheck` only makes a new first delivery when the cloud says
+        that no earlier notebook of it is there.
         """
         with self._unit_of_work() as unit:
             meeting = unit.meeting_notebooks.meeting_input(principal_id, meeting_id)
@@ -444,6 +472,11 @@ class MeetingNotebookDelivery:
         legacy = self._legacy_standup(principal_id, meeting)
         if legacy is not None:
             return legacy
+        kept = self._kept_standup(
+            principal_id, meeting, now=now, operator=operator, deadline=deadline, recheck=recheck
+        )
+        if kept is not None:
+            return kept
         if not has_other_attendee(meeting, own):
             return self._skip(principal_id, meeting, kind, "self_only", now)
         digest = input_digest(meeting, kind, self._settings.remote_folder)
@@ -583,6 +616,96 @@ class MeetingNotebookDelivery:
                 return NotebookOutcome(meeting.meeting_id, "legacy_unresolved", row.kind)
         return None
 
+    def _keeps(self, meeting: NotebookMeetingInput) -> bool:
+        series = self._settings.keep_series_id
+        return bool(series) and meeting.meeting_series_id == series
+
+    def _unchanged(
+        self, meeting: NotebookMeetingInput, rows: tuple[NotebookDeliveryRecord, ...]
+    ) -> bool:
+        digest = input_digest(meeting, NotebookDeliveryKind.REGULAR, self._settings.remote_folder)
+        return any(
+            row.status is NotebookDeliveryStatus.DELIVERED and row.input_sha256 == digest
+            for row in rows
+        )
+
+    def held(self, principal_id: str, meeting_id: str) -> str | None:
+        """For the status output: why a standup's notebook stays as it is. Reads only."""
+        with self._unit_of_work() as unit:
+            meeting = unit.meeting_notebooks.meeting_input(principal_id, meeting_id)
+            rows = unit.meeting_notebooks.ordinary_deliveries(principal_id, meeting_id)
+        if meeting is None or not self._keeps(meeting):
+            return None
+        if any(row.status is NotebookDeliveryStatus.DELIVERED for row in rows):
+            return None if self._unchanged(meeting, rows) else "standup_kept"
+        return "standup_unresolved" if any(map(possibly_delivered, rows)) else None
+
+    def _kept_standup(
+        self,
+        principal_id: str,
+        meeting: NotebookMeetingInput,
+        *,
+        now: datetime,
+        operator: bool,
+        deadline: float | None,
+        recheck: bool,
+    ) -> NotebookOutcome | None:
+        """The outcome when a standup has, or may have, its notebook; `None`: send the first.
+
+        Every prep version's row counts, and nothing is written.
+        """
+        if not self._keeps(meeting):
+            return None
+        kind = NotebookDeliveryKind.REGULAR
+        with self._unit_of_work() as unit:
+            rows = unit.meeting_notebooks.ordinary_deliveries(principal_id, meeting.meeting_id)
+        rows = tuple(filter(possibly_delivered, rows))
+        if not rows:
+            return None
+        if any(
+            row.status is NotebookDeliveryStatus.UPLOADING and now - row.updated_at < UPLOAD_STALE
+            for row in rows
+        ):
+            return NotebookOutcome(meeting.meeting_id, "uploading", kind)
+        if not recheck:
+            if self._unchanged(meeting, rows):
+                return NotebookOutcome(meeting.meeting_id, "unchanged", kind)
+            if meeting.meeting_id in self._found or any(
+                row.status in (NotebookDeliveryStatus.DELIVERED, NotebookDeliveryStatus.SKIPPED)
+                for row in rows
+            ):
+                return self._keep_standup(meeting, "standup_kept")
+            if not operator and any(
+                row.next_attempt_at is not None and now < row.next_attempt_at for row in rows
+            ):
+                return NotebookOutcome(meeting.meeting_id, "backoff", kind)
+        paths = {row.remote_path for row in rows}
+        if self._delivery is None or None in paths:
+            return self._keep_standup(meeting, "standup_unresolved")
+        try:
+            delivery = (
+                self._delivery
+                if deadline is None
+                else self._delivery.with_time_left(deadline - self._monotonic())
+            )
+            found = any(delivery.stat(path) is not None for path in paths if path is not None)
+        except NotebookDeliveryError as error:
+            return self._keep_standup(meeting, "standup_unresolved", error.code)
+        if found:
+            self._found.add(meeting.meeting_id)
+            return self._keep_standup(meeting, "standup_kept")
+        return None
+
+    def _keep_standup(
+        self, meeting: NotebookMeetingInput, code: str, reason: str | None = None
+    ) -> NotebookOutcome:
+        """Leave the notebook alone; one log line per Meeting and code in this process."""
+        key = f"{code}:{meeting.meeting_id}"
+        if key not in self._held_logged:
+            self._held_logged.add(key)
+            self._log({"event": f"meeting_notebooks.{code}", "meeting_id": meeting.meeting_id})
+        return NotebookOutcome(meeting.meeting_id, code, NotebookDeliveryKind.REGULAR, reason)
+
     def _settled(
         self,
         principal_id: str,
@@ -686,7 +809,8 @@ class MeetingNotebookDelivery:
             with self._unit_of_work() as unit:
                 ours = unit.meeting_notebooks.last_upload(principal_id, meeting.meeting_id, target)
             if (
-                ours is None
+                self._keeps(meeting)
+                or ours is None
                 or ours.remote_id != current.document_id
                 or ours.remote_version != current.version
                 # The tablet's edits move ModifiedClient, not Version (which the real
@@ -715,7 +839,8 @@ class MeetingNotebookDelivery:
             remote_path=target,
             remote=current,
         )
-        remote = delivery.put(built.folder, built.layout.name, built.pdf)
+        send = delivery.create if self._keeps(meeting) else delivery.put
+        remote = send(built.folder, built.layout.name, built.pdf)
         try:
             identity = unbounded.stat(remote)
         except NotebookDeliveryError:
@@ -784,6 +909,8 @@ class MeetingNotebookDelivery:
             reason=reason,
             attempts=attempts,
             next_attempt_at=retry_at,
+            # Where an upload in doubt went: `_kept_standup` asks the cloud for it.
+            remote_path=row.remote_path if row is not None and self._keeps(meeting) else None,
         )
         self._log(
             {

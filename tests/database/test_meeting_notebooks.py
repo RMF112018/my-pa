@@ -73,6 +73,10 @@ class Uploader:
         )
         return f"{folder}/{name}"
 
+    def create(self, folder: str, name: str, pdf: bytes) -> str:
+        assert f"{folder}/{name}" not in self.docs
+        return self.put(folder, name, pdf)
+
     def stat(self, path: str) -> RemoteDocument | None:
         return self.docs.get(path)
 
@@ -293,6 +297,10 @@ def test_the_step_delivers_once_and_replaces_on_a_prep_change_with_a_nas_version
         (1, NotebookDeliveryStatus.DELIVERED),
         (2, NotebookDeliveryStatus.DELIVERED),
     ]
+    with world.ledger()() as unit:
+        ordinary = unit.meeting_notebooks.ordinary_deliveries(world.mine, meeting)
+        assert [row.prep_version_number for row in ordinary] == [2, 1]
+        assert unit.meeting_notebooks.ordinary_deliveries(world.theirs, meeting) == ()
 
 
 def test_a_legacy_standup_primary_of_any_prep_version_gets_no_ordinary_duplicate(
@@ -314,6 +322,7 @@ def test_a_legacy_standup_primary_of_any_prep_version_gets_no_ordinary_duplicate
         ledger = unit.meeting_notebooks
         assert ledger.standup_deliveries(world.mine, meeting) == (legacy,)
         assert ledger.standup_deliveries(world.theirs, meeting) == ()
+        assert ledger.ordinary_deliveries(world.mine, meeting) == ()
         assert ledger.latest_delivery(world.mine, meeting, NotebookDeliveryKind.REGULAR) is None
 
 

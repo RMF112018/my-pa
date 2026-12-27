@@ -24,7 +24,9 @@ and the step build, check and deliver identically.
   uploaded by two processes at once.
 * `status` lists the ledger rows of one local date (default today, in
   `MY_PA_CYCLE_SCHEDULER_TIMEZONE`): Meeting id, start, kind, prep version,
-  status (`failed:check` style), attempts, pages and remote path. No title.
+  status (`failed:check` style), attempts, pages and remote path. No title. For a
+  standup whose notebook is kept although its prep, title or time has changed, or
+  whose upload is in doubt, `held` says so (`standup_kept`, `standup_unresolved`).
 
 The Principal is the local operator (`local_principal`). Exit `0` done, `1`
 refused or failed, `2` usage.
@@ -95,6 +97,11 @@ def notebook_settings(settings: Settings) -> NotebookSettings:
         workspace_id=settings.meeting_notebooks_workspace_id,
         tick_budget=timedelta(seconds=settings.meeting_notebooks_tick_budget_s),
         replace_cutoff=timedelta(minutes=settings.meeting_notebooks_replace_cutoff_minutes),
+        keep_series_id=(
+            settings.meeting_notebooks_standup_series_id
+            if settings.meeting_notebooks_keep_standup
+            else ""
+        ),
     )
 
 
@@ -223,6 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         for entry in entries:
             record = entry.record
+            kept = service.held(principal, record.meeting_id)
             status = record.status.value
             if record.reason_code:
                 status = f"{status}:{record.reason_code}"
@@ -237,6 +245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "pages": record.page_count,
                     "remote_path": record.remote_path,
                     "updated_at": record.updated_at.isoformat(),
+                    **({} if kept is None else {"held": kept}),
                 }
             )
         return 0

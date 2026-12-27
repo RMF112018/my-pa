@@ -41,7 +41,9 @@ nothing else:
   the archive holds any `*.rm` page file (one per inked page). The service
   never calls `put` over ink. The delivery never uses `--content-only`: a
   rebuilt PDF would shift the page layout under the ink. The folder is
-  created, component by component, only when `stat` says it is missing.
+  created, component by component, only when `stat` says it is missing. `create`
+  is the same upload without `--force`, for a standup's one notebook: it never
+  replaces anything.
 * **Writing back (WP-RMNT-2)** adds three verbs and still never `--force`:
   `put --content-only <name>.pdf <folder>` replaces the PDF of an existing
   document and keeps its `.content`, page ids and `.rm` files (the
@@ -362,6 +364,13 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             return _only_file(Path(work), (".pdf",), "annotations_unreadable")
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
+        return self._put(folder, name, pdf, "--force")
+
+    def create(self, folder: str, name: str, pdf: bytes) -> str:
+        """`put` without `--force`: rmapi v0.0.35 refuses a name that is taken."""
+        return self._put(folder, name, pdf)
+
+    def _put(self, folder: str, name: str, pdf: bytes, *flags: str) -> str:
         folder = _checked_folder(folder)
         name = _checked_name(name)
         self._ensure_folder(folder)
@@ -369,9 +378,7 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             local = Path(work) / f"{name}.pdf"
             local.write_bytes(pdf)
             local.chmod(0o600)
-            self._checked_call(
-                ("put", "--force", str(local), folder), targets=(folder, f"{name}.pdf")
-            )
+            self._checked_call(("put", *flags, str(local), folder), targets=(folder, f"{name}.pdf"))
         return f"{folder}/{name}"
 
     # ---- writing back (WP-RMNT-2) ----------------------------------------------------

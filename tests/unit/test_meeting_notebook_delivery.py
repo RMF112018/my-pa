@@ -200,7 +200,7 @@ class FakeUploader:
         self.docs[path] = RemoteDocument(f"doc-{len(self.puts)}", 0, "2026-12-04T14:00:00Z")
         return path
 
-    def create(self, folder: str, name: str, pdf: bytes) -> str:
+    def put_new(self, folder: str, name: str, pdf: bytes) -> str:
         self.creates.append(name)
         if f"{folder}/{name}" in self.docs:
             raise NotebookDeliveryError("rmapi_error", "entry already exists")

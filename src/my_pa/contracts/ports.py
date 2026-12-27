@@ -18966,7 +18966,7 @@ class NotebookDeliveryPort(ABC):
         """Create the folder if missing, upload replacing any same-named document; its path."""
 
     @abstractmethod
-    def create(self, folder: str, name: str, pdf: bytes) -> str:
+    def put_new(self, folder: str, name: str, pdf: bytes) -> str:
         """As `put`, but a document that already has the name is never replaced.
 
         The cloud's refusal is a `NotebookDeliveryError` like any other failure.

@@ -41,7 +41,7 @@ nothing else:
   the archive holds any `*.rm` page file (one per inked page). The service
   never calls `put` over ink. The delivery never uses `--content-only`: a
   rebuilt PDF would shift the page layout under the ink. The folder is
-  created, component by component, only when `stat` says it is missing. `create`
+  created, component by component, only when `stat` says it is missing. `put_new`
   is the same upload without `--force`, for a standup's one notebook: it never
   replaces anything.
 * **Writing back (WP-RMNT-2)** adds three verbs and still never `--force`:
@@ -366,7 +366,7 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         return self._put(folder, name, pdf, "--force")
 
-    def create(self, folder: str, name: str, pdf: bytes) -> str:
+    def put_new(self, folder: str, name: str, pdf: bytes) -> str:
         """`put` without `--force`: rmapi v0.0.35 refuses a name that is taken."""
         return self._put(folder, name, pdf)
 

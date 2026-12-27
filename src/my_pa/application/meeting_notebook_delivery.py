@@ -839,8 +839,10 @@ class MeetingNotebookDelivery:
             remote_path=target,
             remote=current,
         )
-        send = delivery.create if self._keeps(meeting) else delivery.put
-        remote = send(built.folder, built.layout.name, built.pdf)
+        if self._keeps(meeting):
+            remote = delivery.put_new(built.folder, built.layout.name, built.pdf)
+        else:
+            remote = delivery.put(built.folder, built.layout.name, built.pdf)
         try:
             identity = unbounded.stat(remote)
         except NotebookDeliveryError:

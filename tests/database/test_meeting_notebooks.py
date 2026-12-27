@@ -73,7 +73,7 @@ class Uploader:
         )
         return f"{folder}/{name}"
 
-    def create(self, folder: str, name: str, pdf: bytes) -> str:
+    def put_new(self, folder: str, name: str, pdf: bytes) -> str:
         assert f"{folder}/{name}" not in self.docs
         return self.put(folder, name, pdf)
 

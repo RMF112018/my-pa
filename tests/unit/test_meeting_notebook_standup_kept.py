@@ -213,13 +213,13 @@ def test_a_document_that_has_the_name_already_is_never_replaced(world: World) ->
     # One that appears between the look and the upload: the cloud refuses, and it is kept.
     second = World(world.root, keep_series_id=SERIES)
     _standup(second)
-    inner = second.uploader.create
+    inner = second.uploader.put_new
 
     def late(folder: str, name: str, pdf: bytes) -> str:
         second.uploader.docs[PATH] = other
         return inner(folder, name, pdf)
 
-    second.uploader.create = late  # type: ignore[method-assign]
+    second.uploader.put_new = late  # type: ignore[method-assign]
     assert second.run() == {"failed": 1}
     second.now += 2 * MINUTE
     assert second.run() == {"standup_kept": 1}
@@ -253,7 +253,7 @@ def test_create_never_uses_force_and_a_taken_name_is_refused(tmp_path: Path) -> 
     (tmp_path / "home").mkdir()
     fake = FakeRmapi(tmp_path / "home")
     cloud = fake.delivery()
-    assert cloud.create("/TBR/TBR Meetings", "one", b"%PDF-1") == "/TBR/TBR Meetings/one"
+    assert cloud.put_new("/TBR/TBR Meetings", "one", b"%PDF-1") == "/TBR/TBR Meetings/one"
     puts = [call["args"] for call in fake.calls() if call["args"][0] == "put"]
     assert len(puts) == 1
     assert "--force" not in puts[0]

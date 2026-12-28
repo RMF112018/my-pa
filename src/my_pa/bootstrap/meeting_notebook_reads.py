@@ -59,6 +59,7 @@ def notebook_read_settings(settings: Settings) -> NotebookReadSettings:
         workspace_id=settings.meeting_notebooks_workspace_id,
         timezone=settings.cycle_scheduler_timezone,
         run_budget=timedelta(seconds=settings.notebook_reads_run_budget_s),
+        days_root=settings.report_notebooks_days_root,
     )
 
 
@@ -153,6 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "read_id": read.read_id,
                     "meeting_id": read.meeting_id,
+                    "operating_date": read.operating_date,
                     "version": read.version,
                     "ink_pages": list(read.ink_pages),
                     "status": read.status.value,

@@ -84,6 +84,8 @@ handwriting recognition.
 The manual `Annotated/{date}/` flat files and `manifest.json` from the
 2026-12-04 pilot are left as they are; versioned folders supersede them.
 
+The daily report's notebook is read by the same step: section 10.
+
 ## 2. Settings
 
 | Variable | Default | Meaning |
@@ -370,3 +372,43 @@ Each runs every guard of its step once, now. Refusals: `target_mismatch`,
 Set both switches `false` and recreate the scheduler. Appended pages and inserted
 summaries stay in the notebooks; each original of a summary insert is in the
 archive folder.
+
+## 10. The daily report's notebook (SCI-EB action feedback R01)
+
+**UNEXECUTED / OPERATOR-GATED**, like everything above. The same step, lock, budget, client
+capabilities and grants; no second watcher. It works only where migration `c7e2a94d1f36` is
+applied and `report_notebook_deliveries` has delivered days.
+
+* **Which notebooks.** Every delivered daily notebook, for as long as it exists: the 7
+  newest in every run, of the older ones the 7 looked at longest ago. It is known by the
+  document ID and PDF digest of its delivery; a document of the same name that is another
+  one is not read (`foreign_document`).
+* **Which pages.** Only pages whose ink changed since they were last read. The `pages` answer
+  gives each page's printed text beside its image: only handwriting is transcribed, and what
+  is typed again from the printed text is dropped. An entry's `row` is the action's number.
+* **What a note belongs to.** At delivery the worker keeps `NOTEBOOK/ANCHORS.json` beside the
+  PDF: where each numbered action is printed. After a transcription is submitted, the next
+  run writes `feedback-{transcription id}.json` beside it: each note, the action it is tied
+  to, and what it asks. A note is **held with a question**, never guessed, when its row, its
+  words or its date are in doubt, when it names several actions or none, when ink was
+  erased or struck out, or when the page image cannot be laid over the printed one. The next
+  morning's `plan` prints the questions, and prints each again until it is settled. Ink wiped
+  before it was transcribed makes that read stale: it is never used.
+* **What a note can do.** It is the owner's word and no proof. "Done" on the owner's own
+  action takes it off the open list as reported by the owner; on another person's work or on
+  an official record (RFI, submittal, permit) it changes no status.
+* **Never.** Nothing is written into a daily notebook: no append, no summary page, no
+  replacement (`not_a_meeting`; the table refuses it too).
+* **Logs.** Counts and closed codes only: `feedback_without_anchors` (the day has no anchors
+  file), `feedback_anchors_mismatch` (it is of another PDF), `foreign_document`.
+
+Not shown yet with a real tablet: that `rmapi geta` draws the printed page and the ink where
+the anchors say. Read one real marked page and compare before relying on row binding; until
+then a page that does not lie on its printed one holds every note on it.
+
+The migration's downgrade refuses while a daily read exists.
+
+**Going back.** Turn the notebook step and the reads off, or install a corrected image. Do not
+go back to an image from before `c7e2a94d1f36` once a daily read exists: that image never sees
+the daily reads, but its readiness check (`apps/cli/health.py`) needs the database at its own
+revision and answers `not_at_head`.

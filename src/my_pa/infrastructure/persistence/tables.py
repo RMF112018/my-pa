@@ -16382,6 +16382,8 @@ report_notebook_deliveries = Table(
 #: new ink set makes the next version and the older read `stale`. Mutable: the
 #: status moves as a client submits and (RMNT-2) the append step runs.
 NOTEBOOK_READ_STATUSES: Final = frozenset({"pending", "transcribed", "appended", "stale", "failed"})
+#: What a read is of: a Meeting's notebook, or the daily report's.
+NOTEBOOK_READ_SOURCES: Final = frozenset({"meeting", "daily_report"})
 #: WP-RMNT-2: where an inserted Plaud summary came from (`external`: a notebook
 #: whose page 1 already carried one, inserted by hand; never rewritten).
 NOTEBOOK_SUMMARY_SOURCES: Final = frozenset({"note_version", "transcript_folder", "external"})
@@ -16391,7 +16393,7 @@ meeting_notebook_reads = Table(
     METADATA,
     Column("read_id", Text, nullable=False),
     Column("principal_id", Text, nullable=False),
-    Column("meeting_id", Text, nullable=False),
+    Column("meeting_id", Text),
     Column("remote_path", Text, nullable=False),
     Column("notebook_name", Text, nullable=False),
     Column("version", Integer, nullable=False),
@@ -16419,7 +16421,31 @@ meeting_notebook_reads = Table(
     Column("appended_first_page", Integer),
     Column("appended_page_count", Integer),
     Column("appended_at", DateTime(timezone=True)),
+    #: `c7e2a94d1f36`: a daily report's notebook instead of a Meeting's.
+    Column("source_kind", Text, nullable=False, server_default=text("'meeting'")),
+    Column("operating_date", Date),
+    Column("daily_pages", JSONB),
     PrimaryKeyConstraint("read_id", name="meeting_notebook_reads_pkey"),
+    _one_of("source_kind", NOTEBOOK_READ_SOURCES, name="a_notebook_read_source_is_known"),
+    CheckConstraint(
+        "(source_kind = 'meeting') = (meeting_id IS NOT NULL) "
+        "AND (source_kind = 'daily_report') = (operating_date IS NOT NULL) "
+        "AND (source_kind = 'daily_report') = (daily_pages IS NOT NULL)",
+        name="a_notebook_read_is_of_one_source",
+    ),
+    CheckConstraint(
+        "source_kind = 'meeting' OR status <> 'appended'",
+        name="a_daily_notebook_read_is_never_appended",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "operating_date"],
+        [
+            f"{SCHEMA}.report_notebook_deliveries.principal_id",
+            f"{SCHEMA}.report_notebook_deliveries.operating_date",
+        ],
+        ondelete="RESTRICT",
+        name="a_daily_notebook_read_belongs_to_a_delivered_day",
+    ),
     _is_identifier("read_id", IdKind.NOTEBOOK_READ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
     _is_identifier("meeting_id", IdKind.MEETING),

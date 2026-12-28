@@ -614,11 +614,13 @@ class NotebookWriter:
     def _append_one(
         self, principal_id: str, read: NotebookReadRecord, deadline: float
     ) -> WriteOutcome:
-        path = read.remote_path
+        path, meeting_id = read.remote_path, read.meeting_id
+        if meeting_id is None:
+            return WriteOutcome(path, "not_a_meeting")  # a daily report's: only ever read
         folder, name = _split(path)
         with self._sessions() as store:
             state = store.write_state(principal_id, path) or NotebookWriteState(
-                remote_path=path, meeting_id=read.meeting_id
+                remote_path=path, meeting_id=meeting_id
             )
             own = store.own_page_ids(principal_id, path)
             latest = store.latest_transcription(principal_id, read.read_id)
@@ -821,11 +823,13 @@ class NotebookWriter:
     def _summary_one(
         self, principal_id: str, notebook: DueNotebook, deadline: float
     ) -> WriteOutcome:
-        path = notebook.remote_path
+        path, meeting_id = notebook.remote_path, notebook.meeting_id
+        if meeting_id is None:
+            return WriteOutcome(path, "not_a_meeting")
         folder, name = _split(path)
         with self._sessions() as store:
             state = store.write_state(principal_id, path) or NotebookWriteState(
-                remote_path=path, meeting_id=notebook.meeting_id
+                remote_path=path, meeting_id=meeting_id
             )
             own = store.own_page_ids(principal_id, path)
         if state.blocked_reason is not None or state.summary_blocked_reason is not None:
@@ -834,7 +838,7 @@ class NotebookWriter:
             # rmapi's `mv` globs its source: such a name is never moved.
             self._summary_block(principal_id, state, "name_unsupported")
             return WriteOutcome(path, "name_unsupported")
-        found = self._summary(principal_id, notebook.meeting_id)
+        found = self._summary(principal_id, meeting_id)
         if found is None:
             return WriteOutcome(path, "no_summary")
         source, markdown = found

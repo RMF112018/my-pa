@@ -27,6 +27,7 @@ from tests.database.test_project_document_enrichment_migration import (
     _seed,
     _tables,
 )
+from tests.pins import ALEMBIC_HEAD
 
 pytestmark = pytest.mark.database
 
@@ -64,11 +65,11 @@ def _scalar(engine: Engine, statement: str) -> object:
         return connection.execute(text(statement)).scalar_one()
 
 
-def test_the_revision_is_on_its_parent_and_the_head() -> None:
+def test_the_revision_is_on_its_parent_and_the_chain_has_one_head() -> None:
     scripts = ScriptDirectory.from_config(_config())
     script = scripts.get_revision(REVISION)
     assert script is not None and script.down_revision == PREVIOUS
-    assert scripts.get_heads() == [REVISION]
+    assert scripts.get_heads() == [ALEMBIC_HEAD]
 
 
 def test_the_revision_adds_the_column_to_existing_rows_and_no_table(

@@ -1,0 +1,526 @@
+"""The daily report's body, notebook and readiness gate (delivery contract R06): pure parts.
+
+Every name and number is fictional. The renderer is the real one (skipped without DejaVu).
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import io
+import json
+import re
+import subprocess
+import sys
+import zipfile
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
+import pytest
+
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Line, Rect, Text
+from my_pa.domain.meeting.notebook_enriched import ContentHoldError, build_coded_notebook
+from my_pa.domain.reports.daily_brief import (
+    DailyBriefHold,
+    Preflight,
+    RegisterRef,
+    ReportRef,
+    admit,
+    canonical,
+    client_intent_id,
+    day_times,
+    is_operating_day,
+    notebook_of,
+    report_title,
+)
+from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
+from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
+from my_pa.infrastructure.meeting_notebooks.render import page_texts
+from tests.daily_brief_fixtures import DAY, RUN, day_files, projection
+from tests.meeting_notebook_fixtures import MEETING, notebook_fonts, notebook_pdf
+
+ROOT = "DAYS/2027-02-09"
+NOW = day_times(DAY).cutoff + timedelta(minutes=80)
+
+
+def _one(*blocks: dict[str, Any], topics: int = 1, sections: int = 1) -> dict[str, Any]:
+    names = [f"Part {n}" for n in range(1, sections + 1)]
+    return {
+        "schema": "tbr-daily-projection/1.0",
+        "operating_date": DAY.isoformat(),
+        "topics": [
+            {
+                "title": f"Topic {n}",
+                "summary": "What to look at first today.",
+                "section": names[n % sections],
+            }
+            for n in range(topics)
+        ],
+        "sections": [
+            {"title": name, "blocks": list(blocks) or [{"type": "text", "text": "Body."}]}
+            for name in names
+        ],
+    }
+
+
+def _draw(value: dict[str, Any], *, limited: bool = False) -> Any:  # noqa: ANN401
+    return notebook_of(DAY, compose(value, day=DAY).body, notebook_pdf().measure, limited=limited)
+
+
+def _bars(**changes: Any) -> dict[str, Any]:  # noqa: ANN401
+    return {
+        "type": "chart",
+        "kind": "horizontal-bar",
+        "title": "Costs",
+        "unit": "USD",
+        "category": "Item",
+        "series": ["Cost"],
+        "rows": [["Before", "342766.91"], ["After", "422766.91"]],
+    } | changes
+
+
+# --- the body ------------------------------------------------------------------------------
+
+
+def test_the_body_is_the_projection_word_for_word_and_the_same_each_time() -> None:
+    value = projection()
+    first, second = compose(value, day=DAY), compose(copy.deepcopy(value), day=DAY)
+    assert first == second
+    assert first.body.startswith(
+        '<!-- notebook:document {"version": "1.0"} -->\n# TBR Daily Executive Briefing\n'
+    )
+    placed = [p for s in value["sections"] for b in s["blocks"] for p in b.get("placements", [])]
+    assert [p.placement for p in first.placements] == placed
+    assert len(placed) == 1 + 8 + 13 + 36 + 40 + 20
+    for section in value["sections"]:
+        for block in section["blocks"]:
+            if block["type"] == "entry":
+                assert block["title"].replace("|", "\\|") in first.body
+                assert block["text"].strip() in first.body
+
+
+@pytest.mark.parametrize(
+    ("block", "code"),
+    [
+        ({"type": "video"}, "unknown_block"),
+        ({"type": "text", "text": ""}, "empty_text"),
+        ({"type": "text", "text": "x", "colour": "red"}, "wrong_fields"),
+        ({"type": "text", "text": "See <!-- notebook:page-break -->"}, "layout_code_in_text"),
+        ({"type": "text", "text": "From mtg_ABCDEFGH12345678 today"}, "machine_identifier"),
+        ({"type": "table", "headers": ["A", "B"], "rows": [["only one"]]}, "table_row_width"),
+        ({"type": "table", "headers": ["A", "A"], "rows": [["1", "2"]]}, "table_headers"),
+        (_bars(rows=[["Before", "Unknown"]]), "chart_value"),
+        (_bars(rows=[["Before", "NaN"]]), "chart_value"),
+        (_bars(rows=[["Before", "1e3"]]), "chart_value"),
+        (_bars(rows=[["Before", 3]]), "chart_value"),
+        (_bars(kind="pie"), "unknown_chart"),
+        ({"type": "callout", "kind": "party", "title": "T", "lines": ["x"]}, "unknown_callout"),
+        ({"type": "heading", "text": "T", "level": 2}, "heading_level"),
+    ],
+)
+def test_what_cannot_be_said_exactly_is_refused(block: dict[str, Any], code: str) -> None:
+    with pytest.raises(ProjectionError) as refused:
+        compose(_one(block), day=DAY)
+    assert refused.value.code == code
+
+
+def test_a_projection_is_of_one_day_and_places_an_item_once() -> None:
+    with pytest.raises(ProjectionError, match="another_day"):
+        compose(projection(), day=DAY + timedelta(days=1))
+    twice = {"type": "text", "text": "x", "placements": ["one"]}
+    with pytest.raises(ProjectionError, match="placed_twice"):
+        compose(_one(twice, twice), day=DAY)
+    lost = _one()
+    lost["topics"][0]["section"] = "Nowhere"
+    with pytest.raises(ProjectionError, match="topic_without_its_section"):
+        compose(lost, day=DAY)
+    with pytest.raises(ProjectionError, match="too_many_topics"):
+        compose(_one(topics=11), day=DAY)
+
+
+def test_text_that_looks_like_markdown_stays_text() -> None:
+    said = "Use A|B, <5 days, [draft] *note*, snake_case and `tick`"
+    table = {"type": "table", "headers": ["Name", "Text"], "rows": [["a|b", said]]}
+    drawn = _draw(_one({"type": "text", "text": said}, table, {"type": "text", "text": "# 3"}))
+    words = [t.text for page in drawn.layout.pages for t in page.operations if isinstance(t, Text)]
+    text = " ".join(words)
+    for word in ("A|B,", "<5", "[draft]", "a|b", "# 3"):
+        assert word in text
+
+
+def test_a_source_says_so_once() -> None:
+    said = [
+        {"type": "source", "text": "Source: One."},
+        {"type": "source", "text": "Two."},
+        {"type": "entry", "title": "T", "text": "x", "reference": "Source: Three."},
+    ]
+    lines = compose(_one(*said), day=DAY).body.splitlines()
+    assert [line for line in lines if "Source" in line] == [
+        "Source: One.",
+        "Source: Two.",
+        "Source: Three.",
+    ]
+
+
+# --- the notebook --------------------------------------------------------------------------
+
+
+def test_the_whole_day_is_drawn_linked_and_checked() -> None:
+    composed = compose(projection(), day=DAY)
+    drawn = _draw(projection(), limited=True)
+    layout = drawn.layout
+    assert layout.name == "2027-02-09 - TBR Daily Executive Briefing"
+    assert len(drawn.brief.blocks) == composed.blocks == len(drawn.block_pages)
+    renderer = notebook_pdf()
+    pdf = renderer.render(layout)
+    assert pdf == renderer.render(layout)
+    size = (PAGE_WIDTH, PAGE_HEIGHT)
+    count = len(layout.pages)
+    assert (
+        renderer.check(layout, pdf, pdf, expected_pages=count, page_size=size, regular=True) == ()
+    )
+    document = pdfium.PdfDocument(pdf)
+    texts = [[t.text for t in page_texts(document[n])] for n in range(count)]
+    # From the PDF itself, not from the layout: every word of the body was drawn.
+    assert missing_words(drawn.brief, [t for page in texts for t in page]) == ()
+    for name, page in layout.section_pages:
+        assert name in texts[page - 1], (name, page)
+    outline = [(i.get_title(), i.get_dest().get_index() + 1) for i in document.get_toc()]
+    assert outline == [("Notes and key topics", 1), *layout.section_pages]
+    # Every placed item is on the page the map says.
+    for placement in composed.placements:
+        first, last = drawn.block_pages[placement.first][0], drawn.block_pages[placement.last][1]
+        assert 2 <= first <= last <= count
+    entry = next(p for p in composed.placements if p.placement == "action-HB-030")
+    assert any("HB-030" in text for text in texts[drawn.block_pages[entry.first][0] - 1])
+
+
+def test_links_open_the_printed_pages() -> None:
+    drawn = _draw(projection())
+    document = pdfium.PdfDocument(notebook_pdf().render(drawn.layout))
+    pages = dict(drawn.layout.section_pages)
+
+    def targets(number: int) -> list[int]:
+        page, at, found = document[number - 1], pdfium_c.c_int(0), []
+        link = pdfium_c.FPDF_LINK()
+        while pdfium_c.FPDFLink_Enumerate(page.raw, at, link):
+            dest = pdfium_c.FPDFLink_GetDest(document.raw, link)
+            found.append(pdfium_c.FPDFDest_GetDestPageIndex(document.raw, dest) + 1)
+        return found
+
+    assert targets(1) == [pages[topic.target] for topic in drawn.brief.topics]
+    assert sorted(targets(2)) == sorted(list(pages.values())[1:])
+    printed = " ".join(t.text for t in drawn.layout.pages[0].operations if isinstance(t, Text))
+    assert re.findall(r"p\. (\d+)", printed) == [str(pages[t.target]) for t in drawn.brief.topics]
+
+
+def test_ten_topics_fit_beside_the_same_writing_space_as_a_meeting() -> None:
+    page = _draw(_one(topics=10, sections=10)).layout.pages[0]
+    meeting = build_coded_notebook(
+        MEETING,
+        '<!-- notebook:document {"version":"1.0"} -->\n# T\n## Key topics\n### A\nSummary.\n'
+        "Detail: One\n## One\nText.\n",
+        notebook_pdf().measure,
+        brief_sha256=None,
+    ).pages[0]
+
+    def writing(operations: Any) -> list[Any]:  # noqa: ANN401
+        return [
+            op
+            for op in operations
+            if (isinstance(op, Line) and op.x1 == 268 and op.width == 0.38)
+            or (isinstance(op, Rect) and op.width == 6)
+        ]
+
+    assert writing(page.operations) == writing(meeting.operations)
+    assert len(writing(page.operations)) == 22 + 10 + 10
+    assert len(page.links) == 10
+
+
+def test_a_meeting_still_has_nine_topics_at_most() -> None:
+    body = compose(_one(topics=10), day=DAY).body
+    with pytest.raises(ContentHoldError, match="number_of_topics"):
+        build_coded_notebook(MEETING, body, notebook_pdf().measure, brief_sha256=None)
+
+
+@pytest.mark.parametrize(
+    ("block", "code"),
+    [
+        (_bars(rows=[[f"Item {n}", "1"] for n in range(13)]), "chart_not_drawable"),
+        (_bars(rows=[["Same", "1"], ["Same", "2"]]), "chart_not_drawable"),
+        (_bars(kind="stacked-bar", rows=[["All", "-1"]]), "chart_not_drawable"),
+        (_bars(kind="stacked-bar", rows=[["All", "0"]]), "chart_not_drawable"),
+        (
+            _bars(
+                kind="range-bar", series=["Low", "High"], rows=[["A", "1191168.00", "1394188.25"]]
+            ),
+            "chart_not_drawable",
+        ),
+        (
+            _bars(kind="range-bar", series=["Low", "High"], rows=[["A", "2", "1"]]),
+            "chart_not_drawable",
+        ),
+    ],
+)
+def test_a_chart_that_cannot_be_drawn_holds_the_notebook(block: dict[str, Any], code: str) -> None:
+    with pytest.raises(ContentHoldError) as held:
+        _draw(_one(block))
+    assert held.value.code == code
+
+
+def test_a_chart_prints_every_digit_of_its_table() -> None:
+    share = _bars(title="Shares", unit="%", rows=[["Model", "83.959"], ["Paid", "-0.5"]])
+    parts = _bars(
+        kind="stacked-bar",
+        title="All",
+        unit="items",
+        series=["Open", "Shut"],
+        rows=[["Now", "23", "34"]],
+    )
+    drawn = _draw(_one(_bars(), share, parts))
+    texts = {t.text for t in drawn.layout.pages[1].operations if isinstance(t, Text)}
+    assert {"$342,766.91", "$422,766.91", "83.959%", "-0.5%", "Open: 23", "Shut: 34"} <= texts
+    assert "All: Now, 57 items" in texts
+
+
+def test_a_body_of_another_title_or_with_a_broken_code_holds() -> None:
+    body, measure = compose(_one(_bars()), day=DAY).body, notebook_pdf().measure
+    for old, new, code in (
+        ("# TBR Daily Executive Briefing", "# Another title", "title_is_not_the_report"),
+        ('"version": "1.0"', '"version": "9.0"', "unknown_version"),
+        ("notebook:chart {", "notebook:grafic {", "unknown_code"),
+        ('"data": "next-table"', '"data": "next-table", "data": "x"', "bad_code"),
+        ("Detail: Part 1", "Detail: Part 9", "topic_without_its_section"),
+    ):
+        assert old in body
+        with pytest.raises(ContentHoldError) as held:
+            notebook_of(DAY, body.replace(old, new), measure, limited=False)
+        assert held.value.code == code
+
+
+def test_a_long_table_repeats_its_header_and_keeps_every_row() -> None:
+    rows = [[f"Row {n}", "word " * (n % 40 + 1)] for n in range(300)]
+    drawn = _draw(_one({"type": "table", "headers": ["Name", "Text"], "rows": rows}))
+    pages = [[t.text for t in p.operations if isinstance(t, Text)] for p in drawn.layout.pages[1:]]
+    assert len(pages) > 5 and all("Name" in page and len(page) > 6 for page in pages)
+    assert [t for page in pages for t in page if t.startswith("Row ")] == [r[0] for r in rows]
+
+
+# --- the calendar --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("day", "operating"),
+    [
+        ("2026-12-28", True),
+        ("2026-12-24", False),
+        ("2026-12-25", False),
+        ("2026-12-26", False),
+        ("2026-12-31", False),
+        ("2027-01-01", False),
+        ("2027-05-31", False),
+        ("2027-07-05", False),
+        ("2027-07-02", True),
+        ("2027-09-06", False),
+        ("2027-11-25", False),
+        ("2027-11-26", False),
+        ("2027-12-24", False),
+        ("2027-12-27", True),
+        # New Year's Day 2028 is a Saturday: kept on the Friday, in the year before.
+        ("2027-12-31", False),
+        ("2026-07-03", False),
+    ],
+)
+def test_operating_days(day: str, operating: bool) -> None:
+    assert is_operating_day(date.fromisoformat(day)) is operating
+
+
+def test_the_days_moments_follow_new_york_through_the_clock_change() -> None:
+    winter, summer = day_times(date(2027, 3, 12)), day_times(date(2027, 3, 15))
+    assert winter.cutoff == datetime(2027, 3, 12, 7, 45, tzinfo=UTC)
+    assert summer.cutoff == datetime(2027, 3, 15, 6, 45, tzinfo=UTC)
+    assert summer.recovery_stops - summer.cutoff == timedelta(hours=2, minutes=45)
+    assert client_intent_id(DAY) == "tbr-briefing-2027-02-09"
+    assert report_title(DAY) == "TBR Daily Executive Briefing - Tuesday, February 9, 2027"
+
+
+# --- the gate ------------------------------------------------------------------------------
+
+
+def _files(**changes: Any) -> tuple[bytes, bytes, dict[str, Any]]:  # noqa: ANN401
+    values: dict[str, Any] = {
+        "report": ReportRef("grpt_Fictional01", "grver_Fictional01", 1, "a" * 64, "b" * 64, 9),
+        "action_register": RegisterRef("grpt_Fictional02", "grver_Fictional02", 4, "c" * 64),
+        "pulse_register": RegisterRef("grpt_Fictional03", "grver_Fictional03", 4, "d" * 64),
+        "preflight": Preflight(PROFILE, "e" * 64, 19),
+        "projection_bytes": b"{}",
+        "placed": 5,
+    }
+    return day_files(ROOT, **(values | changes))
+
+
+def _again(manifest: dict[str, Any], **ready_changes: Any) -> tuple[bytes, bytes]:  # noqa: ANN401
+    """READY for a changed manifest, both consistent with each other."""
+    from my_pa.domain.reports.daily_brief import ready_document
+    from tests.daily_brief_fixtures import file_ref
+
+    data = canonical(manifest)
+    ref = file_ref(ROOT, "RUNS/20270209-R06-FICTIONAL/MANIFEST.json", data)
+    ready = ready_document(manifest, manifest_ref=ref, ready_at=NOW - timedelta(minutes=10))
+    return canonical(ready | ready_changes), data
+
+
+def test_a_whole_day_is_admitted_and_a_late_one_says_so() -> None:
+    ready, manifest, _ = _files()
+    admitted = admit(ready, manifest, day=DAY, root=ROOT, now=NOW)
+    assert admitted.report.version_id == "grver_Fictional01" and not admitted.late
+    late_at = day_times(DAY).publish_by + timedelta(seconds=1)
+    ready, manifest, _ = _files(ready_at=late_at)
+    assert admit(ready, manifest, day=DAY, root=ROOT, now=late_at).late
+
+
+def _change(path: str, value: Any) -> Any:  # noqa: ANN401
+    def change(manifest: dict[str, Any]) -> None:
+        *parents, last = path.split(".")
+        at: Any = manifest
+        for name in parents:
+            at = at[name]
+        if value is None:
+            del at[last]
+        else:
+            at[last] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "code"),
+    [
+        ("lanes.MEETINGS", None, "research_lanes"),
+        ("lanes.MEETINGS.status", "RUNNING", "research_not_finished"),
+        ("lanes.EXTRA", {"status": "COMPLETE"}, "research_lanes"),
+        ("lanes.MEETINGS.receipt.path", "DAYS/2027-02-08/x.json", "research_lanes"),
+        ("synthesis.receipt", None, "synthesis"),
+        ("coverage.placed", 4, "coverage"),
+        ("coverage.placed", 0, "coverage"),
+        ("correspondence", {"status": "QUALIFIED", "limitation": None}, "correspondence"),
+        ("correspondence.status", "MISSING", "correspondence"),
+        ("limitations", [], "limitation_not_said"),
+        ("qa.status", "FAIL", "qa"),
+        ("composer", "another/1", "another_renderer"),
+        ("preflight.profile", "another/1", "another_renderer"),
+        ("preflight.pages", 0, "preflight"),
+        ("report.version_id", "latest", "report_reference"),
+        ("report.report_id", "mtg_Fictional01", "report_reference"),
+        ("report.body_sha256", "short", "report_reference"),
+        ("action_register.content_sha256", "short", "register_reference"),
+        ("cutoff_at", "2027-02-09T07:46:00+00:00", "cutoff_time"),
+        ("schema", "tbr-daily-manifest/0.9", "manifest_fields"),
+        ("run_id", "x", "run_id"),
+        ("email", "someone", "manifest_fields"),
+    ],
+)
+def test_a_day_that_is_not_whole_is_held(path: str, value: Any, code: str) -> None:  # noqa: ANN401
+    _, _, manifest = _files()
+    _change(path, value)(manifest)
+    ready, data = _again(manifest)
+    with pytest.raises(DailyBriefHold) as held:
+        admit(ready, data, day=DAY, root=ROOT, now=NOW)
+    assert held.value.code == code
+
+
+def test_a_ready_of_another_kind_day_or_moment_is_held() -> None:
+    _, _, manifest = _files()
+    old = {"schema_version": "1.4", "delivery_contract_revision": "R05", "status": "READY"}
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"delivery_contract_revision": "R05"}, "another_delivery_contract"),
+        ({"schema_version": "1.4"}, "another_delivery_contract"),
+        ({"operating_date": "2027-02-08"}, "another_day"),
+        ({"timezone": "UTC"}, "another_day"),
+        ({"status": "PROVISIONAL"}, "not_ready"),
+        ({"status": "READY"}, "limitations"),
+        ({"html": {}}, "ready_fields"),
+        ({"ready_at": "2027-02-09T07:45:00+00:00"}, "ready_time"),
+        ({"ready_at": "2027-02-09T10:30:01+00:00"}, "ready_time"),
+        ({"ready_at": "2027-02-09T09:00:00"}, "ready_time"),
+        ({"ready_at": (NOW + timedelta(seconds=1)).isoformat()}, "ready_time"),
+        ({"run_id": "20270209-R06-ANOTHER"}, "ready_and_manifest_differ"),
+    ]
+    for changes, code in cases:
+        ready, data = _again(manifest, **changes)
+        with pytest.raises(DailyBriefHold) as held:
+            admit(ready, data, day=DAY, root=ROOT, now=NOW)
+        assert held.value.code == code, changes
+    for raw in (json.dumps(old).encode(), b"[]", b"{", b'{"a":1,"a":2}'):
+        with pytest.raises(DailyBriefHold):
+            admit(raw, b"", day=DAY, root=ROOT, now=NOW)
+    ready, data = _again(manifest)
+    with pytest.raises(DailyBriefHold, match="manifest_mismatch"):
+        admit(ready, data + b" ", day=DAY, root=ROOT, now=NOW)
+
+
+# --- the producer's kit --------------------------------------------------------------------
+
+
+def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[2] / "scripts" / "build_daily_brief_kit.py"
+    spec = importlib.util.spec_from_file_location("kit", script)
+    assert spec is not None and spec.loader is not None
+    kit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kit)
+    fonts = notebook_fonts().regular.parent
+    one = kit.build(tmp_path / "a.zip", fonts=fonts, revision="r")
+    assert one == kit.build(tmp_path / "b.zip", fonts=fonts, revision="r")
+    with zipfile.ZipFile(io.BytesIO((tmp_path / "a.zip").read_bytes())) as archive:
+        names = archive.namelist()
+        archive.extractall(tmp_path / "kit")
+    assert not [n for n in names if "rmapi" in n or "settings" in n or "persistence" in n]
+    out = tmp_path / "out"
+    out.mkdir()
+    raw = canonical(projection())
+    (tmp_path / "projection.json").write_bytes(raw)
+    tool = str(tmp_path / "kit" / "daily_brief_producer.py")
+
+    def run(*arguments: str) -> tuple[int, dict[str, Any]]:
+        # `-I`, away from the checkout: only the kit's own modules can be imported.
+        command = [sys.executable, "-I", tool, *arguments, "--out", str(out)]
+        done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)  # noqa: S603
+        assert not done.stderr, done.stderr
+        return done.returncode, json.loads(done.stdout)
+
+    day = DAY.isoformat()
+    made = ["body", day, "--projection", "projection.json", "--run-id", RUN, "--limited"]
+    code, said = run(*made)
+    drawn = _draw(projection(), limited=True).layout
+    assert (code, said["pages"]) == (0, len(drawn.pages))
+    assert (out / "BODY.md").read_text() == compose(projection(), day=DAY).body
+    preflight = json.loads((out / "PREFLIGHT.json").read_bytes())
+    assert preflight["preflight"]["layout_sha256"] == layout_sha256(drawn)
+    assert len(preflight["source_to_page"]) == preflight["placed"]
+    _, _, manifest = _files(preflight=Preflight(**preflight["preflight"]), projection_bytes=raw)
+    shared = "run_id lanes correspondence report action_register pulse_register preflight"
+    facts = {name: manifest[name] for name in f"{shared} limitations times".split()} | {
+        "synthesis": manifest["synthesis"]["receipt"],
+        "projection": manifest["synthesis"]["projection"],
+        "qa": manifest["qa"]["receipt"],
+        "placed": manifest["coverage"]["placed"],
+        "expected": manifest["coverage"]["expected"],
+    }
+    (tmp_path / "facts.json").write_text(json.dumps(facts))
+    asked = ["ready", day, "--facts", "facts.json", "--root", ROOT, "--now", NOW.isoformat()]
+    assert run(*asked) == (
+        0,
+        {
+            "status": "READY_WITH_LIMITATIONS",
+            "late": False,
+            "manifest_path": f"{ROOT}/RUNS/{RUN}/MANIFEST.json",
+        },
+    )
+    ready, data = (out / "READY.json").read_bytes(), (out / "MANIFEST.json").read_bytes()
+    assert admit(ready, data, day=DAY, root=ROOT, now=NOW).status == "READY_WITH_LIMITATIONS"
+    facts["placed"] = 1
+    (tmp_path / "facts.json").write_text(json.dumps(facts))
+    assert run(*asked) == (1, {"refused": "coverage"})

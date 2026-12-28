@@ -22,8 +22,8 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `8b3d5f1e9c27` |
-| Alembic revisions | 198 |
+| Alembic head | `5f0c8d2b7a61` |
+| Alembic revisions | 199 |
 
 ## Vocabulary
 

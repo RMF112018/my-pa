@@ -1,0 +1,525 @@
+"""When a day's report may become a notebook: operating days, READY R06 and its manifest.
+
+Pure: bytes and values in, an `Admitted` or a `DailyBriefHold` out. Two private files of the
+day's folder, written by the producer once and in this order:
+
+* the **manifest** (`tbr-daily-manifest/1.0`): the six research receipts, the synthesis
+  receipt and projection, the placement count, the QA result, the report, the two registers
+  and the preflight of the notebook;
+* **`READY.json`** (`schema_version` `1.5`, `delivery_contract_revision` `R06`), last: the
+  manifest by path and digest, and the report, the registers and the preflight again.
+
+Whatever is not exactly this is a hold with a closed code, and a hold is no notebook. A
+READY of an earlier revision (`R05` and before: the HTML, the PDFs and the e-mail) is never
+one of these, and those readers refuse this one: a day has one delivery contract.
+
+`manifest_document` and `ready_document` make the two files, so the producer that writes
+them and the worker that reads them share one definition.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, Final, NoReturn
+from zoneinfo import ZoneInfo
+
+from my_pa.domain.meeting.notebook import Measure
+from my_pa.domain.reports.daily_brief_markdown import COMPOSER
+from my_pa.domain.reports.daily_brief_notebook import (
+    PROFILE,
+    REPORT_TITLE,
+    Banner,
+    ReportNotebook,
+    build_report_notebook,
+)
+
+__all__ = [
+    "CONTRACT_REVISION",
+    "DATA_SCHEMA",
+    "LANES",
+    "MANIFEST_SCHEMA",
+    "READY_SCHEMA_VERSION",
+    "REPORT_TYPE",
+    "ZONE",
+    "Admitted",
+    "DailyBriefHold",
+    "DayTimes",
+    "FileRef",
+    "Preflight",
+    "RegisterRef",
+    "ReportRef",
+    "admit",
+    "canonical",
+    "client_intent_id",
+    "day_times",
+    "is_operating_day",
+    "manifest_document",
+    "notebook_of",
+    "ready_document",
+    "ready_manifest",
+    "report_data",
+    "report_title",
+]
+
+ZONE: Final = ZoneInfo("America/New_York")
+CONTRACT_REVISION: Final = "R06"
+READY_SCHEMA_VERSION: Final = "1.5"
+MANIFEST_SCHEMA: Final = "tbr-daily-manifest/1.0"
+DATA_SCHEMA: Final = "tbr-daily-brief-data/1.0"
+REPORT_TYPE: Final = "tbr_daily_executive_briefing"
+LANES: Final = (
+    "DOCUMENTS",
+    "CORRESPONDENCE",
+    "MEETINGS",
+    "PROJECT_CONTROLS",
+    "KNOWLEDGE_CAPTURE",
+    "ENTITY_RELATIONSHIP",
+)
+_STATUSES: Final = ("READY", "READY_WITH_LIMITATIONS")
+
+_SHA: Final = re.compile(r"[0-9a-f]{64}")
+_REPORT_ID: Final = re.compile(r"grpt_[A-Za-z0-9]{8,64}")
+_VERSION_ID: Final = re.compile(r"grver_[A-Za-z0-9]{8,64}")
+_RUN_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,99}")
+
+
+class DailyBriefHold(ValueError):  # noqa: N818 - a hold is an answer, not a fault
+    """No notebook for this day as things stand; `code` says why, in a closed word."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _hold(code: str) -> NoReturn:
+    raise DailyBriefHold(code)
+
+
+# --- the calendar --------------------------------------------------------------------------
+
+
+def _nth(year: int, month: int, weekday: int, nth: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (nth - 1))
+
+
+def _holidays(year: int) -> set[date]:
+    """The company holidays of `HOLIDAY_CALENDAR_R02.json` whose own date is in `year`."""
+    thanksgiving = _nth(year, 11, 3, 4)
+    may_31 = date(year, 5, 31)
+    days = {
+        may_31 - timedelta(days=may_31.weekday()),
+        _nth(year, 9, 0, 1),
+        thanksgiving,
+        thanksgiving + timedelta(days=1),
+        date(year, 12, 24),
+        date(year, 12, 31),
+    }
+    for fixed in (date(year, 1, 1), date(year, 7, 4), date(year, 12, 25)):
+        # Only these three move off a weekend.
+        shift = {5: -1, 6: 1}.get(fixed.weekday(), 0)
+        days.add(fixed + timedelta(days=shift))
+    return days
+
+
+def is_operating_day(day: date) -> bool:
+    near = _holidays(day.year) | _holidays(day.year + 1)
+    return day.weekday() < 5 and day not in near
+
+
+@dataclass(frozen=True, slots=True)
+class DayTimes:
+    """One operating day's own moments, in UTC (the zone's offset of that day)."""
+
+    cutoff: datetime
+    publish_by: datetime
+    recovery_stops: datetime
+
+
+def day_times(day: date) -> DayTimes:
+    def at(hour: int, minute: int) -> datetime:
+        return datetime.combine(day, time(hour, minute), tzinfo=ZONE).astimezone(UTC)
+
+    return DayTimes(at(2, 45), at(4, 15), at(5, 30))
+
+
+def client_intent_id(day: date) -> str:
+    return f"tbr-briefing-{day.isoformat()}"
+
+
+def report_title(day: date) -> str:
+    """The native report's title: the body's own title, and the date."""
+    return f"{REPORT_TITLE} - {day:%A, %B} {day.day}, {day.year}"
+
+
+# --- the two files -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class FileRef:
+    path: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReportRef:
+    report_id: str
+    version_id: str
+    version_number: int
+    #: The digest My PA keeps of the whole content (body and data together).
+    content_sha256: str
+    #: The digest and length of the body's own UTF-8 text.
+    body_sha256: str
+    body_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class RegisterRef:
+    report_id: str
+    version_id: str
+    version_number: int
+    content_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class Preflight:
+    """The producer's own drawing of the notebook, before READY."""
+
+    profile: str
+    layout_sha256: str
+    pages: int
+
+
+@dataclass(frozen=True, slots=True)
+class Admitted:
+    day: date
+    run_id: str
+    status: str
+    ready_at: datetime
+    #: Published after 04:15 New York time: delivered all the same, and said so.
+    late: bool
+    limitations: tuple[str, ...]
+    report: ReportRef
+    action_register: RegisterRef
+    pulse_register: RegisterRef
+    projection: FileRef
+    preflight: Preflight
+    ready_sha256: str
+    manifest: FileRef
+
+
+def canonical(document: Mapping[str, Any]) -> bytes:
+    text = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=1, allow_nan=False)
+    return (text + "\n").encode("utf-8")
+
+
+def report_data(
+    day: date, *, run_id: str, projection_sha256: str, placements: Sequence[Mapping[str, object]]
+) -> dict[str, Any]:
+    """The structured half of the native `mixed` report, bound to the same version as the body."""
+    return {
+        "schema": DATA_SCHEMA,
+        "operating_date": day.isoformat(),
+        "run_id": run_id,
+        "composer": COMPOSER,
+        "projection_sha256": projection_sha256,
+        "placements": [dict(placement) for placement in placements],
+    }
+
+
+def manifest_document(
+    day: date,
+    *,
+    run_id: str,
+    lanes: Mapping[str, Mapping[str, Any]],
+    synthesis: FileRef,
+    projection: FileRef,
+    placed: int,
+    expected: int,
+    correspondence: Mapping[str, Any],
+    report: ReportRef,
+    action_register: RegisterRef,
+    pulse_register: RegisterRef,
+    preflight: Preflight,
+    qa: FileRef,
+    limitations: Sequence[str],
+    times: Mapping[str, str],
+) -> dict[str, Any]:
+    """`lanes`: name to `{"status": "COMPLETE"|"QUALIFIED", "receipt": FileRef fields}`."""
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "delivery_contract_revision": CONTRACT_REVISION,
+        "operating_date": day.isoformat(),
+        "run_id": run_id,
+        "cutoff_at": day_times(day).cutoff.isoformat(),
+        "lanes": {name: dict(value) for name, value in lanes.items()},
+        "synthesis": {"receipt": asdict(synthesis), "projection": asdict(projection)},
+        "coverage": {"placed": placed, "expected": expected},
+        "correspondence": dict(correspondence),
+        "composer": COMPOSER,
+        "report": asdict(report),
+        "action_register": asdict(action_register),
+        "pulse_register": asdict(pulse_register),
+        "preflight": asdict(preflight),
+        "qa": {"status": "PASS", "receipt": asdict(qa)},
+        "limitations": list(limitations),
+        "times": dict(times),
+    }
+
+
+def ready_document(
+    manifest: Mapping[str, Any], *, manifest_ref: FileRef, ready_at: datetime
+) -> dict[str, Any]:
+    """READY, from the manifest already written and read back."""
+    shared = ("operating_date", "run_id", "cutoff_at", "limitations")
+    refs = ("report", "action_register", "pulse_register", "preflight")
+    return {
+        "schema_version": READY_SCHEMA_VERSION,
+        "delivery_contract_revision": CONTRACT_REVISION,
+        "timezone": ZONE.key,
+        "status": _STATUSES[1] if manifest["limitations"] else _STATUSES[0],
+        "ready_at": ready_at.astimezone(UTC).isoformat(),
+        "manifest": asdict(manifest_ref),
+        **{name: manifest[name] for name in (*shared, *refs)},
+    }
+
+
+# --- reading them --------------------------------------------------------------------------
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a name stands twice")
+    return out
+
+
+def _constant(_: str) -> NoReturn:
+    raise ValueError("not a JSON number")
+
+
+def _document(data: bytes, code: str) -> dict[str, Any]:
+    try:
+        value = json.loads(data, object_pairs_hook=_unique, parse_constant=_constant)
+    except (ValueError, RecursionError):
+        _hold(code)
+    if not isinstance(value, dict):
+        _hold(code)
+    return value
+
+
+def _whole(value: object, *, least: int = 1) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
+def _sha(value: object) -> bool:
+    return isinstance(value, str) and _SHA.fullmatch(value) is not None
+
+
+def _file(value: object, root: str, code: str) -> FileRef:
+    if not isinstance(value, dict) or set(value) != {"path", "bytes", "sha256"}:
+        _hold(code)
+    path = value["path"]
+    if (
+        not isinstance(path, str)
+        or not path.startswith(f"{root}/")
+        or any(part in ("", ".", "..") for part in path.split("/"))
+        or not _whole(value["bytes"])
+        or not _sha(value["sha256"])
+    ):
+        _hold(code)
+    return FileRef(**value)
+
+
+def _version[Ref: (ReportRef, RegisterRef)](kind: type[Ref], value: object, code: str) -> Ref:
+    names = set(kind.__dataclass_fields__)
+    if not isinstance(value, dict) or set(value) != names:
+        _hold(code)
+    ids = (("report_id", _REPORT_ID), ("version_id", _VERSION_ID))
+    if (
+        any(not isinstance(value[n], str) or not p.fullmatch(value[n]) for n, p in ids)
+        or any(not _sha(value[name]) for name in names if name.endswith("_sha256"))
+        or any(not _whole(value[n]) for n in names & {"version_number", "body_bytes"})
+    ):
+        _hold(code)
+    return kind(**value)
+
+
+def _moment(value: object, code: str) -> datetime:
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
+        _hold(code)
+    return moment.astimezone(UTC)
+
+
+_READY_FIELDS: Final = frozenset(
+    [
+        "schema_version",
+        "delivery_contract_revision",
+        "timezone",
+        "status",
+        "ready_at",
+        "manifest",
+        "operating_date",
+        "run_id",
+        "cutoff_at",
+        "limitations",
+        "report",
+        "action_register",
+        "pulse_register",
+        "preflight",
+    ]
+)
+_MANIFEST_FIELDS: Final = frozenset(
+    [
+        "schema",
+        "delivery_contract_revision",
+        "operating_date",
+        "run_id",
+        "cutoff_at",
+        "lanes",
+        "synthesis",
+        "coverage",
+        "correspondence",
+        "composer",
+        "report",
+        "action_register",
+        "pulse_register",
+        "preflight",
+        "qa",
+        "limitations",
+        "times",
+    ]
+)
+
+
+def ready_manifest(ready: bytes, *, day: date, root: str) -> FileRef:
+    """The manifest a READY of this contract names; every other READY is a hold."""
+    document = _document(ready, "ready_unreadable")
+    if (
+        document.get("delivery_contract_revision") != CONTRACT_REVISION
+        or document.get("schema_version") != READY_SCHEMA_VERSION
+    ):
+        _hold("another_delivery_contract")
+    if set(document) != _READY_FIELDS:
+        _hold("ready_fields")
+    if document["operating_date"] != day.isoformat() or document["timezone"] != ZONE.key:
+        _hold("another_day")
+    if document["status"] not in _STATUSES:
+        _hold("not_ready")
+    return _file(document["manifest"], root, "manifest_reference")
+
+
+def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime) -> Admitted:
+    """This day's report, admitted for its one notebook; `root` is the day's own folder."""
+    ref = ready_manifest(ready, day=day, root=root)
+    if len(manifest) != ref.bytes or hashlib.sha256(manifest).hexdigest() != ref.sha256:
+        _hold("manifest_mismatch")
+    said, held = _document(ready, "ready_unreadable"), _document(manifest, "manifest_unreadable")
+    if held.get("schema") != MANIFEST_SCHEMA or set(held) != _MANIFEST_FIELDS:
+        _hold("manifest_fields")
+    if held["delivery_contract_revision"] != CONTRACT_REVISION:
+        _hold("another_delivery_contract")
+    for name in _READY_FIELDS & _MANIFEST_FIELDS:
+        if said[name] != held[name]:
+            _hold("ready_and_manifest_differ")
+    if not isinstance(said["run_id"], str) or not _RUN_ID.fullmatch(said["run_id"]):
+        _hold("run_id")
+
+    times = day_times(day)
+    ready_at = _moment(said["ready_at"], "ready_time")
+    if _moment(said["cutoff_at"], "cutoff_time") != times.cutoff:
+        _hold("cutoff_time")
+    if not times.cutoff < ready_at <= times.recovery_stops or ready_at > now:
+        _hold("ready_time")
+
+    limitations = said["limitations"]
+    if not isinstance(limitations, list) or not all(
+        isinstance(text, str) and text.strip() for text in limitations
+    ):
+        _hold("limitations")
+    if (said["status"] == "READY_WITH_LIMITATIONS") != bool(limitations):
+        _hold("limitations")
+    _research(held, root, bool(limitations))
+
+    preflight = said["preflight"]
+    if (
+        not isinstance(preflight, dict)
+        or set(preflight) != {"profile", "layout_sha256", "pages"}
+        or not _sha(preflight["layout_sha256"])
+        or not _whole(preflight["pages"])
+    ):
+        _hold("preflight")
+    if preflight["profile"] != PROFILE or held["composer"] != COMPOSER:
+        _hold("another_renderer")
+    return Admitted(
+        day=day,
+        run_id=said["run_id"],
+        status=said["status"],
+        ready_at=ready_at,
+        late=ready_at > times.publish_by,
+        limitations=tuple(limitations),
+        report=_version(ReportRef, said["report"], "report_reference"),
+        action_register=_version(RegisterRef, said["action_register"], "register_reference"),
+        pulse_register=_version(RegisterRef, said["pulse_register"], "register_reference"),
+        projection=_file(held["synthesis"]["projection"], root, "synthesis"),
+        preflight=Preflight(**preflight),
+        ready_sha256=hashlib.sha256(ready).hexdigest(),
+        manifest=ref,
+    )
+
+
+def _research(held: Mapping[str, Any], root: str, limited: bool) -> None:
+    """Six finished lanes, a synthesis, every placement and a passed QA; else a hold."""
+    lanes = held["lanes"]
+    if not isinstance(lanes, dict) or set(lanes) != set(LANES):
+        _hold("research_lanes")
+    qualified = False
+    for lane in lanes.values():
+        if not isinstance(lane, dict) or set(lane) != {"status", "receipt"}:
+            _hold("research_lanes")
+        if lane["status"] not in ("COMPLETE", "QUALIFIED"):
+            _hold("research_not_finished")
+        qualified = qualified or lane["status"] == "QUALIFIED"
+        _file(lane["receipt"], root, "research_lanes")
+    synthesis = held["synthesis"]
+    if not isinstance(synthesis, dict) or set(synthesis) != {"receipt", "projection"}:
+        _hold("synthesis")
+    _file(synthesis["receipt"], root, "synthesis")
+    coverage = held["coverage"]
+    if not isinstance(coverage, dict) or set(coverage) != {"placed", "expected"}:
+        _hold("coverage")
+    if not _whole(coverage["placed"]) or coverage["placed"] != coverage["expected"]:
+        _hold("coverage")
+    letters = held["correspondence"]
+    # An owed list that was not verified is not an empty one: it must say what is missing.
+    if (
+        not isinstance(letters, dict)
+        or set(letters) != {"status", "limitation"}
+        or letters["status"] not in ("VERIFIED", "QUALIFIED")
+        or (letters["status"] == "QUALIFIED") != bool(letters["limitation"])
+    ):
+        _hold("correspondence")
+    if (qualified or letters["status"] == "QUALIFIED") and not limited:
+        _hold("limitation_not_said")
+    qa = held["qa"]
+    if not isinstance(qa, dict) or set(qa) != {"status", "receipt"} or qa["status"] != "PASS":
+        _hold("qa")
+    _file(qa["receipt"], root, "qa")
+
+
+def notebook_of(day: date, body: str, measure: Measure, *, limited: bool) -> ReportNotebook:
+    """The day's notebook, as the producer's preflight and the worker both draw it."""
+    banner = Banner("QUALIFIED COVERAGE", "Limits are stated in this briefing") if limited else None
+    return build_report_notebook(
+        day, body, measure, as_of="Information before 2:45 a.m. ET", banner=banner
+    )

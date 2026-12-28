@@ -1,8 +1,8 @@
 /**
  * Bounded markdown → RichContent. No markdown library.
  *
- * Allowlist: ATX headings, paragraphs, unordered/ordered lists, and a
- * sole-line `[text](href)` when `safeHref` admits the href.
+ * Allowlist: ATX headings, paragraphs, unordered/ordered lists, pipe tables
+ * (a header row and a rule of the same width), and a sole-line `[text](href)` when `safeHref` admits the href.
  *
  * Fail-closed: raw HTML, scripts, images, fences, and unknown constructs
  * are omitted. Headings are visual structure of secondary body, not
@@ -17,6 +17,8 @@ const ORDERED = /^\d+\.[ \t]+(.*)$/;
 const SOLE_LINK = /^\[([^\]]+)\]\((.*)\)$/;
 const IMAGE_LINE = /^!\[/;
 const FENCE = /^```/;
+const TABLE_RULE = /^\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?$/;
+const ESCAPED = /\\([|<>*_`[\]#])/g;
 
 function stripHtml(input: string): string {
   let text = input.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
@@ -24,6 +26,23 @@ function stripHtml(input: string): string {
   text = text.replace(/<!--[\s\S]*?-->/g, "");
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, "");
   return text;
+}
+
+/** The cells of a pipe-table line; `\\|` is a pipe inside a cell. */
+function tableCells(line: string): string[] {
+  const inner = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  return inner.split(/(?<!\\)\|/).map((cell) => inlineText(cell).trim());
+}
+
+function startsTable(lines: readonly string[], at: number): boolean {
+  const rule = lines[at + 1]?.trim() ?? "";
+  const header = lines[at] ?? "";
+  return (
+    header.includes("|") &&
+    rule.includes("|") &&
+    TABLE_RULE.test(rule) &&
+    tableCells(header).length === tableCells(rule).length
+  );
 }
 
 function headingLevel(hashes: string): 2 | 3 | 4 {
@@ -34,7 +53,7 @@ function headingLevel(hashes: string): 2 | 3 | 4 {
 
 function inlineText(raw: string): string {
   const withoutHtml = stripHtml(raw);
-  return withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1");
+  return withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1").replace(ESCAPED, "$1");
 }
 
 function soleLink(text: string): { text: string; href: string } | null {
@@ -89,8 +108,8 @@ export function markdownToRich(markdown: string): RichContentNode[] {
     flushList(listItems, listOrdered, nodes);
   };
 
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (let at = 0; at < lines.length; at += 1) {
+    const trimmed = (lines[at] ?? "").trim();
     if (FENCE.test(trimmed)) {
       endBlocks();
       inFence = !inFence;
@@ -103,6 +122,23 @@ export function markdownToRich(markdown: string): RichContentNode[] {
       continue;
     }
     if (IMAGE_LINE.test(trimmed)) continue;
+
+    if (startsTable(lines, at)) {
+      endBlocks();
+      const headers = tableCells(trimmed);
+      const rows: string[][] = [];
+      at += 2;
+      while (at < lines.length && (lines[at] ?? "").trim().includes("|")) {
+        const cells = tableCells(lines[at] ?? "");
+        // No cell is dropped: what is past the last column stays in it.
+        const last = cells.slice(headers.length - 1).join(" | ");
+        rows.push(headers.map((_, column) => (column === headers.length - 1 ? last : (cells[column] ?? ""))));
+        at += 1;
+      }
+      at -= 1;
+      nodes.push({ type: "table", headers, rows });
+      continue;
+    }
 
     const heading = ATX.exec(trimmed);
     if (heading) {

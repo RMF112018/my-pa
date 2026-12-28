@@ -283,6 +283,9 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # delivery-to-Meeting, read-to-Meeting and newest-transcription joins
         # `matching_partition_criterion`.
         "infrastructure/persistence/meeting_notebook_reads.py",
+        # SCI-EB's daily report notebook ledger: every SELECT and UPDATE composes
+        # `_mine`, every INSERT `_bound`. No join, no DELETE.
+        "infrastructure/persistence/report_notebooks.py",
         # WP-SUS-1's standup list snapshots and items: every SELECT composes
         # `principal_scoped`, every INSERT (the ON CONFLICT snapshot included)
         # `principal_bound_values`. No join, no UPDATE, no DELETE.
@@ -1016,6 +1019,11 @@ PER_MODULE_ONLY: Final = {
         "INSERT `_bound` over `principal_bound_values`, the delivery-to-Meeting, "
         "read-to-Meeting and newest-transcription joins `matching_partition_criterion`; "
         "not yet in a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/report_notebooks.py": (
+        "SCI-EB: every SELECT/UPDATE composes `_mine` over `partition_criterion`, every "
+        "INSERT (ON CONFLICT included) `_bound` over `principal_bound_values`; no join; not "
+        "yet in a dedicated statement-level scanner."
     ),
     "infrastructure/persistence/project_reports.py": (
         "project reports WP3P-S3: every SELECT/UPDATE composes `_mine` over "

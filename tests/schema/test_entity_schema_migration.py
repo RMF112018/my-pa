@@ -553,6 +553,8 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "meeting_notebook_transcriptions",
         # WP-RMNT-2 stacks what my-pa wrote into each notebook.
         "meeting_notebook_writes",
+        # SCI-EB stacks the daily report notebook ledger.
+        "report_notebook_deliveries",
         # WP-PDI-1 stacks the Project Document Intelligence admission catalog.
         "project_document_registrations",
         "project_document_kind_states",

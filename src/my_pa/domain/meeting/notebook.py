@@ -173,11 +173,24 @@ type Operation = Text | Line | Rect
 
 
 @dataclass(frozen=True, slots=True)
+class Link:
+    """An area of a page, `(x, y)` its bottom-left, that opens another page (1-based)."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+    page: int
+
+
+@dataclass(frozen=True, slots=True)
 class Page:
     """One page's operations, in drawing order. `kind` names the page for the checks."""
 
     kind: str
     operations: tuple[Operation, ...]
+    #: Daily report notebooks only; a Meeting's notebook has none.
+    links: tuple[Link, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +206,8 @@ class NotebookLayout:
     #: A brief with layout codes: what is not drawn as asked, and each section's first page.
     warnings: tuple[str, ...] = ()
     section_pages: tuple[tuple[str, int], ...] = ()
+    #: The PDF outline, `(title, page)`; empty for a Meeting's notebook.
+    outline: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

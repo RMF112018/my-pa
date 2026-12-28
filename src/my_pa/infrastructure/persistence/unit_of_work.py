@@ -291,6 +291,7 @@ from my_pa.infrastructure.persistence.relationship_memory_review import (
     is_relationship_memory_review_case,
     relationship_memory_review_cases,
 )
+from my_pa.infrastructure.persistence.report_notebooks import SqlReportNotebookRepository
 from my_pa.infrastructure.persistence.report_transfers import SqlReportTransferRepository
 from my_pa.infrastructure.persistence.reports import SqlGeneralReportRepository
 from my_pa.infrastructure.persistence.reveal import reveal_subject
@@ -1517,6 +1518,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def file_publications(self) -> SqlFilePublicationRepository:
         """The bulk publication ledger, on this transaction's connection (BWFP WP2)."""
         return SqlFilePublicationRepository(self._open)
+
+    @property
+    def report_notebooks(self) -> SqlReportNotebookRepository:
+        """The daily report notebook ledger, on this transaction's connection."""
+        return SqlReportNotebookRepository(self._open)
 
     @property
     def meeting_notebooks(self) -> SqlMeetingNotebookRepository:

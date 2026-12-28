@@ -1,0 +1,14 @@
+# The daily report notebook (SCI-EB, delivery contract R06) on the cycles plane. Used WITH
+# compose.meeting-notebooks.remote.example.yml, AFTER it in the same -f list: the rmapi
+# credential, fonts, tmpfs, memory and read-write workspace are that file's.
+# Runbook: ops/runbooks/daily-report-notebook.md. Not a secret.
+# UNEXECUTED / OPERATOR-GATED: nothing here has been run.
+# The step stays OFF until the operator fills in and uncomments all four lines.
+services:
+  my-pa-cycle-scheduler:
+    environment:
+      MY_PA_REPORT_NOTEBOOKS_ENABLED: "false"
+#      MY_PA_REPORT_NOTEBOOKS_ENABLED: "true"
+#      MY_PA_REPORT_NOTEBOOKS_FIRST_DAY: "YYYY-MM-DD"
+#      MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER: "/<path>/TBR Daily Notes"
+#      MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER_ID: "<the folder's document id>"

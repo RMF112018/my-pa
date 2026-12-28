@@ -44,6 +44,10 @@ nothing else:
   created, component by component, only when `stat` says it is missing. `put_new`
   is the same upload without `--force`, for a standup's one notebook: it never
   replaces anything.
+* **A daily report's folder is the owner's own.** `list_folder` (rmapi `ls`) names what a
+  folder holds, twice when two entries share a name, which `stat` cannot tell; and
+  `put_in_folder` uploads a new document without `--force` and without ever
+  making the folder.
 * **Writing back (WP-RMNT-2)** adds three verbs and still never `--force`:
   `put --content-only <name>.pdf <folder>` replaces the PDF of an existing
   document and keeps its `.content`, page ids and `.rm` files (the
@@ -61,6 +65,7 @@ it.
 from __future__ import annotations
 
 import copy
+import io
 import json
 import re
 import subprocess
@@ -77,6 +82,7 @@ from my_pa.contracts.ports import (
     NotebookDeliveryPort,
     NotebookWritePort,
     RemoteDocument,
+    ReportNotebookDeliveryPort,
 )
 
 __all__ = [
@@ -262,7 +268,7 @@ def _glob_escaped(path: str) -> str:
     return path.replace("[", "\\[").replace("]", "\\]")
 
 
-class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
+class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort, ReportNotebookDeliveryPort):
     """The reMarkable cloud through rmapi (module docstring)."""
 
     def __init__(
@@ -370,10 +376,39 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         """`put` without `--force`: rmapi v0.0.35 refuses a name that is taken."""
         return self._put(folder, name, pdf)
 
-    def _put(self, folder: str, name: str, pdf: bytes, *flags: str) -> str:
+    def list_folder(self, folder: str) -> tuple[tuple[bool, str], ...]:
+        """`(is a folder, name)` of every entry in `folder` (`/` is the root)."""
+        path = folder if folder == "/" else _checked_folder(folder)
+        completed = self._run(("ls", path))
+        if completed.returncode != 0:
+            raise NotebookDeliveryError(
+                classify(completed.output, hide=(path,)), redact(completed.output, hide=(path,))
+            )
+        rows = [line.partition("\t") for line in completed.stdout.splitlines()]
+        return tuple((kind == "[d]", name) for kind, _, name in rows if kind in ("[d]", "[f]"))
+
+    def put_in_folder(self, folder: str, name: str, pdf: bytes) -> str:
+        """`put_new` into a folder that must exist: rmapi refuses a missing one."""
+        return self._put(folder, name, pdf, make_folder=False)
+
+    def stored_pdf(self, path: str) -> bytes:
+        """The one PDF of the downloaded archive: the bytes that were uploaded."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(self.download(path))) as archive:
+                found = [entry for entry in archive.infolist() if entry.filename.endswith(".pdf")]
+                if len(found) != 1 or found[0].file_size > MAX_DOCUMENT_BYTES:
+                    raise NotebookDeliveryError("download_unreadable")
+                return archive.read(found[0])
+        except (zipfile.BadZipFile, OSError):
+            raise NotebookDeliveryError("download_unreadable") from None
+
+    def _put(
+        self, folder: str, name: str, pdf: bytes, *flags: str, make_folder: bool = True
+    ) -> str:
         folder = _checked_folder(folder)
         name = _checked_name(name)
-        self._ensure_folder(folder)
+        if make_folder:
+            self._ensure_folder(folder)
         with tempfile.TemporaryDirectory(prefix="my-pa-notebook-") as work:
             local = Path(work) / f"{name}.pdf"
             local.write_bytes(pdf)

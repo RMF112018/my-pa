@@ -8040,6 +8040,11 @@ class UnitOfWork(ABC):
         raise NotImplementedError
 
     @property
+    def report_notebooks(self) -> ReportNotebookRepository:
+        """The daily report notebook ledger, inside this transaction; not abstract, as below."""
+        raise NotImplementedError
+
+    @property
     def meeting_notebooks(self) -> MeetingNotebookRepository:
         """The meeting notebook reads and ledger, inside this transaction (WP-RMNB).
 
@@ -18967,6 +18972,115 @@ class RemoteDocument:
     modified_client: str | None = None
 
 
+class ReportNotebookStatus(StrEnum):
+    """Where one day's report notebook stands; `reason_code` says why unless delivered."""
+
+    #: Nothing was sent; looked at again after `check_after`.
+    HELD = "held"
+    #: One worker is about to send it (`fence`), until `check_after`.
+    CLAIMED = "claimed"
+    #: Written before the upload: the cloud may have it, so it is looked for, not sent again.
+    UPLOADING = "uploading"
+    #: Read back from the cloud with the bytes we sent. Never changes again.
+    DELIVERED = "delivered"
+
+
+@dataclass(frozen=True, slots=True)
+class ReportNotebookBinding:
+    """The one admitted report version a day's notebook is made of, and where it goes."""
+
+    operating_date: date
+    report_id: str
+    version_id: str
+    version_number: int
+    content_sha256: str
+    body_sha256: str
+    ready_sha256: str
+    manifest_sha256: str
+    profile: str
+    layout_sha256: str
+    pdf_sha256: str
+    page_count: int
+    folder_id: str
+    remote_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReportNotebookRecord:
+    """One `report_notebook_deliveries` row: key `(principal, operating_date)`."""
+
+    operating_date: date
+    status: ReportNotebookStatus
+    reason_code: str | None
+    binding: ReportNotebookBinding | None
+    fence: int
+    attempts: int
+    check_after: datetime
+    remote_id: str | None
+    remote_modified_client: str | None
+    delivered_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReportNotebookRepository(ABC):
+    """The ledger of the daily report notebooks, inside the caller's transaction.
+
+    One row for a day, whatever the report's version: that is what makes a second notebook
+    of a day impossible. Every write but `hold` needs the fence its claim returned.
+    """
+
+    @abstractmethod
+    def read(self, principal_id: str, day: date) -> ReportNotebookRecord | None:
+        """The day's row, or `None`."""
+
+    @abstractmethod
+    def recent(self, principal_id: str, *, limit: int) -> tuple[ReportNotebookRecord, ...]:
+        """The newest days first."""
+
+    @abstractmethod
+    def hold(
+        self, principal_id: str, day: date, reason: str, *, at: datetime, check_after: datetime
+    ) -> bool:
+        """Say why nothing was sent; `False`, and nothing written, once a claim is live
+        or an upload began."""
+
+    @abstractmethod
+    def claim(
+        self,
+        principal_id: str,
+        binding: ReportNotebookBinding,
+        *,
+        at: datetime,
+        until: datetime,
+    ) -> int | None:
+        """The new fence, or `None`: delivered, claimed by another, or begun with another
+        version than `binding`."""
+
+    @abstractmethod
+    def begin_upload(self, principal_id: str, day: date, fence: int, *, at: datetime) -> bool:
+        """From `claimed` to `uploading`, one more attempt; `False` when the claim is over."""
+
+    @abstractmethod
+    def unconfirmed(
+        self,
+        principal_id: str,
+        day: date,
+        fence: int,
+        reason: str,
+        *,
+        at: datetime,
+        check_after: datetime,
+    ) -> bool:
+        """Still `uploading`: why it could not be read back, and when to look again."""
+
+    @abstractmethod
+    def delivered(
+        self, principal_id: str, day: date, fence: int, document: RemoteDocument, *, at: datetime
+    ) -> bool:
+        """Read back with our bytes; the row never changes after this."""
+
+
 class NotebookDeliveryPort(ABC):
     """Where a finished notebook goes (WP-RMNB N3): the reMarkable cloud through rmapi.
 
@@ -19012,6 +19126,35 @@ class NotebookDeliveryPort(ABC):
         the caller asks this before every upload and never replaces an inked
         notebook. A failure to tell raises `NotebookDeliveryError`.
         """
+
+
+class ReportNotebookDeliveryPort(ABC):
+    """Where a daily report's notebook goes: one existing cloud folder of the owner's.
+
+    Nothing here can replace a document, make a folder or touch handwriting. Every failure
+    is `NotebookDeliveryError` with a closed code, and says nothing about whether the cloud
+    did what was asked: the caller looks again.
+    """
+
+    @abstractmethod
+    def with_time_left(self, seconds: float) -> ReportNotebookDeliveryPort:
+        """This uploader with every call capped at what is left of `seconds` from now."""
+
+    @abstractmethod
+    def stat(self, path: str) -> RemoteDocument | None:
+        """The entry at `path`, or `None` only when the cloud says it does not exist."""
+
+    @abstractmethod
+    def list_folder(self, folder: str) -> tuple[tuple[bool, str], ...]:
+        """`(is a folder, name)` of every entry in `folder`; two of one name are two."""
+
+    @abstractmethod
+    def put_in_folder(self, folder: str, name: str, pdf: bytes) -> str:
+        """Upload a new document into a folder that must exist; its path."""
+
+    @abstractmethod
+    def stored_pdf(self, path: str) -> bytes:
+        """The PDF the cloud's document at `path` holds, without its handwriting."""
 
 
 class NotebookPullPort(ABC):

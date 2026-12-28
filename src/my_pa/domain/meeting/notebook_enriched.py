@@ -50,7 +50,7 @@ _ITEM: Final = re.compile(r"( *)(?:([-*+])|(\d{1,3}[.)]))\s+(.*)")
 _RULE_CELL: Final = re.compile(r":?-+:?")
 _CELL_BREAK: Final = re.compile(r"(?<!\\)\|")
 _ESCAPED: Final = re.compile(r"\\([|\[\]<>*_#`])")
-_QUOTE: Final = re.compile(r"^\s*(?:>\s?)+")
+_QUOTE: Final = re.compile(r"^\s*(?:>(?![=\d])\s?)+")
 _NUMBER: Final = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
 _CODE_SPAN: Final = re.compile(r"\\<|`[^`]*`|<(?:https?://|mailto:)[^>\s]*>|<[^<>@\s]+@[^<>\s]+>")
 _TAG: Final = re.compile(
@@ -259,7 +259,7 @@ def _checked_lines(body: str) -> list[str]:
             on_page_one = line == f"## {_KEY_TOPICS}"
         # As in every notebook: page 1 has no source tags, and the detail keeps their labels.
         # A tag may hold a `|`, so this comes before the tables are read.
-        plain = on_page_one or line.startswith("#")
+        plain = on_page_one or line.startswith("## ")
         line = (nb.strip_source_tags if plain else nb.readable_source_tags)(line).rstrip()
         if line.strip(" >") in ("", "-", "*", "+"):  # an empty quote line, or only a tag
             line = ""
@@ -530,17 +530,57 @@ class _Pages:
             height = self.callout_height(block)
             return height if height <= _ROOM - _HEADINGS else 4 * (_BODY + 3)
         if block.kind == "metrics":
-            return 110.0
+            return self.metrics_height(self.cards(block))
         if block.kind == "chart":
-            data = len(block.rows) - 1
-            title = f"{block.props['title']} ({block.props['unit']})"
-            tall = 13.5 * len(self.lines(title, 10.5, _WIDTH, bold=True))
-            return 46.0 + tall + (150 if block.props["type"] == "line" else 24 * min(data, 12))
+            table = self.start_height(Block("table", rows=block.rows))
+            return min(self.chart_height(block) + 14 + table, _ROOM - _HEADINGS)
         if block.kind == "table":
             widths = self.widths(block.rows)
             tall = sum(self.row_height(row, widths, bold=True) for row in block.rows[:2]) + 4
             return min(tall, _ROOM - _HEADINGS)
         return 2 * (_BODY + 3)
+
+    def chart_height(self, block: Block) -> float:
+        """A chart's title, legend and plot; its table follows."""
+        props = block.props
+        title = self.lines(f"{props['title']} ({props['unit']})", 10.5, _WIDTH, bold=True)
+        height = 13.5 * len(title) + 4
+        series = props.get("series", ())
+        if len(series) > 1:
+            height += sum(11.3 * len(self.lines(key, _CELL, _WIDTH - 30)) + 1.7 for key in series)
+        return height + (150.0 if props["type"] == "line" else 24.0 * (len(block.rows) - 1))
+
+    def cards(self, block: Block) -> list[tuple[list[nb.WrappedLine], list[nb.WrappedLine]]]:
+        """Each metric's label and value lines; none when the table does not fit the code."""
+        props, headers, data = block.props, block.rows[0], block.rows[1:]
+        names = [props[key] for key in ("label", "value", "unit")]
+        if sorted(names) != sorted(headers) or not 1 <= len(data) <= 4:
+            return []
+        width = self.card_width(len(data)) - 16
+        cards = []
+        for row in data:
+            label, value, unit = (row[headers.index(name)] for name in names)
+            shown = self.lines(f"{value} {unit}".strip(), 12, width, bold=True)
+            cards.append((self.lines(label, _BODY, width), shown))
+        return cards
+
+    @staticmethod
+    def card_width(count: int) -> float:
+        return _WIDTH if count == 1 else (_WIDTH - 10) / 2
+
+    @staticmethod
+    def card_heights(
+        cards: Sequence[tuple[Sequence[nb.WrappedLine], Sequence[nb.WrappedLine]]],
+    ) -> list[float]:
+        return [
+            max(12.0 * len(a) + 15 * len(b) + 14 for a, b in cards[at : at + 2])
+            for at in range(0, len(cards), 2)
+        ]
+
+    def metrics_height(
+        self, cards: Sequence[tuple[Sequence[nb.WrappedLine], Sequence[nb.WrappedLine]]]
+    ) -> float:
+        return min(sum(height + 10 for height in self.card_heights(cards)) + 40, _ROOM - _HEADINGS)
 
     def heading_height(self, block: Block) -> float:
         size = _HEAD_SIZES.get(block.level, _BODY + 0.5)
@@ -691,28 +731,16 @@ class _Pages:
         self.table(block.rows, {})
 
     def metrics(self, block: Block) -> None:
-        props, headers, data = block.props, block.rows[0], block.rows[1:]
-        names = [props[key] for key in ("label", "value", "unit")]
-        if sorted(names) != sorted(headers) or not 1 <= len(data) <= 4:
+        cards = self.cards(block)
+        if not cards:
             self.as_table(block)
             return
-        across = min(2, len(data))
-        width = (_WIDTH - 10 * (across - 1)) / across
-        cards = []
-        for row in data:
-            label, value, unit = (row[headers.index(name)] for name in names)
-            cards.append(
-                (
-                    self.lines(label, _BODY, width - 16),
-                    self.lines(f"{value} {unit}".strip(), 12, width - 16, bold=True),
-                )
-            )
-        rows = [cards[at : at + across] for at in range(0, len(cards), across)]
-        heights = [max(12 * len(a) + 15 * len(b) + 14 for a, b in row) for row in rows]
-        self.reserve(sum(heights) + 10 * len(rows) + 24)
-        self.write(props["title"], size=10.5, bold=True)
-        for cards_across, height in zip(rows, heights, strict=True):
-            for index, (label_lines, value_lines) in enumerate(cards_across):
+        self.reserve(self.metrics_height(cards))
+        self.write(block.props["title"], size=10.5, bold=True)
+        width = self.card_width(len(cards))
+        for at, height in enumerate(self.card_heights(cards)):
+            self.reserve(height + 10)
+            for index, (label_lines, value_lines) in enumerate(cards[2 * at : 2 * at + 2]):
                 x = _X0 + index * (width + 10)
                 self.ops.append(Rect(x, self.y - height, width, height, 0.94))
                 y = self.y - 13
@@ -742,17 +770,11 @@ class _Pages:
             self.as_table(block)
             return
         legend = kind != "range-bar" and len(chart.keys) > 1
-        plot = 150.0 if kind == "line" else 24.0 * len(chart.names)
-        table = Block("table", rows=block.rows)
-        title = f"{block.props['title']} ({block.props['unit']})"
-        above = 13.5 * len(self.lines(title, 10.5, _WIDTH, bold=True)) + 4
-        if legend:
-            keys = [self.lines(key, _CELL, _WIDTH - 30) for key in chart.keys]
-            above += sum(11.3 * len(lines) + 1.7 for lines in keys)
-        if above + plot + 20 > _ROOM - _HEADINGS:
+        if self.chart_height(block) + 20 > _ROOM - _HEADINGS:
             self.as_table(block)
             return
-        self.reserve(min(above + plot + 14 + self.start_height(table), _ROOM))
+        self.reserve(self.start_height(block))
+        title = f"{block.props['title']} ({block.props['unit']})"
         self.write(title, size=10.5, bold=True)
         if legend:
             for index, key in enumerate(chart.keys):
@@ -835,6 +857,8 @@ class _Pages:
         left = _X0 + max(14.0, wide[0] / 2)
         right = nb.RIGHT - max(14.0, wide[-1] / 2)
         if len(wide) == 1:
+            if wide[0] > _WIDTH - 28:
+                return None
             return (left + right) / 2, (left + right) / 2
         step = (right - left) / (len(wide) - 1)
         if any((a + b) / 2 + 4 > step for a, b in pairwise(wide)):

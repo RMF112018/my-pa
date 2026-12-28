@@ -211,6 +211,7 @@ def _bars(title: str, rows: str, kind: str = "horizontal-bar") -> str:
         _line_chart("| November 30 | 1 |\n| December 14 | 3 |\n| December 28 | 141950000.25 |\n"),
         _line_chart("| One | 10000000000000000000 |\n| Two | 10000000000000000000 |\n"),
         _line_chart("| Only | 5 |\n"),
+        _line_chart("| " + "A long label " * 12 + "| 5 |\n"),
         _line_chart(
             "| One | 1 | 2 | 3 | 4 | 5 |\n| Two | 2 | 3 | 4 | 5 | 6 |\n",
             '"A","B","C","D","E"',
@@ -264,6 +265,38 @@ def test_literal_text_is_shown_and_empty_lines_are_not() -> None:
     assert not any(
         isinstance(op, Text) and op.text.strip() in (">", "-") for op in layout.pages[2].operations
     )
+
+
+TAG: Final = "[cmsg_abcdef0123456789 | email_Reed_Dana_12/21/26]"
+
+
+def test_only_a_section_name_loses_its_source_label() -> None:
+    lines = f"### Part {TAG}\n\n#12 is open {TAG}\n\n| A | B |\n|---|---|\n#2 | Ann {TAG}\n"
+    layout = _layout(SMALL.replace("## The first thing", f"## The first thing {TAG}") + lines)
+    assert _words(layout, 3).count("[email_Reed_Dana_12/21/26]") == 3
+
+
+def test_a_comparison_is_not_a_quote() -> None:
+    shown = _words(_layout(SMALL + "\n>= 5 days late\n\n>50% complete\n\n> Quoted\n"), 3)
+    assert ">= 5 days late" in shown and ">50% complete" in shown and "> Quoted" not in shown
+
+
+METRICS: Final = (
+    '<!-- notebook:metrics {"title":"Four","data":"next-table","label":"M","value":"V",'
+    '"unit":"U"} -->\n| M | V | U |\n|---|---|---|\n'
+    + "".join(f"| Metric {n} | {n} | items |\n" for n in range(4))
+)
+
+
+@pytest.mark.parametrize("block", ["line", "stacked-bar", "metrics"])
+def test_a_heading_is_on_the_page_of_what_it_names(block: str) -> None:
+    rows = "".join(f"| K{n} | {n} | 2 | 3 |\n" for n in range(5))
+    body = METRICS if block == "metrics" else _line_chart(rows, '"A","B","C"', "A | B | C")
+    body = body.removeprefix(SMALL).replace('"line"', f'"{block}"')
+    for lines in range(40):
+        layout = _layout(SMALL + "\nLine.\n" * lines + "\n### Sub\n\n" + body)
+        page = next(n for n in range(3, 9) if "Sub" in _words(layout, n))
+        assert ("Four" if block == "metrics" else "Bars (items)") in _words(layout, page), lines
 
 
 def test_only_the_brief_its_prep_run_sent_is_laid_out() -> None:

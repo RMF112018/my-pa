@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import ast
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
-from my_pa.application.report_notebook_delivery import ReportNotebookRun
+from my_pa.application.report_notebook_delivery import ReportNotebookRun, ReportNotebookSettings
 from my_pa.bootstrap import report_notebooks as composition
 from my_pa.bootstrap.meeting_notebooks import NotebookCompositionError
 from my_pa.bootstrap.settings import SettingsError, load_settings
@@ -171,3 +171,17 @@ def test_no_module_of_this_path_can_send_mail_or_reach_a_mail_module() -> None:
         } | {str(node.module) for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         words = ("smtp", "email", "outlook", "gmail", "graph", "imap")
         assert not [m for m in imported if any(word in m.lower() for word in words)], name
+
+
+def test_a_claim_outlasts_the_work_it_covers() -> None:
+    for seconds, minutes in ((10, 5), (90, 5), (600, 21)):
+        settings = ReportNotebookSettings(
+            workspace_id="w",
+            days_root="DAYS",
+            remote_folder="/F",
+            remote_folder_id="f",
+            first_day=None,
+            tick_budget=timedelta(seconds=seconds),
+        )
+        # One tick's cloud calls, the look back and the upload, are each cut at the budget.
+        assert settings.lease == timedelta(minutes=minutes) > 2 * settings.tick_budget

@@ -767,21 +767,26 @@ class NotebookReadsPull:
             stored = store.pages(principal_id, read.read_id, read.ink_pages)
             history = store.read_before(principal_id, read.remote_path)
             delivered = store.report_pdf_sha256(principal_id, day)
-        anchors = self._read_file(f"{self._settings.days_root}/{day.isoformat()}/{ANCHORS_NAME}")
+        name = f"{self._settings.days_root}/{day.isoformat()}/{ANCHORS_NAME}"
+        try:
+            anchors = self._read_file(name)
+            earlier = [
+                data
+                for before in history
+                if before.exported_transcription_id is not None
+                and before.version <= read.version
+                and (
+                    data := self._read_file(
+                        f"{self._export_folder(before)}/"
+                        f"{feedback_name(before.exported_transcription_id)}"
+                    )
+                )
+                is not None
+            ]
+        except FilesRefusal:
+            return "feedback_files_unavailable"  # written once: not without what stood there
         if anchors is None or delivered is None:
             return "feedback_without_anchors"
-        earlier = [
-            data
-            for before in history
-            if before.exported_transcription_id is not None
-            and (
-                data := self._read_file(
-                    f"{self._export_folder(before)}/"
-                    f"{feedback_name(before.exported_transcription_id)}"
-                )
-            )
-            is not None
-        ]
         try:
             said = feedback_of(
                 read, transcription, stored, anchors=anchors, pdf_sha256=delivered, earlier=earlier
@@ -799,8 +804,10 @@ class NotebookReadsPull:
             if entry.size is None or entry.size > _MAX_JSON_BYTES:
                 return None
             reader = store.open_download(path, expected_version=entry.version)
-        except FilesRefusal:
-            return None
+        except FilesRefusal as refusal:
+            if refusal.reason is FilesReason.NOT_FOUND:
+                return None
+            raise
         try:
             return b"".join(reader.read_range(0, entry.size))
         finally:

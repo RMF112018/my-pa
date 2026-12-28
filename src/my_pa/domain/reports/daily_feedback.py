@@ -12,7 +12,8 @@ Pure. Three things meet here:
 `interpret` turns them into notes. A note is `clear` only when its number is one printed on
 that page, there is new ink on that row, the handwriting was read with confidence, and the
 words are ones it knows. All else is `held` with a question for the owner: nothing is
-guessed, and nothing is dropped. A note is what the owner wrote, never proof of what
+guessed. A page nobody could read, and new ink no entry speaks of, are asked about too.
+A note is what the owner wrote, never proof of what
 happened (`daily_accountability` decides that).
 """
 
@@ -21,8 +22,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date, timedelta
 from difflib import SequenceMatcher
 from typing import Any, Final
@@ -37,6 +38,7 @@ __all__ = [
     "Note",
     "NotesArea",
     "anchors_document",
+    "carried",
     "erased",
     "feedback_document",
     "ink_bands",
@@ -195,6 +197,10 @@ def _touched(top: float, bottom: float, bands: Sequence[tuple[float, float]]) ->
     return False
 
 
+def _clear_of_rows(rows: Sequence[Anchor], band: tuple[float, float]) -> bool:
+    return not any(_touched(row.top, row.bottom, (band,)) for row in rows)
+
+
 # --- notes ------------------------------------------------------------------------------------
 
 
@@ -260,12 +266,14 @@ _WHEN: Final = (
     r"|today|tomorrow|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}"
     r"|\d{1,2}/\d{1,2}"
 )
-_DONE: Final = re.compile(r"(?:done|sent|complete|completed|finished|handled|✓|✔|check|checked)")
+_DONE: Final = re.compile(r"(?:done|sent|complete|completed|finished|handled|✓|✔|checked)")
 _STAR: Final = re.compile(r"(?:★|☆|⭐|\*|star|starred|circled|highlighted|!+)")
 _WITHDRAWN: Final = re.compile(r"(?:no longer needed|not needed(?: any ?more)?|drop this)")
 _HOLD: Final = re.compile(r"(?:hold|on hold|wait)(?:,)? ((?:until|for|pending) .+)")
 _CLOSED: Final = re.compile(
-    r"(?:the )?(?:rfi|submittal|observation|permit|change order|co|pcr|punch|inspection)\b.*"
+    # Only the plain statement: "still has to be approved" says the opposite.
+    r"(?:the )?(?:rfi|submittal|observation|permit|change order|co|pcr|punch|inspection)"
+    r"(?: (?:no\.? ?|#)?[\w.-]*\d[\w.-]*)?(?: (?:is|was|has been|now)){0,2}"
     r" (?:closed|approved|released|accepted|passed)"
 )
 _REDATE: Final = re.compile(
@@ -280,7 +288,7 @@ _TASK: Final = re.compile(
     rf"|meet with|remind|order|draft|sign) .+?)(?:,? (?:by )?({_WHEN}))?",
     re.IGNORECASE | re.DOTALL,
 )
-_DOUBT: Final = re.compile(r"\?|\b(?:not|never|maybe|probably|isn't|wasn't|don't|didn't)\b")
+_DOUBT: Final = re.compile(r"\?|\b(?:not|never|maybe|probably|cannot|cant|\w+n['\u2019]t)\b")
 _NUMBERS: Final = re.compile(
     r"(?:\bnos?\.? ?|#)(\d{1,3})\b(?!\s*(?:days?|weeks?|tons?|%))", re.IGNORECASE
 )
@@ -311,12 +319,17 @@ def resolved(when: str, written_from: date, written_to: date) -> date | None:
             month, number = map(int, said.split("/"))
         else:
             month, number = _MONTHS.index(said[:3]) + 1, int(said.split()[-1])
-        try:
-            meant = date(day.year, month, number)
-            # Early January, written in December, is next year's.
-            return meant if (day - meant).days < 180 else date(day.year + 1, month, number)
-        except ValueError:
+        near = []
+        for year in (day.year - 1, day.year, day.year + 1):
+            try:
+                near.append(date(year, month, number))
+            except ValueError:
+                continue
+        # The next one, unless the last one is so near that it may be meant: then ask.
+        ahead = [one for one in near if one >= written_from]
+        if not ahead or any(0 < (written_from - one).days <= 60 for one in near):
             return None
+        return ahead[0]
 
     span = min((written_to - written_from).days, 31)
     if span < 0:
@@ -332,7 +345,8 @@ def _action_numbers(text: str) -> list[re.Match[str]]:
     for one in _NUMBERS.finditer(text):
         # The next one of "RFI #3, #12" numbers the same kind of thing.
         if not end or not re.fullmatch(r"[\s,&]*(?:and\s+)?", text[end : one.start()]):
-            word = re.search(r"([\w-]+)\s*$", text[: one.start()])
+            # Past a colon or a bracket, but not past the end of a sentence.
+            word = re.search(r"([\w-]+)(?:(?![.!?]\s)\W)*$", text[: one.start()])
             names = word is None or _BEFORE_A_NUMBER.fullmatch(word.group(1)) is not None
         end = one.end()
         if names:
@@ -388,7 +402,18 @@ _QUESTIONS: Final = {
     "erased": "This was in the notebook before and is gone now. Should it be taken back?",
     "read_otherwise_before": "This was read a little differently before. What does it say?",
     "page_has_no_actions": "This page has no numbered action. What is the note about?",
+    "tick_and_words": "This is ticked and has words too. Is it done, or what should change?",
+    "as_printed": "These words are printed on this page too. Did you write them, and what for?",
+    "page_not_read": "The handwriting on this page could not be read. What does it say?",
+    "ink_not_read": "There is new handwriting here that was not read. What does it say?",
 }
+
+
+#: Questions about ink without words; the words, once read, settle them.
+_UNREAD: Final = ("page_not_read", "ink_not_read")
+_UNREAD_TEXT: Final = "Handwriting that was not read"
+#: A mark lower than this, this near a row that was read, is a dot or a stroke of it.
+_STRAY: Final = 6.0
 
 
 _UNPRINTED: Final = str.maketrans(
@@ -400,7 +425,7 @@ def printable(text: str) -> str:
     """The owner's words as the report can print them; the feedback file keeps the exact ones."""
     said = " ".join(text.translate(_UNPRINTED).split())
     said = "".join(char if ord(char) < 0x2C00 and char.isprintable() else "?" for char in said)
-    return said.replace("notebook:", "notebook :").strip("#>+- ") or "a mark"
+    return re.sub(r"(?i)(notebook):", r"\1 :", said).strip("#>+- ") or "a mark"
 
 
 def _plain(text: str) -> str:
@@ -434,30 +459,60 @@ def interpret(
     observed_at: str,
     available_at: str,
     read_version: int,
+    unread: Collection[int] = (),
 ) -> tuple[Note, ...]:
     """The notes of one transcription; `ink[page]` is `None` where it could not be located.
 
     `fresh` is the ink since the page was last read, and `before` what it said then. A page is
     read whole each time: a row without fresh ink was read already, and says nothing new.
+    `unread` are the inked pages the client left out or could not read.
     """
     edition = str(anchors.binding["operating_date"])
+    asked = [note for note in before if note.reason in _UNREAD]
+    before = [note for note in before if note.reason not in _UNREAD]
+
+    def ask(page: int, reason: str, label: str | None = None, item: str | None = None) -> None:
+        key = _key(edition, page, label, reason, read_version)
+        notes[key] = Note(
+            key=key,
+            operating_date=edition,
+            page=page,
+            label=label,
+            item=item,
+            text=_UNREAD_TEXT,
+            directive="unknown",
+            status="held",
+            reason=reason,
+            question=_QUESTIONS[reason],
+            confidence="low",
+            observed_at=observed_at,
+            available_at=available_at,
+            read_version=read_version,
+            free=label is None,
+        )
+
     days = (date.fromisoformat(edition), observed)
     notes: dict[str, Note] = {}
     for page in transcription["pages"]:
         number = page["page"]
         rows = anchors.on(number)
         printed = " ".join(typed.get(number, "").split()).casefold()
+        bands = ink.get(number)
+        loose = bands is None or any(_clear_of_rows(rows, band) for band in bands)
+        spoken: set[str | None] = set()
+        margin = False
         for entry in page["entries"]:
             whole = " ".join(str(entry.get("text") or "").split())
             free = _is_free(entry)
             for part in [one.strip() for one in whole.split(";") if one.strip()] or [""]:
-                label, item, reason = _placed(anchors, rows, entry, part, ink.get(number))
+                label, item, reason = _placed(anchors, rows, entry, part, bands)
                 here = [n for n in before if (n.page, n.label, n.free) == (number, label, free)]
                 if item and not (
                     reason or free or not _read_already(rows, label, fresh.get(number))
                 ):
                     old = here
                     if old:
+                        spoken.add(label)
                         notes |= {note.key: note for note in old}
                         continue
                 bare = part
@@ -472,14 +527,23 @@ def interpret(
                         reason = "low_confidence"
                     elif _DOUBT.search(_plain(bare)) and not dropped:
                         reason = "in_doubt"
+                    elif entry.get("done") and _plain(bare) and not _DONE.fullmatch(_plain(bare)):
+                        reason = "tick_and_words"
                     else:
                         read = _read(bare, entry, days, on_row=item is not None)
                         reason = "" if read else "not_understood"
                         if not read and item is None and _read(bare, entry, days, on_row=True):
                             reason = "no_action_named"
                 if (reason == "no_ink_on_this_row" or label is None) and _read_aloud(part, printed):
-                    # The client read the printed page aloud: that is no handwriting.
-                    continue
+                    # The client read the printed page aloud: that is no handwriting. With ink
+                    # beside the rows it may be some, in the same words.
+                    if reason == "no_ink_on_this_row" or not loose:
+                        continue
+                    read = None
+                    if reason in ("", "not_understood"):
+                        reason = "as_printed"
+                spoken.add(label if any(row.label == label for row in rows) and not free else None)
+                margin = margin or entry["section"] == "prep_margin"
                 other = None
                 if label is None or (read and read[0] == "delegate"):
                     # Read twice in two ways, it would be asked of somebody twice.
@@ -515,7 +579,52 @@ def interpret(
                     value=value,
                     free=free,
                 )
+        for row in _unspoken(rows, bands, fresh.get(number), spoken, margin=margin):
+            ask(number, "ink_not_read", *((row.label, row.item) if row else (None, None)))
+    for number in sorted(unread):
+        ask(number, "page_not_read")
+    old_keys = {note.key for note in before}
+    for question in asked:
+        for note in list(notes.values()):
+            told = note.page == question.page and question.label in (None, note.label)
+            if told and note.reason not in _UNREAD and note.key not in old_keys:
+                notes[note.key] = replace(note, value={"key": question.key, **note.value})
+                break
+        else:
+            if ink.get(question.page) != ():
+                notes[question.key] = question
     return tuple(notes.values())
+
+
+def _unspoken(
+    rows: Sequence[Anchor],
+    bands: Sequence[tuple[float, float]] | None,
+    fresh: Sequence[tuple[float, float]] | None,
+    spoken: Collection[str | None],
+    *,
+    margin: bool,
+) -> list[Anchor | None]:
+    """The rows with new ink that no entry speaks of; `None` for ink beside the rows.
+
+    How many notes stand beside the rows cannot be told from the ink: one entry answers for all.
+    """
+    if bands is None:  # where it lies is not known: only that there is some
+        return [] if spoken or fresh == () else [None]
+    found: dict[str | None, Anchor | None] = {}
+    for top, bottom in bands if fresh is None else fresh:
+        if not any(min(top, high) > max(bottom, low) for high, low in bands):
+            continue  # wiped, not written
+        on = [row for row in rows if _touched(row.top, row.bottom, ((top, bottom),))]
+        if margin or {row.label for row in on} & set(spoken) or (not on and None in spoken):
+            continue
+        if top - bottom < _STRAY and any(
+            row.label in spoken and row.bottom - top < _STRAY and bottom - row.top < _STRAY
+            for row in rows
+        ):
+            continue
+        row = on[0] if on else None
+        found.setdefault(row.label if row else None, row)
+    return list(found.values())
 
 
 def _read_already(
@@ -546,10 +655,11 @@ def _placed(
     given = str(entry.get("row") or "").strip()
     named = re.findall(r"\d{1,3}", given)
     free = _is_free(entry)
+    unseen = "ink_not_located" if bands is None else "" if bands else "no_ink_on_this_row"
     if free:
         named = list(dict.fromkeys(one.group(1) for one in _action_numbers(text)))
         if not named:
-            return None, None, "" if bands is None or bands else "no_ink_on_this_row"
+            return None, None, unseen
     if len(named) != 1:
         return given or None, None, "several_actions" if named else "no_action_named"
     label = named[0]
@@ -558,13 +668,42 @@ def _placed(
     if not here:
         return label, None, "number_not_on_this_page" if rows else "page_has_no_actions"
     item = here[0].item
-    if free:
-        return label, item, ""
-    if bands is None:
-        return label, item, "ink_not_located"
+    if free or bands is None:
+        return label, item, unseen
     if not any(_touched(row.top, row.bottom, bands) for row in here):
         return label, item, "no_ink_on_this_row"
     return label, item, ""
+
+
+def carried(
+    anchors: Anchors,
+    before: Sequence[Note],
+    now: Sequence[Note],
+    *,
+    fresh: Mapping[int, Sequence[tuple[float, float]] | None],
+    unread: Collection[int],
+) -> tuple[Note, ...]:
+    """What the pages said before and still say, where this reading left it out.
+
+    An unread page keeps its notes, and so does a row without new ink: a later reading has to
+    know them.
+    """
+    keys = {note.key for note in now}
+    spoken = {(note.page, note.label) for note in now if not note.free}
+    kept = []
+    for note in before:
+        if note.key in keys or note.reason in _UNREAD:
+            continue
+        rows = anchors.on(note.page)
+        still = (
+            not note.free
+            and any(row.label == note.label for row in rows)
+            and (note.page, note.label) not in spoken
+            and _read_already(rows, note.label, fresh.get(note.page))
+        )
+        if note.page in unread or still:
+            kept.append(note)
+    return tuple(kept)
 
 
 def erased(

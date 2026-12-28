@@ -253,25 +253,19 @@ class Loop:
         found: Any = pending_payload(self.sessions, self.world.mine, limit=20, cursor=None)
         return list(found["reads"])
 
-    def read(self, pages: dict[int, list[dict[str, Any]]]) -> list[Note]:
-        """The client's reading of the one pending read, and the notes the worker keeps of it."""
-        (read,) = self.pending()
-        assert read["ink_pages"] == sorted(pages)
-        served: Any = pages_payload(
-            self.sessions,
-            self.world.mine,
-            read_id=read["read_id"],
-            version=read["version"],
-            pages=read["ink_pages"][:4],
-        )
-        assert all(page["image"]["byte_length"] > 1000 for page in served["pages"])
+    def send(
+        self,
+        read: Any,  # noqa: ANN401
+        pages: dict[int, list[dict[str, Any]]],
+        unreadable: tuple[int, ...] = (),
+    ) -> Any:  # noqa: ANN401
         document = {
             "schema": "notebook_transcription_v1",
             "transcriber": "simulated client",
             "pages": [{"page": n, "person": None, "entries": e} for n, e in pages.items()],
-            "unreadable": [],
+            "unreadable": [{"page": n, "note": "smudged"} for n in unreadable],
         }
-        done = submit_payload(
+        return submit_payload(
             self.sessions,
             self.world.mine,
             client_id="simulated",
@@ -281,6 +275,26 @@ class Loop:
             transcription=document,
             at=self.world.now,
         )
+
+    def read(
+        self,
+        pages: dict[int, list[dict[str, Any]]],
+        *,
+        unreadable: tuple[int, ...] = (),
+        left_out: tuple[int, ...] = (),
+    ) -> list[Note]:
+        """The client's reading of the one pending read, and the notes the worker keeps of it."""
+        (read,) = self.pending()
+        assert read["ink_pages"] == sorted({*pages, *unreadable, *left_out})
+        served: Any = pages_payload(
+            self.sessions,
+            self.world.mine,
+            read_id=read["read_id"],
+            version=read["version"],
+            pages=read["ink_pages"][:4],
+        )
+        assert all(page["image"]["byte_length"] > 1000 for page in served["pages"])
+        done = self.send(read, pages, unreadable)
         before = set(self.feedback())
         assert self.service().export(self.world.mine) == {"exported": 1}
         (new,) = set(self.feedback()) - before
@@ -588,6 +602,80 @@ def test_ink_wiped_before_it_was_read_is_never_used(loop: Loop) -> None:
     assert loop.pending() == [] and len(loop.feedback()) == 1
 
 
+@pytest.mark.parametrize("how", ["unreadable", "left_out"])
+def test_a_page_nobody_read_is_asked_about(loop: Loop, how: str) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    loop.mark(DAY, 7, page=2)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    more: dict[str, Any] = {how: (2,)}
+    notes = loop.read({1: [_entry("Done", 3)]}, **more)
+    assert [(n.page, n.label, n.status, n.reason) for n in notes] == [
+        (1, "3", "clear", ""),
+        (2, None, "held", "page_not_read"),
+    ]
+    # Marked again and read now: the words are there, and the question is answered.
+    loop.mark(DAY, 7, page=2, left=200)
+    loop.sync(DAY, at + timedelta(hours=1))
+    assert loop.look(at + timedelta(hours=1)) == {"pulled": 1}
+    (read,) = loop.read({2: [_entry("Done", 7)]})
+    assert (read.directive, read.value["key"]) == ("done", notes[1].key)
+    _, _, body = loop.day(SECOND, _second_found() | {"answers": _answers([*notes, read])})
+    assert "could not be read" in body
+
+
+def test_a_page_left_out_later_keeps_its_notes(loop: Loop) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    (first,) = loop.read({1: [_entry("Done", 3)]})
+    loop.mark(DAY, 2, page=1)
+    loop.sync(DAY, at + timedelta(hours=1))
+    loop.look(at + timedelta(hours=1))
+    # The new ink is read, and the row read before is left out.
+    notes = loop.read({1: [_entry("Move to Friday", 2)]})
+    assert [(n.label, n.directive) for n in notes] == [("2", "redate"), ("3", "done")]
+    assert notes[1] == first
+    loop.mark(DAY, 4, page=1)
+    loop.sync(DAY, at + timedelta(hours=2))
+    loop.look(at + timedelta(hours=2))
+    unread = loop.read({}, unreadable=(1,))
+    assert {n.reason for n in unread if n not in notes} == {"page_not_read"}
+    assert {n.key for n in notes} < {n.key for n in unread}
+
+
+def test_a_correction_is_kept_when_new_ink_came_meanwhile(loop: Loop) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    (read,) = loop.pending()
+    (first,) = loop.read({1: [_entry("Done", 3)]})
+    loop.world.now += timedelta(minutes=5)
+    loop.send(read, {1: [_entry("Hold until Pat calls", 3)]})
+    loop.mark(DAY, 7, page=2)
+    loop.sync(DAY, at + timedelta(hours=1))
+    assert loop.look(at + timedelta(hours=1))["pulled"] == 1
+    loop.service().export(loop.world.mine)
+    assert len(loop.feedback()) == 2
+    notes = [note for data in loop.feedback() for note in read_feedback(data)[1]]
+    assert {(n.directive, n.reason) for n in notes} == {
+        ("done", ""),
+        ("block", ""),
+        ("unknown", "erased"),  # the first reading is taken back only by the owner's word
+    }
+    assert loop.service().export(loop.world.mine) == {}
+    register, _, _ = loop.day(SECOND, _second_found() | {"answers": _answers(notes)})
+    sign = next(item for item in register.items if item.id == "HB-SIGN")
+    assert sign.state == "blocked"
+    assert first.key in register.notes
+
+
 def test_a_reading_after_the_cutoff_waits_a_day(loop: Loop) -> None:
     loop.day(DAY, full_day())
     loop.mark(DAY, 3, page=1)
@@ -619,6 +707,21 @@ def test_ink_without_its_anchors_is_kept_and_tried_again(loop: Loop) -> None:
     anchors.write_bytes(kept)
     assert loop.service().export(loop.world.mine) == {"exported": 1}
     assert len(loop.feedback()) == 1
+
+
+def test_the_anchors_of_another_pdf_are_refused(loop: Loop) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    anchors = loop.world.root / DAYS / DAY.isoformat() / "NOTEBOOK/ANCHORS.json"
+    value = json.loads(anchors.read_bytes())
+    value["binding"]["pdf_sha256"] = "0" * 64
+    anchors.write_bytes(json.dumps(value).encode())
+    with pytest.raises(AssertionError, match="feedback_anchors_mismatch"):
+        loop.read({1: [_entry("Done", 3)]})
+    assert loop.feedback() == []
 
 
 def test_a_daily_read_never_reaches_the_step_that_writes(loop: Loop, db_engine: Engine) -> None:

@@ -32,6 +32,7 @@ from my_pa.domain.meeting.notebook_reads import (
 from my_pa.domain.reports.daily_feedback import (
     AnchorsError,
     Note,
+    carried,
     erased,
     feedback_document,
     interpret,
@@ -146,9 +147,15 @@ def feedback_of(
         if page["printed"]:
             ink[page["printed"]] = _pairs(page["bands"])
             fresh[page["printed"]] = _pairs(page["fresh"])
+        else:  # nothing is printed on it: its ink is anywhere, or gone
+            ink[number[page["page"]]] = ((found.page_height, 0.0),) if page["ink"] else ()
     pages = sorted(set(number.values()))
     before = _last_read(earlier, pages)
     document: dict[str, Any] = dict(transcription.document)
+    told = {page["page"] for page in document["pages"]}
+    told -= {page["page"] for page in document.get("unreadable") or ()}
+    # A page wiped clean has nothing to read: only what stood there is asked about.
+    unread = {n for at, n in number.items() if at not in told and ink.get(n) != ()}
     said = {"pages": [{**page, "page": number[page["page"]]} for page in document["pages"]]}
     at = transcription.created_at.isoformat()
     notes = interpret(
@@ -162,8 +169,11 @@ def feedback_of(
         observed_at=read.created_at.isoformat(),
         available_at=at,
         read_version=read.version,
+        unread=unread,
     )
-    gone = erased(found, before, notes, fresh=fresh, pages=pages, available_at=at)
+    notes = (*notes, *carried(found, before, notes, fresh=fresh, unread=unread))
+    whole = [page for page in pages if page not in unread]
+    gone = erased(found, before, notes, fresh=fresh, pages=whole, available_at=at)
     gone = tuple(replace(note, observed_at=read.created_at.isoformat()) for note in gone)
     binding: Mapping[str, Any] = {
         **found.binding,

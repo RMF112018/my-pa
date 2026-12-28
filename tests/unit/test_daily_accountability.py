@@ -612,7 +612,19 @@ def test_a_question_is_asked_until_it_is_settled() -> None:
     assert _on(again, 2, answers=shown).asked == ()
     later = _note("HB-A", "attention", available_at="2027-02-11T20:00:00+00:00", key="ntf_later")
     answers = {later.key: {"finding": "no_evidence"}}
-    assert _on(again, 2, notes=[later], answers=answers).asked == ()
+    # Another note on the action is no answer; one that names the question is.
+    assert [one.said for one in _on(again, 2, notes=[later], answers=answers).asked] == [
+        "What is it?"
+    ]
+    named = replace(later, value={"key": held.key})
+    assert _on(again, 2, notes=[named], answers=answers).asked == ()
+    when = {"when": "friday", "day": None}
+    vague = _note("HB-A", "redate", value=when, key="ntf_vague")
+    none = {"finding": "no_evidence"}
+    first = _on(read_register(empty_register()), 0, _MINE, notes=[vague], answers={vague.key: none})
+    assert len(first.asked) == 1
+    clear = replace(vague, key="ntf_clear", value={"when": "2/12", "day": "2027-02-12"})
+    assert _on(first, 1, notes=[clear], answers={clear.key: none}).asked == ()
 
 
 def test_a_free_note_without_an_action_is_asked_about() -> None:
@@ -678,7 +690,12 @@ def _entry(text: str | None, row: str | None = None, **more: Any) -> dict[str, A
     } | more
 
 
-def _notes(
+def _notes(*entries: dict[str, Any], **more: Any) -> tuple[Note, ...]:  # noqa: ANN401
+    """The notes of the entries, without the questions about ink none of them speaks of."""
+    return tuple(note for note in _all_notes(*entries, **more) if note.reason != "ink_not_read")
+
+
+def _all_notes(
     *entries: dict[str, Any],
     bands: Any = ((495, 480), (150, 100)),  # noqa: ANN401
     typed: str = "",
@@ -708,6 +725,9 @@ def _notes(
         (_entry("due 2/12", "1"), "redate", ""),
         (_entry("not needed", "1", cancel=True), "withdraw", ""),
         (_entry("RFI closed", "1"), "claim_closed", ""),
+        (_entry("the RFI No. 114 is now closed", "1"), "claim_closed", ""),
+        (_entry("checked", "1"), "done", ""),
+        (_entry("done", "1", done=True), "done", ""),
         (_entry("hold until Lee calls", "1"), "block", ""),
         (_entry("#3 done"), "done", ""),
         (_entry("Call Noor by Friday"), "new", ""),
@@ -717,6 +737,13 @@ def _notes(
         (_entry("Done", "1-2"), "unknown", "several_actions"),
         (_entry("not done", "1"), "unknown", "in_doubt"),
         (_entry("Done?", "1"), "unknown", "in_doubt"),
+        (_entry("RFI cannot be closed", "1"), "unknown", "in_doubt"),
+        (_entry("RFI can\u2019t be closed", "1"), "unknown", "in_doubt"),
+        (_entry("RFI still has to be approved", "1"), "unknown", "not_understood"),
+        (_entry("Check", "1"), "unknown", "not_understood"),
+        (_entry("Friday", "1", done=True), "unknown", "tick_and_words"),
+        (_entry("★", "1", done=True), "unknown", "tick_and_words"),
+        (_entry("not needed", "1", done=True), "unknown", "tick_and_words"),
         (_entry("Done", "1", confidence="low"), "unknown", "low_confidence"),
         (_entry("(line)", "1", cancel=True), "unknown", "struck_out"),
         (_entry("blue", "1"), "unknown", "not_understood"),
@@ -745,7 +772,54 @@ def test_ink_that_cannot_be_placed_changes_nothing() -> None:
 def test_the_printed_page_is_not_handwriting() -> None:
     typed = "1 Release or stop the tank pad pour. Dana Reyes"
     printed = _entry("Release or stop the tank pad pour", "2")
-    assert _notes(printed, _entry("Release or stop the tank pad pour."), typed=typed) == ()
+    free = _entry("Release or stop the tank pad pour.")
+    assert _notes(printed, free, typed=typed, bands=((495, 480),)) == ()
+    # With ink beside the rows, the owner may have written the same words.
+    for bands, reason in ((((150, 100),), "as_printed"), (None, "ink_not_located")):
+        (note,) = _notes(free, typed=typed, bands=bands)
+        assert (note.status, note.reason, note.directive) == ("held", reason, "unknown")
+
+
+@pytest.mark.parametrize("text", ["#3 done", "No. 1: no longer needed", "Call Noor by Friday"])
+def test_a_free_note_needs_ink_too(text: str) -> None:
+    for bands, reason in (((), "no_ink_on_this_row"), (None, "ink_not_located")):
+        (note,) = _notes(_entry(text), bands=bands)
+        assert (note.status, note.reason) == ("held", reason)
+
+
+def test_ink_nobody_speaks_of_is_asked_about() -> None:
+    def asked(*entries: dict[str, Any], **more: Any) -> list[tuple[str | None, str]]:  # noqa: ANN401
+        return [(n.item, n.reason) for n in _all_notes(*entries, **more) if n.label not in ("9",)]
+
+    two = ((495, 480), (465, 445))
+    assert asked(_entry("Done", "1"), bands=two) == [("HB-A", ""), ("HB-B", "ink_not_read")]
+    assert asked(_entry("Done", "1")) == [("HB-A", ""), (None, "ink_not_read")]
+    assert asked(_entry("Done", "1"), _entry("Call Noor")) == [("HB-A", ""), (None, "")]
+    # A dot of the row's own writing, ink read before, and ink wiped since are no new writing.
+    assert asked(_entry("Done", "1"), bands=((495, 472), (467, 465))) == [("HB-A", "")]
+    assert asked(_entry("Done", "1"), bands=two, fresh=((495, 480),)) == [("HB-A", "")]
+    assert asked(bands=(), fresh=((495, 480),)) == []
+    # A stroke through a row is thin, and no dot of the row beside it.
+    assert asked(_entry("Done", "1"), bands=((495, 480), (456, 454)))[1:] == [
+        ("HB-B", "ink_not_read")
+    ]
+    assert asked(bands=None) == [(None, "ink_not_read")]
+
+
+def test_words_read_later_answer_the_question_about_their_ink() -> None:
+    (question,) = _all_notes(bands=((495, 480),))
+    assert (question.label, question.reason) == ("1", "ink_not_read")
+    more = {"bands": ((495, 480), (465, 445)), "fresh": ((465, 445),), "before": (question,)}
+    read, other = _all_notes(_entry("Done", "1"), _entry("Done", "2"), **more)
+    assert (read.directive, read.value["key"]) == ("done", question.key)
+    assert "key" not in other.value
+    # Left out again: the question is kept, and asked no second time.
+    assert question in _all_notes(_entry("Done", "2"), **more)
+    first = _on(read_register(empty_register()), 0, _MINE, notes=[question])
+    answers = {read.key: {"finding": "no_evidence"}}
+    later = replace(read, available_at="2027-02-10T01:00:00+00:00")
+    settled = _on(first, 1, _MINE, notes=[question, later], answers=answers)
+    assert settled.asked == () and settled.items[0].state == "owner_reported_done"
 
 
 def test_a_row_without_new_ink_says_what_it_said() -> None:
@@ -774,7 +848,10 @@ def test_a_free_word_for_an_action_asks_which(text: str) -> None:
 
 
 def test_the_number_of_another_thing_is_no_action() -> None:
-    for text in ("RFI #3 closed", "Submittal No. 3 approved", "RFI #1, #3 closed"):
+    for text in (
+        *("RFI #3 closed", "Submittal No. 3 approved", "RFI #1, #3 closed"),
+        *("RFI: #3 closed", "RFI (#3) closed", "RFI-#3 closed", "Submittal: No. 3 approved"),
+    ):
         (note,) = _notes(_entry(text))
         assert (note.status, note.item) == ("held", None), text
     (task,) = _notes(_entry("Check pump #3 by Friday"))
@@ -819,6 +896,10 @@ def test_a_day_named_by_words_is_one_day_or_none() -> None:
     assert resolved("tomorrow", DAY, NEXT) is None
     assert resolved("Jan. 4", date(2026, 12, 28), date(2026, 12, 29)) == date(2027, 1, 4)
     assert resolved("2/30", DAY, DAY) is None
+    # Never a day before the notebook's; one just gone by may be meant, so it is asked about.
+    assert resolved("7/15", date(2026, 12, 28), date(2026, 12, 28)) == date(2027, 7, 15)
+    assert resolved("8/1", date(2027, 1, 4), date(2027, 1, 4)) == date(2027, 8, 1)
+    assert resolved("12/20", date(2027, 1, 4), date(2027, 1, 4)) is None
 
 
 def test_ink_is_found_where_it_is() -> None:
@@ -873,6 +954,26 @@ def test_the_owners_words_can_always_be_printed() -> None:
         feedback=data,
     )
     assert "call Lee re" in compose(plan.projection, day=NEXT).body
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Notebook: ask Pat", "NOTEBOOK: x", "note\u200bbook: x", "note\u00adbook: x", "| a | <b>"],
+)
+@pytest.mark.parametrize("held", [True, False])
+def test_no_words_of_the_owner_stop_the_report(text: str, held: bool) -> None:
+    register, _ = _planned(full_day())
+    note = _note("HB-SIGN", "block", text=text, value={"until": text})
+    if held:
+        note = replace(note, directive="unknown", status="held", reason="x", question="What?")
+    answers = {} if held else {"answers": {note.key: {"finding": "no_evidence"}}}
+    _, plan = _planned(
+        said(full_day()["proposals"], day=NEXT) | answers,
+        NEXT,
+        prior=register_document(register),
+        feedback=[_feedback(note)],
+    )
+    assert compose(plan.projection, day=NEXT).body
 
 
 def _feedback(note: Note) -> bytes:

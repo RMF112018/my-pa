@@ -797,16 +797,27 @@ def _asked_still(
     outcomes: Sequence[Outcome],
     answers: Mapping[str, Mapping[str, Any]],
 ) -> tuple[Outcome, ...]:
-    """The open questions: until a later note settles one, or a lane shows its answer."""
-    settled = {one.note.value.get("key") for one in outcomes}
-    about = {one.note.item for one in outcomes if one.result not in ("clarify", "next_day")}
+    """The open questions: until a lane shows the answer, or a later note gives it.
+
+    A later note gives it when it names the question, or says the same kind of thing about
+    the same action in a way that could be used. Any other note on the action does not."""
+    settled = {one.note.value.get("key") for one in outcomes if one.result != "next_day"}
+    about = {
+        (one.note.item, one.note.directive)
+        for one in outcomes
+        if one.note.item and one.result not in ("clarify", "next_day")
+    }
     left = []
     for one in earlier:
         answer = answers.get(one.note.key)
         if answer is not None and answer.get("finding") not in ANSWERS:
             _refuse("note_not_answered", one.note.key)
         shown = answer is not None and answer["finding"] == "confirms" and answer.get("evidence")
-        if not shown and one.note.key not in settled and (one.obligation or "") not in about:
+        if (
+            not shown
+            and one.note.key not in settled
+            and ((one.note.item, one.note.directive) not in about)
+        ):
             left.append(one)
     return (*left, *(one for one in outcomes if one.result == "clarify"))
 

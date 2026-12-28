@@ -385,7 +385,10 @@ applied and `report_notebook_deliveries` has delivered days.
   one is not read (`foreign_document`).
 * **Which pages.** Only pages whose ink changed since they were last read. The `pages` answer
   gives each page's printed text beside its image: only handwriting is transcribed, and what
-  is typed again from the printed text is dropped. An entry's `row` is the action's number.
+  is typed again from the printed text is dropped, unless there is ink beside the rows: then
+  it is asked about. An entry's `row` is the action's number. A page that is left out or listed
+  as `unreadable`, and new ink no entry speaks of, become questions. How many notes stand
+  beside the rows cannot be told from the ink: one entry there answers for all of it.
 * **What a note belongs to.** At delivery the worker keeps `NOTEBOOK/ANCHORS.json` beside the
   PDF: where each numbered action is printed. After a transcription is submitted, the next
   run writes `feedback-{transcription id}.json` beside it: each note, the action it is tied
@@ -393,14 +396,21 @@ applied and `report_notebook_deliveries` has delivered days.
   words or its date are in doubt, when it names several actions or none, when ink was
   erased or struck out, or when the page image cannot be laid over the printed one. The next
   morning's `plan` prints the questions, and prints each again until it is settled. Ink wiped
-  before it was transcribed makes that read stale: it is never used.
+  before it was transcribed makes that read stale: it is never used. A corrected
+  transcription of a read already kept is kept too, also when newer ink made the read stale.
+  A question is settled by a lane's answer or by a note that answers it, not by another mark
+  on the same action.
 * **What a note can do.** It is the owner's word and no proof. "Done" on the owner's own
   action takes it off the open list as reported by the owner; on another person's work or on
   an official record (RFI, submittal, permit) it changes no status.
 * **Never.** Nothing is written into a daily notebook: no append, no summary page, no
   replacement (`not_a_meeting`; the table refuses it too).
 * **Logs.** Counts and closed codes only: `feedback_without_anchors` (the day has no anchors
-  file), `feedback_anchors_mismatch` (it is of another PDF), `foreign_document`.
+  file), `feedback_anchors_mismatch` (it is of another PDF), `feedback_files_unavailable` (an
+  earlier file could not be read now; tried again), `foreign_document`.
+* **No switch of its own.** Where `MY_PA_NOTEBOOK_READS_ENABLED` is on for Meetings, reading
+  starts with the first delivered daily notebook, and goes on when the delivery is switched
+  off. It shares the Meetings' run budget. Decide on both before the first delivery.
 
 Not shown yet with a real tablet: that `rmapi geta` draws the printed page and the ink where
 the anchors say. Read one real marked page and compare before relying on row binding; until

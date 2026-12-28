@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pypdfium2 as pdfium
 import pytest
@@ -20,8 +20,10 @@ from my_pa.contracts.ports import NotebookDeliveryKind, NotebookDeliveryStatus
 from my_pa.domain.meeting.notebook import (
     PAGE_HEIGHT,
     PAGE_WIDTH,
+    Font,
     NotebookLayout,
     NotebookMeeting,
+    Page,
     Text,
 )
 from my_pa.domain.meeting.notebook_enriched import (
@@ -444,3 +446,29 @@ def test_a_brief_without_codes_keeps_its_notebook_and_its_digest(world: World) -
 
 
 PLAIN_DIGEST: Final = "3ae5ef38f65a9a17989536a0e3ab3b082fb911809e062c6a3bb8beb57b28a2d0"
+
+
+def test_the_upload_checks_guard_page_1() -> None:
+    pdf, layout = notebook_pdf(), _layout(HARBOR)
+    first = layout.pages[0]
+    assert first.kind == "topics"
+
+    def found(page: Page, **more: Any) -> tuple[str, ...]:  # noqa: ANN401
+        made = replace(layout, pages=(page, *layout.pages[1:]), **more)
+        data = pdf.render(made)
+        size = (PAGE_WIDTH, PAGE_HEIGHT)
+        pages = len(made.pages)
+        return pdf.check(made, data, data, expected_pages=pages, page_size=size, regular=True)
+
+    assert found(first) == ()
+    low = Text(298, 31.5, "low", Font.REGULAR, 8, 0.09)
+    assert "rail_overrun" in found(replace(first, operations=(*first.operations, low)))
+    long = tuple(
+        replace(op, text=op.text + " WWWWWWWWWWWWWWWWWWWWWWWWWW")
+        if isinstance(op, Text) and op.x == 105
+        else op
+        for op in first.operations
+    )
+    assert "header_overlap" in found(replace(first, operations=long))
+    assert "pointer_missing" in found(first, section_pages=(("x", 99),))
+    assert "pointer_missing" in found(first, section_pages=(("x", 1),))

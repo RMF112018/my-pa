@@ -430,7 +430,8 @@ class SqlNotebookReadStore:
         """Non-stale reads whose page copy or newest transcription is not on the NAS yet.
 
         A read whose page copy was refused for good (`nas_refusal`) is due only
-        for a transcription. Least recently tried first, so a read that keeps
+        for a transcription. A stale read of a daily notebook is due for one thing: a
+        correction of what was already kept of it. Least recently tried first, so a read that keeps
         failing rotates behind the others instead of holding the head.
         """
         newest = (
@@ -447,7 +448,12 @@ class SqlNotebookReadStore:
             self._reads_with_meeting()
             .where(
                 _mine(reads, principal_id),
-                reads.c.status != NotebookReadStatus.STALE.value,
+                (reads.c.status != NotebookReadStatus.STALE.value)
+                | (
+                    (reads.c.source_kind == "daily_report")
+                    & reads.c.exported_transcription_id.is_not(None)
+                    & (reads.c.exported_transcription_id != newest)
+                ),
                 (reads.c.nas_folder.is_(None) & reads.c.nas_refusal.is_(None))
                 | (
                     newest.is_not(None)

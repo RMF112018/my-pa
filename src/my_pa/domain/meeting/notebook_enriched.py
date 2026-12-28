@@ -45,14 +45,21 @@ _KEY_TOPICS: Final = "Key topics"
 
 _ANY_CODE: Final = re.compile(r"<!--\s*notebook:", re.IGNORECASE)
 _CODE: Final = re.compile(r"<!-- notebook:([a-z-]+)(?: (\{.*\}))? -->")
-_HEADING: Final = re.compile(r"(#{1,6})\s+(.*?)\s*#*")
+_HEADING: Final = re.compile(r"(#{1,6})\s+(.*?)(?:\s+#+)?")
 _ITEM: Final = re.compile(r"( *)(?:([-*+])|(\d{1,3}[.)]))\s+(.*)")
 _RULE_CELL: Final = re.compile(r":?-+:?")
 _CELL_BREAK: Final = re.compile(r"(?<!\\)\|")
 _ESCAPED: Final = re.compile(r"\\([|\[\]<>*_#`])")
+_QUOTE: Final = re.compile(r"^\s*(?:>\s?)+")
 _NUMBER: Final = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
-_CODE_SPAN: Final = re.compile(r"`[^`]*`|<(?:https?://|mailto:)[^>\s]*>|<[^<>@\s]+@[^<>\s]+>")
-_TAG: Final = re.compile(r"<!--|</?[A-Za-z][^<>]*>")
+_CODE_SPAN: Final = re.compile(r"\\<|`[^`]*`|<(?:https?://|mailto:)[^>\s]*>|<[^<>@\s]+@[^<>\s]+>")
+_TAG: Final = re.compile(
+    r"<!--|</?(?:a|audio|b|big|blockquote|body|br|button|center|code|dd|del|details|div|dl|dt|em"
+    r"|embed|font|form|h[1-6]|head|hr|html|i|iframe|img|input|ins|li|link|mark|meta|object|ol|p"
+    r"|pre|s|script|small|span|strong|style|sub|summary|sup|svg|table|tbody|td|th|thead|tr|u|ul"
+    r"|video)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
 _RUN_FOOTER: Final = re.compile(
     r"\n\n_Prep run: \d+ items, \d+ expected to be discussed \(prep_render_v\d+\)\._\Z"
 )
@@ -118,7 +125,7 @@ def _own_text(body: str, brief_sha256: str | None) -> str:
 
 
 def _name(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", text).split())
+    return " ".join(unicodedata.normalize("NFC", _ESCAPED.sub(r"\1", text)).split())
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -168,6 +175,8 @@ def _code(line: str) -> tuple[str, dict[str, Any]]:
             good = isinstance(value, str) and bool(value.strip())
         if not good:
             _hold("bad_code")
+    if "title" in props:
+        props["title"] = _name(nb.strip_source_tags(props["title"])) or props["title"]
     if props.get("data", "next-table") != "next-table":
         _hold("bad_code")
     if name == "callout" and props["type"] not in _CALLOUTS:
@@ -216,6 +225,9 @@ def _table(lines: Sequence[str], at: int) -> tuple[tuple[tuple[str, ...], ...], 
     while at < len(lines) and lines[at].strip() and "|" in lines[at]:
         if _HEADING.fullmatch(lines[at].strip()) or lines[at].startswith("<!--"):
             break
+        item = _ITEM.fullmatch(lines[at])
+        if item is not None and not item.group(4).startswith("|"):
+            break
         cells = _cells(lines[at])
         cells += [""] * (len(header) - len(cells))
         last = " | ".join(cells[len(header) - 1 :])
@@ -230,7 +242,7 @@ def _body_line(line: str) -> Block:
         marker = item.group(3) or nb.BULLET
         text = _ESCAPED.sub(r"\1", item.group(4).strip())
         return Block("item", text, min(len(item.group(1)) // 2, 6), marker)
-    return Block("text", _ESCAPED.sub(r"\1", line.strip().removeprefix("> ").strip()))
+    return Block("text", _ESCAPED.sub(r"\1", _QUOTE.sub("", line)).strip())
 
 
 def _checked_lines(body: str) -> list[str]:
@@ -247,8 +259,10 @@ def _checked_lines(body: str) -> list[str]:
             on_page_one = line == f"## {_KEY_TOPICS}"
         # As in every notebook: page 1 has no source tags, and the detail keeps their labels.
         # A tag may hold a `|`, so this comes before the tables are read.
-        clean = nb.strip_source_tags if on_page_one else nb.readable_source_tags
-        line = clean(line).rstrip()
+        plain = on_page_one or line.startswith("#")
+        line = (nb.strip_source_tags if plain else nb.readable_source_tags)(line).rstrip()
+        if line.strip(" >") in ("", "-", "*", "+"):  # an empty quote line, or only a tag
+            line = ""
         if _TAG.search(_CODE_SPAN.sub("", line)):
             _hold("html")
         lines.append(line)
@@ -268,7 +282,7 @@ def _topics(lines: Sequence[str], at: int) -> tuple[list[Topic], int]:
         at += 1
         while at < len(lines) and not target:
             line = lines[at].strip()
-            if line.startswith(("#", "<!--", "|")):
+            if line.startswith(("<!--", "|")) or _HEADING.fullmatch(line):
                 break
             at += 1
             if line.startswith("Detail:"):
@@ -344,7 +358,7 @@ def parse_brief(body: str) -> Brief:
             continue
         heading = _HEADING.fullmatch(line.strip())
         if heading is not None:
-            level, text = len(heading.group(1)), _name(_ESCAPED.sub(r"\1", heading.group(2)))
+            level, text = len(heading.group(1)), _name(heading.group(2))
             at += 1
             if not text:
                 continue
@@ -390,9 +404,14 @@ _WIDTH: Final = nb.RIGHT - nb.LEFT
 _TOP: Final = nb.DETAIL_TOP
 _BOTTOM: Final = nb.DETAIL_BOTTOM + 4
 _ROOM: Final = _TOP - _BOTTOM
+#: Kept free above a block that fills a page, so its headings are never alone on one.
+_HEADINGS: Final = 84.0
+_MAX_PAGES: Final = 500
 _BODY: Final = 9.0
 _CELL: Final = 8.3
 _CELL_LEAD: Final = 11.2
+#: A line chart's series, told apart without colour: the drawn and the empty length.
+_DASHES: Final = ((1.0, 0.0), (7.0, 3.0), (2.0, 2.5), (14.0, 3.0), (4.0, 7.0))
 _SHADES: Final = (0.16, 0.45, 0.65, 0.80, 0.92)
 _HEAD_SIZES: Final[Mapping[int, float]] = {2: 13.0, 3: 10.5}
 _NO_CHART: Final = "Chart unavailable; values shown in table"
@@ -427,6 +446,16 @@ def _numbers(block: Block) -> _Chart | None:
     if kind == "range-bar" and any(low > high for low, high in values):
         return None
     return _Chart(names, keys, raw, values)
+
+
+def _shown(kind: str, chart: _Chart) -> list[str]:
+    """The value printed beside each bar, in the table's own digits."""
+    if kind == "range-bar":
+        return [
+            raw[0] if low == high else f"{raw[0]} to {raw[1]}"
+            for raw, (low, high) in zip(chart.raw, chart.values, strict=True)
+        ]
+    return [raw[0] if len(raw) == 1 else format(sum(map(Decimal, raw)), "f") for raw in chart.raw]
 
 
 class _Pages:
@@ -498,15 +527,19 @@ class _Pages:
         if block.kind == "heading":
             return self.heading_height(block)
         if block.kind == "callout":
-            return self.callout_height(block)
+            height = self.callout_height(block)
+            return height if height <= _ROOM - _HEADINGS else 4 * (_BODY + 3)
         if block.kind == "metrics":
             return 110.0
         if block.kind == "chart":
             data = len(block.rows) - 1
-            return 60.0 + (150 if block.props["type"] == "line" else 24 * min(data, 12))
+            title = f"{block.props['title']} ({block.props['unit']})"
+            tall = 13.5 * len(self.lines(title, 10.5, _WIDTH, bold=True))
+            return 46.0 + tall + (150 if block.props["type"] == "line" else 24 * min(data, 12))
         if block.kind == "table":
             widths = self.widths(block.rows)
-            return sum(self.row_height(row, widths, bold=False) for row in block.rows[:2]) + 4
+            tall = sum(self.row_height(row, widths, bold=True) for row in block.rows[:2]) + 4
+            return min(tall, _ROOM - _HEADINGS)
         return 2 * (_BODY + 3)
 
     def heading_height(self, block: Block) -> float:
@@ -556,7 +589,8 @@ class _Pages:
 
     def callout(self, block: Block) -> None:
         self.y -= 3
-        self.reserve(self.callout_height(block))
+        height = self.callout_height(block)
+        self.reserve(height if height <= _ROOM - _HEADINGS else 4 * (_BODY + 3))
         title = f"{block.props['type'].capitalize()}: {block.props['title']}"
         self.write(title, size=9.5, x=_X0 + 10, bold=True, bar=True)
         for child in block.children:
@@ -626,17 +660,22 @@ class _Pages:
         sides = [align.get(name, "left") for name in rows[0]]
         header = self.cells(rows[0], widths, bold=True)
         head = max(map(len, header)) * _CELL_LEAD + 8
-        self.reserve(head + (self.row_height(rows[1], widths, bold=False) if rows[1:] else 0))
+        # A row stays whole; only one that would fill a page goes on over the next.
+        most = int((_ROOM - _HEADINGS - head - 8) // _CELL_LEAD)
+        if most < 4:
+            _hold("table_header_too_tall")
+        first = self.row_height(rows[1], widths, bold=False) if rows[1:] else 0.0
+        self.reserve(head + min(first, most * _CELL_LEAD + 8))
         self.row(header, widths, sides, 0.89)
-        # A row stays whole; only one taller than a page goes on over the next.
-        most = int((_ROOM - head - 30 - 8) // _CELL_LEAD)
         for index, row in enumerate(rows[1:]):
             cells = self.cells(row, widths, bold=False)
-            for start in range(0, max(map(len, cells)), max(most, 1)):
+            for start in range(0, max(map(len, cells)), most):
                 part = [lines[start : start + most] for lines in cells]
                 if self.y - max(map(len, part)) * _CELL_LEAD - 8 < _BOTTOM:
                     self.turn()
-                    self.write(f"{self.section} (continued)", size=9.5, bold=True)
+                    room = _WIDTH - self.measure(" (continued)", Font.BOLD, 9.5)
+                    name = nb.truncate(self.section, Font.BOLD, 9.5, room, self.measure)
+                    self.write(f"{name} (continued)", size=9.5, bold=True)
                     self.row(header, widths, sides, 0.89)
                 self.row(part, widths, sides, 0.96 if index % 2 else None)
         self.y -= 8
@@ -691,21 +730,37 @@ class _Pages:
         if chart is None or len(chart.names) > most or len(chart.keys) > len(_SHADES):
             self.as_table(block)
             return
-        slot = 400.0 / max(1, len(chart.names))
-        wide = [self.measure(name, Font.REGULAR, _CELL) for name in chart.names]
         labels = [self.lines(name, _CELL, 136) for name in chart.names]
-        if max(wide) > slot - 4 if kind == "line" else max(map(len, labels)) > 2:
+        shown = _shown(kind, chart)
+        if kind == "line":
+            fits = self.trend_ends(chart) is not None
+        else:
+            fits = max(map(len, labels)) <= 2 and all(
+                self.measure(text, Font.BOLD, 7.0) <= nb.RIGHT - 390 for text in shown
+            )
+        if not fits:
             self.as_table(block)
             return
         legend = kind != "range-bar" and len(chart.keys) > 1
         plot = 150.0 if kind == "line" else 24.0 * len(chart.names)
         table = Block("table", rows=block.rows)
-        self.reserve(24 + 13 * len(chart.keys) * legend + plot + 14 + self.start_height(table))
-        self.write(f"{block.props['title']} ({block.props['unit']})", size=10.5, bold=True)
+        title = f"{block.props['title']} ({block.props['unit']})"
+        above = 13.5 * len(self.lines(title, 10.5, _WIDTH, bold=True)) + 4
         if legend:
-            for shade, key in zip(_SHADES, chart.keys, strict=False):
-                self.swatch(_X0, self.y - 9, 9, 8, shade)
-                self.write(key, size=_CELL, x=_X0 + 15, gap=1.7)
+            keys = [self.lines(key, _CELL, _WIDTH - 30) for key in chart.keys]
+            above += sum(11.3 * len(lines) + 1.7 for lines in keys)
+        if above + plot + 20 > _ROOM - _HEADINGS:
+            self.as_table(block)
+            return
+        self.reserve(min(above + plot + 14 + self.start_height(table), _ROOM))
+        self.write(title, size=10.5, bold=True)
+        if legend:
+            for index, key in enumerate(chart.keys):
+                if kind == "line":
+                    self.dashed((_X0, self.y - 7), (_X0 + 24, self.y - 7), index)
+                else:
+                    self.swatch(_X0, self.y - 9, 9, 8, _SHADES[index])
+                self.write(key, size=_CELL, x=_X0 + 30, gap=1.7)
         ends = [value for row in chart.values for value in row]
         if kind == "stacked-bar":
             ends = [sum(row) for row in chart.values]
@@ -713,11 +768,12 @@ class _Pages:
         if kind in ("horizontal-bar", "stacked-bar"):
             low, high = min(low, 0.0), max(high, 0.0)
         if low == high:
-            low, high = low - 0.5, high + 0.5
+            pad = max(0.5, abs(low) * 0.1)
+            low, high = low - pad, high + pad
         if kind == "line":
             self.trend(chart, low, high)
         else:
-            self.bars(kind, chart, labels, low, high)
+            self.bars(kind, chart, labels, shown, low, high)
         self.y -= 6
         self.table(block.rows, dict.fromkeys(chart.keys, "right"))
 
@@ -730,6 +786,7 @@ class _Pages:
         kind: str,
         chart: _Chart,
         labels: Sequence[Sequence[nb.WrappedLine]],
+        shown: Sequence[str],
         low: float,
         high: float,
     ) -> None:
@@ -742,7 +799,7 @@ class _Pages:
             zero = at(0.0)
             bottom = self.y - 24 * len(chart.names)
             self.ops.append(Line(zero, bottom, zero, self.y, 0.45, nb.GRAY))
-        for label, raw, row in zip(labels, chart.raw, chart.values, strict=True):
+        for label, text, row in zip(labels, shown, chart.values, strict=True):
             top = 9.0 if len(label) > 1 else 14.0
             for index, line in enumerate(label):
                 self.draw(line, _X0, self.y - top - 10 * index, _CELL, nb.INK)
@@ -752,7 +809,6 @@ class _Pages:
                 self.ops.append(Line(start, base + 6, end, base + 6, 2, nb.INK))
                 for x in (start, end):
                     self.ops.append(Line(x, base + 1, x, base + 11, 1.2, nb.INK))
-                shown = raw[0] if row[0] == row[1] else f"{raw[0]} to {raw[1]}"
             else:
                 before = 0.0
                 for shade, value in zip(_SHADES, row, strict=False):
@@ -764,39 +820,69 @@ class _Pages:
                     else:
                         self.swatch(start, base, end - start, 11, shade)
                     before += value
-                shown = raw[0] if len(raw) == 1 else format(sum(map(Decimal, raw)), "f")
             size = _CELL
-            while size > 5 and self.measure(shown, Font.BOLD, size) > nb.RIGHT - 390:
-                size -= 0.5
-            if size >= 7:
-                self.ops.append(Text(390, base + 3, shown, Font.BOLD, size, nb.INK))
+            while size > 7 and self.measure(text, Font.BOLD, size) > nb.RIGHT - 390:
+                size = max(7.0, size - 0.5)
+            self.ops.append(Text(390, base + 3, text, Font.BOLD, size, nb.INK))
             self.y -= 24
 
+    def trend_ends(self, chart: _Chart) -> tuple[float, float] | None:
+        """The first and the last point's x, or `None` when the labels would not fit."""
+        wide = [self.measure(name, Font.REGULAR, _CELL) for name in chart.names]
+        if len(chart.keys) == 1:
+            values = [self.measure(row[0], Font.BOLD, 7.5) for row in chart.raw]
+            wide = [max(pair) for pair in zip(wide, values, strict=True)]
+        left = _X0 + max(14.0, wide[0] / 2)
+        right = nb.RIGHT - max(14.0, wide[-1] / 2)
+        if len(wide) == 1:
+            return (left + right) / 2, (left + right) / 2
+        step = (right - left) / (len(wide) - 1)
+        if any((a + b) / 2 + 4 > step for a, b in pairwise(wide)):
+            return None
+        return left, right
+
+    def dashed(self, start: tuple[float, float], end: tuple[float, float], series: int) -> None:
+        (x0, y0), (x1, y1) = start, end
+        length = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        drawn, empty = _DASHES[series]
+        if not empty:
+            drawn = length
+        at = 0.0
+        while at < length:
+            a, b = at / length, min(at + drawn, length) / length
+            self.ops.append(
+                Line(
+                    x0 + (x1 - x0) * a,
+                    y0 + (y1 - y0) * a,
+                    x0 + (x1 - x0) * b,
+                    y0 + (y1 - y0) * b,
+                    1.4,
+                    nb.INK,
+                )
+            )
+            at += drawn + empty
+
     def trend(self, chart: _Chart, low: float, high: float) -> None:
-        left, right, base = 60.0, 440.0, self.y - 130
-
-        def x_at(index: int) -> float:
-            return left + (right - left) * index / max(1, len(chart.names) - 1)
-
-        def y_at(value: float) -> float:
-            return base + 8 + 108 * (value - low) / (high - low)
-
-        self.ops.append(Line(left - 12, base, right + 12, base, 0.6, nb.GRAY))
-        for series, shade in enumerate(_SHADES[: len(chart.keys)]):
-            points = [(x_at(i), y_at(row[series])) for i, row in enumerate(chart.values)]
-            for (x0, y0), (x1, y1) in pairwise(points):
-                self.ops.append(Line(x0, y0, x1, y1, 1.4, shade))
+        left, right = self.trend_ends(chart) or (_X0, nb.RIGHT)
+        base = self.y - 130
+        step = (right - left) / max(1, len(chart.names) - 1)
+        self.ops.append(Line(_X0, base, nb.RIGHT, base, 0.6, nb.GRAY))
+        for series in range(len(chart.keys)):
+            points = [
+                (left + step * i, base + 8 + 108 * (row[series] - low) / (high - low))
+                for i, row in enumerate(chart.values)
+            ]
+            for start, end in pairwise(points):
+                self.dashed(start, end, series)
             for x, y in points:
-                self.ops.append(Rect(x - 2.2, y - 2.2, 4.4, 4.4, shade))
+                self.ops.append(Rect(x - 2.2, y - 2.2, 4.4, 4.4, nb.INK))
             if len(chart.keys) == 1:
                 for (x, y), row in zip(points, chart.raw, strict=True):
                     width = self.measure(row[0], Font.BOLD, 7.5)
                     self.ops.append(Text(x - width / 2, y + 5, row[0], Font.BOLD, 7.5, nb.INK))
         for index, name in enumerate(chart.names):
-            width = self.measure(name, Font.REGULAR, _CELL)
-            self.ops.append(
-                Text(x_at(index) - width / 2, base - 12, name, Font.REGULAR, _CELL, nb.INK)
-            )
+            x = left + step * index - self.measure(name, Font.REGULAR, _CELL) / 2
+            self.ops.append(Text(x, base - 12, name, Font.REGULAR, _CELL, nb.INK))
         self.y = base - 16
 
 
@@ -868,6 +954,8 @@ def build_coded_notebook(
     laid.lay(brief.blocks)
     details = [ops for ops in laid.pages if ops]
     total = 4 + len(details)
+    if total > _MAX_PAGES:
+        _hold("too_long")
     pages: list[Page] = []
     for index, body_ops in enumerate(details):
         title = "Prep Detail" if index == 0 else "Prep Detail (cont.)"

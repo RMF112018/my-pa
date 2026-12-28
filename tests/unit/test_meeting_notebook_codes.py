@@ -188,6 +188,84 @@ def test_a_brief_that_cannot_be_laid_out_faithfully_is_held(
     assert held.value.code.startswith(code)
 
 
+def _line_chart(rows: str, series: str = '"A"', columns: str = "A") -> str:
+    code = CHART.replace("horizontal-bar", "line").replace(
+        '"value":"Count"', f'"series":[{series}]'
+    )
+    head = "| Kind | " + columns + " |\n" + "|---" * (columns.count("|") + 2) + "|\n"
+    return SMALL + "\n" + code + head + rows
+
+
+def _bars(title: str, rows: str, kind: str = "horizontal-bar") -> str:
+    code = CHART.replace('"Bars"', f'"{title}"').replace("horizontal-bar", kind)
+    head = "| Kind | Count |\n|---|---|\n"
+    if kind == "range-bar":
+        code = code.replace('"value":"Count"', '"low":"Low","high":"High"')
+        head = "| Kind | Low | High |\n|---|---|---|\n"
+    return code + head + rows
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        _line_chart("| November 30 | 1 |\n| December 14 | 3 |\n| December 28 | 141950000.25 |\n"),
+        _line_chart("| One | 10000000000000000000 |\n| Two | 10000000000000000000 |\n"),
+        _line_chart("| Only | 5 |\n"),
+        _line_chart(
+            "| One | 1 | 2 | 3 | 4 | 5 |\n| Two | 2 | 3 | 4 | 5 | 6 |\n",
+            '"A","B","C","D","E"',
+            "A | B | C | D | E",
+        ),
+        SMALL + "\n" + _bars("Range", "| X | 1234567890.12 | 2234567890.12 |\n", "range-bar"),
+        *(
+            SMALL + "\nLine.\n" * lines + "\n" + _bars("Long title " * 45, "| X | 5 |\n")
+            for lines in range(0, 34, 3)
+        ),
+        *(
+            SMALL
+            + "\nLine.\n" * lines
+            + "\n### Sub\n\n| "
+            + "head " * 30
+            + "| B |\n|---|---|\n| "
+            + "word " * 900
+            + "| LAST |\n"
+            for lines in range(0, 34, 5)
+        ),
+    ],
+)
+def test_no_label_title_or_row_leaves_the_page(brief: str) -> None:
+    pdf, layout = notebook_pdf(), _layout(brief)
+    data = pdf.render(layout)
+    size = (PAGE_WIDTH, PAGE_HEIGHT)
+    pages = 4 + layout.detail_pages
+    assert pdf.check(layout, data, data, expected_pages=pages, page_size=size, regular=True) == ()
+    for page in layout.pages[2:-2]:  # a heading is never left alone on a page
+        assert sum(isinstance(op, Text) for op in page.operations) > 10
+
+
+@pytest.mark.parametrize(
+    "name", ["Cost \\| schedule", "\\[draft\\] plan", "RFI\\_12", "Notes in C#", "Plan [notes: x]"]
+)
+def test_a_topic_finds_its_section_however_the_name_is_written(name: str) -> None:
+    layout = _layout(SMALL.replace("The first thing", name))
+    assert "\\" not in _all(layout) and "See Page 3" in _words(layout, 1)
+
+
+def test_literal_text_is_shown_and_empty_lines_are_not() -> None:
+    brief = (
+        SMALL.replace("Decide the first thing.", "#12 is open.")
+        + "\nUse the \\<owner\\> field, <TBD> and a <b, and c> d.\n\n> Quoted\n>\n>again\n\n"
+        + "| A | B |\n|---|---|\n| 1 | 2 |\n- after | the table\n- [cmsg_abcdef0123456789]\n"
+    )
+    layout = _layout(brief)
+    assert "Use the <owner> field, <TBD> and a <b, and c> d." in _words(layout, 3)
+    assert "Quoted again" in _words(layout, 3) and "after | the table" in _words(layout, 3)
+    assert "#12 is open." in _words(layout, 1)
+    assert not any(
+        isinstance(op, Text) and op.text.strip() in (">", "-") for op in layout.pages[2].operations
+    )
+
+
 def test_only_the_brief_its_prep_run_sent_is_laid_out() -> None:
     measure = notebook_pdf().measure
     with pytest.raises(ContentHoldError, match="brief_is_not_the_one_sent"):
@@ -234,6 +312,20 @@ def test_the_worker_holds_a_broken_brief_and_sends_the_corrected_one(world: Worl
     fixed = replace(meeting, prep_version_number=2, prep_markdown=SMALL, prep_brief_sha256=None)
     world.meetings[meeting.meeting_id] = fixed
     assert service.run_due(PRINCIPAL).counts == {"delivered": 1}
+
+
+def test_an_error_in_the_layout_is_recorded_once(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_: object, **__: object) -> NotebookLayout:
+        raise ZeroDivisionError
+
+    monkeypatch.setattr("my_pa.application.meeting_notebook_delivery.build_coded_notebook", broken)
+    world.meetings["mtg_Synthetic0001"] = _meeting(prep=SMALL)
+    service = world.service()
+    assert [service.run_due(PRINCIPAL).counts for _ in range(2)] == [{"failed_check": 1}] * 2
+    held = [e["reason"] for e in world.logs if e["event"] == "meeting_notebooks.layout_held"]
+    assert held == ["layout_error"]
 
 
 def test_a_brief_without_codes_keeps_its_notebook_and_its_digest(world: World) -> None:

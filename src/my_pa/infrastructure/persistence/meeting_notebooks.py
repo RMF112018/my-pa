@@ -170,6 +170,7 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
                     prep_runs,
                     context,
                 ).where(
+                    prep_runs.c.meeting_id.in_(ids),
                     prep_runs.c.prep_version_id.in_([prep[2] for prep in preps.values()]),
                     prep_runs.c.brief_sha256.is_not(None),
                 )

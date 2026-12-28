@@ -523,6 +523,11 @@ class MeetingNotebookDelivery:
             built = self.build(meeting)
         except ContentHoldError as held:
             return self._layout_held(principal_id, meeting, kind, digest, row, held.code, now)
+        except Exception:
+            # The layout is a function of the brief: an error in it would repeat every tick.
+            if not has_codes(meeting.prep_markdown):
+                raise
+            return self._layout_held(principal_id, meeting, kind, digest, row, "layout_error", now)
         if built.layout.warnings:
             self._log(
                 {

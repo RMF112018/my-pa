@@ -1,8 +1,8 @@
 /**
  * Bounded markdown → RichContent. No markdown library.
  *
- * Allowlist: ATX headings, paragraphs, unordered/ordered lists, and a
- * sole-line `[text](href)` when `safeHref` admits the href.
+ * Allowlist: ATX headings, paragraphs, unordered/ordered lists, pipe tables
+ * (a header row and a rule of the same width), and a sole-line `[text](href)` when `safeHref` admits the href.
  *
  * Fail-closed: raw HTML, scripts, images, fences, and unknown constructs
  * are omitted. Headings are visual structure of secondary body, not
@@ -17,6 +17,26 @@ const ORDERED = /^\d+\.[ \t]+(.*)$/;
 const SOLE_LINK = /^\[([^\]]+)\]\((.*)\)$/;
 const IMAGE_LINE = /^!\[/;
 const FENCE = /^```/;
+const TABLE_RULE = /^\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?$/;
+/**
+ * A backslash escape is its character as text. Each is held as a private-use character from
+ * before HTML, links and cells are read until the node's text is final, so an escaped `<` or
+ * `[` is never taken for markup.
+ */
+const ESCAPABLE = "|<>*_`[]#";
+const HELD = 0xe100;
+const ESCAPED = /\\([|<>*_`[\]#])/g;
+const HELD_ESCAPE = /[\ue100-\ue108]/g;
+
+function holdEscapes(input: string): string {
+  return input
+    .replace(HELD_ESCAPE, "")
+    .replace(ESCAPED, (_, char: string) => String.fromCharCode(HELD + ESCAPABLE.indexOf(char)));
+}
+
+function releaseEscapes(input: string): string {
+  return input.replace(HELD_ESCAPE, (char) => ESCAPABLE[char.charCodeAt(0) - HELD] ?? "");
+}
 
 function stripHtml(input: string): string {
   let text = input.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
@@ -24,6 +44,23 @@ function stripHtml(input: string): string {
   text = text.replace(/<!--[\s\S]*?-->/g, "");
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, "");
   return text;
+}
+
+/** The cells of a pipe-table line; an escaped pipe is held, so it is not a border. */
+function tableCells(line: string): string[] {
+  const inner = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split("|").map((cell) => inlineText(cell).trim());
+}
+
+function startsTable(lines: readonly string[], at: number): boolean {
+  const rule = lines[at + 1]?.trim() ?? "";
+  const header = lines[at] ?? "";
+  return (
+    header.includes("|") &&
+    rule.includes("|") &&
+    TABLE_RULE.test(rule) &&
+    tableCells(header).length === tableCells(rule).length
+  );
 }
 
 function headingLevel(hashes: string): 2 | 3 | 4 {
@@ -34,15 +71,15 @@ function headingLevel(hashes: string): 2 | 3 | 4 {
 
 function inlineText(raw: string): string {
   const withoutHtml = stripHtml(raw);
-  return withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1");
+  return releaseEscapes(withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1"));
 }
 
 function soleLink(text: string): { text: string; href: string } | null {
   const match = SOLE_LINK.exec(text.trim());
   if (!match) return null;
-  const href = safeHref(match[2] ?? "");
+  const href = safeHref(releaseEscapes(match[2] ?? ""));
   if (!href) return null;
-  const label = stripHtml(match[1] ?? "").trim();
+  const label = releaseEscapes(stripHtml(match[1] ?? "")).trim();
   if (label.length === 0) return null;
   return { text: label, href };
 }
@@ -76,7 +113,7 @@ function flushList(
  * Unknown or unsafe constructs are dropped rather than interpreted.
  */
 export function markdownToRich(markdown: string): RichContentNode[] {
-  const source = stripHtml(markdown.replace(/\r\n/g, "\n"));
+  const source = stripHtml(holdEscapes(markdown.replace(/\r\n/g, "\n")));
   const lines = source.split("\n");
   const nodes: RichContentNode[] = [];
   const paragraph: string[] = [];
@@ -89,8 +126,8 @@ export function markdownToRich(markdown: string): RichContentNode[] {
     flushList(listItems, listOrdered, nodes);
   };
 
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (let at = 0; at < lines.length; at += 1) {
+    const trimmed = (lines[at] ?? "").trim();
     if (FENCE.test(trimmed)) {
       endBlocks();
       inFence = !inFence;
@@ -103,6 +140,23 @@ export function markdownToRich(markdown: string): RichContentNode[] {
       continue;
     }
     if (IMAGE_LINE.test(trimmed)) continue;
+
+    if (startsTable(lines, at)) {
+      endBlocks();
+      const headers = tableCells(trimmed);
+      const rows: string[][] = [];
+      at += 2;
+      while (at < lines.length && (lines[at] ?? "").trim().includes("|")) {
+        const cells = tableCells(lines[at] ?? "");
+        // No cell is dropped: what is past the last column stays in it.
+        const last = cells.slice(headers.length - 1).join(" | ");
+        rows.push(headers.map((_, column) => (column === headers.length - 1 ? last : (cells[column] ?? ""))));
+        at += 1;
+      }
+      at -= 1;
+      nodes.push({ type: "table", headers, rows });
+      continue;
+    }
 
     const heading = ATX.exec(trimmed);
     if (heading) {

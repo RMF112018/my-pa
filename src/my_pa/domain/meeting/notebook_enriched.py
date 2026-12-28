@@ -141,6 +141,8 @@ class Block:
 class Brief:
     topics: tuple[Topic, ...]
     blocks: tuple[Block, ...]
+    #: The brief's own title, its one level-1 heading.
+    title: str = ""
 
 
 def has_codes(markdown: str | None) -> bool:
@@ -309,7 +311,7 @@ def _checked_lines(body: str) -> list[str]:
     return lines
 
 
-def _topics(lines: Sequence[str], at: int) -> tuple[list[Topic], int]:
+def _topics(lines: Sequence[str], at: int, most: int) -> tuple[list[Topic], int]:
     topics: list[Topic] = []
     while at < len(lines):
         line = lines[at].strip()
@@ -333,12 +335,12 @@ def _topics(lines: Sequence[str], at: int) -> tuple[list[Topic], int]:
         if not title or not summary or not target:
             _hold("incomplete_topic")
         topics.append(Topic(_name(title), summary, target))
-    if not 1 <= len(topics) <= _MAX_TOPICS:
+    if not 1 <= len(topics) <= most:
         _hold("number_of_topics")
     return topics, at
 
 
-def parse_brief(body: str) -> Brief:
+def parse_brief(body: str, *, most_topics: int = _MAX_TOPICS) -> Brief:
     lines = _checked_lines(body)
     filled = [index for index, line in enumerate(lines) if line.strip()]
     if len(filled) < 3:
@@ -348,7 +350,7 @@ def parse_brief(body: str) -> Brief:
     title, key = lines[filled[1]].strip(), lines[filled[2]].strip()
     if not title.startswith("# ") or key != f"## {_KEY_TOPICS}":
         _hold("no_key_topics")
-    topics, at = _topics(lines, filled[2] + 1)
+    topics, at = _topics(lines, filled[2] + 1, most_topics)
     blocks: list[Block] = []
     names: set[str] = set()
     page_break = keep = False
@@ -420,7 +422,7 @@ def parse_brief(body: str) -> Brief:
         _hold("misplaced_code")
     if any(topic.target not in names for topic in topics):
         _hold("topic_without_its_section")
-    return Brief(tuple(topics), tuple(blocks))
+    return Brief(tuple(topics), tuple(blocks), _name(title.removeprefix("# ")))
 
 
 def _kept(block: Block) -> Block:
@@ -572,13 +574,26 @@ class _Pages:
         if block.kind == "metrics":
             return self.metrics_height(self.cards(block))
         if block.kind == "chart":
-            table = self.start_height(Block("table", rows=block.rows))
+            table = 0.0
+            if self.values_below(block):
+                table = self.start_height(Block("table", rows=block.rows))
             return min(self.chart_height(block) + 14 + table, _ROOM - _HEADINGS)
         if block.kind == "table":
             widths = self.widths(block.rows)
             tall = sum(self.row_height(row, widths, bold=True) for row in block.rows[:2]) + 4
             return min(tall, _ROOM - _HEADINGS)
         return 2 * (_BODY + 3)
+
+    # What a report's notebook does its own way (`domain.reports.daily_brief_notebook`).
+    def begin(self, block: Block) -> None:
+        """Called before each block is laid."""
+
+    def values_below(self, block: Block) -> bool:
+        """Whether a drawn chart is followed by its table."""
+        return True
+
+    def numbers(self, block: Block) -> _Chart | None:
+        return _numbers(block)
 
     def chart_height(self, block: Block) -> float:
         """A chart's title, legend and plot; its table follows."""
@@ -633,6 +648,7 @@ class _Pages:
 
     def lay(self, blocks: Sequence[Block]) -> None:
         for index, block in enumerate(blocks):
+            self.begin(block)
             after = blocks[index + 1 :]
             lead_in = block.kind == "text" and re.fullmatch(r"\*\*[^*]+\*\*:?", block.text)
             if block.kind == "heading":
@@ -793,7 +809,7 @@ class _Pages:
             self.y -= height + 10
 
     def chart(self, block: Block) -> None:
-        kind, chart = block.props["type"], _numbers(block)
+        kind, chart = block.props["type"], self.numbers(block)
         most = 8 if kind == "line" else 12
         if chart is None or len(chart.names) > most or len(chart.keys) > len(_SHADES):
             self.as_table(block)
@@ -837,7 +853,8 @@ class _Pages:
         else:
             self.bars(kind, chart, labels, shown, low, high)
         self.y -= 6
-        self.table(block.rows, dict.fromkeys(chart.keys, "right"))
+        if self.values_below(block):
+            self.table(block.rows, dict.fromkeys(chart.keys, "right"))
 
     def swatch(self, x: float, y: float, width: float, height: float, shade: float) -> None:
         self.ops.append(Rect(x, y, width, height, shade))

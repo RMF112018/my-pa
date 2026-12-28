@@ -263,6 +263,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/meeting_notebook_reads.py": (("local_principal", "principal_id"),),
     # WP-RMNT-2's operator CLI (append, summary, unblock), in the same shape.
     "bootstrap/meeting_notebook_writes.py": (("local_principal", "principal_id"),),
+    # SCI-EB's operator CLI (preview, status), in the same shape.
+    "bootstrap/report_notebooks.py": (("local_principal", "principal_id"),),
     # WP-SUS-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/standup_snapshots.py": (("local_principal", "principal_id"),),
     # WP-ELR-1's operator CLI, in the same shape: the fixed local operator.

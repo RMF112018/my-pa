@@ -1,0 +1,135 @@
+# The daily report notebook to the reMarkable (SCI-EB, delivery contract R06)
+
+**UNEXECUTED / OPERATOR-GATED.** Nothing here has been run: no migration, no release, no
+real cloud call, no schedule change. The step is off by default.
+
+## 1. What it is
+
+On each operating day one report, "TBR Daily Executive Briefing", goes as one enriched
+notebook to one reMarkable folder. It replaces the e-mail with two PDFs. Nothing in this
+path can send mail.
+
+| Who | What |
+| --- | --- |
+| Synthesis (scheduled task) | writes the day's structured projection (`tbr-daily-projection/1.0`) |
+| Producer (scheduled task) | runs the kit (section 4) on it, publishes one native report, then the manifest, then `READY.json` |
+| `cycles` plane, step `report_notebooks` | admits, draws, uploads, reads back, writes `DELIVERY.json` |
+
+The step admits a day only when every one of these holds; anything else is a **hold** with a
+closed reason, and nothing is sent:
+
+* `READY.json` is `schema_version` `1.5`, `delivery_contract_revision` `R06`, of that day, and
+  published between 02:45 and 05:30 New York time. Contract R05 is refused.
+* The manifest has the exact digest READY names, all six research lanes, complete
+  coverage, and a stated limitation where correspondence is only qualified.
+* The report is read by its **report ID and version ID**, never "the latest". Title, type,
+  date and digests match, and no newer version exists.
+* The body, composed again from the projection, is the published body letter for letter.
+* The notebook drawn here has the layout digest and page count of the producer's preflight.
+* The cloud folder exists once, with the configured document ID.
+
+There is no fallback: no plain layout, no dropped chart, no other folder, no e-mail.
+
+## 2. What it never does
+
+* Replace, move or delete a cloud document. The upload has no `--force`. A document of the
+  same name that is not byte for byte ours is held, ink or no ink.
+* Make a folder.
+* Send a day before `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY`, a past day, or after 05:30.
+* Change a delivered notebook. If the report is revised later, `status` says so.
+
+rmapi has no atomic create-only upload. Between "the name is free" and the upload another
+writer could make the same name, and the cloud would then hold two documents. The ledger
+makes that impossible for our own workers, not for another program on the same account.
+
+## 3. Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MY_PA_REPORT_NOTEBOOKS_ENABLED` | `false` | The switch. |
+| `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY` | none | The first operating day of this contract. Required. |
+| `MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER` | empty | The cloud path of "TBR Daily Notes". Required. |
+| `MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER_ID` | empty | That folder's document ID. Required. |
+| `MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT` | the briefing's `DAYS` folder | Workspace-relative. |
+
+It uses the rmapi credential, workspace, fonts, tick budget and call timeout of
+`meeting-notebooks.md`, and `MY_PA_REPORT_CONTENT_ROOT` for a report above the inline limit.
+A bad value refuses the process at startup; missing fonts or a misconfigured workspace
+disable only this step (`report_notebooks.disabled`).
+
+Read the folder's path and ID in the cycle-scheduler container. Both are reads:
+
+```text
+docker exec -it <cycle-scheduler-container> sh -c 'RMAPI_CONFIG=/run/my-pa/rmapi/rmapi.conf rmapi -ni find / "TBR Daily Notes"'
+docker exec -it <cycle-scheduler-container> sh -c 'RMAPI_CONFIG=/run/my-pa/rmapi/rmapi.conf rmapi -ni stat "/PATH/TBR Daily Notes"'
+```
+
+Zero or more than one folder of that name: stop, and settle it on the tablet first.
+
+## 4. The producer's kit
+
+```text
+python scripts/build_daily_brief_kit.py --out kit.zip --fonts FONT_DIR --revision COMMIT
+```
+
+The zip is reproducible and holds only the composer, gate, layout, renderer, two fonts and
+`daily_brief_producer.py`. **Build it from the commit that is deployed**: another composer or
+layout is held as `another_renderer` or `not_the_preflight`. The producer's sandbox needs
+Python 3.12, `reportlab` and `pypdfium2`; that must be shown on a trial before activation.
+
+## 5. Migration
+
+`5f0c8d2b7a61` (down `8b3d5f1e9c27`) creates `knowledge.report_notebook_deliveries`, one row
+per operating day. Its downgrade refuses while a row exists.
+
+## 6. Operator CLI
+
+```text
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.report_notebooks preview YYYY-MM-DD --out /run/my-pa-notebooks/n.pdf
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.report_notebooks status
+```
+
+`preview` admits and draws a day exactly as the step would, into a new local file: no ledger
+row, no workspace file, no cloud call. `status` lists the newest days. No command sends one.
+
+## 7. Activation order
+
+Each step is the operator's, after the owner has seen a real notebook PDF.
+
+1. Deploy the image and apply `5f0c8d2b7a61`, switch off.
+2. Disable the external two-PDF e-mail sender. **Confirm in its own scheduler that it is
+   off** before going on. It takes only contract R05 and this step only R06, so no READY can
+   serve both, but a day must not have two producers either.
+3. Point synthesis and producer at contract R06 from the first day, the same one as
+   `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY`.
+4. Set the folder path and ID, add the overlay
+   (`compose.report-notebooks.remote.example.yml`) after the notebooks overlay, switch on.
+5. On the first day: `preview`, then watch `report_notebooks.run`, then `status`, then the
+   tablet. The cloud readback proves the upload, not that the tablet has synchronized.
+
+## 8. A held day
+
+| Reason | What to do |
+| --- | --- |
+| `another_delivery_contract` | The producer published R05. Correct the producer. |
+| `folder_missing`, `folder_ambiguous`, `folder_identity` | Compare the folder with section 3. |
+| `document_already_there`, `another_document` | Look at the document on the tablet. Never delete it to make room without the owner. |
+| `day_has_a_delivery` | `DELIVERY.json` exists from another sender. The day is done. |
+| `report_revised_after_ready` | The producer must publish a new manifest and READY for the head. |
+| `body_is_not_its_projection`, `not_the_preflight`, `another_renderer` | Kit and image are of different commits, or the body was edited by hand. |
+| `projection_markup_in_text` | A text holds a mark that the drawing would eat, such as a lone backtick, `2**3` or a backslash. Synthesis rewrites that text. |
+| `coverage`, `limitation_not_said`, `text_changed` | The manifest does not agree with the body: another count of placed items, a limitation that the body does not state word for word, or text lost on the way. |
+| `report_store_unreadable` | The stored report cannot be read whole. Check `MY_PA_REPORT_CONTENT_ROOT` and its mount. |
+| `recovery_is_over` | 05:30 New York time passed while the notebook was made. Nothing was sent. |
+| `another_version_began` | An upload of an earlier version began and may still arrive. Look in the cloud folder. |
+| log line `report_notebooks.disabled`, `composition_failed` | The report store or a font could not be opened at startup. The other steps run. |
+| `unconfirmed` outcome | The upload may have arrived. The step looks again every 2 minutes, also after 05:30, and sends again only if the cloud says it is not there. |
+
+A hold is looked at again every 2 minutes until 05:30 New York time.
+
+## 9. Rollback
+
+Set `MY_PA_REPORT_NOTEBOOKS_ENABLED=false` and recreate the service. Delivered notebooks,
+ledger rows and `DELIVERY.json` files stay. To go back to e-mail, restore the R05 producer
+instructions first and the sender second, for the next operating day, never the same one.
+Leave the table in place; the downgrade is only for an empty ledger.

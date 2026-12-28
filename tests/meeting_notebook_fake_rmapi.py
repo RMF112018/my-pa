@@ -25,6 +25,11 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
   <name>.rmdoc <folder>` uploads a document under a free name (refused when
   taken, as rmapi does without `--force`); `mv <path> <folder>` moves an entry
   (its source unescaped as rmapi's glob would).
+* Daily report notebooks: `ls <folder>` prints `[d]\\tname` or `[f]\\tname` for each entry
+  directly in it, and once more for each path in `twice`. With `keep_uploads` a plain
+  `put` keeps its PDF in an archive `get` returns, refuses a taken name and a missing
+  folder as rmapi does, and `put_lands_then_fails` / `put_fails` exit 1 after or
+  before the upload.
 * **The ink guard**: `put --force` onto a path whose current document holds any
   `.rm` exits 97 and records the path under `violations` -- a test fails if
   a write ever reaches for `--force` over handwriting.
@@ -84,6 +89,16 @@ if verb == "stat":
     if answer["ModifiedClient"] is None:
         del answer["ModifiedClient"]
     print(json.dumps(answer))
+    sys.exit(0)
+if verb == "ls":
+    folder = args[1].rstrip("/")
+    if folder and folder not in entries:
+        sys.stderr.write("Error:  file doesn't exist\\n")
+        sys.exit(1)
+    for path in [*entries, *behaviour.get("twice", [])]:
+        if path.rpartition("/")[0] == folder:
+            kind = "d" if entries[path].get("type") == "CollectionType" else "f"
+            print("[" + kind + "]\\t" + path.rpartition("/")[2])
     sys.exit(0)
 if verb == "mkdir":
     entries[args[1]] = {{"id": "folder-" + str(len(entries)), "version": 0,
@@ -218,11 +233,29 @@ if verb == "put":
             sys.stderr.write("Error:  timeout\\n")
             sys.exit(1)
         sys.exit(0)
+    if behaviour.get("keep_uploads"):
+        if args[-1].rstrip("/") not in entries:
+            sys.stderr.write("Error:  directory doesn't exist\\n")
+            sys.exit(1)
+        if path in entries and "--force" not in flags:
+            sys.stderr.write("Error:  entry already exists (use --force to recreate)\\n")
+            sys.exit(1)
+        if behaviour.get("put_fails"):
+            sys.stderr.write("Error:  failed to upload file\\n")
+            sys.exit(1)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as made:
+            made.writestr("doc.content", b"{{}}")
+            made.writestr("doc.pdf", local.read_bytes())
+        archives[path] = base64.b64encode(buffer.getvalue()).decode("ascii")
     behaviour["puts"] = behaviour.get("puts", 0) + 1
     # The real cloud keeps Version 0 across tablet edits and replaces.
     entries[path] = {{"id": "doc-" + str(behaviour["puts"]), "version": 0,
                      "modified": "2026-12-05T15:47:44Z"}}
     save()
+    if behaviour.get("put_lands_then_fails"):
+        sys.stderr.write("Error:  timeout\\n")
+        sys.exit(1)
     sys.exit(0)
 if verb == "geta":
     if answer.get("no_file"):

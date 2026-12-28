@@ -416,6 +416,7 @@ from my_pa.application.project_document_semantic import (
 )
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
+from my_pa.application.report_notebook_delivery import ReportNotebookDelivery
 from my_pa.application.service import ApplicationService
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
 from my_pa.application.standup_snapshots import StandupSnapshotIngest
@@ -488,6 +489,7 @@ from my_pa.bootstrap.project_document_semantic import (
 )
 from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY, project_document_admission
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
+from my_pa.bootstrap.report_notebooks import report_notebook_delivery
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.bootstrap.standup_signals import standup_signal_pass
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY, standup_snapshot_ingest
@@ -1400,6 +1402,39 @@ def _meeting_notebooks_step(service: MeetingNotebookDelivery, principal_id: str)
     )
 
 
+def report_notebooks_step(service: ReportNotebookDelivery, principal_id: str) -> IntervalStep:
+    """The daily report notebook, every tick, under the notebook lock; never fails the plane.
+
+    One rmapi process at a time on the shared credential, as for every notebook step. A tick
+    says something only when a day's delivery moved: its outcome and closed reason, no title.
+    """
+
+    def run_once() -> bool:
+        try:
+            run = service.run_due(principal_id)
+        except Exception:
+            _log_line({"event": "report_notebooks.run", "outcome": "run_failed"})
+            return False
+        if run.outcome not in ("idle", "waiting"):
+            _log_line(
+                {
+                    "event": "report_notebooks.run",
+                    "outcome": run.outcome,
+                    "day": None if run.day is None else run.day.isoformat(),
+                    "reason": run.reason,
+                }
+            )
+        return True
+
+    return IntervalStep(
+        name="report_notebooks",
+        event="report_notebooks",
+        lock_key=MEETING_NOTEBOOKS_LOCK_KEY,
+        interval_seconds=DEFAULT_CYCLE_POLL_SECONDS,
+        run_once=run_once,
+    )
+
+
 def notebook_reads_log_fields(report: PullReport) -> dict[str, object]:
     """The pull's one line per run with anything due: due count and outcome counts."""
     return {
@@ -1909,6 +1944,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.project_reports_ingest_enabled
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
+        or settings.report_notebooks_enabled
         or settings.notebook_reads_enabled
         or settings.notebook_append_enabled
         or settings.notebook_summary_insert_enabled
@@ -2024,6 +2060,21 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
             if notebooks is not None:
                 steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
+        if settings.report_notebooks_enabled:
+            # A composition failure disables this step only, as for the Meetings' notebooks.
+            try:
+                daily = report_notebook_delivery(settings, engine, log=_log_line, eager=True)
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "report_notebooks.disabled", "reason": "workspace_misconfigured"}
+                )
+            except NotebookCompositionError as error:
+                _log_line({"event": "report_notebooks.disabled", "reason": error.code})
+            except Exception:
+                # An unusable report store or font file must not take the other steps with it.
+                _log_line({"event": "report_notebooks.disabled", "reason": "composition_failed"})
+            else:
+                steps.append(report_notebooks_step(daily, local_principal().principal_id))
         if settings.notebook_reads_enabled:
             # WP-RMNT-1: after the delivery step, so a due delivery goes first in
             # a tick; a composition failure disables this step only.

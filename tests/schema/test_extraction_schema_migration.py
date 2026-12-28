@@ -725,6 +725,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     ),
     # WP-RMNT-2: what my-pa wrote into each notebook.
     "b5d9f3a7c218": frozenset({"meeting_notebook_writes"}),
+    # SCI-EB: the daily report notebook ledger.
+    "5f0c8d2b7a61": frozenset({"report_notebook_deliveries"}),
     # WP-PDI-1: the Project Document Intelligence admission catalog.
     "02b6d8252972": frozenset(
         {

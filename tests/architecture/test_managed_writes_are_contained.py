@@ -232,6 +232,11 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "(mkdir, begin/append/publish upload) under its containment, and records the "
         "preimage version; no direct filesystem write."
     ),
+    "src/my_pa/application/report_notebook_delivery.py": (
+        "SCI-EB: writes the day's notebook PDF, attempt records and `DELIVERY.json` only "
+        "through the files workspace store (mkdir, begin/append/publish upload, create-only) "
+        "under its containment and the workspace lock; no direct filesystem write."
+    ),
     "src/my_pa/application/project_document_content_writer.py": (
         "WP-PDI-12: writes PDI-PUB CONTENT objects, deltas, envelopes and the "
         "`CONTENT/manifest.json` pointer only through the files workspace store (mkdir, "

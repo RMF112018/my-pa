@@ -51,7 +51,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from datetime import time
+from datetime import date, time
 from enum import StrEnum
 from itertools import pairwise
 from typing import Annotated, Final, Literal
@@ -1123,6 +1123,25 @@ class Settings(StrictModel):
     #: Finding 4: no replace of a delivered notebook this close to the start, in minutes
     #: (a first delivery is still made up to the start).
     meeting_notebooks_replace_cutoff_minutes: int = Field(default=15, ge=0, le=120)
+    #: `MY_PA_REPORT_NOTEBOOKS_ENABLED`: the daily report notebook step (delivery contract
+    #: R06). Default off. On, the `cycles` plane sends each operating day's admitted report,
+    #: as one notebook, to the folder below. It uses the rmapi credential, workspace, fonts,
+    #: tick budget and call timeout of the meeting notebooks, which need not be on.
+    report_notebooks_enabled: bool = False
+    #: `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY`, `YYYY-MM-DD`: the first day of this contract. No
+    #: earlier day is ever sent. Required when the step is on.
+    report_notebooks_first_day: date | None = None
+    #: `MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER` and `..._REMOTE_FOLDER_ID`: the one existing
+    #: cloud folder, by path and by the cloud's own id (rmapi `stat`). The step never makes
+    #: or guesses a folder. Both required when the step is on.
+    report_notebooks_remote_folder: str = ""
+    report_notebooks_remote_folder_id: str = Field(
+        default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9-]{0,127})?$"
+    )
+    #: `MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT`: the workspace folder with a folder for each day.
+    report_notebooks_days_root: str = (
+        "SDCR/30-Features/Strategic Construction Intelligence/EXECUTIVE_BRIEFING/DAYS"
+    )
     #: WP-RMNT-1: the notebook reads step, env `MY_PA_NOTEBOOK_READS_ENABLED`.
     #: Default off. On, the `cycles` plane pulls each notebook WP-RMNB delivered
     #: (15 minutes to 7 days after its Meeting ended) through rmapi, and stores a
@@ -2026,6 +2045,38 @@ class Settings(StrictModel):
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_report_notebooks(self) -> None:
+        """The daily report notebook step: everything it needs named, or it does not start."""
+        if not self.report_notebooks_enabled:
+            return
+        folder, root = self.report_notebooks_remote_folder, self.report_notebooks_days_root
+        for env, path in (
+            ("MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER", folder.removeprefix("/")),
+            ("MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT", root),
+        ):
+            if len(path) > 500 or any(
+                part in ("", ".", "..") or part != part.strip() or not part.isprintable()
+                for part in path.split("/")
+            ):
+                raise SettingsError(f"{env} must be a clean path when enabled")
+        if not folder.startswith("/"):
+            raise SettingsError("MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER must start with /")
+        if not self.report_notebooks_remote_folder_id:
+            raise SettingsError("MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER_ID is required when enabled")
+        if self.report_notebooks_first_day is None:
+            raise SettingsError("MY_PA_REPORT_NOTEBOOKS_FIRST_DAY is required when enabled")
+        config = self.meeting_notebooks_rmapi_config
+        if not config.startswith("/") or "\x00" in config:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG must be an absolute path when enabled"
+            )
+        if self.meeting_notebooks_workspace_id not in {
+            workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_notebook_reads(self) -> None:
         """WP-RMNT-1: the delivery step's credential and workspace when the pull is on."""
         if not self.notebook_reads_enabled:
@@ -2444,6 +2495,7 @@ class Settings(StrictModel):
         self._check_files_workspaces()
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
+        self._check_report_notebooks()
         self._check_notebook_reads()
         self._check_notebook_writes()
         self._check_standup_snapshots()

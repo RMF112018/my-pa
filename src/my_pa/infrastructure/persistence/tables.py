@@ -16271,6 +16271,112 @@ meeting_notebook_deliveries = Table(
     ),
 )
 
+#: Daily report notebooks (delivery contract R06): one row for an operating day, whatever the
+#: report's version, so a day can never have two. It names a standalone report and never a
+#: Meeting; `meeting_notebook_deliveries` is the Meetings' own ledger. The digests bind the
+#: exact report version, READY, manifest, layout and PDF. Mutable while a delivery goes on;
+#: a delivered row is not written again (the repository's rule).
+REPORT_NOTEBOOK_STATUSES: Final = frozenset({"held", "claimed", "uploading", "delivered"})
+_REPORT_NOTEBOOK_BINDING: Final = (
+    "report_id",
+    "version_id",
+    "version_number",
+    "content_sha256",
+    "body_sha256",
+    "ready_sha256",
+    "manifest_sha256",
+    "profile",
+    "layout_sha256",
+    "pdf_sha256",
+    "page_count",
+    "folder_id",
+    "remote_path",
+)
+
+report_notebook_deliveries = Table(
+    "report_notebook_deliveries",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("operating_date", Date, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason_code", Text),
+    Column("report_id", Text),
+    Column("version_id", Text),
+    Column("version_number", Integer),
+    Column("content_sha256", Text),
+    Column("body_sha256", Text),
+    Column("ready_sha256", Text),
+    Column("manifest_sha256", Text),
+    Column("profile", Text),
+    Column("layout_sha256", Text),
+    Column("pdf_sha256", Text),
+    Column("page_count", Integer),
+    Column("folder_id", Text),
+    Column("remote_path", Text),
+    Column("fence", Integer, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("check_after", DateTime(timezone=True), nullable=False),
+    Column("remote_id", Text),
+    Column("remote_modified_client", Text),
+    Column("delivered_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "operating_date", name="report_notebook_deliveries_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of("status", REPORT_NOTEBOOK_STATUSES, name="a_report_notebook_status_is_known"),
+    CheckConstraint(
+        "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_report_notebook_reason_is_a_token",
+    ),
+    CheckConstraint(
+        "(status = 'delivered') = (reason_code IS NULL)",
+        name="an_undelivered_report_notebook_says_why",
+    ),
+    CheckConstraint(
+        f"num_nulls({', '.join(_REPORT_NOTEBOOK_BINDING)}) IN (0, {len(_REPORT_NOTEBOOK_BINDING)})",
+        name="a_report_notebook_binding_is_whole",
+    ),
+    CheckConstraint(
+        "status = 'held' OR report_id IS NOT NULL",
+        name="a_report_notebook_in_hand_is_bound",
+    ),
+    CheckConstraint(
+        "report_id IS NULL OR (report_id ~ '^grpt_[A-Za-z0-9]{8,64}$' "
+        "AND version_id ~ '^grver_[A-Za-z0-9]{8,64}$' AND version_number >= 1)",
+        name="a_report_notebook_names_a_report_version",
+    ),
+    CheckConstraint(
+        " AND ".join(
+            f"({name} IS NULL OR {name} ~ '{_MEETING_DIGEST}')"
+            for name in _REPORT_NOTEBOOK_BINDING
+            if name.endswith("_sha256")
+        ),
+        name="a_report_notebook_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "page_count IS NULL OR page_count BETWEEN 1 AND 500",
+        name="a_report_notebook_page_count_is_bounded",
+    ),
+    CheckConstraint(
+        "folder_id IS NULL OR (length(folder_id) BETWEEN 1 AND 128 "
+        "AND length(remote_path) BETWEEN 1 AND 1024 AND length(profile) BETWEEN 1 AND 128)",
+        name="a_report_notebook_target_is_bounded",
+    ),
+    CheckConstraint(
+        "fence >= 0 AND attempts >= 0", name="a_report_notebook_counts_are_not_negative"
+    ),
+    CheckConstraint(
+        "(status = 'delivered') = (delivered_at IS NOT NULL AND remote_id IS NOT NULL)",
+        name="a_delivered_report_notebook_was_read_back",
+    ),
+    CheckConstraint(
+        "(remote_id IS NULL OR length(remote_id) BETWEEN 1 AND 128) AND "
+        "(remote_modified_client IS NULL OR length(remote_modified_client) BETWEEN 1 AND 64)",
+        name="a_report_notebook_remote_identity_is_bounded",
+    ),
+    CheckConstraint("updated_at >= created_at", name="a_report_notebook_updates_after_it_is_made"),
+)
+
 #: WP-RMNT-1: one ink-set version of a delivered reMarkable notebook pulled for
 #: a client to transcribe. One non-stale read per notebook (partial UNIQUE); a
 #: new ink set makes the next version and the older read `stale`. Mutable: the

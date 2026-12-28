@@ -127,8 +127,8 @@ export function RichContent({ nodes }: { nodes: readonly RichContentNode[] }) {
                 {node.caption ? <caption className="mb-2 text-left">{node.caption}</caption> : null}
                 <thead>
                   <tr>
-                    {node.headers.map((header) => (
-                      <th key={header} className="border-b px-2 py-1 font-semibold">
+                    {node.headers.map((header, column) => (
+                      <th key={column} className="border-b px-2 py-1 font-semibold">
                         {header}
                       </th>
                     ))}

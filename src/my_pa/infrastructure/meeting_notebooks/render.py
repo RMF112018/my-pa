@@ -218,7 +218,12 @@ class NotebookPdf:
         pdf.setSubject(layout.subject)
         pdf.setCreator("my-pa")
         pdf.setProducer("my-pa")
-        for page in layout.pages:
+        # Links and an outline are a daily report's; without them nothing here is drawn,
+        # so a Meeting's notebook keeps its bytes.
+        linked = bool(layout.outline) or any(page.links for page in layout.pages)
+        if linked and page_size is not None:
+            raise ValueError("a notebook with links is drawn at its own size")
+        for number, page in enumerate(layout.pages, start=1):
             if page_size is not None:
                 pdf.translate((width - PAGE_WIDTH * scale) / 2, (height - PAGE_HEIGHT * scale) / 2)
                 pdf.scale(scale, scale)
@@ -253,6 +258,14 @@ class NotebookPdf:
                             stroke=1,
                             fill=0,
                         )
+            if linked:
+                pdf.bookmarkPage(f"page-{number}")
+                for link in page.links:
+                    area = (link.x, link.y, link.x + link.width, link.y + link.height)
+                    pdf.linkAbsolute("", f"page-{link.page}", area, Border="[0 0 0]")
+                for title, target in layout.outline:
+                    if target == number:
+                        pdf.addOutlineEntry(title, f"page-{number}", level=0)
             pdf.showPage()
         pdf.save()
         return buffer.getvalue()

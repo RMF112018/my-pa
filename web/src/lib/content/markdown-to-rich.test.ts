@@ -74,6 +74,67 @@ describe("markdownToRich", () => {
     expect(nodes.some((node) => node.type === "paragraph" && node.text === "Mail")).toBe(true);
   });
 
+  it("shows a report body's tables whole, and none of its layout codes", () => {
+    const nodes = markdownToRich(
+      [
+        '<!-- notebook:chart {"type":"horizontal-bar","data":"next-table"} -->',
+        "| Item | Cost |",
+        "| --- | ---: |",
+        "| A\\|B | $342,766.91 |",
+        "| C | \\<5 |",
+        "| D | x | y |",
+        "After \\*it\\*.",
+      ].join("\n"),
+    );
+    expect(nodes).toEqual([
+      {
+        type: "table",
+        headers: ["Item", "Cost"],
+        rows: [
+          ["A|B", "$342,766.91"],
+          ["C", "<5"],
+          ["D", "x | y"],
+        ],
+      },
+      { type: "paragraph", text: "After *it*." },
+    ]);
+    // A line with a pipe and no rule under it is still text.
+    expect(markdownToRich("a | b\nc | d")).toEqual([{ type: "paragraph", text: "a | b\nc | d" }]);
+  });
+
+  it("never takes an escaped character for markup", () => {
+    const nodes = markdownToRich(
+      [
+        "Cost \\<budget for steel.",
+        "",
+        "Float is > 5 days.",
+        "",
+        "| A | B |",
+        "| --- | --- |",
+        "| \\<x is late | v |",
+        "| z > 3 | w |",
+        "",
+        "\\[draft\\](see note) after",
+        "",
+        "\\<script>alert(1)\\</script> as text, <b>not</b> this",
+      ].join("\n"),
+    );
+    expect(nodes).toEqual([
+      { type: "paragraph", text: "Cost <budget for steel." },
+      { type: "paragraph", text: "Float is > 5 days." },
+      {
+        type: "table",
+        headers: ["A", "B"],
+        rows: [
+          ["<x is late", "v"],
+          ["z > 3", "w"],
+        ],
+      },
+      { type: "paragraph", text: "[draft](see note) after" },
+      { type: "paragraph", text: "<script>alert(1)</script> as text, not this" },
+    ]);
+  });
+
   it("does not throw on malformed input and does not invent item schema", () => {
     expect(markdownToRich("")).toEqual([]);
     expect(markdownToRich("<div>")).toEqual([]);

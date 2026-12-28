@@ -5,9 +5,9 @@ It has no network, no credential and no sender. The producer publishes the repor
 files itself with My PA; this makes the exact bytes, and refuses what the worker would.
 
     python daily_brief_producer.py body 2027-02-09 --projection PROJECTION.json \
-        --run-id RUN [--limited] --out DIR
-    python daily_brief_producer.py ready 2027-02-09 --facts FACTS.json --root DAYS/2027-02-09 \
-        --out DIR
+        --run-id RUN [--limitation TEXT ...] --out DIR
+    python daily_brief_producer.py ready 2027-02-09 --facts FACTS.json \
+        --preflight PREFLIGHT.json --root DAYS/2027-02-09 --out DIR
 
 `body` writes BODY.md and DATA.json (the `mixed` report's two parts), NOTEBOOK.pdf (for the
 producer's own look; it is not published) and PREFLIGHT.json. `ready` takes the published
@@ -40,12 +40,14 @@ from my_pa.domain.reports.daily_brief import (  # noqa: E402
     ReportRef,
     admit,
     canonical,
+    check_placed,
     client_intent_id,
     manifest_document,
     notebook_of,
     ready_document,
     report_data,
     report_title,
+    strict_json,
 )
 from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose  # noqa: E402
 from my_pa.domain.reports.daily_brief_notebook import (  # noqa: E402
@@ -71,12 +73,14 @@ def _write(folder: Path, name: str, data: bytes) -> None:
 
 def body(args: argparse.Namespace) -> dict[str, Any]:
     raw = args.projection.read_bytes()
-    composed = compose(json.loads(raw), day=args.day)
+    composed = compose(strict_json(raw, "projection_unreadable"), day=args.day)
     fonts = locate_fonts(str(args.fonts or HERE / "fonts"))
     if fonts is None:
         raise DailyBriefHold("fonts_missing")
     renderer = NotebookPdf(fonts)
-    drawn = notebook_of(args.day, composed.body, renderer.measure, limited=args.limited)
+    drawn = notebook_of(args.day, composed.body, renderer.measure, limited=bool(args.limitation))
+    placed = len(composed.placements)
+    check_placed(composed, drawn, limitations=args.limitation, placed=placed)
     pdf, pages = renderer.render(drawn.layout), len(drawn.layout.pages)
     size = (PAGE_WIDTH, PAGE_HEIGHT)
     if renderer.check(drawn.layout, pdf, pdf, expected_pages=pages, page_size=size, regular=True):
@@ -97,7 +101,7 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
         "placed": len(composed.placements),
         "body_sha256": _sha256(said),
         "body_bytes": len(said),
-        "limited": args.limited,
+        "limitations": args.limitation,
         "preflight": asdict(Preflight(PROFILE, layout_sha256(drawn.layout), pages)),
         "source_to_page": [
             {
@@ -123,8 +127,20 @@ def _texts(pdf: bytes) -> list[str]:
 
 
 def ready(args: argparse.Namespace) -> dict[str, Any]:
-    facts = json.loads(args.facts.read_bytes())
+    facts = strict_json(args.facts.read_bytes(), "facts_fields")
+    made = strict_json(args.preflight.read_bytes(), "facts_fields")
+    if not isinstance(facts, dict) or not isinstance(made, dict):
+        raise DailyBriefHold("facts_fields")
     try:
+        # What `body` measured is not typed in again: the facts must agree with it.
+        for name in ("placed", "preflight", "limitations"):
+            if facts[name] != made[name]:
+                raise DailyBriefHold(f"another_{name}")
+        for name in ("body_bytes", "body_sha256"):
+            if facts["report"][name] != made[name]:
+                raise DailyBriefHold("another_body")
+        if any(facts["projection"][name] != value for name, value in made["projection"].items()):
+            raise DailyBriefHold("another_projection")
         manifest = manifest_document(
             args.day,
             run_id=facts["run_id"],
@@ -162,10 +178,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     one = commands.add_parser("body")
     one.add_argument("--projection", type=Path, required=True)
     one.add_argument("--run-id", required=True)
-    one.add_argument("--limited", action="store_true", help="the manifest will list limitations")
+    one.add_argument(
+        "--limitation",
+        action="append",
+        default=[],
+        help="one for each limitation of the manifest, in its own words",
+    )
     one.add_argument("--fonts", type=Path)
     two = commands.add_parser("ready")
     two.add_argument("--facts", type=Path, required=True)
+    two.add_argument("--preflight", type=Path, required=True, help="what `body` wrote")
     two.add_argument("--root", required=True, help="the day's folder, workspace-relative")
     two.add_argument("--now", type=datetime.fromisoformat, help=argparse.SUPPRESS)
     for command in (one, two):

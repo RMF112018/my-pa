@@ -23,7 +23,6 @@ After 05:30 New York time nothing is sent; an upload already begun is still look
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
@@ -34,6 +33,7 @@ from my_pa.contracts.ports import (
     NotebookDeliveryError,
     ReportContentPart,
     ReportContentStore,
+    ReportContentStoreError,
     ReportNotebookBinding,
     ReportNotebookDeliveryPort,
     ReportNotebookRecord,
@@ -61,15 +61,18 @@ from my_pa.domain.reports.daily_brief import (
     RegisterRef,
     admit,
     canonical,
+    check_placed,
     day_times,
     is_operating_day,
     notebook_of,
     ready_manifest,
     report_data,
     report_title,
+    strict_json,
 )
 from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
+from my_pa.domain.reports.errors import ReportValidationError
 from my_pa.domain.reports.records import StoredReportVersion
 from my_pa.domain.reports.vocabulary import ContentFormat, LifecycleState
 from my_pa.domain.source.registry import issue_identifier
@@ -85,7 +88,8 @@ __all__ = [
 _MOST_BYTES: Final = 4 * 1024 * 1024
 #: Between two looks at a day that is held or not confirmed.
 _WAIT: Final = timedelta(minutes=2)
-#: Longer than one tick's budget: a claim past it belongs to a worker that is gone.
+#: The least a claim holds. Never less than twice the tick's budget (`lease`): a claim that
+#: is over belongs to a worker that is gone, not to one still uploading.
 _LEASE: Final = timedelta(minutes=5)
 _MOST_ATTEMPTS: Final = 8
 
@@ -122,6 +126,10 @@ class ReportNotebookSettings:
     #: The first day of this delivery contract; `None`: no day is.
     first_day: date | None
     tick_budget: timedelta = timedelta(seconds=90)
+
+    @property
+    def lease(self) -> timedelta:
+        return max(_LEASE, 2 * self.tick_budget + timedelta(minutes=1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,8 +197,10 @@ class ReportNotebookDelivery:
         if record is not None and record.check_after > now:
             return ReportNotebookRun("waiting", day, record.reason_code)
         open_ = now < times.recovery_stops
+        # An upload that began may have arrived, whatever happened to its worker since.
+        begun = record is not None and record.attempts > 0
         try:
-            if record is not None and record.status is ReportNotebookStatus.UPLOADING:
+            if record is not None and begun:
                 found = self._look_again(principal_id, record)
                 if found is not None:
                     return found
@@ -209,7 +219,7 @@ class ReportNotebookDelivery:
             reason = f"layout_{hold.code}"
         except NotebookDeliveryError as error:
             reason = f"cloud_{error.code}"
-        if record is not None and record.status is ReportNotebookStatus.UPLOADING:
+        if record is not None and begun:
             return self._unconfirmed(principal_id, record, reason)
         return self._hold(principal_id, day, reason)
 
@@ -263,7 +273,7 @@ class ReportNotebookDelivery:
         ):
             raise DailyBriefHold("projection_mismatch")
         try:
-            composed = compose(_json(projection), day=day)
+            composed = compose(strict_json(projection, "projection_unreadable"), day=day)
         except ProjectionError as error:
             raise DailyBriefHold(f"projection_{error.code}") from None
         if composed.body != body:
@@ -281,8 +291,7 @@ class ReportNotebookDelivery:
         pages = len(layout.pages)
         if digest != admitted.preflight.layout_sha256 or pages != admitted.preflight.pages:
             raise DailyBriefHold("not_the_preflight")
-        if len(drawn.brief.blocks) != composed.blocks:
-            raise DailyBriefHold("blocks_differ")
+        check_placed(composed, drawn, limitations=admitted.limitations, placed=admitted.placed)
         texts = [op.text for page in layout.pages for op in page.operations if hasattr(op, "text")]
         if missing_words(drawn.brief, texts):
             raise DailyBriefHold("text_missing")
@@ -356,13 +365,16 @@ class ReportNotebookDelivery:
             return facts
         if self._content_store is None:
             raise DailyBriefHold("report_store_unconfigured")
-        decoded = self._content_store.read(
-            stored.content_id,
-            ReportContentPart.DECODED,
-            expected_sha256=facts.decoded_sha256,
-            expected_byte_count=facts.decoded_byte_count,
-        )
-        content = content_from_decoded(facts.format, decoded)
+        try:
+            decoded = self._content_store.read(
+                stored.content_id,
+                ReportContentPart.DECODED,
+                expected_sha256=facts.decoded_sha256,
+                expected_byte_count=facts.decoded_byte_count,
+            )
+            content = content_from_decoded(facts.format, decoded)
+        except (ReportContentStoreError, ReportValidationError):
+            raise DailyBriefHold("report_store_unreadable") from None
         if content.decoded_sha256 != facts.decoded_sha256:
             raise DailyBriefHold("report_content")
         return content
@@ -417,19 +429,29 @@ class ReportNotebookDelivery:
         self._check_folder(cloud)
         there = self._named(cloud, name) > 0
         # Our own earlier upload may have landed late: it is read back, not sent again.
-        ours = record is not None and record.attempts > 0 and record.binding == binding
+        began = record is not None and record.attempts > 0
+        if record is not None and began and record.binding != binding:
+            raise DailyBriefHold("another_version_began")
+        ours = began
         if there and not ours:
             raise DailyBriefHold("document_already_there")
         self._keep(self._path(day, f"NOTEBOOK/{name}.pdf"), built.pdf)
 
         now = self._clock()
+        if not there and now >= day_times(day).recovery_stops:
+            raise DailyBriefHold("recovery_is_over")
         with self._unit_of_work() as unit:
-            fence = unit.report_notebooks.claim(principal_id, binding, at=now, until=now + _LEASE)
+            fence = unit.report_notebooks.claim(
+                principal_id, binding, at=now, until=now + self._settings.lease
+            )
         if fence is None:
             return ReportNotebookRun("waiting", day, "claimed_by_another")
         self._attempt(binding, fence, now)
+        now = self._clock()
+        if not there and now >= day_times(day).recovery_stops:
+            return ReportNotebookRun("waiting", day, "recovery_is_over")
         with self._unit_of_work() as unit:
-            if not unit.report_notebooks.begin_upload(principal_id, day, fence, at=self._clock()):
+            if not unit.report_notebooks.begin_upload(principal_id, day, fence, at=now):
                 return ReportNotebookRun("waiting", day, "claim_is_over")
             begun = unit.report_notebooks.read(principal_id, day)
         if begun is None:
@@ -606,10 +628,3 @@ def _folder(store: FileWorkspaceStore, path: str) -> None:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _json(data: bytes) -> object:
-    try:
-        return json.loads(data)
-    except (ValueError, RecursionError):
-        raise DailyBriefHold("projection_unreadable") from None

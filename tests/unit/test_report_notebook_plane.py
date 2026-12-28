@@ -19,6 +19,7 @@ from my_pa.bootstrap import report_notebooks as composition
 from my_pa.bootstrap.meeting_notebooks import NotebookCompositionError
 from my_pa.bootstrap.settings import SettingsError, load_settings
 from my_pa.contracts.ports import FileWorkspaceRootError
+from my_pa.infrastructure.report_content_stores._anchoring import ReportContentRootError
 from tests.unit import test_meeting_notebook_plane as plane
 
 _ON = {
@@ -125,6 +126,7 @@ def test_a_raising_run_is_one_closed_line_and_an_idle_one_is_silent(
     [
         (NotebookCompositionError("fonts_missing"), "fonts_missing"),
         (FileWorkspaceRootError("synthetic"), "workspace_misconfigured"),
+        (ReportContentRootError("synthetic"), "composition_failed"),
     ],
 )
 def test_a_composition_failure_disables_only_this_step(

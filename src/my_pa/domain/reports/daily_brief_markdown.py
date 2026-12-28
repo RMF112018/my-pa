@@ -34,6 +34,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from typing import Any, Final, NoReturn
 
 from my_pa.domain.meeting import notebook as nb
@@ -59,8 +60,9 @@ _CHARTS: Final[Mapping[str, tuple[str, ...]]] = {
     "range-bar": ("low", "high"),
 }
 _CALLOUTS: Final = ("decision", "risk", "action", "evidence", "qualification")
-_NUMBER: Final = re.compile(r"-?\d+(?:\.\d+)?")
-_BOLD: Final = re.compile(r"\*\*(.+?)\*\*")
+_NUMBER: Final = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
+#: Bold marks around whole words. `2**3` is not bold, and is refused below.
+_BOLD: Final = re.compile(r"(?<!\w)\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\w)")
 #: Characters that print nothing, and would hide in a reader's text.
 _HIDDEN: Final = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
 
@@ -90,6 +92,8 @@ class Composed:
     placements: tuple[Placement, ...]
     #: How many blocks the body has: the notebook must read back as many.
     blocks: int
+    #: Every text and number of the projection, as the reader must find it.
+    texts: tuple[str, ...]
 
     @property
     def sha256(self) -> str:
@@ -100,6 +104,7 @@ class _Writer:
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.blocks = 0
+        self.texts: list[str] = []
         self.where = "projection"
 
     def refuse(self, code: str) -> NoReturn:
@@ -118,7 +123,11 @@ class _Writer:
         return value
 
     def said(self, value: object, *, empty: bool = False) -> str:
-        """Reader's text on one line, with nothing in it that Markdown would read."""
+        """Reader's text on one line, with nothing in it that Markdown would read.
+
+        Bold marks and characters that print nothing are left out. Any other mark that the
+        drawing would eat is refused, not eaten.
+        """
         if not isinstance(value, str):
             self.refuse("not_text")
         text = " ".join(unicodedata.normalize("NFC", _HIDDEN.sub("", value)).split())
@@ -128,8 +137,25 @@ class _Writer:
             self.refuse("layout_code_in_text")
         if nb.readable_source_tags(text) != text:
             self.refuse("machine_identifier")
-        text = _BOLD.sub(r"\1", text).replace("\\", "/")
-        return re.sub(r"([|<`*_\[\]])", r"\\\1", text)
+        text = _BOLD.sub(r"\1", text)
+        escaped = re.sub(r"([|<`*_\[\]])", r"\\\1", text)
+        if (
+            "\\" in text
+            or nb.plain_text(text) != text
+            or nb.readable_source_tags(escaped) != escaped
+        ):
+            self.refuse("markup_in_text")
+        if text:
+            self.texts.append(text)
+        return escaped
+
+    def line(self, value: object) -> str:
+        """Text that is a line of its own: a heading or a quote it would begin is escaped."""
+        text = self.said(value)
+        if re.match(r"[-+*•]( |$)", text.removeprefix("\\")):
+            self.refuse("markup_in_text")
+        # `3. Item` reads as a list line, which loses nothing.
+        return f"\\{text}" if text.startswith(("#", ">")) else text
 
     def heading_text(self, value: object) -> str:
         """A heading, a title or a name: compared later letter by letter, so it stays plain."""
@@ -143,9 +169,7 @@ class _Writer:
         self.blocks += blocks
 
     def paragraph(self, value: object) -> None:
-        text = self.said(value)
-        # `3. Item` reads as a list line, which loses nothing; a heading or a quote would.
-        self.add(f"\\{text}" if text.startswith(("#", ">")) else text)
+        self.add(self.line(value))
 
     @staticmethod
     def code(name: str, props: Mapping[str, object] | None = None) -> str:
@@ -186,7 +210,13 @@ class _Writer:
         self.fields(value, ("text", "level"))
         if value["level"] not in (3, 4) or isinstance(value["level"], bool):
             self.refuse("heading_level")
-        self.add(f"{'#' * value['level']} {self.said(value['text'])}")
+        self.add(f"{'#' * value['level']} {self.headline(value['text'])}")
+
+    def headline(self, value: object) -> str:
+        text = self.said(value)
+        if text.endswith("#"):  # Markdown reads those as the end of the heading
+            self.refuse("name_not_plain")
+        return text
 
     def _text(self, value: dict[str, Any]) -> None:
         self.paragraph(self.fields(value, ("text",))["text"])
@@ -205,7 +235,7 @@ class _Writer:
 
     def _entry(self, value: dict[str, Any]) -> None:
         self.fields(value, ("title", "text"), ("reference",))
-        self.add(f"#### {self.said(value['title'])}")
+        self.add(f"#### {self.headline(value['title'])}")
         self.paragraph(value["text"])
         if value.get("reference"):
             self.source_line(value["reference"])
@@ -217,7 +247,10 @@ class _Writer:
             [self.said(cell, empty=True) for cell in self.items(row)]
             for row in self.items(value["rows"])
         ]
-        right = set(value.get("right", ()))
+        aligned = value.get("right", [])
+        if not isinstance(aligned, list) or not all(isinstance(name, str) for name in aligned):
+            self.refuse("table_alignment")
+        right = set(aligned)
         if right - set(headers):
             self.refuse("table_alignment")
         props: dict[str, object] = {"repeat_header": True}
@@ -255,7 +288,7 @@ class _Writer:
 
     def _chart(self, value: dict[str, Any]) -> None:
         self.fields(value, ("kind", "title", "unit", "category", "series", "rows"))
-        if value["kind"] not in _CHARTS:
+        if not isinstance(value["kind"], str) or value["kind"] not in _CHARTS:
             self.refuse("unknown_chart")
         series = [self.heading_text(name) for name in self.items(value["series"])]
         category, rows = self.heading_text(value["category"]), []
@@ -265,7 +298,10 @@ class _Writer:
                 isinstance(number, str) and _NUMBER.fullmatch(number) for number in numbers
             ):
                 self.refuse("chart_value")
+            if value["kind"] == "range-bar" and _one_amount_two_ways(numbers):
+                self.refuse("chart_value")
             rows.append([self.said(name), *numbers])
+            self.texts += numbers
         fixed = _CHARTS[value["kind"]]
         if fixed and len(series) != len(fixed):
             self.refuse("chart_series")
@@ -282,15 +318,20 @@ class _Writer:
 
     def _callout(self, value: dict[str, Any]) -> None:
         self.fields(value, ("kind", "title", "lines"))
-        if value["kind"] not in _CALLOUTS:
+        if not isinstance(value["kind"], str) or value["kind"] not in _CALLOUTS:
             self.refuse("unknown_callout")
         props = {"type": value["kind"], "title": self.heading_text(value["title"])}
-        lines = [self.said(line) for line in self.items(value["lines"])]
+        lines = [self.line(line) for line in self.items(value["lines"])]
         self.add(
             self.code("callout", props),
             *(part for line in lines for part in (line, "")),
             self.code("end-callout"),
         )
+
+
+def _one_amount_two_ways(numbers: Sequence[str]) -> bool:
+    """`31` to `31.00`: one amount is drawn once, so its two spellings must agree."""
+    return len({Decimal(number) for number in numbers}) == 1 and len(set(numbers)) > 1
 
 
 _KINDS: Final = (
@@ -338,7 +379,10 @@ def compose(projection: object, *, day: date) -> Composed:
         if topic["section"] not in names:
             out.refuse("topic_without_its_section")
         summary = out.said(topic["summary"])
-        if summary.startswith(("Detail:", "#", "|", "-")):
+        # Page 1 has no source tags at all, so a summary must not look like one.
+        if summary.startswith(("Detail:", "#", ">", "|", "-", "+")) or (
+            nb.strip_source_tags(summary) != summary
+        ):
             out.refuse("name_not_plain")
         out.lines += [
             f"### {out.heading_text(topic['title'])}",
@@ -362,4 +406,4 @@ def compose(projection: object, *, day: date) -> Composed:
                 seen.add(placed)
                 placements.append(Placement(placed, name, first, out.blocks - 1))
     body = "\n".join(out.lines).rstrip("\n") + "\n"
-    return Composed(body, tuple(placements), out.blocks)
+    return Composed(body, tuple(placements), out.blocks, tuple(out.texts))

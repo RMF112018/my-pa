@@ -517,6 +517,34 @@ def layout_sha256(layout: nb.NotebookLayout) -> str:
     return hashlib.sha256(said.encode("utf-8")).hexdigest()
 
 
+def changed_texts(brief: Brief, texts: Sequence[str]) -> tuple[str, ...]:
+    """The projection's own `texts` that the body, read back, does not hold word for word.
+
+    `missing_words` compares the drawing with the body; this compares the body with what it
+    was made from, so that nothing Markdown reads away goes unseen.
+    """
+    there: Counter[str] = Counter()
+
+    def read(block: Block) -> None:
+        there.update({block.text, f"{block.marker} {block.text}", nb.plain_text(block.text)})
+        there.update(nb.plain_text(cell) for row in block.rows for cell in row)
+        for prop in block.props.values():
+            there.update(str(name) for name in (prop if isinstance(prop, list | tuple) else [prop]))
+        for child in block.children:
+            read(child)
+
+    for topic in brief.topics:
+        there.update((nb.plain_text(topic.title), nb.plain_text(topic.summary)))
+    for block in brief.blocks:
+        read(block)
+    wanted = Counter(texts)
+    return tuple(
+        sorted(
+            text for text, count in wanted.items() if there[text] + there[f"Source: {text}"] < count
+        )
+    )
+
+
 def missing_words(brief: Brief, texts: Sequence[str]) -> tuple[str, ...]:
     """The words of the body that the drawn `texts` do not hold as often: a check, not a view.
 
@@ -530,7 +558,10 @@ def missing_words(brief: Brief, texts: Sequence[str]) -> tuple[str, ...]:
         if block.kind == "metrics":
             cells = [cell for row in block.rows[1:] for cell in row]
         if chart:
-            cells = [row[0] for row in block.rows[1:]]
+            cells = [row[0] for row in block.rows[1:]] + [str(block.props["unit"])]
+            names = block.props.get("series") or ()
+            if len(names) > 1:  # one alone has no legend: the title and unit say what it is
+                cells += [str(name) for name in names]
         own = [block.text, *cells, str(block.props.get("title", ""))]
         return own + [text for child in block.children for text in said(child)]
 

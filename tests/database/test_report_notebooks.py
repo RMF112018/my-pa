@@ -261,7 +261,10 @@ def test_a_large_report_is_read_whole_from_its_own_store(world: World, tmp_path:
     world.day()
     with world.engine.connect() as connection:
         kinds = connection.execute(
-            text("SELECT storage_kind FROM knowledge.report_contents ORDER BY decoded_byte_count")
+            text(
+                "SELECT storage_kind FROM knowledge.report_content_objects"
+                " ORDER BY decoded_byte_count"
+            )
         ).scalars()
         assert list(kinds) == ["inline", "inline", "managed_blob"]
     store, world.large = world.large, None
@@ -304,6 +307,7 @@ def _held(world: World, reason: str) -> None:
     [
         ({"title": "TBR Daily Executive Briefing"}, "another_day"),
         ({"kind": "another_report"}, "another_report_type"),
+        ({"files": {"placed": 5}}, "coverage"),
         ({"body": lambda b: b.replace("HB-030", "HB-031")}, "body_is_not_its_projection"),
         ({"files": {"preflight": Preflight(PROFILE, "0" * 64, 19)}}, "not_the_preflight"),
         (
@@ -503,6 +507,32 @@ def _binding(built: Any) -> ReportNotebookBinding:  # noqa: ANN401
         folder_id="folder-1",
         remote_path=f"{FOLDER}/{NAME}",
     )
+
+
+def test_a_retry_lost_after_its_claim_is_still_looked_for(world: World) -> None:
+    world.day()
+    world.cloud.flag("put_lands_then_fails")
+    assert world.run().outcome == "unconfirmed"
+    binding = world.row().binding
+    now = world.now = world.now + timedelta(minutes=3)
+    with ingest_unit_of_work(world.engine)() as unit:
+        ledger, until = unit.report_notebooks, now + timedelta(minutes=5)
+        assert ledger.claim(world.mine, binding, at=now, until=until) == 2
+    # That worker is gone. Its claim ends, the hours too: what arrived is confirmed.
+    world.now = day_times(DAY).recovery_stops + timedelta(minutes=5)
+    assert world.run().outcome == "delivered"
+    assert world.puts() == 1 and world.file("DELIVERY.json").exists()
+
+
+def test_nothing_is_uploaded_when_the_hours_end_during_the_work(world: World) -> None:
+    world.day()
+    times = iter([day_times(DAY).recovery_stops - timedelta(seconds=1)])
+    late = day_times(DAY).recovery_stops + timedelta(seconds=1)
+    service = world.service()
+    service._clock = lambda: next(times, late)
+    run = service.run_due(world.mine)
+    assert (run.outcome, run.reason) == ("held", "recovery_is_over")
+    assert world.puts() == 0
 
 
 # --- the ledger ----------------------------------------------------------------------------

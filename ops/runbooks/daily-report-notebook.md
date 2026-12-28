@@ -117,6 +117,12 @@ Each step is the operator's, after the owner has seen a real notebook PDF.
 | `day_has_a_delivery` | `DELIVERY.json` exists from another sender. The day is done. |
 | `report_revised_after_ready` | The producer must publish a new manifest and READY for the head. |
 | `body_is_not_its_projection`, `not_the_preflight`, `another_renderer` | Kit and image are of different commits, or the body was edited by hand. |
+| `projection_markup_in_text` | A text holds a mark that the drawing would eat, such as a lone backtick, `2**3` or a backslash. Synthesis rewrites that text. |
+| `coverage`, `limitation_not_said`, `text_changed` | The manifest does not agree with the body: another count of placed items, a limitation that the body does not state word for word, or text lost on the way. |
+| `report_store_unreadable` | The stored report cannot be read whole. Check `MY_PA_REPORT_CONTENT_ROOT` and its mount. |
+| `recovery_is_over` | 05:30 New York time passed while the notebook was made. Nothing was sent. |
+| `another_version_began` | An upload of an earlier version began and may still arrive. Look in the cloud folder. |
+| log line `report_notebooks.disabled`, `composition_failed` | The report store or a font could not be opened at startup. The other steps run. |
 | `unconfirmed` outcome | The upload may have arrived. The step looks again every 2 minutes, also after 05:30, and sends again only if the cloud says it is not there. |
 
 A hold is looked at again every 2 minutes until 05:30 New York time.

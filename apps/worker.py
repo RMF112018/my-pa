@@ -2070,6 +2070,9 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 )
             except NotebookCompositionError as error:
                 _log_line({"event": "report_notebooks.disabled", "reason": error.code})
+            except Exception:
+                # An unusable report store or font file must not take the other steps with it.
+                _log_line({"event": "report_notebooks.disabled", "reason": "composition_failed"})
             else:
                 steps.append(report_notebooks_step(daily, local_principal().principal_id))
         if settings.notebook_reads_enabled:

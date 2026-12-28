@@ -18,7 +18,25 @@ const SOLE_LINK = /^\[([^\]]+)\]\((.*)\)$/;
 const IMAGE_LINE = /^!\[/;
 const FENCE = /^```/;
 const TABLE_RULE = /^\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?$/;
+/**
+ * A backslash escape is its character as text. Each is held as a private-use character from
+ * before HTML, links and cells are read until the node's text is final, so an escaped `<` or
+ * `[` is never taken for markup.
+ */
+const ESCAPABLE = "|<>*_`[]#";
+const HELD = 0xe100;
 const ESCAPED = /\\([|<>*_`[\]#])/g;
+const HELD_ESCAPE = /[\ue100-\ue108]/g;
+
+function holdEscapes(input: string): string {
+  return input
+    .replace(HELD_ESCAPE, "")
+    .replace(ESCAPED, (_, char: string) => String.fromCharCode(HELD + ESCAPABLE.indexOf(char)));
+}
+
+function releaseEscapes(input: string): string {
+  return input.replace(HELD_ESCAPE, (char) => ESCAPABLE[char.charCodeAt(0) - HELD] ?? "");
+}
 
 function stripHtml(input: string): string {
   let text = input.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
@@ -28,10 +46,10 @@ function stripHtml(input: string): string {
   return text;
 }
 
-/** The cells of a pipe-table line; `\\|` is a pipe inside a cell. */
+/** The cells of a pipe-table line; an escaped pipe is held, so it is not a border. */
 function tableCells(line: string): string[] {
-  const inner = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
-  return inner.split(/(?<!\\)\|/).map((cell) => inlineText(cell).trim());
+  const inner = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split("|").map((cell) => inlineText(cell).trim());
 }
 
 function startsTable(lines: readonly string[], at: number): boolean {
@@ -53,15 +71,15 @@ function headingLevel(hashes: string): 2 | 3 | 4 {
 
 function inlineText(raw: string): string {
   const withoutHtml = stripHtml(raw);
-  return withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1").replace(ESCAPED, "$1");
+  return releaseEscapes(withoutHtml.replace(/\[([^\]]+)\]\((.*)\)/g, "$1"));
 }
 
 function soleLink(text: string): { text: string; href: string } | null {
   const match = SOLE_LINK.exec(text.trim());
   if (!match) return null;
-  const href = safeHref(match[2] ?? "");
+  const href = safeHref(releaseEscapes(match[2] ?? ""));
   if (!href) return null;
-  const label = stripHtml(match[1] ?? "").trim();
+  const label = releaseEscapes(stripHtml(match[1] ?? "")).trim();
   if (label.length === 0) return null;
   return { text: label, href };
 }
@@ -95,7 +113,7 @@ function flushList(
  * Unknown or unsafe constructs are dropped rather than interpreted.
  */
 export function markdownToRich(markdown: string): RichContentNode[] {
-  const source = stripHtml(markdown.replace(/\r\n/g, "\n"));
+  const source = stripHtml(holdEscapes(markdown.replace(/\r\n/g, "\n")));
   const lines = source.split("\n");
   const nodes: RichContentNode[] = [];
   const paragraph: string[] = [];

@@ -29,13 +29,14 @@ from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
 
 from my_pa.domain.meeting.notebook import Measure
-from my_pa.domain.reports.daily_brief_markdown import COMPOSER
+from my_pa.domain.reports.daily_brief_markdown import COMPOSER, Composed
 from my_pa.domain.reports.daily_brief_notebook import (
     PROFILE,
     REPORT_TITLE,
     Banner,
     ReportNotebook,
     build_report_notebook,
+    changed_texts,
 )
 
 __all__ = [
@@ -55,6 +56,7 @@ __all__ = [
     "ReportRef",
     "admit",
     "canonical",
+    "check_placed",
     "client_intent_id",
     "day_times",
     "is_operating_day",
@@ -64,6 +66,7 @@ __all__ = [
     "ready_manifest",
     "report_data",
     "report_title",
+    "strict_json",
 ]
 
 ZONE: Final = ZoneInfo("America/New_York")
@@ -205,6 +208,8 @@ class Admitted:
     #: Published after 04:15 New York time: delivered all the same, and said so.
     late: bool
     limitations: tuple[str, ...]
+    #: How many items the producer says it placed.
+    placed: int
     report: ReportRef
     action_register: RegisterRef
     pulse_register: RegisterRef
@@ -304,11 +309,16 @@ def _constant(_: str) -> NoReturn:
     raise ValueError("not a JSON number")
 
 
-def _document(data: bytes, code: str) -> dict[str, Any]:
+def strict_json(data: bytes, code: str) -> object:
+    """One JSON document in which no name stands twice: the second would hide the first."""
     try:
-        value = json.loads(data, object_pairs_hook=_unique, parse_constant=_constant)
+        return json.loads(data, object_pairs_hook=_unique, parse_constant=_constant)
     except (ValueError, RecursionError):
         _hold(code)
+
+
+def _document(data: bytes, code: str) -> dict[str, Any]:
+    value = strict_json(data, code)
     if not isinstance(value, dict):
         _hold(code)
     return value
@@ -468,6 +478,7 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
         ready_at=ready_at,
         late=ready_at > times.publish_by,
         limitations=tuple(limitations),
+        placed=held["coverage"]["placed"],
         report=_version(ReportRef, said["report"], "report_reference"),
         action_register=_version(RegisterRef, said["action_register"], "register_reference"),
         pulse_register=_version(RegisterRef, said["pulse_register"], "register_reference"),
@@ -515,6 +526,20 @@ def _research(held: Mapping[str, Any], root: str, limited: bool) -> None:
     if not isinstance(qa, dict) or set(qa) != {"status", "receipt"} or qa["status"] != "PASS":
         _hold("qa")
     _file(qa["receipt"], root, "qa")
+
+
+def check_placed(
+    composed: Composed, drawn: ReportNotebook, *, limitations: Sequence[str], placed: int
+) -> None:
+    """The body is all of the projection, its coverage is the real one, its limits are said."""
+    if placed != len(composed.placements):
+        _hold("coverage")
+    if any(" ".join(limit.split()) not in composed.texts for limit in limitations):
+        _hold("limitation_not_said")
+    if len(drawn.brief.blocks) != composed.blocks:
+        _hold("blocks_differ")
+    if changed_texts(drawn.brief, composed.texts):
+        _hold("text_changed")
 
 
 def notebook_of(day: date, body: str, measure: Measure, *, limited: bool) -> ReportNotebook:

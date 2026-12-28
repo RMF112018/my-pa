@@ -162,6 +162,7 @@ def _actions() -> list[dict[str, Any]]:
 
 def _correspondence() -> list[dict[str, Any]]:
     return [
+        {"type": "text", "text": "The mail review is not complete."},
         {"type": "heading", "text": "Replies You Owe", "level": 3},
         {
             "type": "text",

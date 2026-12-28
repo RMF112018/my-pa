@@ -120,7 +120,7 @@ class SqlReportNotebookRepository(ReportNotebookRepository):
     ) -> bool:
         row = self._locked(principal_id, day, at)
         live = row.status is ReportNotebookStatus.CLAIMED and row.check_after > at
-        if live or row.status in (ReportNotebookStatus.UPLOADING, ReportNotebookStatus.DELIVERED):
+        if live or row.attempts > 0 or row.status is ReportNotebookStatus.DELIVERED:
             return False
         self._write(
             principal_id,
@@ -146,7 +146,7 @@ class SqlReportNotebookRepository(ReportNotebookRepository):
             return None
         if row.status is not ReportNotebookStatus.HELD and row.check_after > at:
             return None
-        if row.status is ReportNotebookStatus.UPLOADING and row.binding != binding:
+        if row.attempts > 0 and row.binding != binding:  # another version may have arrived
             return None
         fence = row.fence + 1
         self._write(
@@ -166,6 +166,15 @@ class SqlReportNotebookRepository(ReportNotebookRepository):
     ) -> ReportNotebookRecord | None:
         row = self._locked(principal_id, day, at)
         return row if row.fence == fence and row.status is status else None
+
+    def _begun(
+        self, principal_id: str, day: date, fence: int, at: datetime
+    ) -> ReportNotebookRecord | None:
+        """The upload that began under `fence`, also when a retry was claimed and then lost."""
+        row = self._locked(principal_id, day, at)
+        lost = row.status is ReportNotebookStatus.CLAIMED and row.check_after <= at
+        began = row.status is ReportNotebookStatus.UPLOADING or (lost and row.attempts > 0)
+        return row if row.fence == fence and began else None
 
     def begin_upload(self, principal_id: str, day: date, fence: int, *, at: datetime) -> bool:
         row = self._in_hand(principal_id, day, fence, ReportNotebookStatus.CLAIMED, at)
@@ -191,15 +200,22 @@ class SqlReportNotebookRepository(ReportNotebookRepository):
         at: datetime,
         check_after: datetime,
     ) -> bool:
-        if self._in_hand(principal_id, day, fence, ReportNotebookStatus.UPLOADING, at) is None:
+        if self._begun(principal_id, day, fence, at) is None:
             return False
-        self._write(principal_id, day, at, reason_code=reason, check_after=check_after)
+        self._write(
+            principal_id,
+            day,
+            at,
+            status=ReportNotebookStatus.UPLOADING.value,
+            reason_code=reason,
+            check_after=check_after,
+        )
         return True
 
     def delivered(
         self, principal_id: str, day: date, fence: int, document: RemoteDocument, *, at: datetime
     ) -> bool:
-        if self._in_hand(principal_id, day, fence, ReportNotebookStatus.UPLOADING, at) is None:
+        if self._begun(principal_id, day, fence, at) is None:
             return False
         self._write(
             principal_id,

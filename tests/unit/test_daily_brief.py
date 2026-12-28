@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,14 +31,21 @@ from my_pa.domain.reports.daily_brief import (
     ReportRef,
     admit,
     canonical,
+    check_placed,
     client_intent_id,
     day_times,
     is_operating_day,
     notebook_of,
     report_title,
+    strict_json,
 )
 from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
-from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
+from my_pa.domain.reports.daily_brief_notebook import (
+    PROFILE,
+    changed_texts,
+    layout_sha256,
+    missing_words,
+)
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
 from tests.daily_brief_fixtures import DAY, RUN, day_files, projection
 from tests.meeting_notebook_fixtures import MEETING, notebook_fonts, notebook_pdf
@@ -116,6 +124,24 @@ def test_the_body_is_the_projection_word_for_word_and_the_same_each_time() -> No
         (_bars(rows=[["Before", "NaN"]]), "chart_value"),
         (_bars(rows=[["Before", "1e3"]]), "chart_value"),
         (_bars(rows=[["Before", 3]]), "chart_value"),
+        (_bars(rows=[["Before", "007"]]), "chart_value"),
+        (
+            _bars(kind="range-bar", series=["Low", "High"], rows=[["A", "31", "31.00"]]),
+            "chart_value",
+        ),
+        (_bars(kind=[]), "unknown_chart"),
+        (
+            {"type": "table", "headers": ["A", "B"], "rows": [["1", "2"]], "right": 5},
+            "table_alignment",
+        ),
+        ({"type": "text", "text": "grid 2**3 and 4**5 done"}, "markup_in_text"),
+        ({"type": "text", "text": "Area *A* and *B*"}, "markup_in_text"),
+        ({"type": "text", "text": "use `x` tick"}, "markup_in_text"),
+        ({"type": "text", "text": "C:\\Users"}, "markup_in_text"),
+        ({"type": "text", "text": "- dash first"}, "markup_in_text"),
+        ({"type": "callout", "kind": "risk", "title": "T", "lines": ["-"]}, "markup_in_text"),
+        ({"type": "heading", "text": "Open lots #", "level": 3}, "name_not_plain"),
+        ({"type": "entry", "title": "RFI count ##", "text": "x"}, "name_not_plain"),
         (_bars(kind="pie"), "unknown_chart"),
         ({"type": "callout", "kind": "party", "title": "T", "lines": ["x"]}, "unknown_callout"),
         ({"type": "heading", "text": "T", "level": 2}, "heading_level"),
@@ -142,12 +168,27 @@ def test_a_projection_is_of_one_day_and_places_an_item_once() -> None:
 
 
 def test_text_that_looks_like_markdown_stays_text() -> None:
-    said = "Use A|B, <5 days, [draft] *note*, snake_case and `tick`"
+    said = "Use A|B, <5 days, [draft] 2*3, snake_case and 50%"
     table = {"type": "table", "headers": ["Name", "Text"], "rows": [["a|b", said]]}
-    drawn = _draw(_one({"type": "text", "text": said}, table, {"type": "text", "text": "# 3"}))
+    late = {"type": "callout", "kind": "risk", "title": "T", "lines": ["> 5 days late", "#7 open"]}
+    lines = [{"type": "text", "text": text} for text in (said, "# 3", "3. Third", "> 9 is a lot")]
+    bold = {"type": "text", "text": "Release **to ownership** first"}
+    value = _one(*lines, table, late, bold)
+    drawn, composed = _draw(value), compose(value, day=DAY)
+    assert changed_texts(drawn.brief, composed.texts) == ()
     words = [t.text for page in drawn.layout.pages for t in page.operations if isinstance(t, Text)]
     text = " ".join(words)
-    for word in ("A|B,", "<5", "[draft]", "a|b", "# 3"):
+    for word in (
+        "A|B,",
+        "<5",
+        "[draft]",
+        "2*3,",
+        "a|b",
+        "# 3",
+        "> 5 days late",
+        "> 9 is",
+        "to ownership",
+    ):
         assert word in text
 
 
@@ -163,6 +204,37 @@ def test_a_source_says_so_once() -> None:
         "Source: Two.",
         "Source: Three.",
     ]
+
+
+def test_a_summary_that_page_one_would_shorten_is_refused() -> None:
+    for summary in ("Decide [notes: owner has not agreed] on steel", "> late", "- late"):
+        value = _one()
+        value["topics"][0]["summary"] = summary
+        with pytest.raises(ProjectionError):
+            compose(value, day=DAY)
+
+
+def test_the_body_is_compared_with_the_projection_itself() -> None:
+    value = projection()
+    composed, drawn = compose(value, day=DAY), _draw(value, limited=True)
+    limits = ["The mail review is not complete."]
+    placed = len(composed.placements)
+    check_placed(composed, drawn, limitations=limits, placed=placed)
+    lost = replace(composed, texts=(*composed.texts, "Never written down"))
+    fewer = replace(composed, blocks=composed.blocks + 1)
+    for made, limitations, count, code in (
+        (composed, limits, placed - 1, "coverage"),
+        (composed, ["Not in the report."], placed, "limitation_not_said"),
+        (fewer, limits, placed, "blocks_differ"),
+        (lost, limits, placed, "text_changed"),
+    ):
+        with pytest.raises(DailyBriefHold, match=code):
+            check_placed(made, drawn, limitations=limitations, placed=count)
+
+
+def test_a_name_that_stands_twice_is_not_read() -> None:
+    with pytest.raises(DailyBriefHold, match="projection_unreadable"):
+        strict_json(b'{"text": "Steel is late", "text": "Steel is fine"}', "projection_unreadable")
 
 
 # --- the notebook --------------------------------------------------------------------------
@@ -492,7 +564,8 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
         return done.returncode, json.loads(done.stdout)
 
     day = DAY.isoformat()
-    made = ["body", day, "--projection", "projection.json", "--run-id", RUN, "--limited"]
+    made = ["body", day, "--projection", "projection.json", "--run-id", RUN]
+    made += ["--limitation", "The mail review is not complete."]
     code, said = run(*made)
     drawn = _draw(projection(), limited=True).layout
     assert (code, said["pages"]) == (0, len(drawn.pages))
@@ -500,7 +573,13 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
     preflight = json.loads((out / "PREFLIGHT.json").read_bytes())
     assert preflight["preflight"]["layout_sha256"] == layout_sha256(drawn)
     assert len(preflight["source_to_page"]) == preflight["placed"]
-    _, _, manifest = _files(preflight=Preflight(**preflight["preflight"]), projection_bytes=raw)
+    body = {name: preflight[name] for name in ("body_sha256", "body_bytes")}
+    _, _, manifest = _files(
+        preflight=Preflight(**preflight["preflight"]),
+        projection_bytes=raw,
+        placed=preflight["placed"],
+        report=ReportRef("grpt_Fictional01", "grver_Fictional01", 1, "a" * 64, **body),
+    )
     shared = "run_id lanes correspondence report action_register pulse_register preflight"
     facts = {name: manifest[name] for name in f"{shared} limitations times".split()} | {
         "synthesis": manifest["synthesis"]["receipt"],
@@ -510,7 +589,18 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
         "expected": manifest["coverage"]["expected"],
     }
     (tmp_path / "facts.json").write_text(json.dumps(facts))
-    asked = ["ready", day, "--facts", "facts.json", "--root", ROOT, "--now", NOW.isoformat()]
+    asked = [
+        "ready",
+        day,
+        "--facts",
+        "facts.json",
+        "--preflight",
+        "out/PREFLIGHT.json",
+        "--root",
+        ROOT,
+        "--now",
+        NOW.isoformat(),
+    ]
     assert run(*asked) == (
         0,
         {
@@ -523,4 +613,4 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
     assert admit(ready, data, day=DAY, root=ROOT, now=NOW).status == "READY_WITH_LIMITATIONS"
     facts["placed"] = 1
     (tmp_path / "facts.json").write_text(json.dumps(facts))
-    assert run(*asked) == (1, {"refused": "coverage"})
+    assert run(*asked) == (1, {"refused": "another_placed"})

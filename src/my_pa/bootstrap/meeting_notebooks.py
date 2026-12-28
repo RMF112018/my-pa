@@ -205,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "sha256": built.sha256,
                     "failed_checks": list(built.failures),
                     "warnings": list(built.layout.warnings),
+                    "fallback": built.fallback,
                 }
             )
             return 0

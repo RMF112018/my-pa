@@ -7,10 +7,12 @@ gets here (`has_codes`), and its notebook is built as before.
 
 * **Page 1** shows the Key topics alone, down to the footer, each with the page its detail
   starts on. The pages are laid out first, so the number is the real one.
-* **Held** (`ContentHoldError`): a brief that cannot be laid out faithfully -- a broken or unknown
-  code, a topic whose section is not there, topics that do not fit in readable type, a body
-  that is not the one its prep run sent. Nothing is guessed, cut or printed as raw code. A
-  hold's text is one of the closed codes below, never the brief's own words.
+* **Not followed** (`ContentHoldError`): a brief that cannot be laid out faithfully -- a broken
+  or unknown code, a topic whose section is not there, topics that do not fit in readable
+  type. Nothing is guessed or cut. A hold's text is one of the closed codes below, never the
+  brief's own words. The caller then builds `build_uncoded_notebook`: the standard layout of
+  the same content, with a line on page 1 that says so. Only a body that is not the one its
+  prep run sent gets no notebook at all.
 * **Warnings**: the content is all there, but not as asked: a chart that cannot be drawn is
   its table with a line saying so.
 * Source tags lose their ids in the detail and go from page 1, as in every notebook.
@@ -31,7 +33,16 @@ from typing import Any, Final, NoReturn
 from my_pa.domain.meeting import notebook as nb
 from my_pa.domain.meeting.notebook import Font, Line, Measure, Operation, Page, Rect, Text
 
-__all__ = ["CODES_VERSION", "ContentHoldError", "build_coded_notebook", "has_codes", "parse_brief"]
+__all__ = [
+    "CODES_VERSION",
+    "NOT_THE_BRIEF_SENT",
+    "STANDARD_LAYOUT_MARKER",
+    "ContentHoldError",
+    "build_coded_notebook",
+    "build_uncoded_notebook",
+    "has_codes",
+    "parse_brief",
+]
 
 #: Part of a coded notebook's input digest: raise it when this module changes the pages.
 CODES_VERSION: Final = "ncs-1.0/1"
@@ -43,7 +54,32 @@ _MAX_COLUMNS: Final = 15
 _MAX_TOPICS: Final = 9
 _KEY_TOPICS: Final = "Key topics"
 
-_ANY_CODE: Final = re.compile(r"<!--\s*notebook:", re.IGNORECASE)
+#: The one hold with no notebook at all: the content itself is in doubt.
+NOT_THE_BRIEF_SENT: Final = "brief_is_not_the_one_sent"
+#: On page 1 of a coded brief's notebook in the standard layout.
+STANDARD_LAYOUT_MARKER: Final = "Layout codes failed: standard layout shown"
+
+#: Characters that print nothing: one inside a code would make the code print as text.
+_HIDDEN: Final = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+_OPENING: Final = r"(?:\\?<|&lt;)\s*\\?!\s*-+\s*notebook\s*:"
+_ANY_CODE: Final = re.compile(_OPENING, re.IGNORECASE)
+#: A code's name outside a code: a marker too damaged to be read as one.
+_LEFTOVER: Final = re.compile(
+    r"notebook:(?:document|page-break|keep-next|callout|end-callout|metrics|chart|table)\b",
+    re.IGNORECASE,
+)
+#: A code however damaged, in a brief that has codes: a comment to its end mark; with no end
+#: mark, what is left of its name and of its settings. Words after those are never taken.
+_BROKEN_CODE: Final = re.compile(
+    r"(?:(?:\\?<|&lt;)\s{0,4}\\?!\s{0,4}-{1,8}"
+    r"|(?:\\?<|&lt;)?\s{0,4}!?\s{0,4}-{1,8}\s{0,4}(?=notebook\s{0,4}:))"
+    r"(?:.{0,1500}?--\s{0,4}\\?(?:>|&gt;)"
+    r"|\s*(?:[\w:-]+(?=\s*(?:\{|-*$))|n?o?t?e?b?o?o?k?:?"
+    r"(?:document|page-break|keep-next|callout|end-callout|metrics|chart|table)?\b)?"
+    r"\s*(?:\{(?:\"(?:[^\"\\]|\\.)*(?:\"|\\?$)|[\s:,{}\[\]]|true\b)*)?(?:\s*-+>?$)?)",
+    re.IGNORECASE,
+)
+_TITLE_FIELD: Final = re.compile(r'"(type|title|unit)"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|\\?$)')
 _CODE: Final = re.compile(r"<!-- notebook:([a-z-]+)(?: (\{.*\}))? -->")
 _HEADING: Final = re.compile(r"(#{1,6})\s+(.*?)(?:\s+#+)?")
 _ITEM: Final = re.compile(r"( *)(?:([-*+])|(\d{1,3}[.)]))\s+(.*)")
@@ -108,7 +144,7 @@ class Brief:
 
 
 def has_codes(markdown: str | None) -> bool:
-    return markdown is not None and _ANY_CODE.search(markdown) is not None
+    return markdown is not None and _ANY_CODE.search(_HIDDEN.sub("", markdown)) is not None
 
 
 def _own_text(body: str, brief_sha256: str | None) -> str:
@@ -118,7 +154,7 @@ def _own_text(body: str, brief_sha256: str | None) -> str:
     for text in (body, _RUN_FOOTER.sub("", body)):
         if hashlib.sha256(text.encode("utf-8")).hexdigest() == brief_sha256:
             return text
-    _hold("brief_is_not_the_one_sent")
+    _hold(NOT_THE_BRIEF_SENT)
 
 
 # --- reading -----------------------------------------------------------------------------
@@ -250,9 +286,13 @@ def _checked_lines(body: str) -> list[str]:
     on_page_one = False
     for raw in body.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ").split("\n"):
         line = raw.rstrip()
+        if has_codes(line):
+            line = _HIDDEN.sub("", line)
         if line.lstrip().startswith("<!--"):
             lines.append(line.strip())
             continue
+        if has_codes(line) or _LEFTOVER.search(_HIDDEN.sub("", line)):
+            _hold("bad_code")
         if line.lstrip().startswith(("```", "~~~")) or "![" in line:
             _hold("unsupported_markdown")
         if line.startswith("## "):
@@ -1009,3 +1049,36 @@ def build_coded_notebook(
         warnings=tuple(laid.warnings),
         section_pages=tuple((name, 3 + at) for name, at in laid.starts.items()),
     )
+
+
+# --- the same content in the standard layout ---------------------------------------------
+
+
+def _said(code: re.Match[str]) -> str:
+    """What a removed code said to the reader: its title, as a line of its own."""
+    fields = dict(_TITLE_FIELD.findall(code.group(0)))
+    title = " ".join(re.sub(r"\\(.)", r"\1", fields.get("title", "")).split())
+    if not title:
+        return ""
+    if fields.get("type", "") in _CALLOUTS:
+        title = f"{fields['type'].capitalize()}: {title}"
+    elif fields.get("unit") and "type" in fields:
+        title = f"{title} ({fields['unit']})"
+    return f"\n\n**{title}**\n\n"
+
+
+def without_codes(body: str) -> str:
+    """The brief without its layout codes; every other character stays, and so do titles."""
+    lines = []
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        bare = _HIDDEN.sub("", line)
+        lines.append(_BROKEN_CODE.sub(_said, bare) if _BROKEN_CODE.search(bare) else line)
+    return "\n".join(lines).lstrip("\n")
+
+
+def build_uncoded_notebook(
+    meeting: nb.NotebookMeeting, body: str, measure: Measure, *, brief_sha256: str | None
+) -> nb.NotebookLayout:
+    """The standard layout of a brief whose codes cannot be followed; page 1 says so."""
+    text = without_codes(_own_text(body, brief_sha256))
+    return nb.build_regular_notebook(meeting, text, measure, marker=STANDARD_LAYOUT_MARKER)

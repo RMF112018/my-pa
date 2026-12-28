@@ -111,8 +111,10 @@ from my_pa.domain.meeting.notebook import (
 )
 from my_pa.domain.meeting.notebook_enriched import (
     CODES_VERSION,
+    NOT_THE_BRIEF_SENT,
     ContentHoldError,
     build_coded_notebook,
+    build_uncoded_notebook,
     has_codes,
 )
 from my_pa.domain.source.registry import issue_identifier
@@ -283,6 +285,8 @@ class BuiltNotebook:
     failures: tuple[str, ...]
     folder: str
     nas_path: str
+    #: Why a coded brief is in the standard layout; `None` for every other notebook.
+    fallback: str | None = None
 
     @property
     def target(self) -> str:
@@ -439,7 +443,9 @@ class MeetingNotebookDelivery:
     def build(self, meeting: NotebookMeetingInput) -> BuiltNotebook:
         """Lay out, render and check one notebook (pure apart from the renderer).
 
-        Raises `ContentHoldError` for a brief whose layout codes cannot be followed.
+        A brief whose layout codes cannot be followed is built in the standard layout, and
+        `fallback` says why. Raises `ContentHoldError` only for a body that is not the one its
+        prep run sent.
         """
         subject = NotebookMeeting(
             meeting_id=meeting.meeting_id,
@@ -449,12 +455,24 @@ class MeetingNotebookDelivery:
             timezone_name=meeting.timezone_name,
         )
         measure: Measure = self._pdf.measure
-        if meeting.prep_markdown is not None and has_codes(meeting.prep_markdown):
-            layout = build_coded_notebook(
-                subject, meeting.prep_markdown, measure, brief_sha256=meeting.prep_brief_sha256
-            )
-        else:
-            layout = build_regular_notebook(subject, meeting.prep_markdown, measure)
+        body, sent = meeting.prep_markdown, meeting.prep_brief_sha256
+        if body is None or not has_codes(body):
+            return self._rendered(build_regular_notebook(subject, body, measure))
+        try:
+            built = self._rendered(build_coded_notebook(subject, body, measure, brief_sha256=sent))
+            if not built.failures:
+                return built
+            reason = "layout_check"
+        except ContentHoldError as held:
+            if held.code == NOT_THE_BRIEF_SENT:
+                raise
+            reason = held.code
+        except Exception:
+            reason = "layout_error"
+        layout = build_uncoded_notebook(subject, body, measure, brief_sha256=sent)
+        return replace(self._rendered(layout), fallback=reason)
+
+    def _rendered(self, layout: NotebookLayout) -> BuiltNotebook:
         pdf = self._pdf.render(layout)
         failures = self._pdf.check(
             layout,
@@ -528,6 +546,14 @@ class MeetingNotebookDelivery:
             if not has_codes(meeting.prep_markdown):
                 raise
             return self._layout_held(principal_id, meeting, kind, digest, row, "layout_error", now)
+        if built.fallback is not None:
+            self._log(
+                {
+                    "event": "meeting_notebooks.layout_fallback",
+                    "meeting_id": meeting.meeting_id,
+                    "reason": built.fallback,
+                }
+            )
         if built.layout.warnings:
             self._log(
                 {

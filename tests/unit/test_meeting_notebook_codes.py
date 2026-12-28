@@ -25,13 +25,15 @@ from my_pa.domain.meeting.notebook import (
     Text,
 )
 from my_pa.domain.meeting.notebook_enriched import (
+    STANDARD_LAYOUT_MARKER,
     ContentHoldError,
     build_coded_notebook,
+    build_uncoded_notebook,
     has_codes,
     parse_brief,
 )
 from tests.meeting_notebook_fixtures import notebook_pdf
-from tests.unit.test_meeting_notebook_delivery import NOW, PRINCIPAL, World, _meeting
+from tests.unit.test_meeting_notebook_delivery import NOW, PRINCIPAL, SERIES, World, _meeting
 
 FIXTURE: Final = Path(__file__).parents[1] / "fixtures" / "notebook_codes" / "harbor_standup.md"
 HARBOR: Final = FIXTURE.read_text(encoding="utf-8")
@@ -331,34 +333,106 @@ def test_the_worker_delivers_a_coded_brief_once(world: World) -> None:
     assert [e["warnings"] for e in warned] == [["chart_as_table"]]
 
 
-def test_the_worker_holds_a_broken_brief_and_sends_the_corrected_one(world: World) -> None:
+def _reasons(world: World, event: str) -> list[object]:
+    return [e["reason"] for e in world.logs if e["event"] == f"meeting_notebooks.{event}"]
+
+
+def test_a_broken_brief_goes_out_in_the_standard_layout_then_corrected(world: World) -> None:
     broken = SMALL.replace("Detail: The first thing", "Detail: Another")
     meeting = replace(_meeting(prep=broken + FOOTER), prep_brief_sha256=_sha(broken))
     world.meetings[meeting.meeting_id] = meeting
     service = world.service()
-    assert service.run_due(PRINCIPAL).counts == {"failed_check": 1}
-    row = world.rows[(meeting.meeting_id, 1, NotebookDeliveryKind.REGULAR)]
-    assert (row.status, row.reason_code) == (NotebookDeliveryStatus.FAILED, "check")
-    assert service.run_due(PRINCIPAL).counts == {"failed_check": 1}
-    held = [e for e in world.logs if e["event"] == "meeting_notebooks.layout_held"]
-    assert [e["reason"] for e in held] == ["topic_without_its_section"]
+    assert service.run_due(PRINCIPAL).counts == {"delivered": 1}
+    assert service.run_due(PRINCIPAL).counts == {"unchanged": 1}
+    assert _reasons(world, "layout_fallback") == ["topic_without_its_section"]
+    built = service.build(meeting)
+    assert built.failures == () and built.layout.pages[0].kind == "rail"
+    assert STANDARD_LAYOUT_MARKER in _words(built.layout, 1)
     fixed = replace(meeting, prep_version_number=2, prep_markdown=SMALL, prep_brief_sha256=None)
     world.meetings[meeting.meeting_id] = fixed
     assert service.run_due(PRINCIPAL).counts == {"delivered": 1}
+    assert service.build(fixed).fallback is None
 
 
-def test_an_error_in_the_layout_is_recorded_once(
-    world: World, monkeypatch: pytest.MonkeyPatch
+def test_a_standup_sent_in_the_standard_layout_is_kept(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    world = World(root, keep_series_id=SERIES)
+    world.pdf = notebook_pdf()  # type: ignore[assignment]
+    broken = SMALL.replace("Detail: The first thing", "Detail: Another")
+    meeting = world.add(_meeting("mtg_Standup00001", series=SERIES, prep=broken))
+    assert world.run() == {"delivered": 1}
+    world.add(replace(meeting, prep_version_number=2, prep_markdown=SMALL))
+    assert world.run() == {"standup_kept": 1}
+
+
+def test_a_brief_that_is_not_the_one_sent_gets_no_notebook(world: World) -> None:
+    meeting = replace(_meeting(prep=SMALL + "More." + FOOTER), prep_brief_sha256=_sha(SMALL))
+    world.meetings[meeting.meeting_id] = meeting
+    service = world.service()
+    assert [service.run_due(PRINCIPAL).counts for _ in range(2)] == [{"failed_check": 1}] * 2
+    row = world.rows[(meeting.meeting_id, 1, NotebookDeliveryKind.REGULAR)]
+    assert (row.status, row.reason_code) == (NotebookDeliveryStatus.FAILED, "check")
+    assert _reasons(world, "layout_held") == ["brief_is_not_the_one_sent"]
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_an_error_in_the_layout_falls_back_and_never_repeats(
+    world: World, monkeypatch: pytest.MonkeyPatch, both: bool
 ) -> None:
     def broken(*_: object, **__: object) -> NotebookLayout:
         raise ZeroDivisionError
 
-    monkeypatch.setattr("my_pa.application.meeting_notebook_delivery.build_coded_notebook", broken)
+    module = "my_pa.application.meeting_notebook_delivery"
+    monkeypatch.setattr(f"{module}.build_coded_notebook", broken)
+    if both:
+        monkeypatch.setattr(f"{module}.build_uncoded_notebook", broken)
     world.meetings["mtg_Synthetic0001"] = _meeting(prep=SMALL)
     service = world.service()
-    assert [service.run_due(PRINCIPAL).counts for _ in range(2)] == [{"failed_check": 1}] * 2
-    held = [e["reason"] for e in world.logs if e["event"] == "meeting_notebooks.layout_held"]
-    assert held == ["layout_error"]
+    counts = [service.run_due(PRINCIPAL).counts for _ in range(2)]
+    assert counts == ([{"failed_check": 1}] * 2 if both else [{"delivered": 1}, {"unchanged": 1}])
+    assert _reasons(world, "layout_held" if both else "layout_fallback") == ["layout_error"]
+
+
+HIDDEN: Final = "\u200b"
+
+
+def test_a_hidden_character_does_not_break_a_code() -> None:
+    brief = SMALL.replace("<!-- notebook:document", f"<{HIDDEN}!-- note{HIDDEN}book:document")
+    brief += f"\n<{HIDDEN}!-- notebook:page-break -->\n## Second\n\nText.\n"
+    assert has_codes(f"<{HIDDEN}!-- notebook:page-break -->")
+    layout = _layout(brief)
+    assert dict(layout.section_pages)["Second"] == 4 and "notebook:" not in _all(layout)
+
+
+DAMAGED: Final = [
+    "<!-- notebook:page-break",
+    "\\<!-- notebook:page-break -->",
+    "&lt;!-- notebook:page-break --&gt;",
+    "<! -- notebook:page-break -->",
+    "<!-- notebok:page-break -->",
+    "<!-- noteb",
+    '<!-- noteook:chrt {"type":"line","title":"Late steel","un',
+    "<-- notebook:page-break -->",
+    "Before <!-- notebook:page-break --> after",
+    '<!-- notebook:callout {"type":"risk","title":"Late steel"} Kept words',
+    '<!-- notebook:chart {"type":"pie","title":"Late steel","unit":"tons"} -->',
+]
+
+
+@pytest.mark.parametrize("line", DAMAGED)
+def test_a_damaged_code_is_never_printed_and_no_text_is_lost(line: str) -> None:
+    brief = SMALL + f"\n{line}\n\nThe last words.\n"
+    with pytest.raises(ContentHoldError):
+        _layout(brief)
+    pdf = notebook_pdf()
+    layout = build_uncoded_notebook(MEETING, brief, pdf.measure, brief_sha256=None)
+    shown, data = _all(layout), pdf.render(layout)
+    assert "notebook:" not in shown and "--" not in shown and "The last words." in shown
+    for words in ("Before", "after", "Kept words", "Late steel"):
+        assert (words in shown) == (words in line)
+    size, pages = (PAGE_WIDTH, PAGE_HEIGHT), 4 + layout.detail_pages
+    assert pdf.check(layout, data, data, expected_pages=pages, page_size=size, regular=True) == ()
 
 
 def test_a_brief_without_codes_keeps_its_notebook_and_its_digest(world: World) -> None:

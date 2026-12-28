@@ -13,6 +13,7 @@ path and byte is SYNTHETIC.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import date, timedelta
 from typing import Any, Final
 
@@ -29,7 +30,11 @@ from my_pa.application.project_document_register import (
     ProjectDocumentRegisterReads,
     RegisterRequest,
 )
-from my_pa.domain.project_documents.enrichment_reads import ServingPolicy
+from my_pa.domain.project_documents.enrichment_reads import (
+    ENRICHMENT_LABEL,
+    TRUST,
+    ServingPolicy,
+)
 from my_pa.infrastructure.persistence.project_document_enrichment import (
     SqlProjectDocumentEnrichmentStore,
 )
@@ -219,7 +224,7 @@ def test_the_register_joins_each_files_current_enrichment(eworld: EWorld) -> Non
     assert first["fact_count"] == 14 and len(first["facts"]) == 12
     assert first["facts"][0]["kind"] == "identifier" and first["facts"][0]["value"] == "03 30 00"
     assert first["facts"][0]["citation"].endswith(" | page 1]")
-    assert first["label"].startswith("model-generated summary")
+    assert first["label"] == ENRICHMENT_LABEL
     assert first["coverage"]["complete"] is True
     # The classification summary key is unchanged beside the new block.
     assert "summary" in _record_of(records, jobs[0])["classification"]
@@ -633,16 +638,108 @@ def test_the_repository_filters_fact_kinds_and_families_in_sql(eworld: EWorld) -
         assert all(c.extractor_id != key[1] for c in none)
 
 
-def test_the_default_gates_withhold_an_unqualified_family_end_to_end(eworld: EWorld) -> None:
+def test_closed_gates_serve_every_current_fact_as_evidence_end_to_end(eworld: EWorld) -> None:
+    """EIX-1c: with nothing qualified, a current file still serves its facts as
+    evidence items (quote, locator, citation, kind) and withholds the summary as
+    an unverified reading; nothing is `withheld` as a whole any more."""
     engine, project_id, jobs = _enriched_world(eworld)
     _plant(engine, jobs[0], [{"kind": "identifier", "subject": "Sheet", "value": "A-101"}])
     closed = ServingPolicy.parse("", "", "")
     records = _records(engine, project_id, serving=closed)
-    current = [r for r in records if r["enrichment"]["status"] == "withheld"]
-    assert current, "a current enrichment under closed gates is withheld"
-    for record in current:
-        block = record["enrichment"]
-        assert block["reason"] == "not_qualified" and block["summary"] is None
-        assert block["facts"] == [] and block["topics"] == []
+    assert not [r for r in records if r["enrichment"]["status"] == "withheld"]
+    block = _record_of(records, jobs[0])["enrichment"]
+    assert block["status"] == "enriched" and block["facts"] == []
+    assert block["withheld"] == ["summary"] and block["reason"] == "unverified_reading"
+    assert block["summary"] is None and block["topics"] == []
+    assert [e["quote"] for e in block["evidence"]] == ["Sheet: A-101"]
+    assert set(block["evidence"][0]) == {
+        "fact_id",
+        "kind",
+        "quote",
+        "locator",
+        "citation",
+        "citations",
+    }
     facts = _call(engine, "facts", FactsRequest.build(project_id=project_id), serving=closed)
-    assert facts["facts"] == []
+    assert facts["facts"] == [] and {e["quote"] for e in facts["evidence"]} == {"Sheet: A-101"}
+    assert facts["trust"] == TRUST
+
+
+def test_the_default_policy_structures_identifiers_and_dates_end_to_end(eworld: EWorld) -> None:
+    """EIX-1c defaults through SQL: identifiers and dates structured and labelled,
+    every other kind an evidence item; model readings only on request; the trust
+    note once per response; stale serves nothing."""
+    engine, project_id, jobs = _enriched_world(eworld)
+    _plant(
+        engine,
+        jobs[0],
+        [
+            {"kind": "identifier", "subject": "Sheet", "value": "A-101"},
+            {"kind": "amount", "subject": "Contract sum", "value": "$1,250,000"},
+            {"kind": "date", "subject": "Bid", "value": "2027-01-15", "date": date(2027, 1, 15)},
+            {"kind": "quantity", "subject": "Copies", "value": "3", "group": "1" * 32},
+            {"kind": "quantity", "subject": "Copies", "value": "4", "group": "1" * 32},
+        ],
+    )
+    defaults = ServingPolicy.parse()
+    labels = {"reading": "model", "verified": False, "reading_status": "unverified"}
+    record = _record_of(_records(engine, project_id, serving=defaults), jobs[0])
+    block = record["enrichment"]
+    assert [f["value"] for f in block["facts"]] == ["A-101", "2027-01-15"]
+    assert all({k: f[k] for k in labels} == labels for f in block["facts"])
+    assert [e["quote"] for e in block["evidence"]] == [
+        "Contract sum: $1,250,000",
+        "Copies: 3",
+        "Copies: 4",
+    ]
+    assert all("value" not in e and "subject" not in e for e in block["evidence"])
+    assert block["summary"] is None and block["reason"] == "unverified_reading"
+    page = _call(
+        engine,
+        "register",
+        RegisterRequest.build(project_id=project_id, limit=50),
+        serving=defaults,
+    )
+    assert page["trust"] == TRUST and json.dumps(page).count(TRUST) == 1
+    # Search: an amount's quote still finds it, as evidence.
+    found = _call(
+        engine,
+        "facts",
+        FactsRequest.build(project_id=project_id, query="1250000"),
+        serving=defaults,
+    )
+    assert found["facts"] == []
+    assert [e["quote"] for e in found["evidence"]][:1] == ["Contract sum: $1,250,000"]
+    request = DocumentRequest.build(
+        project_id=project_id, drive_id=record["drive_id"], path=record["path"]
+    )
+    document = _call(engine, "document", request, serving=defaults)
+    enrichment = document["enrichment"]
+    assert [f["value"] for f in enrichment["facts"]] == ["A-101", "2027-01-15"]
+    assert len(enrichment["evidence"]) == 3 and enrichment["conflicts"] == []
+    assert enrichment["summary"] is None and enrichment["sections"] == []
+    assert document["trust"] == TRUST
+    asked = _call(
+        engine,
+        "document",
+        DocumentRequest.build(
+            project_id=project_id,
+            drive_id=record["drive_id"],
+            path=record["path"],
+            include_model_reading=True,
+        ),
+        serving=defaults,
+    )["enrichment"]
+    assert asked["summary"] == jobs[0]["summary_text"] and asked["summary_reading"] == labels
+    assert [e["value"] for e in asked["evidence"]] == ["$1,250,000", "3", "4"]
+    assert [(g["conflict_group"], len(g["fact_ids"])) for g in asked["conflicts"]] == [
+        ("1" * 32, 2)
+    ]
+    with engine.begin() as connection:
+        connection.execute(
+            update(pdi_enrichment_jobs)
+            .where(*(pdi_enrichment_jobs.c[name] == jobs[0][name] for name in _KEY))
+            .values(input_marker="content:999")
+        )
+    stale = _record_of(_records(engine, project_id, serving=defaults), jobs[0])["enrichment"]
+    assert stale["status"] == "stale" and stale["facts"] == [] and stale["evidence"] == []

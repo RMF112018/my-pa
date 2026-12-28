@@ -16445,6 +16445,18 @@ _NIX_CURSOR: Final[Mapping[str, object]] = MappingProxyType(
         "description": "The previous page's `next_cursor`, with the identical request.",
     }
 )
+#: EIX-1c: the enrichment reads' explicit opt-in to the model's unverified readings.
+_NIX_MODEL_READING: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "boolean",
+        "default": False,
+        "description": (
+            "Also serve the local model's readings, labelled unverified: the summary, "
+            "topics and section notes, and each evidence item's subject, value, unit, "
+            "date, condition, modality and polarity. Verify each against its quote."
+        ),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -16456,6 +16468,8 @@ class ReadProjectDocumentRegister:
     `content_unresolved`, `path_only`, `unsupported`, `failed`, `pending`),
     extraction coverage and gaps, document type, CSI division and advisory
     summary; the first page also lists each root with its per-method counts.
+    Each record's enrichment serves cited passages (quote, locator, citation);
+    model readings are unverified and served only on request.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_REGISTER
@@ -16467,6 +16481,7 @@ class ReadProjectDocumentRegister:
             "path_prefix": _NIX_PREFIX,
             "limit": _pdi_page(NIX_DEFAULT_LIMIT, NIX_MAX_LIMIT),
             "cursor": _NIX_CURSOR,
+            "include_model_reading": _NIX_MODEL_READING,
         }
     )
 
@@ -16475,6 +16490,7 @@ class ReadProjectDocumentRegister:
     path_prefix: str | None = None
     limit: int = NIX_DEFAULT_LIMIT
     cursor: str | None = None
+    include_model_reading: bool = False
 
     def __post_init__(self) -> None:
         self.read_request()
@@ -16487,6 +16503,7 @@ class ReadProjectDocumentRegister:
             path_prefix=self.path_prefix,
             limit=self.limit,
             cursor=self.cursor,
+            include_model_reading=self.include_model_reading,
         )
 
 
@@ -16518,9 +16535,11 @@ class SearchProjectDocumentCorpus:
                 "type": "boolean",
                 "default": True,
                 "description": (
-                    "Each hit's document summary and up to 5 matching key facts (false: lean hits)."
+                    "Each hit's document status and up to 5 matching cited facts "
+                    "(false: lean hits)."
                 ),
             },
+            "include_model_reading": _NIX_MODEL_READING,
         }
     )
 
@@ -16531,6 +16550,7 @@ class SearchProjectDocumentCorpus:
     limit: int = NIX_DEFAULT_SEARCH_LIMIT
     cursor: str | None = None
     include_enrichment: bool = True
+    include_model_reading: bool = False
 
     def __post_init__(self) -> None:
         self.read_request()
@@ -16545,6 +16565,7 @@ class SearchProjectDocumentCorpus:
             limit=self.limit,
             cursor=self.cursor,
             include_enrichment=self.include_enrichment,
+            include_model_reading=self.include_model_reading,
         )
 
 
@@ -16555,13 +16576,14 @@ _NIX_DATE: Final[Mapping[str, object]] = MappingProxyType(
 
 @dataclass(frozen=True, slots=True)
 class ReadProjectDocumentFacts:
-    """Search the key facts My PA's local model found in a project's documents.
+    """Search the cited passages My PA's local model found in a project's documents.
 
-    Literal values (amounts, dates, quantities, identifiers, parties, places,
-    requirements, durations, percentages), each with the exact quoted passage
-    and its citation, from current enrichments only. Exact value and identifier
-    matches rank first, then subject matches, then the newest files. Facts are
-    model-selected: verify against the cited passages.
+    Each result is the document's own text: the exact quoted passage, its
+    locator and citation, with a kind (amount, date, identifier, ...) as a
+    search hint, from current enrichments only. Identifiers and dates also come
+    as structured facts, labelled model readings (unverified). Exact value and
+    identifier matches rank first, then subject matches, then the newest files.
+    Verify every model reading against its quote.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_FACTS
@@ -16586,6 +16608,7 @@ class ReadProjectDocumentFacts:
             "date_to": {**_NIX_DATE, "description": "Only facts dated on or before (yyyy-mm-dd)."},
             "limit": _pdi_page(NIX_DEFAULT_FACTS_LIMIT, NIX_MAX_FACTS_LIMIT),
             "cursor": _NIX_CURSOR,
+            "include_model_reading": _NIX_MODEL_READING,
         }
     )
 
@@ -16598,6 +16621,7 @@ class ReadProjectDocumentFacts:
     date_to: str | None = None
     limit: int = NIX_DEFAULT_FACTS_LIMIT
     cursor: str | None = None
+    include_model_reading: bool = False
 
     def __post_init__(self) -> None:
         self.read_request()
@@ -16614,6 +16638,7 @@ class ReadProjectDocumentFacts:
             date_to=self.date_to,
             limit=self.limit,
             cursor=self.cursor,
+            include_model_reading=self.include_model_reading,
         )
 
 
@@ -16621,10 +16646,11 @@ class ReadProjectDocumentFacts:
 class ReadProjectDocumentEnrichment:
     """Everything My PA's local model read in one document, so no file read is needed.
 
-    The register record (types, CSI, outline), the labelled model summary with
-    its coverage line and citations, every section's notes, all key facts (200
-    a page), conflicting values grouped, coverage and unread gaps. Only a
-    current enrichment is served; otherwise the status says why.
+    The register record (types, CSI, outline), the coverage line, every cited
+    passage (200 a page; identifiers and dates also as structured facts),
+    coverage and unread gaps. The model summary, topics and section notes are
+    unverified readings, served only on request. Only a current enrichment is
+    served; otherwise the status says why.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_DOCUMENT
@@ -16648,6 +16674,7 @@ class ReadProjectDocumentEnrichment:
                 **_NIX_CURSOR,
                 "description": "The previous page's `next_cursor` (more facts), same request.",
             },
+            "include_model_reading": _NIX_MODEL_READING,
         }
     )
 
@@ -16655,6 +16682,7 @@ class ReadProjectDocumentEnrichment:
     drive_id: str
     path: str
     cursor: str | None = None
+    include_model_reading: bool = False
 
     def __post_init__(self) -> None:
         self.read_request()
@@ -16666,6 +16694,7 @@ class ReadProjectDocumentEnrichment:
             drive_id=self.drive_id,
             path=self.path,
             cursor=self.cursor,
+            include_model_reading=self.include_model_reading,
         )
 
 

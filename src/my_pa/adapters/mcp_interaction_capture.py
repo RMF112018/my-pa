@@ -846,8 +846,9 @@ _OMITTED_KEYS: Final = frozenset(
         "citation",
     }
 )
-#: EIX-2: the enrichment text keys every enrichment-bearing read omits.
-_ENRICHMENT_TEXT: Final = frozenset({"summary_scope", "topics", "value", "condition"})
+#: EIX-2: the enrichment text keys every enrichment-bearing read omits. EIX-1c:
+#: plus `unit`, a model reading an evidence item carries on request.
+_ENRICHMENT_TEXT: Final = frozenset({"summary_scope", "topics", "value", "condition", "unit"})
 #: Keys omitted only from the named capability's response (WP-ELR-2a: a link's
 #: `label` is a mail subject or Meeting title there; elsewhere `label` is not
 #: source text). A response whose capability is unresolved omits them all.
@@ -861,8 +862,10 @@ _CAPABILITY_OMITTED_KEYS: Final = MappingProxyType(
         "project_documents.content_search": frozenset({"excerpt"}),
         # EIX-2: the enrichment's model output (`summary`, `topics`, `notes`), its
         # scope line (`summary_scope`) and each fact's document text (`value`,
-        # `condition`; `subject` and `quote` are omitted everywhere). All of it is
-        # `private_local`; the capture keeps ids, kinds, counts and locators.
+        # `condition`; `subject`, `quote` and `citation` are omitted everywhere).
+        # EIX-1c: evidence items' quotes and citations and the model readings they
+        # carry on request (`unit` too). All of it is `private_local`; the capture
+        # keeps ids, kinds, counts, locators, the fixed `trust` note and labels.
         "project_documents.register": _ENRICHMENT_TEXT | {"summary"},
         "project_documents.corpus_search": _ENRICHMENT_TEXT | {"excerpt", "summary"},
         "project_documents.facts": _ENRICHMENT_TEXT,

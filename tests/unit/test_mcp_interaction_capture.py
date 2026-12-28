@@ -2392,16 +2392,19 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
         "project_documents.content_search": frozenset({"excerpt"}),
         # WP-NIX-2: the register's model summaries and the corpus search excerpts;
         # EIX-2: plus the enrichment's scope line, topics and each fact's value and
-        # condition, and the document read's summary and section notes.
+        # condition, and the document read's summary and section notes; EIX-1c:
+        # plus `unit`, a model reading evidence items carry on request.
         "project_documents.register": frozenset(
-            {"summary", "summary_scope", "topics", "value", "condition"}
+            {"summary", "summary_scope", "topics", "value", "condition", "unit"}
         ),
         "project_documents.corpus_search": frozenset(
-            {"excerpt", "summary", "summary_scope", "topics", "value", "condition"}
+            {"excerpt", "summary", "summary_scope", "topics", "value", "condition", "unit"}
         ),
-        "project_documents.facts": frozenset({"summary_scope", "topics", "value", "condition"}),
+        "project_documents.facts": frozenset(
+            {"summary_scope", "topics", "value", "condition", "unit"}
+        ),
         "project_documents.document": frozenset(
-            {"summary", "notes", "summary_scope", "topics", "value", "condition"}
+            {"summary", "notes", "summary_scope", "topics", "value", "condition", "unit"}
         ),
     }
     assert set(capture._CAPABILITY_OMITTED_KEYS) <= capture._TEXT_OMITTED_RESPONSES
@@ -2537,6 +2540,111 @@ def test_the_enrichment_reads_never_store_model_output_or_document_text(
     stored = _serialized(row)
     assert _EIX2_SENTINELS[field] not in stored
     assert OMITTED in stored
+
+
+# ---- EIX-1c: evidence items and model readings are never stored -------------------------
+
+_EIX1C_SENTINELS: Final = {
+    "quote": "Synthetic evidence quote sentinel 1c01",
+    "citation": "[nas_x/a.pdf | file_a.pdf | sentinel 1c02]",
+    "subject": "Synthetic reading subject sentinel 1c03",
+    "value": "Synthetic reading value sentinel 1c04",
+    "unit": "synthetic-unit-sentinel-1c05",
+    "condition": "if synthetic reading sentinel 1c06",
+    "summary": "Synthetic unverified summary sentinel 1c07",
+}
+#: Fixed text and shape the capture keeps (never document or model text).
+_EIX1C_KEPT: Final = (
+    "Quotes and locators are the document's own text.",
+    "reading_status",
+    "page 1c-9",
+)
+
+
+def _eix1c_evidence() -> dict[str, object]:
+    """An evidence item with the model's reading (`include_model_reading=true`)."""
+    return {
+        "fact_id": "f1",
+        "kind": "amount",
+        "quote": _EIX1C_SENTINELS["quote"],
+        "locator": "page 1c-9",
+        "citation": _EIX1C_SENTINELS["citation"],
+        "citations": [
+            {
+                "locator": "page 1c-9",
+                "quote": _EIX1C_SENTINELS["quote"],
+                "passage": 9,
+                "citation": _EIX1C_SENTINELS["citation"],
+            }
+        ],
+        "subject": _EIX1C_SENTINELS["subject"],
+        "value": _EIX1C_SENTINELS["value"],
+        "unit": _EIX1C_SENTINELS["unit"],
+        "date": None,
+        "condition": _EIX1C_SENTINELS["condition"],
+        "modality": "stated",
+        "polarity": "affirmed",
+        "conflict_group": None,
+        "reading": "model",
+        "verified": False,
+        "reading_status": "unverified",
+    }
+
+
+def _eix1c_payloads() -> dict[str, dict[str, object]]:
+    trust = (
+        "Quotes and locators are the document's own text. Model readings (summary, "
+        "topics, section notes and every fact field but the quote and locator) are "
+        "unverified: verify each against its quote."
+    )
+    labels = {"reading": "model", "verified": False, "reading_status": "unverified"}
+    block = {
+        "status": "enriched",
+        "reason": "unverified_reading",
+        "withheld": ["summary"],
+        "summary": _EIX1C_SENTINELS["summary"],
+        "summary_reading": labels,
+        "facts": [],
+        "evidence": [_eix1c_evidence()],
+    }
+    return {
+        "project_documents.register": {
+            "result": {"records": [{"path": "a.pdf", "enrichment": block}], "trust": trust}
+        },
+        "project_documents.corpus_search": {
+            "result": {
+                "hits": [{"path": "a.pdf", "facts": [], "evidence": [_eix1c_evidence()]}],
+                "trust": trust,
+            }
+        },
+        "project_documents.facts": {
+            "result": {"facts": [], "evidence": [_eix1c_evidence()], "trust": trust}
+        },
+        "project_documents.document": {"result": {"enrichment": block, "trust": trust}},
+    }
+
+
+#: Only the block-bearing reads' envelopes carry the summary.
+_EIX1C_CASES: Final = [
+    (name, field)
+    for name in sorted(_eix1c_payloads())
+    for field in sorted(_EIX1C_SENTINELS)
+    if field != "summary" or name in {"project_documents.register", "project_documents.document"}
+]
+
+
+@pytest.mark.parametrize(("name", "field"), _EIX1C_CASES, ids=[f"{n}:{f}" for n, f in _EIX1C_CASES])
+def test_evidence_items_and_model_readings_are_never_stored(name: str, field: str) -> None:
+    """EIX-1c E7: an evidence item's quote and citation and every model reading it
+    carries on request are `private_local`; the fixed trust note, labels, reasons
+    and locators are kept."""
+    envelope = _eix1c_payloads()[name]
+    payload = {"project_id": "prj_" + "e1x2" * 8, "include_model_reading": True}
+    row = _row(_exchange(_files_call(name, {"payload": payload}), _files_result(envelope)))
+    assert row["capability"] == name
+    stored = _serialized(row)
+    assert _EIX1C_SENTINELS[field] not in stored
+    assert all(kept in stored for kept in _EIX1C_KEPT)
 
 
 def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:

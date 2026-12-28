@@ -224,36 +224,57 @@ refused, downgraded and withheld by code; passages per text-quality band; parts
 per read status; summary retries). OCR'd identifiers and amounts stay in the
 chunk notes as unverified and are never served (`ocr_unverified`).
 
-**Serving gates (EIX-1b).** `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES` (default
-`text,other`), `MY_PA_PDI_ENRICHMENT_SERVE_KINDS` (default
-`identifier,quantity,party`) and `MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES`
-(default `text,other`) name what the reads serve; families follow the extractor
-(`email`, `image`, `other`, `pdf`, `schedule`, `sheet`, `text` -- csv included,
-`word`, `zip`). A file whose family qualifies neither half shows `status:
-withheld`, `reason: not_qualified`, and no content; one half withheld is named
-in `withheld`. An unknown name qualifies nothing. Stored data is kept: widening
-a gate needs no re-run (it does re-bind open facts cursors). The defaults are
-conservative placeholders the owner widens after the next review.
+**Evidence first (EIX-1c).** Review R03 (2026-12-27) found the cited quotes
+right (186 of 187) and the model's reading of them often wrong (69% of facts,
+32% of summaries). So every stored fact of a file that serves content (not
+stale, not failed) is served by default as an **evidence item** (`evidence`):
+`quote`, `locator`, `citation` (WP-CITE form), every span in `citations`, and
+`kind` as a search hint only -- none of the model's subject, value, unit, date,
+condition, modality or polarity. Only **structured facts** (`facts`) carry the
+model's fields, each labelled `reading: "model"`, `verified: false`,
+`reading_status: "unverified"`: a fact is structured when its kind is in
+`MY_PA_PDI_ENRICHMENT_SERVE_KINDS` (default `identifier,date`) and its file's
+family in `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES` (default every family:
+`email,image,other,pdf,schedule,sheet,text,word,zip`; families follow the
+extractor, csv is `text`). A structured fact is never repeated as an evidence
+item. OCR'd identifiers and amounts are never stored as facts (EIX-1b), so they
+are neither.
+
+The summary, topics and section notes are model readings: withheld unless the
+family is in `MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES` (default empty), the
+block saying `withheld: ["summary"]`, `reason: unverified_reading`. A read
+passing `include_model_reading: true` (register, corpus search, facts, document)
+serves them for every family, labelled (`summary_reading`), and adds the model's
+fields to each evidence item with the same labels. Every response serving
+enrichment carries the fixed `trust` note once: quotes and locators are the
+document's own text; model readings are unverified; verify against the quote.
+An unknown name in a setting qualifies nothing. Stored data is kept: widening a
+gate needs no re-run (it re-binds open facts and document cursors, which are
+also bound to `include_model_reading`). Search is unchanged: facts and evidence
+match on the subject, value, condition and quote as before and rank alike.
 
 **Fields.**
 
 * `project_documents.register`: each record gains `enrichment` -- `status`,
-  `summary` (at most 1,500 characters), `summary_scope` (the deterministic
-  coverage sentence, never model-written), `topics`, `facts` (the first 12 by
-  kind priority: identifier, amount, date, quantity, requirement, duration,
-  percentage, party, place, other; then stored order), `fact_count`,
+  `summary` (at most 1,500 characters), `summary_reading`, `summary_scope` (the
+  deterministic coverage sentence, never model-written), `topics`, `facts` and
+  `evidence` (together the first 12 by kind priority: identifier, amount, date,
+  quantity, requirement, duration, percentage, party, place, other; then stored
+  order), `fact_count`,
   `conflict_count`, `coverage` (tier, complete, characters, passages, sections
   and chunks read of total, and `chunks_failed`: parts the model could not
   read), `method` (`local_model`), `model`,
   `prompt_version`, `generated_at` and `label`. Every existing key is unchanged;
   `classification.summary` (the classifier's advisory summary) stays as it was.
 * `project_documents.corpus_search`: each hit keeps its excerpt and gains
-  `document` (`summary`, `summary_scope`, `enrichment_status`, `label`) and
-  `facts`, up to 5 of the same file's facts whose subject, value, condition or
-  quote hold every query group as whole tokens (`reads.parse_query`), strongest
-  first. `include_enrichment: false` asks for lean hits.
+  `document` (`summary`, `summary_reading`, `summary_scope`, `enrichment_status`,
+  `withheld`, `reason`, `label`) and `facts` and `evidence`, together up to 5 of
+  the same file's facts whose subject, value, condition or quote hold every
+  query group as whole tokens (`reads.parse_query`), strongest first.
+  `include_enrichment: false` asks for lean hits (and no `trust`).
 * `project_documents.facts` (new): the facts of the project's current
-  enrichments, filtered by `query`, `kind`, `drive_id`, `path_prefix` and
+  enrichments, one ranked page split into `facts` (structured) and `evidence`,
+  with `served_kinds` and `served_families`, filtered by `query`, `kind`, `drive_id`, `path_prefix` and
   `date_from`/`date_to` (on the fact's date). A number matches whatever its
   thousands separators (`1250000` finds `$1,250,000` and the reverse). Ranked:
   an identifier whose value
@@ -268,10 +289,12 @@ conservative placeholders the owner widens after the next review.
   `candidates_capped: true` past that; narrow the request then. Current only.
 * `project_documents.document` (new; `drive_id` and exact `path` from the
   register): the register record (identity, outline, types and CSI), the summary
-  with `summary_citations`, `topics`, every chunk's `sections` (passage range
+  with `summary_citations`, `topics`, every chunk's `sections` (these three only
+  when model readings are served; passage range
   and its first and last locator, notes, each cited label's locator and
   citation, and `read`: false for a part the model could not read), all facts
-  (200 a page, `next_cursor`), `conflicts` grouped, `coverage`, `gaps` (chunks
+  as `facts` and `evidence` (200 a page, `next_cursor`), `conflicts` grouped
+  (structured facts only, unless model readings are asked), `coverage`, `gaps` (chunks
   not yet read, `unreadable_chunks`, unread passages and characters, the
   extraction's own gaps and truncation), method, model and prompt.
 
@@ -280,15 +303,16 @@ and `citation`, the platform's WP-CITE form. A native register file has no Graph
 item or web URL, so its identity form is `[{drive_id}/{path} | file_{name} |
 {locator}]`.
 
-**Labelling.** Every served enrichment carries `label`: "model-generated summary
-and literal facts; verify against cited passages". Facts are literal values the
-pass checked against the quoted passage, but the model chose them; clients cite
-the passages, never the summary, as the source.
+**Labelling.** Every served enrichment carries `label`: "cited document
+passages; model readings are unverified, verify against the quote", and each
+response its `trust` note. Clients cite the passages, never the summary or a
+model reading, as the source.
 
 **Privacy.** All of it is `private_local`. Interaction capture omits `summary`,
-`summary_scope`, `topics`, `notes`, each fact's `subject`, `value`, `quote` and
-`condition`, `citation` and the corpus `excerpt` from the stored rows of the
-four reads; ids, kinds, counts and locators are kept.
+`summary_scope`, `topics`, `notes`, each fact's and evidence item's `subject`,
+`value`, `unit`, `quote` and `condition`, `citation` and the corpus `excerpt`
+from the stored rows of the four reads; ids, kinds, counts, locators, labels and
+the fixed `trust` note are kept.
 
 **Grants.** Both new reads are under `Purpose.PROJECT_DOCUMENTS_READ`,
 scopeless, no switch, `DATA_REQUIRED` in `chatllm-data-v40`, identical for

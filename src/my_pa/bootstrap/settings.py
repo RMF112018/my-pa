@@ -1529,20 +1529,27 @@ class Settings(StrictModel):
     pdi_enrichment_max_chunks_per_document: int = Field(default=400, ge=1, le=100_000)
     #: `MY_PA_PDI_ENRICHMENT_NUM_CTX`: the context window, in tokens, each call asks for.
     pdi_enrichment_num_ctx: int = Field(default=16_384, ge=2048, le=131_072)
-    #: EIX-1b serving gates (comma- or space-separated). Stored enrichment of other
-    #: families and kinds is kept and shown `withheld` (`not_qualified`) with no
-    #: content; widening a gate needs no re-run. The defaults are conservative
-    #: placeholders the owner widens after the next review. Families: email, image,
-    #: other, pdf, schedule, sheet, text, word, zip (`enrichment.family_of`); kinds:
-    #: the fact kinds. Parsed where they are used
-    #: (`enrichment_reads.ServingPolicy.parse`): an unknown name qualifies nothing.
-    #: `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES`: the families whose facts are served.
-    pdi_enrichment_serve_families: str = Field(default="text,other", max_length=200)
-    #: `MY_PA_PDI_ENRICHMENT_SERVE_KINDS`: the fact kinds served.
-    pdi_enrichment_serve_kinds: str = Field(default="identifier,quantity,party", max_length=200)
-    #: `MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES`: the families whose summaries and
-    #: notes are served.
-    pdi_enrichment_serve_summary_families: str = Field(default="text,other", max_length=200)
+    #: EIX-1b/1c serving gates (comma- or space-separated). Every stored fact of a
+    #: current enrichment is served: as a structured fact (the model's fields,
+    #: labelled unverified) when its kind and its document's family qualify, else as
+    #: an evidence item (quote, locator, citation, kind; no model field). Summaries,
+    #: topics and notes are served for the qualified families, and for every family
+    #: when a read asks `include_model_reading`. Stored data is kept; widening a gate
+    #: needs no re-run. Defaults from review R03 (2026-12-27): identifiers and dates
+    #: of every family structured, no summary. Families: email, image, other, pdf,
+    #: schedule, sheet, text, word, zip (`enrichment.family_of`); kinds: the fact
+    #: kinds. Parsed where they are used (`enrichment_reads.ServingPolicy.parse`):
+    #: an unknown name qualifies nothing.
+    #: `MY_PA_PDI_ENRICHMENT_SERVE_FAMILIES`: the families whose qualified kinds are
+    #: structured.
+    pdi_enrichment_serve_families: str = Field(
+        default="email,image,other,pdf,schedule,sheet,text,word,zip", max_length=200
+    )
+    #: `MY_PA_PDI_ENRICHMENT_SERVE_KINDS`: the fact kinds served structured.
+    pdi_enrichment_serve_kinds: str = Field(default="identifier,date", max_length=200)
+    #: `MY_PA_PDI_ENRICHMENT_SERVE_SUMMARY_FAMILIES`: the families whose summaries,
+    #: topics and notes are served without `include_model_reading` (default none).
+    pdi_enrichment_serve_summary_families: str = Field(default="", max_length=200)
     #: WP-PDI-12: the native CONTENT writer, env `MY_PA_PDI_CONTENT_WRITER_ENABLED`.
     #: Default off. On, the `cycles` plane publishes PDI-PUB CONTENT from verified
     #: mirror versions for the projects an operator claimed (`enable`), and admits it.

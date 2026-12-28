@@ -190,6 +190,9 @@ class NotebookLayout:
     subject: str
     pages: tuple[Page, ...]
     detail_pages: int
+    #: A brief with layout codes: what is not drawn as asked, and each section's first page.
+    warnings: tuple[str, ...] = ()
+    section_pages: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

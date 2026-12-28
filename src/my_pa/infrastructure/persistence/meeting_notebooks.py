@@ -1,7 +1,8 @@
 """The meeting notebook reads and ledger, behind `MeetingNotebookRepository` (WP-RMNB).
 
 Reads `meetings`, `meeting_attendees` (active rows) and `meeting_prep_versions`
-(the head: the highest version number), and reads and writes
+(the head: the highest version number) with the brief digest of its `prep_runs` row,
+and reads and writes
 `meeting_notebook_deliveries`, the one table this plane owns. The owner's
 addresses come from `SqlCommunicationsRepository.context_self_addresses`
 (`self_from_sent_lane_v3`, WP-SELFADDR) on the same connection, so "self" is the
@@ -47,6 +48,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_notebook_deliveries,
     meeting_prep_versions,
     meetings,
+    prep_runs,
 )
 
 __all__ = ["MAX_SELF_ADDRESSES", "SqlMeetingNotebookRepository"]
@@ -55,6 +57,9 @@ __all__ = ["MAX_SELF_ADDRESSES", "SqlMeetingNotebookRepository"]
 MAX_SELF_ADDRESSES: Final = 50
 
 deliveries = meeting_notebook_deliveries
+
+
+_NO_PREP: Final = (0, None, None)
 
 
 def _mine(table: Table, principal_id: str) -> ColumnElement[bool]:
@@ -141,6 +146,7 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
                     meeting_prep_versions.c.meeting_id,
                     meeting_prep_versions.c.version_number,
                     meeting_prep_versions.c.content_markdown,
+                    meeting_prep_versions.c.prep_version_id,
                 )
                 .distinct(meeting_prep_versions.c.meeting_id)
                 .order_by(
@@ -152,8 +158,22 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
             )
         ).where(meeting_prep_versions.c.meeting_id.in_(ids))
         preps = {
-            row.meeting_id: (row.version_number, row.content_markdown)
+            row.meeting_id: (row.version_number, row.content_markdown, row.prep_version_id)
             for row in self._connection.execute(heads)
+        }
+        # The digest a prep run kept of the brief it sent, by the prep version it wrote.
+        briefs = {
+            row.prep_version_id: row.brief_sha256
+            for row in self._connection.execute(
+                principal_scoped(
+                    select(prep_runs.c.prep_version_id, prep_runs.c.brief_sha256),
+                    prep_runs,
+                    context,
+                ).where(
+                    prep_runs.c.prep_version_id.in_([prep[2] for prep in preps.values()]),
+                    prep_runs.c.brief_sha256.is_not(None),
+                )
+            )
         }
         return tuple(
             NotebookMeetingInput(
@@ -164,8 +184,9 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
                 end_at=row.end_at,
                 timezone_name=row.timezone_name,
                 attendee_emails=tuple(emails.get(row.meeting_id, ())),
-                prep_version_number=preps.get(row.meeting_id, (0, None))[0],
-                prep_markdown=preps.get(row.meeting_id, (0, None))[1],
+                prep_version_number=preps.get(row.meeting_id, _NO_PREP)[0],
+                prep_markdown=preps.get(row.meeting_id, _NO_PREP)[1],
+                prep_brief_sha256=briefs.get(preps.get(row.meeting_id, _NO_PREP)[2]),
             )
             for row in core
         )

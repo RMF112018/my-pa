@@ -53,6 +53,7 @@ from my_pa.bootstrap.communications_ingest import ingest_unit_of_work, ingest_wo
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.notebook_enriched import ContentHoldError
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
 from my_pa.infrastructure.meeting_notebooks.render import NotebookPdf, locate_fonts
@@ -187,7 +188,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except NotebookCompositionError as error:
             return _refuse(error.code)
         if args.command == "preview":
-            built = service.preview(principal, args.meeting_id)
+            try:
+                built = service.preview(principal, args.meeting_id)
+            except ContentHoldError as refused:
+                return _refuse(f"layout_{refused.code}")
             if built is None:
                 return _refuse("not_found")
             with args.out.open("xb") as out:
@@ -200,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "bytes": len(built.pdf),
                     "sha256": built.sha256,
                     "failed_checks": list(built.failures),
+                    "warnings": list(built.layout.warnings),
                 }
             )
             return 0

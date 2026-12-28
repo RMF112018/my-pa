@@ -22,7 +22,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 import pytest
 
-from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Line, Rect, Text
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Text
 from my_pa.domain.meeting.notebook_enriched import ContentHoldError, build_coded_notebook
 from my_pa.domain.reports.daily_brief import (
     DailyBriefHold,
@@ -35,18 +35,22 @@ from my_pa.domain.reports.daily_brief import (
     client_intent_id,
     day_times,
     is_operating_day,
+    next_day,
     notebook_of,
     report_title,
     strict_json,
 )
-from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
+from my_pa.domain.reports.daily_brief_markdown import PROJECTION_SCHEMA, ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import (
+    OPENING,
     PROFILE,
+    TOPICS,
     changed_texts,
     layout_sha256,
     missing_words,
 )
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
+from tests.daily_accountability_fixtures import EXPECTED, empty_register, full_day
 from tests.daily_brief_fixtures import DAY, RUN, day_files, projection
 from tests.meeting_notebook_fixtures import MEETING, notebook_fonts, notebook_pdf
 
@@ -54,22 +58,25 @@ ROOT = "DAYS/2027-02-09"
 NOW = day_times(DAY).cutoff + timedelta(minutes=80)
 
 
-def _one(*blocks: dict[str, Any], topics: int = 1, sections: int = 1) -> dict[str, Any]:
+def _one(*blocks: dict[str, Any], sections: int = 1) -> dict[str, Any]:
+    """The least opening, on page 1, then the blocks in each section from page 2 on."""
+    said = [{"type": "text", "text": "Nothing is due."}]
+    first, second = OPENING
     names = [f"Part {n}" for n in range(1, sections + 1)]
     return {
-        "schema": "tbr-daily-projection/1.0",
+        "schema": PROJECTION_SCHEMA,
         "operating_date": DAY.isoformat(),
         "topics": [
-            {
-                "title": f"Topic {n}",
-                "summary": "What to look at first today.",
-                "section": names[n % sections],
-            }
-            for n in range(topics)
+            {"title": title, "summary": "None today", "section": section}
+            for title, section in TOPICS.items()
         ],
         "sections": [
-            {"title": name, "blocks": list(blocks) or [{"type": "text", "text": "Body."}]}
-            for name in names
+            {"title": first, "blocks": said},
+            {"title": second, "blocks": said, "continues": True},
+            *(
+                {"title": name, "blocks": list(blocks) or [{"type": "text", "text": "Body."}]}
+                for name in names
+            ),
         ],
     }
 
@@ -161,10 +168,18 @@ def test_a_projection_is_of_one_day_and_places_an_item_once() -> None:
         compose(_one(twice, twice), day=DAY)
     lost = _one()
     lost["topics"][0]["section"] = "Nowhere"
-    with pytest.raises(ProjectionError, match="topic_without_its_section"):
+    with pytest.raises(ProjectionError, match="not_the_opening"):
         compose(lost, day=DAY)
-    with pytest.raises(ProjectionError, match="too_many_topics"):
-        compose(_one(topics=11), day=DAY)
+
+
+def test_nothing_comes_before_the_answers() -> None:
+    cover = _one()
+    cover["sections"].insert(0, {"title": "Dashboard", "blocks": [{"type": "text", "text": "x"}]})
+    with pytest.raises(ProjectionError, match="not_the_opening"):
+        compose(cover, day=DAY)
+    lost = {"type": "table", "headers": ["No.", "Detail"], "rows": [["1", "Nowhere"]]}
+    with pytest.raises(ProjectionError, match="detail_without_its_heading"):
+        compose(_one(lost), day=DAY)
 
 
 def test_text_that_looks_like_markdown_stays_text() -> None:
@@ -261,11 +276,11 @@ def test_the_whole_day_is_drawn_linked_and_checked() -> None:
     for name, page in layout.section_pages:
         assert name in texts[page - 1], (name, page)
     outline = [(i.get_title(), i.get_dest().get_index() + 1) for i in document.get_toc()]
-    assert outline == [("Notes and key topics", 1), *layout.section_pages]
+    assert outline == [*layout.section_pages]
     # Every placed item is on the page the map says.
     for placement in composed.placements:
         first, last = drawn.block_pages[placement.first][0], drawn.block_pages[placement.last][1]
-        assert 2 <= first <= last <= count
+        assert 1 <= first <= last <= count
     entry = next(p for p in composed.placements if p.placement == "action-HB-030")
     assert any("HB-030" in text for text in texts[drawn.block_pages[entry.first][0] - 1])
 
@@ -283,37 +298,19 @@ def test_links_open_the_printed_pages() -> None:
             found.append(pdfium_c.FPDFDest_GetDestPageIndex(document.raw, dest) + 1)
         return found
 
-    assert targets(1) == [pages[topic.target] for topic in drawn.brief.topics]
-    assert sorted(targets(2)) == sorted(list(pages.values())[1:])
+    detail = pages["Action register"]
+    assert sorted(targets(1)) == [1, 1, 2, 2, detail, detail, detail]
+    # The first page after the answers says where the rest is.
+    assert set(targets(pages["Executive dashboard"])) >= set(list(pages.values())[3:])
     printed = " ".join(t.text for t in drawn.layout.pages[0].operations if isinstance(t, Text))
-    assert re.findall(r"p\. (\d+)", printed) == [str(pages[t.target]) for t in drawn.brief.topics]
-
-
-def test_ten_topics_fit_beside_the_same_writing_space_as_a_meeting() -> None:
-    page = _draw(_one(topics=10, sections=10)).layout.pages[0]
-    meeting = build_coded_notebook(
-        MEETING,
-        '<!-- notebook:document {"version":"1.0"} -->\n# T\n## Key topics\n### A\nSummary.\n'
-        "Detail: One\n## One\nText.\n",
-        notebook_pdf().measure,
-        brief_sha256=None,
-    ).pages[0]
-
-    def writing(operations: Any) -> list[Any]:  # noqa: ANN401
-        return [
-            op
-            for op in operations
-            if (isinstance(op, Line) and op.x1 == 268 and op.width == 0.38)
-            or (isinstance(op, Rect) and op.width == 6)
-        ]
-
-    assert writing(page.operations) == writing(meeting.operations)
-    assert len(writing(page.operations)) == 22 + 10 + 10
-    assert len(page.links) == 10
+    assert re.findall(r"p\. (\d+)", printed)[-3:] == [str(pages["Action register"])] * 3
 
 
 def test_a_meeting_still_has_nine_topics_at_most() -> None:
-    body = compose(_one(topics=10), day=DAY).body
+    topics = "".join(f"### Topic {n}\nSummary.\nDetail: One\n" for n in range(10))
+    body = (
+        f'<!-- notebook:document {{"version":"1.0"}} -->\n# T\n## Key topics\n{topics}## One\nx\n'
+    )
     with pytest.raises(ContentHoldError, match="number_of_topics"):
         build_coded_notebook(MEETING, body, notebook_pdf().measure, brief_sha256=None)
 
@@ -365,7 +362,7 @@ def test_a_body_of_another_title_or_with_a_broken_code_holds() -> None:
         ('"version": "1.0"', '"version": "9.0"', "unknown_version"),
         ("notebook:chart {", "notebook:grafic {", "unknown_code"),
         ('"data": "next-table"', '"data": "next-table", "data": "x"', "bad_code"),
-        ("Detail: Part 1", "Detail: Part 9", "topic_without_its_section"),
+        ("Detail: My day", "Detail: My week", "topic_without_its_section"),
     ):
         assert old in body
         with pytest.raises(ContentHoldError) as held:
@@ -564,6 +561,26 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
         return done.returncode, json.loads(done.stdout)
 
     day = DAY.isoformat()
+    # The day's plan: the synthesis's findings on yesterday's register.
+    (tmp_path / "found.json").write_text(json.dumps(full_day()))
+    (tmp_path / "register.json").write_text(json.dumps(empty_register()))
+    asked = ["plan", day, "--accountability", "found.json", "--register", "register.json"]
+    today = sum(tier <= 1 for tier, _ in EXPECTED.values())
+    code, said = run(*asked)
+    assert (code, said) == (0, {"obligations": len(EXPECTED), "today": today, "notes": 0})
+    planned = json.loads((out / "PROJECTION.json").read_bytes())
+    here = next_day(
+        DAY,
+        full_day(),
+        prior=empty_register(),
+        feedback=[],
+        measure=notebook_pdf().measure,
+        limited=False,
+    )
+    assert canonical(planned) == canonical(here[1].projection)
+    assert len(json.loads((out / "PLAN.json").read_bytes())["numbers"]) == len(EXPECTED)
+    (tmp_path / "bad.json").write_text("{}")
+    assert run(*asked, "--feedback", "bad.json") == (1, {"refused": "feedback_unreadable"})
     made = ["body", day, "--projection", "projection.json", "--run-id", RUN]
     made += ["--limitation", "The mail review is not complete."]
     code, said = run(*made)

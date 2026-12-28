@@ -9,16 +9,23 @@ refused (`ProjectionError`), never repaired.
 A projection:
 
 ```json
-{"schema": "tbr-daily-projection/1.0", "operating_date": "2026-12-29",
- "topics": [{"title": "...", "summary": "...", "section": "Executive dashboard"}],
- "sections": [{"title": "Executive dashboard", "blocks": [...]}]}
+{"schema": "tbr-daily-projection/2.0", "operating_date": "2026-12-29",
+ "topics": [{"title": "My actions", "summary": "...", "section": "My day"}],
+ "sections": [{"title": "My day", "blocks": [...]}]}
 ```
 
-Its blocks, by `type` (every one may carry `placements`, the stable ids of what it places):
+The four topics (`TOPICS`) and the first two sections (`OPENING`) are fixed: they are the
+one or two pages that say who owes what today, and `daily_opening` makes them. A section
+begins a page, except one with `continues`.
+
+Its blocks, by `type` (every one may carry `placements`, the stable ids of what it places,
+and `item`, the one action it shows):
 
 * `heading` (`text`, `level` 3 or 4), `text` (`text`), `source` (`text`), `list` (`items`);
 * `entry` (`title`, `text`, `reference`): a finding, an action or an obligation;
-* `table` (`headers`, `rows`, and `right`, the headers of right-aligned columns);
+* `table` (`headers`, `rows`, and `right`, the headers of right-aligned columns). A last
+  column named `Detail` holds the title of a section or heading, and is drawn as its page;
+  `row_items` names, row for row, the action a row shows (or `null`);
 * `metrics` (`title`, `items` of `value`, `label`, `basis`), any number of cards;
 * `chart` (`kind`, `title`, `unit`, `category`, `series`, `rows` of a name and its decimal
   strings); an unknown value is not zero, so a chart with one is refused: use a table;
@@ -38,20 +45,26 @@ from decimal import Decimal
 from typing import Any, Final, NoReturn
 
 from my_pa.domain.meeting import notebook as nb
-from my_pa.domain.reports.daily_brief_notebook import MOST_TOPICS, REPORT_TITLE
+from my_pa.domain.reports.daily_brief_notebook import (
+    DETAIL,
+    OPENING,
+    REPORT_TITLE,
+    TOPICS,
+)
 
 __all__ = [
     "COMPOSER",
     "PROJECTION_SCHEMA",
     "Composed",
+    "Item",
     "Placement",
     "ProjectionError",
     "compose",
 ]
 
 #: Names the text this module makes: raise it when the text changes.
-COMPOSER: Final = "tbr-daily-composer/1"
-PROJECTION_SCHEMA: Final = "tbr-daily-projection/1.0"
+COMPOSER: Final = "tbr-daily-composer/2"
+PROJECTION_SCHEMA: Final = "tbr-daily-projection/2.0"
 
 _CHARTS: Final[Mapping[str, tuple[str, ...]]] = {
     "horizontal-bar": ("value",),
@@ -87,6 +100,15 @@ class Placement:
 
 
 @dataclass(frozen=True, slots=True)
+class Item:
+    """One place that shows an action: a block of the body, or one row of its table."""
+
+    item: str
+    block: int
+    row: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class Composed:
     body: str
     placements: tuple[Placement, ...]
@@ -94,6 +116,7 @@ class Composed:
     blocks: int
     #: Every text and number of the projection, as the reader must find it.
     texts: tuple[str, ...]
+    items: tuple[Item, ...] = ()
 
     @property
     def sha256(self) -> str:
@@ -106,6 +129,9 @@ class _Writer:
         self.blocks = 0
         self.texts: list[str] = []
         self.where = "projection"
+        self.items_shown: list[Item] = []
+        self.targets: list[tuple[str, str]] = []
+        self.names: list[str] = []
 
     def refuse(self, code: str) -> NoReturn:
         raise ProjectionError(code, self.where)
@@ -200,10 +226,15 @@ class _Writer:
             self.refuse("unknown_block")
         value = dict(value)
         del value["type"]
-        placed = value.pop("placements", [])
+        placed, item = value.pop("placements", []), value.pop("item", None)
         if not isinstance(placed, list) or not all(isinstance(p, str) and p for p in placed):
             self.refuse("bad_placements")
+        first = self.blocks
         write(value)
+        if item is not None:
+            if not isinstance(item, str) or not item:
+                self.refuse("bad_item")
+            self.items_shown += [Item(item, block, None) for block in range(first, self.blocks)]
         return placed
 
     def _heading(self, value: dict[str, Any]) -> None:
@@ -216,6 +247,7 @@ class _Writer:
         text = self.said(value)
         if text.endswith("#"):  # Markdown reads those as the end of the heading
             self.refuse("name_not_plain")
+        self.names.append(text)
         return text
 
     def _text(self, value: dict[str, Any]) -> None:
@@ -241,11 +273,23 @@ class _Writer:
             self.source_line(value["reference"])
 
     def _table(self, value: dict[str, Any]) -> None:
-        self.fields(value, ("headers", "rows"), ("right",))
+        self.fields(value, ("headers", "rows"), ("right", "row_items"))
         headers = [self.heading_text(name) for name in self.items(value["headers"])]
         rows = [
             [self.said(cell, empty=True) for cell in self.items(row)]
             for row in self.items(value["rows"])
+        ]
+        if headers[-1] == DETAIL:
+            self.targets += [(row[-1], self.where) for row in rows if row[-1]]
+        shown = value.get("row_items", [None] * len(rows))
+        if (
+            not isinstance(shown, list)
+            or len(shown) != len(rows)
+            or not all(item is None or (isinstance(item, str) and item) for item in shown)
+        ):
+            self.refuse("bad_item")
+        self.items_shown += [
+            Item(item, self.blocks, row) for row, item in enumerate(shown) if item is not None
         ]
         aligned = value.get("right", [])
         if not isinstance(aligned, list) or not all(isinstance(name, str) for name in aligned):
@@ -358,14 +402,20 @@ def compose(projection: object, *, day: date) -> Composed:
     if projection["operating_date"] != day.isoformat():
         out.refuse("another_day")
     topics = out.items(projection["topics"])
-    if len(topics) > MOST_TOPICS:
-        out.refuse("too_many_topics")
     sections = [
-        out.fields(section, ("title", "blocks")) for section in out.items(projection["sections"])
+        out.fields(section, ("title", "blocks"), ("continues",))
+        for section in out.items(projection["sections"])
     ]
     names = [out.heading_text(section["title"]) for section in sections]
     if len(set(names)) != len(names) or "Key topics" in names:
         out.refuse("section_named_twice")
+    # The answers come first: no cover, no dashboard and no list of contents before them.
+    if tuple(names[:2]) != OPENING or tuple(
+        topic.get("title") if isinstance(topic, dict) else None for topic in topics
+    ) != tuple(TOPICS):
+        out.refuse("not_the_opening")
+    if any(topic["section"] != TOPICS[topic["title"]] for topic in topics):
+        out.refuse("not_the_opening")
     out.lines += [
         out.code("document", {"version": "1.0"}),
         f"# {REPORT_TITLE}",
@@ -376,8 +426,6 @@ def compose(projection: object, *, day: date) -> Composed:
     for index, topic in enumerate(topics):
         out.where = f"topics[{index}]"
         out.fields(topic, ("title", "summary", "section"))
-        if topic["section"] not in names:
-            out.refuse("topic_without_its_section")
         summary = out.said(topic["summary"])
         # Page 1 has no source tags at all, so a summary must not look like one.
         if summary.startswith(("Detail:", "#", ">", "|", "-", "+")) or (
@@ -395,7 +443,11 @@ def compose(projection: object, *, day: date) -> Composed:
     seen: set[str] = set()
     for at, (name, section) in enumerate(zip(names, sections, strict=True)):
         out.where = f"sections[{at}]"
-        out.lines += [out.code("page-break")]
+        if section.get("continues", False) not in (True, False):
+            out.refuse("wrong_fields")
+        if not section.get("continues"):
+            out.lines += [out.code("page-break")]
+        out.names.append(name)
         out.add(f"## {name}")
         for index, block in enumerate(out.items(section["blocks"])):
             out.where = f"sections[{at}].blocks[{index}]"
@@ -405,5 +457,9 @@ def compose(projection: object, *, day: date) -> Composed:
                     out.refuse("placed_twice")
                 seen.add(placed)
                 placements.append(Placement(placed, name, first, out.blocks - 1))
+    for target, where in out.targets:
+        out.where = where
+        if out.names.count(target) != 1:
+            out.refuse("detail_without_its_heading")
     body = "\n".join(out.lines).rstrip("\n") + "\n"
-    return Composed(body, tuple(placements), out.blocks, tuple(out.texts))
+    return Composed(body, tuple(placements), out.blocks, tuple(out.texts), tuple(out.items_shown))

@@ -18,6 +18,8 @@ from my_pa.domain.reports.daily_brief import (
     manifest_document,
     ready_document,
 )
+from my_pa.domain.reports.daily_brief_markdown import PROJECTION_SCHEMA
+from my_pa.domain.reports.daily_brief_notebook import TOPICS
 
 __all__ = ["DAY", "RUN", "day_files", "file_ref", "projection"]
 
@@ -183,8 +185,34 @@ def _correspondence() -> list[dict[str, Any]]:
     ]
 
 
+def _opening() -> dict[str, list[dict[str, Any]]]:
+    """Three of the register's actions on page 1, two on page 2."""
+
+    def table(numbers: tuple[int, ...]) -> dict[str, Any]:
+        return {
+            "type": "table",
+            "headers": ["No.", "What is needed", "When", "Detail"],
+            "rows": [
+                [str(n), f"Confirm item {n}", "Due today", "Action register"] for n in numbers
+            ],
+            "row_items": [f"HB-{n:03}" for n in numbers],
+        }
+
+    return {
+        "My day": [
+            {"type": "text", "text": "Not complete: the mail review is not finished."},
+            {"type": "heading", "text": "My actions and decisions", "level": 3},
+            table((1, 2, 3)),
+        ],
+        "Team and issues requiring intervention": [
+            {"type": "heading", "text": "What the team owes", "level": 3},
+            table((4, 5)),
+        ],
+    }
+
+
 def projection(day: date = DAY) -> dict[str, Any]:
-    sections = {
+    sections = _opening() | {
         "Executive dashboard": _dashboard(),
         "Executive briefing": [
             _entry(f"priority-{n}", f"Priority {n}", f"What changed and why it matters, item {n}.")
@@ -198,26 +226,14 @@ def projection(day: date = DAY) -> dict[str, Any]:
         ],
         "Correspondence follow-up": _correspondence(),
     }
-    topics = [
-        (
-            "Executive dashboard",
-            "Buyout model, execution and review outcomes.",
-            "Executive dashboard",
-        ),
-        ("Priorities", "Eight items need a decision or a check.", "Executive briefing"),
-        ("Controls", "13 core measures; two are unknown.", "Harbor controls"),
-        ("Actions", "36 actions carried forward.", "Action register"),
-        ("Evidence", "40 qualified findings.", "Supporting evidence"),
-        (
-            "Correspondence",
-            "No verified reply owed; review incomplete.",
-            "Correspondence follow-up",
-        ),
-    ]
+    said = ("3 today", "None found; check not complete", "2 today", "None today")
     return {
-        "schema": "tbr-daily-projection/1.0",
+        "schema": PROJECTION_SCHEMA,
         "operating_date": day.isoformat(),
-        "topics": [{"title": t, "summary": s, "section": n} for t, s, n in topics],
+        "topics": [
+            {"title": title, "summary": summary, "section": section}
+            for (title, section), summary in zip(TOPICS.items(), said, strict=True)
+        ],
         "sections": [{"title": name, "blocks": blocks} for name, blocks in sections.items()],
     }
 

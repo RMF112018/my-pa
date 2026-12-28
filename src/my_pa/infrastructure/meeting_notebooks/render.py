@@ -49,7 +49,6 @@ from my_pa.domain.meeting.notebook import (
     PAGE_WIDTH,
     RAIL_BUDGET,
     RAIL_TOP,
-    RAIL_X,
     FieldNotesInfo,
     Font,
     Line,
@@ -365,25 +364,18 @@ def _layout_failures(
     for page, texts in zip(layout.pages, pages, strict=False):
         if any(t.left < _BOX[0] or t.right > _BOX[1] for t in texts if t.text.strip()):
             failures.append("text_outside_box")
-        if page.kind == "detail" and any(
+        if page.kind in ("detail", "opening") and any(
             t.y < DETAIL_BOTTOM - 0.01 and abs(t.y - FOOTER_BASELINE) > 0.01 for t in texts
         ):
             failures.append("text_below_page")
-        if page.kind in ("rail", "topics", "notes", "detail"):
+        if page.kind in ("rail", "notes", "detail"):
             row = [t for t in texts if abs(t.y - 634.127) < 0.01]
             title = [t for t in row if abs(t.x - 105) < 0.01]
             times = [t for t in row if t.x > 105.01]
             if title and times and title[0].right >= min(t.left for t in times):
                 failures.append("header_overlap")
-        if page.kind == "topics":
-            rail = [t for t in texts if t.x >= RAIL_X - 0.01 and FOOTER_BASELINE + 1 < t.y < 600]
-            if not rail or min(t.y for t in rail) < DETAIL_BOTTOM - 2.01:
-                failures.append("rail_overrun")
-            if any(
-                not 1 <= number <= len(layout.pages) or layout.pages[number - 1].kind != "detail"
-                for _, number in layout.section_pages
-            ):
-                failures.append("pointer_missing")
+        if any(not 1 <= link.page <= len(layout.pages) for link in page.links):
+            failures.append("pointer_missing")
         if page.kind == "rail":
             pointer = [t for t in texts if t.text.startswith("Full prep on page")]
             rail = [t for t in texts if t.x >= 289.99 and 240 < t.y < 600]

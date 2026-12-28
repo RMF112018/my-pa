@@ -60,6 +60,7 @@ from my_pa.domain.reports.daily_brief import (
     DailyBriefHold,
     RegisterRef,
     admit,
+    anchors_of,
     canonical,
     check_placed,
     day_times,
@@ -72,6 +73,7 @@ from my_pa.domain.reports.daily_brief import (
 )
 from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
+from my_pa.domain.reports.daily_feedback import ANCHORS_NAME, anchors_document
 from my_pa.domain.reports.errors import ReportValidationError
 from my_pa.domain.reports.records import StoredReportVersion
 from my_pa.domain.reports.vocabulary import ContentFormat, LifecycleState
@@ -138,6 +140,8 @@ class BuiltReportNotebook:
     layout: NotebookLayout
     layout_sha256: str
     pdf: bytes = field(repr=False)
+    #: Where each action is printed (`domain.reports.daily_feedback`), for reading ink back.
+    anchors: bytes = field(repr=False)
 
     @property
     def sha256(self) -> str:
@@ -282,7 +286,7 @@ class ReportNotebookDelivery:
             day,
             run_id=admitted.run_id,
             projection_sha256=admitted.projection.sha256,
-            placements=[asdict(placement) for placement in composed.placements],
+            composed=composed,
         ):
             raise DailyBriefHold("report_data")
 
@@ -306,7 +310,24 @@ class ReportNotebookDelivery:
         )
         if failed:
             raise DailyBriefHold(f"check_{failed[0]}")
-        return BuiltReportNotebook(admitted, layout, digest, pdf)
+        anchors = anchors_of(
+            composed,
+            drawn,
+            {
+                "operating_date": day.isoformat(),
+                "run_id": admitted.run_id,
+                "report_id": admitted.report.report_id,
+                "version_id": admitted.report.version_id,
+                "version_number": admitted.report.version_number,
+                "body_sha256": admitted.report.body_sha256,
+                "profile": PROFILE,
+                "layout_sha256": digest,
+                "pdf_sha256": _sha256(pdf),
+            },
+        )
+        return BuiltReportNotebook(
+            admitted, layout, digest, pdf, canonical(anchors_document(anchors))
+        )
 
     def _report(self, principal_id: str, admitted: Admitted) -> ReportContent:
         ref = admitted.report
@@ -436,6 +457,7 @@ class ReportNotebookDelivery:
         if there and not ours:
             raise DailyBriefHold("document_already_there")
         self._keep(self._path(day, f"NOTEBOOK/{name}.pdf"), built.pdf)
+        self._keep(self._path(day, ANCHORS_NAME), built.anchors)
 
         now = self._clock()
         if not there and now >= day_times(day).recovery_stops:

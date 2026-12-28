@@ -10,7 +10,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -111,12 +111,13 @@ class World:
         data: Any,  # noqa: ANN401
         *,
         key: str,
+        day: date = DAY,
     ) -> PublicationResult:
         request = PublicationRequest(
             title=title,
             content=content_of(ContentFormat.MIXED, body=body, data=data),
             report_type=kind,
-            report_date=DAY,
+            report_date=day,
         )
         with ingest_unit_of_work(self.engine)() as unit:
             return unit.general_reports.publish(
@@ -124,7 +125,7 @@ class World:
                 principal_id=self.mine,
                 creator=self.creator,
                 idempotency_key=key,
-                recorded_at=CUTOFF + timedelta(minutes=60),
+                recorded_at=day_times(day).cutoff + timedelta(minutes=60),
                 correlation_id=issue_identifier(IdKind.CORRELATION),
                 audit_id=issue_identifier(IdKind.AUDIT),
                 content_store=self.large,
@@ -166,7 +167,7 @@ class World:
             DAY,
             run_id=RUN,
             projection_sha256=hashlib.sha256(raw).hexdigest(),
-            placements=[asdict(p) for p in composed.placements],
+            composed=composed,
         )
         registers = []
         for name in ("actions", "pulse"):

@@ -39,6 +39,7 @@ from my_pa.application.file_workspace import FileWorkspaceApplication
 from my_pa.application.meeting_prep import MAX_PLAN_DOCUMENT_BYTES
 from my_pa.application.prep_extraction import PrepExtractionBudget, PrepExtractionSweep
 from my_pa.application.service import ApplicationService
+from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.bootstrap.local_model import index_reader
 from my_pa.contracts.local_model import (
     JudgeRequest,
@@ -46,11 +47,14 @@ from my_pa.contracts.local_model import (
     LocalModelBadOutput,
     LocalModelUnavailable,
 )
+from my_pa.contracts.ports import NotebookMeetingInput
 from my_pa.contracts.v1.envelope import ResponseEnvelope
 from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability, permitted_purposes
 from my_pa.domain.identity.principal import Principal, PrincipalKind
+from my_pa.domain.meeting.notebook import NotebookMeeting
+from my_pa.domain.meeting.notebook_enriched import build_coded_notebook
 from my_pa.domain.meeting.prep import (
     MAX_BRIEF_CHARACTERS,
     PrepPlatform,
@@ -77,6 +81,7 @@ from tests.contract.test_meeting_mcp import _insert_partition
 from tests.contract.test_transport_parity import document
 from tests.database.communications_search_world import World as MailWorld
 from tests.database.test_embedding_chunks import MODEL, FakeModel, seed_task, sweeper
+from tests.meeting_notebook_fixtures import notebook_pdf
 
 pytestmark = pytest.mark.database
 
@@ -1197,6 +1202,35 @@ def test_a_brief_is_the_prep_verbatim_with_its_footer_and_the_items_stay_on_the_
     assert read["current_prep"]["gradability"] == "gradable"
     # WP-CITE: the read cites each evidence record; the write's answer does not.
     assert _uncited(read["runs"][0]["items"]) == run["items"]
+
+
+def test_the_notebook_worker_reads_a_coded_brief_with_the_digest_its_run_kept(
+    world: World,
+) -> None:
+    """MPI-NCS 1.0: the notebook is laid out from the exact brief the run sent."""
+    upcoming, prior = world.series()
+    coded = (Path(__file__).parents[1] / "fixtures/notebook_codes/harbor_standup.md").read_text()
+    world.ok("prep.run.submit", _submission(upcoming, prior, brief_markdown=coded))
+
+    def read() -> NotebookMeetingInput:
+        with ingest_unit_of_work(world.engine)() as unit:
+            row = unit.meeting_notebooks.meeting_input(world.mine, upcoming)
+        assert row is not None
+        return row
+
+    row = read()
+    assert row.prep_brief_sha256 == hashlib.sha256(coded.encode()).hexdigest()
+    assert row.prep_markdown is not None and row.prep_markdown != coded
+    layout = build_coded_notebook(
+        NotebookMeeting(row.meeting_id, row.title, row.start_at, row.end_at, row.timezone_name),
+        row.prep_markdown,
+        notebook_pdf().measure,
+        brief_sha256=row.prep_brief_sha256,
+    )
+    assert layout.pages[0].kind == "topics" and len(layout.section_pages) == 9
+    # The head decides: a later run without a brief has no digest.
+    world.ok("prep.run.submit", _submission(upcoming, prior))
+    assert read().prep_brief_sha256 is None
 
 
 def test_the_same_items_with_another_brief_are_a_new_run_and_the_same_pair_replays(

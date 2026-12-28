@@ -190,6 +190,9 @@ class NotebookLayout:
     subject: str
     pages: tuple[Page, ...]
     detail_pages: int
+    #: A brief with layout codes: what is not drawn as asked, and each section's first page.
+    warnings: tuple[str, ...] = ()
+    section_pages: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1033,9 +1036,16 @@ def _detail_pages(
 
 
 def build_regular_notebook(
-    meeting: NotebookMeeting, prep_markdown: str | None, measure: Measure
+    meeting: NotebookMeeting,
+    prep_markdown: str | None,
+    measure: Measure,
+    *,
+    marker: str | None = None,
 ) -> NotebookLayout:
-    """Section 5: page 1, page 2, the detail pages, two blank pages (total = 4 + detail)."""
+    """Section 5: page 1, page 2, the detail pages, two blank pages (total = 4 + detail).
+
+    `marker` is a short notice above the notes on page 1.
+    """
     markdown = NO_PREP_MARKDOWN if prep_markdown is None else prep_markdown
     sections = parse_prep(markdown)
     details = _detail_pages(
@@ -1052,7 +1062,7 @@ def build_regular_notebook(
             meeting,
             sections,
             pointer="Full prep on page 3.",
-            marker=None,
+            marker=marker,
             number=1,
             total=total,
             measure=measure,

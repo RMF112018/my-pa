@@ -65,6 +65,11 @@ each one decides, builds, checks, copies to the NAS and uploads:
   workspace store to `My PA/Notebooks/TBR Meetings/<name>.pdf`,
   before the upload, so a cloud failure never loses a notebook. A NAS failure
   is counted and never blocks the upload.
+* **Layout codes** (MPI-NCS 1.0): a prep whose brief carries `<!-- notebook:... -->`
+  codes is laid out by `domain.meeting.notebook_enriched`, from the exact brief its
+  prep run sent. One that cannot be laid out faithfully is `failed` with reason
+  `check` and one `meeting_notebooks.layout_held` line that says why; nothing is
+  uploaded until the prep changes. Its codes are never printed as text.
 
 Log lines carry closed codes, counts and Meeting ids only: never a title, an
 attendee, prep text or tool output.
@@ -103,6 +108,14 @@ from my_pa.domain.meeting.notebook import (
     NotebookLayout,
     NotebookMeeting,
     build_regular_notebook,
+)
+from my_pa.domain.meeting.notebook_enriched import (
+    CODES_VERSION,
+    NOT_THE_BRIEF_SENT,
+    ContentHoldError,
+    build_coded_notebook,
+    build_uncoded_notebook,
+    has_codes,
 )
 from my_pa.domain.source.registry import issue_identifier
 
@@ -174,7 +187,8 @@ def input_digest(
         "" if meeting.end_at is None else meeting.end_at.isoformat(),
         meeting.timezone_name,
         "\x00none" if meeting.prep_markdown is None else meeting.prep_markdown,
-        "",  # was the Field Notes digest: kept so delivered notebooks keep their digest
+        # Was the Field Notes digest: empty, so delivered notebooks keep their digest.
+        CODES_VERSION if has_codes(meeting.prep_markdown) else "",
     )
     for part in parts:
         data = part.encode("utf-8", "surrogatepass")
@@ -271,6 +285,8 @@ class BuiltNotebook:
     failures: tuple[str, ...]
     folder: str
     nas_path: str
+    #: Why a coded brief is in the standard layout; `None` for every other notebook.
+    fallback: str | None = None
 
     @property
     def target(self) -> str:
@@ -425,7 +441,12 @@ class MeetingNotebookDelivery:
     # ---- building --------------------------------------------------------------------
 
     def build(self, meeting: NotebookMeetingInput) -> BuiltNotebook:
-        """Lay out, render and check one notebook (pure apart from the renderer)."""
+        """Lay out, render and check one notebook (pure apart from the renderer).
+
+        A brief whose layout codes cannot be followed is built in the standard layout, and
+        `fallback` says why. Raises `ContentHoldError` only for a body that is not the one its
+        prep run sent.
+        """
         subject = NotebookMeeting(
             meeting_id=meeting.meeting_id,
             title=meeting.title,
@@ -434,7 +455,24 @@ class MeetingNotebookDelivery:
             timezone_name=meeting.timezone_name,
         )
         measure: Measure = self._pdf.measure
-        layout = build_regular_notebook(subject, meeting.prep_markdown, measure)
+        body, sent = meeting.prep_markdown, meeting.prep_brief_sha256
+        if body is None or not has_codes(body):
+            return self._rendered(build_regular_notebook(subject, body, measure))
+        try:
+            built = self._rendered(build_coded_notebook(subject, body, measure, brief_sha256=sent))
+            if not built.failures:
+                return built
+            reason = "layout_check"
+        except ContentHoldError as held:
+            if held.code == NOT_THE_BRIEF_SENT:
+                raise
+            reason = held.code
+        except Exception:
+            reason = "layout_error"
+        layout = build_uncoded_notebook(subject, body, measure, brief_sha256=sent)
+        return replace(self._rendered(layout), fallback=reason)
+
+    def _rendered(self, layout: NotebookLayout) -> BuiltNotebook:
         pdf = self._pdf.render(layout)
         failures = self._pdf.check(
             layout,
@@ -499,7 +537,31 @@ class MeetingNotebookDelivery:
         )
         if settled is not None:
             return settled
-        built = self.build(meeting)
+        try:
+            built = self.build(meeting)
+        except ContentHoldError as held:
+            return self._layout_held(principal_id, meeting, kind, digest, row, held.code, now)
+        except Exception:
+            # The layout is a function of the brief: an error in it would repeat every tick.
+            if not has_codes(meeting.prep_markdown):
+                raise
+            return self._layout_held(principal_id, meeting, kind, digest, row, "layout_error", now)
+        if built.fallback is not None:
+            self._log(
+                {
+                    "event": "meeting_notebooks.layout_fallback",
+                    "meeting_id": meeting.meeting_id,
+                    "reason": built.fallback,
+                }
+            )
+        if built.layout.warnings:
+            self._log(
+                {
+                    "event": "meeting_notebooks.layout_warnings",
+                    "meeting_id": meeting.meeting_id,
+                    "warnings": sorted(set(built.layout.warnings)),
+                }
+            )
         attempts = 0 if row is None or row.input_sha256 != digest else row.attempts
         if (
             not recheck
@@ -1005,6 +1067,56 @@ class MeetingNotebookDelivery:
                     ),
                 )
         return NotebookOutcome(meeting.meeting_id, f"skipped_{reason}", kind, reason)
+
+    def _layout_held(
+        self,
+        principal_id: str,
+        meeting: NotebookMeetingInput,
+        kind: NotebookDeliveryKind,
+        digest: str,
+        row: NotebookDeliveryRecord | None,
+        code: str,
+        now: datetime,
+    ) -> NotebookOutcome:
+        """Record that this brief gets no notebook; the same inputs are not tried again.
+
+        What the ledger knows of a document already in the cloud is kept.
+        """
+        created = now if row is None else row.created_at
+        fresh = NotebookDeliveryRecord(
+            meeting_id=meeting.meeting_id,
+            prep_version_number=meeting.prep_version_number,
+            kind=kind,
+            status=NotebookDeliveryStatus.FAILED,
+            reason_code="check",
+            pdf_sha256=None,
+            page_count=None,
+            remote_path=None,
+            attempts=0,
+            next_attempt_at=None,
+            delivered_at=None,
+            created_at=created,
+            updated_at=max(now, created),
+            input_sha256=digest,
+        )
+        if row is not None and row.remote_id is not None:
+            fresh = replace(
+                fresh,
+                remote_path=row.remote_path,
+                remote_id=row.remote_id,
+                remote_version=row.remote_version,
+                remote_modified_client=row.remote_modified_client,
+            )
+        with self._unit_of_work() as unit:
+            unit.meeting_notebooks.save_delivery(principal_id, fresh)
+        self._log(
+            {
+                "event": "meeting_notebooks.layout_held",
+                "meeting_id": meeting.meeting_id,
+                "reason": code,
+            }
+        )
+        return NotebookOutcome(meeting.meeting_id, "failed_check", kind, "check", code)
 
     def _save(
         self,

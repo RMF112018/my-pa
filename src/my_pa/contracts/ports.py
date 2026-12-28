@@ -18816,6 +18816,7 @@ class NotebookMeetingInput:
     not listed. `prep_version_number` is the
     current prep head's number, 0 when the Meeting has no prep (the spec's
     fallback markdown is used and `prep_markdown` is `None`).
+    `prep_brief_sha256` is the digest its prep run kept of the brief it sent.
     """
 
     meeting_id: str
@@ -18827,6 +18828,7 @@ class NotebookMeetingInput:
     attendee_emails: tuple[str | None, ...]
     prep_version_number: int
     prep_markdown: str | None = field(repr=False, default=None)
+    prep_brief_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

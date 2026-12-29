@@ -324,6 +324,8 @@ _NEGATED: Final = re.compile(
     r"\b(?:not|never|cannot|no(?!\.|\s*\d)"
     r"|(?:ca|wo|do|does|did|is|was|are|were|has|have|had|should|could|would)n['\u2019]?t)\b"
 )
+#: Beginnings that turn a word into its opposite.
+_OPPOSITE: Final = ("un", "dis", "in", "im", "ir", "non", "non-")
 #: How alike two readings of one free note are.
 _NEAR: Final = 0.8
 #: What a row has one of: writing it again takes the place of what was there.
@@ -480,8 +482,12 @@ def _nearly_same(one: str, other: str) -> bool:
 def same_words(one: str, other: str) -> bool:
     """Whether two notes are the same words and numbers, but for a letter or a mark.
 
-    A "not" more or less is no letter: it says the opposite.
+    A "not" more or less is no letter, nor is "unapproved" for "approved": it says the opposite.
     """
+    words = [set(re.findall(r"[\w'\u2019-]+", _plain(text))) for text in (one, other)]
+    only = (words[0] - words[1], words[1] - words[0])
+    if any(p + a == b or p + b == a for p in _OPPOSITE for a in only[0] for b in only[1]):
+        return False
     numbers = [re.findall(r"\d+", text) for text in (one, other)]
     negated = [len(_NEGATED.findall(_plain(text))) for text in (one, other)]
     return numbers[0] == numbers[1] and negated[0] == negated[1] and _nearly_same(one, other)

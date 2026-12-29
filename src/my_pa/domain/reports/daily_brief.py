@@ -23,7 +23,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
 from typing import Any, Final, NoReturn
@@ -55,6 +55,7 @@ from my_pa.domain.reports.daily_candidates import (
     inventory,
     read_ledger,
     thread_counts,
+    unknown_arrival,
     unsettled,
 )
 from my_pa.domain.reports.daily_feedback import (
@@ -638,16 +639,39 @@ _DAY_FIELDS: Final = frozenset(
 )
 
 
-def _covered(said: Mapping[str, Any], ledger: Ledger | None) -> Coverage:
+def _covered(said: Mapping[str, Any], ledger: Ledger | None, earlier: Ledger | None) -> Coverage:
     """What the day says it covered. A candidate that is not settled makes it incomplete,
-    whatever the day says: it may be anything, the owner's own action too."""
+    whatever the day says: it may be anything, the owner's own action too. So does a lane that
+    was not read to its end, and a ledger not compared with the one it was made on. A candidate
+    of unknown arrival was read; the day only says so."""
     covered = Coverage(**{**said, "gaps": tuple(said["gaps"])})
-    if ledger is None or not (left := unsettled(ledger)):
+    if ledger is None:
         return covered
-    many = sum(left.values())
-    lanes = ", ".join(f"{lane.replace('_', ' ').lower()} {count}" for lane, count in left.items())
-    gap = f"{many} item{'s' if many > 1 else ''} found and not settled yet ({lanes})."
-    return Coverage(actions=False, replies=False, others=False, gaps=(*covered.gaps, gap))
+
+    def items(found: Mapping[str, int]) -> tuple[str, str]:
+        many = sum(found.values())
+        lanes = ", ".join(f"{_lane(lane)} {count}" for lane, count in found.items())
+        return f"{many} item{'s' if many > 1 else ''}", lanes
+
+    gaps = []
+    if left := unsettled(ledger):
+        many, lanes = items(left)
+        gaps.append(f"{many} found and not settled yet ({lanes}).")
+    if short := [lane for lane in LANES if lane not in ledger.enumerated]:
+        gaps.append(f"Not read to the end: {', '.join(map(_lane, short))}.")
+    if ledger.basis and (earlier is None or earlier.digest != ledger.basis):
+        gaps.append("The items were not compared with those of the day before.")
+    if gaps:
+        covered = Coverage(actions=False, replies=False, others=False, gaps=(*covered.gaps, *gaps))
+    if undated := unknown_arrival(ledger):
+        many, lanes = items(undated)
+        said_ = f"{many} used without knowing when received ({lanes})."
+        covered = replace(covered, gaps=(*covered.gaps, said_))
+    return covered
+
+
+def _lane(name: str) -> str:
+    return name.replace("_", " ").lower()
 
 
 def next_day(
@@ -683,6 +707,7 @@ def next_day(
         roster=said["roster"],
     )
     ledger: Ledger | None = None
+    before = None if earlier is None else read_ledger(earlier)
     if "candidates" in said:
         # The lanes' own ledger: what the day states of it is counted, never taken as said.
         ledger = read_ledger(said["candidates"])
@@ -692,9 +717,9 @@ def next_day(
             or said["threads"] != thread_counts(ledger)
         ):
             _hold("candidates_do_not_add_up")
-        if earlier is not None:
-            follows(read_ledger(earlier), ledger)
-    elif earlier is not None:
+        if before is not None:
+            follows(before, ledger)
+    elif before is not None:
         _hold("candidates_missing")
     measure = cache(measure)  # the opening is drawn until it fits, with the same words
     lanes = check_inventory(
@@ -714,7 +739,7 @@ def next_day(
 
     made = plan(
         register,
-        coverage=_covered(said["coverage"], ledger),
+        coverage=_covered(said["coverage"], ledger, before),
         threads=said["threads"],
         lanes=lanes,
         pulse=said["pulse"],

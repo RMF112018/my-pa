@@ -12,6 +12,7 @@ from typing import Final
 
 import pytest
 
+from my_pa.application.communications_search import MAX_COVERAGE_ITEMS, _Cutoff
 from my_pa.domain.communications.availability import (
     Eligibility,
     SnapshotClocks,
@@ -179,3 +180,15 @@ def test_messages_that_name_no_conversation_are_each_their_own() -> None:
     corpus = [_copy(n, native=True, conversation_id=None) for n in range(3)]
     ledger = reconcile_exports([*corpus, _copy(9)], cutoff=CUTOFF, range_covered=True)
     assert ledger.conversations == 4
+
+
+def test_the_newest_unproven_batches_are_named_and_the_rest_counted() -> None:
+    first = datetime(2027, 2, 1, tzinfo=UTC)
+    clocks = {
+        f"b{n:02}": SnapshotClocks(f"b{n:02}", first + timedelta(hours=60 - n), None, None)
+        for n in range(60)
+    }
+    known = _Cutoff(first + timedelta(days=30), clocks).as_known()
+    assert known.batches == {"unproven": 60}
+    # Seen last, named last: b19 down to b00.
+    assert known.unproven == tuple(f"b{n:02}" for n in range(MAX_COVERAGE_ITEMS - 1, -1, -1))

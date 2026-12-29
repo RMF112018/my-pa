@@ -408,7 +408,10 @@ applied and `report_notebook_deliveries` has delivered days.
   * words that a clear note replaced on the row: asked in one report, then no more;
   * a request to somebody unknown: only by asking somebody for the same thing;
   * a wiped note: by "done" or "no longer needed", or when a later reading finds it again;
-  * words on an action that is over: asked in one report more, as it has no row to answer on;
+  * words on an action that is over: asked in one report more, as it has no row to answer on.
+    Not so what was written or wiped after the note that ended the action: a wiped "Done", or
+    "Done" changed to "not approved", is asked until the action is closed on its own evidence,
+    the words are back, or "done" is written again;
   * unread ink: only when it is read or wiped. Ink beside the rows is read by a note beside
     them, a row's ink by a note on that row. When a page that could not be read is read, each
     row with ink and no words gets a question of its own. The same words as before count too.

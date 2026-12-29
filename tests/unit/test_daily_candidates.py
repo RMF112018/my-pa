@@ -33,6 +33,7 @@ from my_pa.domain.reports.daily_candidates import (
     read_ledger,
     settle,
     thread_counts,
+    unknown_arrival,
     unsettled,
 )
 from tests.daily_accountability_fixtures import DAY, empty_register, item, said
@@ -208,11 +209,10 @@ def test_what_is_not_seen_is_never_closed() -> None:
 def test_late_and_older_versions_do_not_replace_the_ledgers() -> None:
     ledger, seen = _first_day()
     cutoff = CUTOFF + timedelta(days=1)
-    for at in (None, cutoff.isoformat()):
-        seen[320] = _seen(seen[320].candidate, MAIL, "v2", at)
-        work = _plan(ledger, seen, days=1)
-        assert work.next_day == (seen[320].candidate,)
-        assert seen[320].candidate not in work.read
+    seen[320] = _seen(seen[320].candidate, MAIL, "v2", cutoff.isoformat())
+    work = _plan(ledger, seen, days=1)
+    assert work.next_day == (seen[320].candidate,)
+    assert seen[320].candidate not in work.read
     seen[320] = _seen(
         seen[320].candidate, MAIL, "v2", (cutoff - timedelta(microseconds=1)).isoformat()
     )
@@ -220,6 +220,27 @@ def test_late_and_older_versions_do_not_replace_the_ledgers() -> None:
     older = (CUTOFF - timedelta(days=3)).isoformat()
     seen[320] = _seen(seen[320].candidate, MAIL, "v0", older)
     assert _plan(ledger, seen, days=1).older == (seen[320].candidate,)
+
+
+def test_what_arrived_nobody_knows_when_is_read_and_said() -> None:
+    """The owner's decision of 2026-12-29: kept, and the report says that it is not known."""
+    ledger, seen = _first_day()
+    names = [seen[320].candidate, "meeting-new"]
+    seen[320] = replace(seen[320], version="v2", readable_by=None)
+    seen.append(_seen("meeting-new", MEETINGS, at=None))
+    work = _plan(ledger, seen, days=1)
+    assert (work.next_day, [work.read[name] for name in names]) == ((), ["changed", "new"])
+    found = [
+        Finding(names[0], "irrelevant", (), "Another job."),
+        Finding("meeting-new", "new", ("OB-new",)),
+    ]
+    after = _next(ledger, work, found)
+    assert unknown_arrival(after) == {MAIL: 1, MEETINGS: 1}
+    assert read_ledger(json.loads(json.dumps(ledger_document(after)))) == after
+    # Read and settled, it is said on that day only; a known version after it is a change.
+    assert unknown_arrival(_next(after, _plan(after, seen, days=2), [], 2)) == {}
+    seen[320] = replace(seen[320], version="v3", readable_by=EARLY)
+    assert _plan(after, seen, days=2).read[names[0]] == "changed"
 
 
 def test_closed_and_opened_again_on_later_evidence() -> None:
@@ -287,6 +308,9 @@ def test_a_ledger_that_lost_something_since_an_earlier_day_is_refused() -> None:
         ({"thread_class": "done"}, "wrong_fields"),
         ({"disposition": "done"}, "wrong_fields"),
         ({"readable_by": "yesterday"}, "bad_date"),
+        ({"basis": None}, "wrong_fields"),
+        ({"enumerated": "MEETINGS"}, "wrong_fields"),
+        ({"enumerated": [1]}, "wrong_fields"),
         ({"due": "soon"}, "bad_date"),
         ({"read_on": 3}, "bad_date"),
     ],
@@ -416,6 +440,48 @@ def test_an_older_report_without_a_ledger_is_read_as_before() -> None:
         _day(said([item("HB-A")]), earlier=ledger_document(EMPTY))
     register, _ = _day(said([item("HB-A")]))
     assert [one.id for one in register.items] == ["HB-A"]
+
+
+def _shown(ledger: Ledger, **more: Any) -> str:  # noqa: ANN401
+    _, made = _day(_reported(ledger), **more)
+    return json.dumps(made.projection)
+
+
+_BOTH: Final = [Finding("m1", "new", ("HB-m",)), Finding("r1", "new", ("HB-r",))]
+
+
+def test_a_day_is_complete_only_when_its_ledger_says_so() -> None:
+    """N4: a lane not read to its end, no earlier ledger to compare with, an unknown arrival."""
+    seen = [_seen("m1", MEETINGS), _seen("r1", CONTROLS)]
+    complete = "all six research lanes, complete"
+    first = settle(EMPTY, _plan(EMPTY, seen), _BOTH, day=DAY, expected=EMPTY.digest)
+    assert first.basis == "" and complete in _shown(first)  # nothing to compare the first with
+
+    some = [lane for lane in LANES if lane != MEETINGS]
+    short = settle(
+        EMPTY, _plan(EMPTY, seen, enumerated=some), _BOTH, day=DAY, expected=EMPTY.digest
+    )
+    shown = _shown(short)
+    assert "Not complete: Not read to the end: meetings." in shown and complete not in shown
+
+    start = Ledger("2027-02-01")
+    prior = settle(start, _plan(start, seen), _BOTH, day=DAY - _A_DAY, expected=start.digest)
+    ledger = settle(prior, _plan(prior, seen), [], day=DAY, expected=prior.digest)
+    assert complete in _shown(ledger, earlier=ledger_document(prior))
+    other = replace(prior, lines=prior.lines[:1])  # not the ledger it was made on
+    for more in ({}, {"earlier": ledger_document(other)}):
+        shown = _shown(ledger, **more)
+        assert "The items were not compared with those of the day before." in shown
+        assert complete not in shown
+
+    undated = [replace(seen[0], readable_by=None), seen[1]]
+    ledger = settle(EMPTY, _plan(EMPTY, undated), _BOTH, day=DAY, expected=EMPTY.digest)
+    shown = _shown(ledger)
+    assert "1 item used without knowing when received (meetings 1)." in shown
+    assert complete not in shown
+
+
+_A_DAY: Final = timedelta(days=1)
 
 
 def test_the_report_compares_its_ledger_with_the_earlier_one() -> None:

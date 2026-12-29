@@ -155,7 +155,6 @@ from my_pa.domain.meeting.model import (
     MeetingStatus,
     MeetingTimeScope,
 )
-from my_pa.domain.meeting.notebook_reads import NotebookReadStatus
 from my_pa.domain.meeting_sync.model import ProviderBindingState, ProviderEventIdFormat
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
@@ -1948,6 +1947,7 @@ class SqlMeetingRepository(MeetingRepository):
             meeting_transcripts,
             meeting_notebook_reads,
         )
+        newer = cast(Table, reads.alias("newer"))
         rows = self._connection.execute(
             principal_scoped(
                 select(
@@ -1963,10 +1963,22 @@ class SqlMeetingRepository(MeetingRepository):
                     ),
                     later(
                         reads,
-                        # Whatever became of the read: its ink is not in the notes.
-                        reads.c.status != NotebookReadStatus.APPENDED.value,
+                        # Whatever became of the read: its ink is not in the notes. One that
+                        # is stale now may have been added before.
+                        reads.c.appended_at.is_(None),
                         reads.c.created_at < known_before,
-                        each=reads.c.document_id,
+                        # A notebook is read whole each time: only the newest read counts.
+                        ~(
+                            select(literal(1))
+                            .where(
+                                matching_partition_criterion(newer, reads),
+                                newer.c.remote_path == reads.c.remote_path,
+                                newer.c.version > reads.c.version,
+                                newer.c.created_at < known_before,
+                            )
+                            .exists()
+                        ),
+                        each=reads.c.remote_path,
                     ).label("ink"),
                 ),
                 meetings,

@@ -97,7 +97,7 @@ python scripts/build_daily_brief_kit.py --out kit.zip --fonts FONT_DIR --revisio
 Each morning, in this order:
 
 ```text
-python daily_brief_producer.py plan DAY --accountability SYNTHESIS.json --register PRIOR_REGISTER.json --feedback FILE --out DIR
+python daily_brief_producer.py plan DAY --accountability SYNTHESIS.json --register PRIOR_REGISTER.json --ledger PRIOR_LEDGER.json --feedback FILE --out DIR
 python daily_brief_producer.py body DAY --projection DIR/PROJECTION.json --run-id RUN --out DIR
 python daily_brief_producer.py ready DAY --facts FACTS.json --preflight DIR/PREFLIGHT.json --root DAYS/DAY --out DIR
 ```
@@ -108,6 +108,12 @@ a conflict and not overwritten. Give `--feedback` once for **every** `feedback-*
 `My PA/Notebooks/Annotated/*/TBR Daily Executive Briefing*/`, of all days: a note already used is known
 by its key and does nothing twice. The accountability document must answer each new note
 (`confirms`, `contradicts` or `no_evidence`); an unanswered one refuses the day.
+
+`--ledger` is the candidate ledger of the day before. Leave it out only on the first day.
+`plan` compares the two, so that no candidate goes missing unseen; a day made on an earlier
+ledger that `plan` was not given, or was given another one, is delivered as "Not complete".
+So is a day with a lane not read to its end, with candidates not settled, or with a candidate
+used although nobody knows when it arrived; each is named on the page.
 
 The zip is reproducible and holds only the composer, gate, layout, renderer, two fonts and
 `daily_brief_producer.py`. **Build it from the commit that is deployed**: another composer or

@@ -328,9 +328,9 @@ class AsKnown:
     withheld: tuple[Withheld, ...] = ()
     #: Search, first page only: messages of the range whose earlier text is no longer held.
     text_unavailable: int | None = None
-    #: Read: messages whose text is now stored from a later copy. A copy readable before
-    #: the cutoff named the same body by digest; whether it also showed the text (an export
-    #: may withhold a body) is not stored.
+    #: Read, and a search's own page: messages whose text is now stored from a later copy.
+    #: A copy readable before the cutoff named the same body by digest; whether it also
+    #: showed the text (an export may withhold a body) is not stored.
     text_by_digest: tuple[str, ...] = ()
     #: Coverage: the last covered second reached from the range's start without a gap.
     complete_through: datetime | None = None
@@ -878,6 +878,14 @@ class _Cutoff:
         """What may be used. A batch committed after the clocks were read is not on it."""
         return tuple(s for s in sorted(self.clocks) if self.of(s) is Eligibility.BEFORE)
 
+    def by_digest(self, messages: Iterable[CommunicationMessageRecord]) -> tuple[str, ...]:
+        """Those whose text is stored from a copy that was not readable before the cutoff."""
+        return tuple(
+            message.message_id
+            for message in messages
+            if self.of(message.projection.text_snapshot_id) is not Eligibility.BEFORE
+        )
+
     def as_known(self, **found: object) -> AsKnown:
         batches = _counted(self.of(s).value for s in self.clocks)
         unproven = sorted(
@@ -1096,6 +1104,9 @@ class CommunicationsReads:
                         to_utc=normalized.to_utc,
                     )
                 )
+            if as_known is not None and cutoff is not None and page:
+                stored = repository.list_messages(principal_id, [row.message_id for row in page])
+                as_known = replace(as_known, text_by_digest=cutoff.by_digest(stored))
             statuses = self._statuses(
                 repository.list_status_views(principal_id, [row.message_id for row in page])
                 if page and state.state != STATUS_NOT_COMPUTED and cutoff is None
@@ -1296,11 +1307,7 @@ class CommunicationsReads:
             withheld.append(Withheld(message.message_id, reason, tuple(exports)))
         return known, cutoff.as_known(
             withheld=tuple(withheld),
-            text_by_digest=tuple(
-                message.message_id
-                for message in known
-                if cutoff.of(message.projection.text_snapshot_id) is not Eligibility.BEFORE
-            ),
+            text_by_digest=cutoff.by_digest(known),
         )
 
     def _assemble(
@@ -1931,6 +1938,7 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
         **_as_known(
             found,
             text_unavailable=None if found is None else found.text_unavailable,
+            text_by_digest=[] if found is None else list(found.text_by_digest),
             as_of_now=list(_AS_OF_NOW),
         ),
     }

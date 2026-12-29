@@ -94,7 +94,7 @@ With the optional `known_before` (an ISO-8601 instant with an offset) the notes 
 transcript are the newest versions stored strictly before it, and each Meeting adds
 `availability`: its state (`ready`, `notes_only`, `transcript_only`, `after_cutoff`,
 `handwriting_pending`, `cancelled`, `not_ended`, `nothing_recorded`), how many later
-versions and unread pages there are, and who can supply what is missing. An empty record
+versions there are and how many notebooks whose newest handwriting is not in the notes, and who can supply what is missing. An empty record
 never says that a Meeting was not held. A Meeting stores no earlier schedule:
 `schedule.as_known` is `false` when its row changed at or after the instant.
 

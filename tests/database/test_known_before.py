@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine, insert, select, text
+from sqlalchemy import Engine, delete, insert, select, text
 
 from my_pa.application.communications_exports import Export, reconcile_range
 from my_pa.application.communications_search import (
@@ -128,6 +128,21 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
         {"after_cutoff": 1, "before_cutoff": 1},
     )
     assert all(one.status is None for one in answer.results)
+    # A search names those of its page whose text is stored from the later copy.
+    same = {mail.id_of(n) for n in range(10)}
+    named: set[str] = set()
+    fields: dict[str, Any] = {"collapse": "none", "limit": 50, "known_before": cutoff}
+    page = mail.reads().search(P, SearchRequest(**fields))
+    while True:
+        block = search_payload(page)["as_known"]
+        assert isinstance(block, dict)
+        here = set(block["text_by_digest"])
+        assert here == same & {one.message_id for one in page.results}
+        named |= here
+        if page.next_cursor is None:
+            break
+        page = mail.reads().search(P, SearchRequest(**fields, cursor=page.next_cursor))
+    assert named == same
     # The same cutoff to the microsecond: at the moment of proof it is not proven before.
     assert mail.everything(known_before=proven)[0] == []
 
@@ -435,6 +450,43 @@ def test_a_meeting_with_nothing_says_whom_to_ask(world: World) -> None:
     assert one["availability"]["state"] == "nothing_recorded"
     assert one["availability"]["next_probe"]
     assert one["availability"]["pending_handwriting"] == 0
+
+
+def test_only_the_newest_reading_of_a_notebook_can_be_pending(world: World) -> None:
+    """N2: a second round of handwriting makes the first reading stale, also an added one."""
+    meeting = world.meeting()
+    later = datetime(2026, 12, 5, 15, tzinfo=UTC)
+    first = _read_of(world, meeting, "appended") | {"status": "stale"}
+    second = _read_of(world, meeting, "pending") | {
+        "read_id": "nbrd_aaaa0002aaaa0002",
+        "version": 2,
+        "created_at": later,
+        "updated_at": later,
+    }
+    added = {
+        name: value
+        for name, value in _read_of(world, meeting, "appended").items()
+        if name == "status" or name.startswith("appended_")
+    }
+
+    def pending(rows: list[dict[str, Any]], known_before: str) -> int:
+        with world.engine.begin() as connection:
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
+            connection.execute(delete(meeting_notebook_reads))
+            for row in rows:
+                connection.execute(insert(meeting_notebook_reads).values(row))
+        asked = {"meeting_ids": [meeting], "known_before": known_before}
+        (one,) = world.ok(RECORD, asked)["meetings"]
+        return int(one["availability"]["pending_handwriting"])
+
+    before, after = "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z"
+    assert pending([first, second], after) == 1  # the new handwriting
+    assert pending([first, second], before) == 0  # the first was added, though stale now
+    assert pending([first, second | added], after) == 0
+    # The first was never added: pending until the second reading, which holds its ink too.
+    bare = _read_of(world, meeting, "stale")
+    assert pending([bare, second | added], before) == 1
+    assert pending([bare, second | added], after) == 0
 
 
 def _read_of(world: World, meeting: str, status: str) -> dict[str, Any]:

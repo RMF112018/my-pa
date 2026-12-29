@@ -14,8 +14,9 @@ It refuses, with a closed code, what must not happen quietly: a settled candidat
 proof or reason, an obligation that a candidate loses, two candidates joined without saying
 why they are the same, and a ledger that somebody else has moved on (`expected`).
 
-A candidate nobody sees any more is `not_observed`, never resolved. One whose source was not
-proven readable before the cutoff waits for the next day.
+A candidate nobody sees any more is `not_observed`, never resolved. One whose source came at or
+after the cutoff waits for the next day. One whose arrival nobody knows is read and kept, and
+the ledger says so (owner decision of 2026-12-29); so it does of a lane not read to its end.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ __all__ = [
     "read_ledger",
     "settle",
     "thread_counts",
+    "unknown_arrival",
     "unsettled",
 ]
 
@@ -100,7 +102,8 @@ class Line:
     candidate: str
     lane: str
     version: str
-    readable_by: str
+    #: `None`: when it arrived is not known.
+    readable_by: str | None
     disposition: str
     obligations: tuple[str, ...] = ()
     reason: str = ""
@@ -117,6 +120,10 @@ class Line:
 class Ledger:
     day: str
     lines: tuple[Line, ...] = ()
+    #: The digest of the ledger it was settled on; empty when that one held nothing.
+    basis: str = ""
+    #: The lanes that were read to their end that day.
+    enumerated: tuple[str, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -140,10 +147,12 @@ class Work:
     not_observed: tuple[str, ...]
     #: On the ledger, not seen, in a lane that was not: that says nothing about them.
     unknown: tuple[str, ...]
-    #: Not proven readable before the cutoff: for the next day.
+    #: Readable only at or after the cutoff: for the next day.
     next_day: tuple[str, ...]
     #: An older version than the ledger's, arriving late: the newer one stands.
     older: tuple[str, ...]
+    #: The lanes read to their end.
+    enumerated: tuple[str, ...] = ()
 
 
 def _moment(value: str, where: str) -> datetime:
@@ -178,13 +187,15 @@ def plan(
         line = before.get(name)
         if line is not None and line.lane != one.lane:
             _refuse("candidate_changed_its_lane", name)
-        if one.readable_by is None or _moment(one.readable_by, name) >= cutoff:
+        at = None if one.readable_by is None else _moment(one.readable_by, name)
+        if at is not None and at >= cutoff:
             next_day.append(name)
             continue
         if line is None:
             why = "new"
         elif one.version != line.version:
-            if _moment(one.readable_by, name) < _moment(line.readable_by, name):
+            # Which of two came first is known only when both arrivals are.
+            if at and line.readable_by and at < _moment(line.readable_by, name):
                 older.append(name)
                 continue
             why = "changed"
@@ -206,6 +217,7 @@ def plan(
         unknown=tuple(line.candidate for line in missing if line.lane not in enumerated),
         next_day=tuple(next_day),
         older=tuple(older),
+        enumerated=tuple(sorted(set(enumerated))),
     )
 
 
@@ -276,7 +288,7 @@ def settle(
         if one is None and line is not None and work.read[name] == "overlap":
             continue  # settled and unchanged: only the second look is missing
         if one is None:
-            waiting = line or Line(name, seen.lane, seen.version, str(seen.readable_by), "waiting")
+            waiting = line or Line(name, seen.lane, seen.version, seen.readable_by, "waiting")
             if waiting.disposition != "held":
                 # Its source has changed: no longer settled, and what settled it is not
                 # shown for the new version. Its obligations stay.
@@ -293,7 +305,7 @@ def settle(
             name,
             seen.lane,
             seen.version,
-            str(seen.readable_by),
+            seen.readable_by,
             one.disposition,
             one.obligations,
             one.reason,
@@ -307,7 +319,12 @@ def settle(
         if before[name].disposition not in ("resolved", "irrelevant"):
             lines[name] = replace(before[name], disposition="not_observed")
     _joined(lines.values(), before)
-    return Ledger(day.isoformat(), tuple(lines[name] for name in sorted(lines)))
+    return Ledger(
+        day.isoformat(),
+        tuple(lines[name] for name in sorted(lines)),
+        basis=prior.digest if prior.lines else "",
+        enumerated=work.enumerated,
+    )
 
 
 def _joined(lines: Collection[Line], before: Mapping[str, Line]) -> None:
@@ -349,6 +366,16 @@ def thread_counts(ledger: Ledger) -> dict[str, int]:
 def unsettled(ledger: Ledger) -> dict[str, int]:
     """Per lane, how many candidates are held, not read yet or not seen any more."""
     found = Counter(line.lane for line in ledger.lines if line.disposition in _UNSETTLED)
+    return dict(sorted(found.items()))
+
+
+def unknown_arrival(ledger: Ledger) -> dict[str, int]:
+    """Per lane, how many candidates were read that day though nobody knows when they arrived."""
+    found = Counter(
+        line.lane
+        for line in ledger.lines
+        if line.readable_by is None and line.read_on == ledger.day
+    )
     return dict(sorted(found.items()))
 
 
@@ -404,6 +431,8 @@ def ledger_document(ledger: Ledger) -> dict[str, Any]:
     return {
         "schema": LEDGER_SCHEMA,
         "operating_date": ledger.day,
+        "basis": ledger.basis,
+        "enumerated": list(ledger.enumerated),
         "candidates": [asdict(line) for line in ledger.lines],
     }
 
@@ -411,14 +440,21 @@ def ledger_document(ledger: Ledger) -> dict[str, Any]:
 def read_ledger(value: object) -> Ledger:
     if not isinstance(value, Mapping) or value.get("schema") != LEDGER_SCHEMA:
         _refuse("another_ledger")
-    if set(value) != {"schema", "operating_date", "candidates"}:
+    if set(value) != {"schema", "operating_date", "basis", "enumerated", "candidates"}:
         _refuse("wrong_fields")
-    if not isinstance(value["candidates"], list):
+    lanes = value["enumerated"]
+    if (
+        not isinstance(value["candidates"], list)
+        or not isinstance(value["basis"], str)
+        or not isinstance(lanes, list)
+        or not all(isinstance(lane, str) for lane in lanes)
+    ):
         _refuse("wrong_fields")
     lines = [_line(one) for one in value["candidates"]]
     if len({line.candidate for line in lines}) != len(lines):
         _refuse("candidate_named_twice")
-    return Ledger(_day(value["operating_date"], "operating_date"), tuple(lines))
+    day = _day(value["operating_date"], "operating_date")
+    return Ledger(day, tuple(lines), value["basis"], tuple(lanes))
 
 
 def _day(value: object, where: str) -> str:
@@ -429,8 +465,7 @@ def _day(value: object, where: str) -> str:
 
 
 _TEXTS: Final = frozenset(
-    {"candidate", "lane", "version", "readable_by", "disposition", "reason", "probe"}
-    | {"same_because"}
+    {"candidate", "lane", "version", "disposition", "reason", "probe"} | {"same_because"}
 )
 
 
@@ -449,7 +484,8 @@ def _line(one: object) -> Line:
         or waited < 0
     ):
         _refuse("wrong_fields", name)
-    _moment(one["readable_by"], name)
+    if one["readable_by"] is not None:
+        _moment(one["readable_by"], name)
     for field in ("due", "read_on"):
         if one[field] is not None:
             _day(one[field], name)

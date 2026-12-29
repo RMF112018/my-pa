@@ -719,6 +719,7 @@ def advance(
     earlier = {item.id: item for item in prior.items}
     items, late = _researched(earlier, proposals, rechecks or {}, cutoff)
     outcomes: list[Outcome] = []
+    ended: dict[str, datetime] = {}  # by a note of this report: the action, and when it was read
     done = list(prior.notes)
     read = sorted((note_of(value) for value in notes), key=lambda note: note.order)
     in_time = [note for note in read if _moment(note.available_at, note.key) < cutoff]
@@ -788,6 +789,8 @@ def advance(
                 after.state if after.state != before.state else "", change
             )
             after = replace(after, change=change, change_said=said)
+        if before.is_open and not after.is_open:
+            ended[note.item] = _moment(note.available_at, note.key)
         items[note.item] = after
         items |= {one.id: one for one in new if one.id not in items}
         outcomes.append(Outcome(note, new[0].id if new else note.item, result, said))
@@ -804,7 +807,7 @@ def advance(
         stamped,
         tuple(done),
         tuple(outcomes),
-        asked=_asked_still(prior.asked, outcomes, answers, in_time, items),
+        asked=_asked_still(prior.asked, outcomes, answers, in_time, items, ended),
         next_day=tuple(late),
         not_taken_up=tuple(name for name in prior.next_day if name not in {*items, *late}),
     )
@@ -825,14 +828,16 @@ def _asked_still(
     answers: Mapping[str, Mapping[str, Any]],
     read: Sequence[Note],
     items: Mapping[str, Obligation],
+    ended: Mapping[str, datetime],
 ) -> tuple[Outcome, ...]:
     """The open questions: until a lane shows the answer, or a later note gives it.
 
     A later note gives it when it names the question, or when it answers it (`_gives`). Where
     that cannot be told the question stays: asked once too often is better than never. One whose
     words another note replaced is asked in one report, and then no more. So is one on an action
-    that is over, which has no row to answer on any more; not ink that nobody read, which is
-    still on its page to be read or wiped.
+    that is over, which has no row to answer on any more. Not so ink that nobody read, which is
+    still on its page to be read or wiped, nor what the owner wrote or wiped after the note
+    that ended the action: that may take the note back, and silence must not decide it.
 
     `read` is every reading in time. Words read before are no new note, but reading them again
     can settle a question all the same."""
@@ -851,8 +856,12 @@ def _asked_still(
     } | {key for note in read for key in note.value.get("replaces", ())}
 
     def over(question: Note) -> bool:
-        item = items.get(question.item or "")
-        return item is not None and not item.is_open and question.reason not in UNREAD
+        name = question.item or ""
+        if name not in items or items[name].is_open or question.reason in UNREAD:
+            return False
+        if items[name].state == "closed":  # on its own evidence, whatever the notes say
+            return True
+        return name in ended and _moment(question.available_at, question.key) <= ended[name]
 
     def last(one: Outcome) -> Outcome:
         return replace(one, note=replace(one.note, value={**one.note.value, _ONCE: True}))

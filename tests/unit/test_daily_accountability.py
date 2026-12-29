@@ -752,6 +752,44 @@ def test_a_question_on_an_action_that_is_over_is_asked_once_more(directive: str)
     assert [one.note.key for one in _next(kept, 3).asked] == [ink.key]
 
 
+def test_a_note_that_ended_an_action_can_still_be_taken_back() -> None:
+    """N1: silence does not decide against the owner's last mark."""
+    for words in ("Done", "no longer needed"):
+        first, one = _fed(1, {1: (_ROW, None)}, {1: [_entry(words, "1")]})
+        _, wiped = _fed(2, {1: ([], _ROW)}, {}, earlier=(first,))
+        _, changed = _fed(
+            2, {1: (_ROW, _ROW)}, {1: [_entry("not approved", "1")]}, earlier=(first,)
+        )
+        assert {note.reason for note in changed} == {"in_doubt", "erased"}
+        for after in (wiped, changed):
+            later = [replace(n, available_at="2027-02-10T23:00:00+00:00") for n in after]
+            start = _on(read_register(empty_register()), 0, _MINE)
+            day = _next(_next(start, 1, *one), 2, *later)
+            assert not day.items[0].is_open and len(day.asked) == len(after)
+            for days in (3, 4, 9):
+                day = _next(read_register(json.loads(json.dumps(register_document(day)))), days)
+                assert len(day.asked) == len(after), (words, days)
+            # Proof of its own ends it: the action is closed, whatever the notes say.
+            closed = item(
+                "HB-A",
+                kind="personal_action",
+                state="closed",
+                closure={"proof": "sent_item", "evidence": "Your mail of Feb. 11."},
+            )
+            shown = _on(day, 10, closed)
+            assert shown.items[0].state == "closed"
+            assert _next(shown, 11).asked == ()
+    # Both on one morning: what was written after `Done` stays, what was written before ends.
+    before = _note("HB-A", "unknown", status="held", reason="in_doubt", question="?", key="ntf_b")
+    done = replace(_note("HB-A", "done"), available_at="2027-02-10T01:00:00+00:00")
+    after_ = replace(before, key="ntf_a", text="x", available_at="2027-02-10T02:00:00+00:00")
+    star = replace(_note("HB-A", "attention"), available_at="2027-02-10T03:00:00+00:00")
+    # A star later still says nothing, so it does not end the question either.
+    day = _next(_on(read_register(empty_register()), 0, _MINE), 1, before, done, after_, star)
+    assert "ntf_a" in [one.note.key for one in day.asked]
+    assert [one.note.key for one in _next(day, 2).asked] == ["ntf_a"]
+
+
 def test_a_request_is_answered_only_by_the_same_request() -> None:
     def to(person: str, task: str) -> Note:
         value = {"person": person, "task": task}
@@ -814,6 +852,10 @@ def test_a_note_and_its_opposite_are_not_the_same_words() -> None:
     """S4."""
     assert not same_words("RFI 12 not approved", "RFI 12 approved")
     assert not same_words("Lee can't send the drawings", "Lee can send the drawings")
+    for one, other in (("unapproved", "approved"), ("disapproved", "approved"), ("able", "unable")):
+        assert not same_words(f"RFI 12 is {one} now", f"RFI 12 is {other} now")
+    assert not same_words("the set is incomplete", "the set is complete")
+    assert same_words("the under slab drawings", "the undr slab drawings")
     assert same_words("RFI 12 approved?", "RFI 12 approved")
     assert same_words("RFI No. 12 approved", "RFI No 12 approved")
     (no,) = _notes(_entry("RFI 12 not approved", "1"))
@@ -1051,6 +1093,9 @@ def test_a_wiped_note_that_is_back_is_no_question() -> None:
     assert [one.note.key for one in asked.asked] == [two[0].key]
     assert _next(asked, 3, *one, *two, *three).asked == ()
     assert _next(day, 2, *one, *two, *three).outcomes == ()
+    # G17: at the moment it was found wiped, it is not back.
+    same = [replace(note, available_at=two[0].available_at) for note in one]
+    assert len(_next(day, 2, *two, *same).asked) == 1
 
 
 def test_only_a_clear_note_on_the_row_replaces_words() -> None:

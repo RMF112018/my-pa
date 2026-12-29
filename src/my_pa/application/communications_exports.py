@@ -21,6 +21,7 @@ from my_pa.application.communications_rederive import read_whole
 from my_pa.contracts.ports import (
     CommunicationMessageRecord,
     CommunicationSearchQuery,
+    EvidenceUnavailableError,
     FileWorkspaceStore,
     UnitOfWork,
 )
@@ -44,7 +45,7 @@ from my_pa.domain.communications.model import (
     Publication,
 )
 
-__all__ = ["Export", "ExportComparison", "ExportUnreadableError", "reconcile_range"]
+__all__ = ["Export", "ExportComparison", "reconcile_range"]
 
 _PAGE = 500
 _WHOLE = frozenset({BodyState.PRESENT.value, BodyState.EMPTY.value})
@@ -146,10 +147,6 @@ def reconcile_range(
     return reconcile_exports(copies, cutoff=cutoff, range_covered=whole, unusable=unusable)
 
 
-class ExportUnreadableError(Exception):
-    """A named export is missing, moved, too large, or no publication."""
-
-
 class ExportComparison:
     """`reconcile_range` over files of an admitted source's workspace, read-only."""
 
@@ -170,7 +167,7 @@ class ExportComparison:
         data = read_whole(self._stores(workspace_id), path, self._max_bytes)
         publication = None if data is None else self._parse(data).publication
         if data is None or publication is None:
-            raise ExportUnreadableError
+            raise EvidenceUnavailableError
         return Export(hashlib.sha256(data).hexdigest(), publication)
 
     def compare(
@@ -182,7 +179,10 @@ class ExportComparison:
         end: datetime,
         cutoff: datetime,
     ) -> ExportLedger:
-        """`files` are `(workspace_id, path)`; a file no batch holds has no proven moment."""
+        """`files` are `(workspace_id, path)`; a file no batch holds has no proven moment.
+
+        `EvidenceUnavailableError` when one is missing, moved, too large, or no publication.
+        """
         exports = [self._export(workspace_id, path) for workspace_id, path in files]
         with self._unit_of_work() as unit:
             return reconcile_range(unit, principal_id, exports, start=start, end=end, cutoff=cutoff)

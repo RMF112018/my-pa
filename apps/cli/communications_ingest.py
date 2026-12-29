@@ -176,7 +176,6 @@ from sqlalchemy.exc import (
     SQLAlchemyError,
 )
 
-from my_pa.application.communications_exports import ExportUnreadableError
 from my_pa.application.ingestion import IngestRefusedError, IngestRunReport
 from my_pa.bootstrap.communications_ingest import (
     DEFAULT_CONTEXT_RUNS,
@@ -454,7 +453,7 @@ def _reconcile(
             end=end,
             cutoff=_instant(args.known_before),
         )
-    except ExportUnreadableError:
+    except EvidenceUnavailableError:
         raise _RefusalError("export_unreadable") from None
     _emit(
         {

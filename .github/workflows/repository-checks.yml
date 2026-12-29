@@ -358,7 +358,7 @@ jobs:
           # collect the migration selection. Each command collects unsharded
           # and once per shard, concurrently, and compares node-ID sets.
           python -m tests.ci_shard verify --lane fast --shards 3 -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"
-          python -m tests.ci_shard verify --lane migration --shards 5 -m "migration_edge or migration"
+          python -m tests.ci_shard verify --lane migration --shards 7 -m "migration_edge or migration"
 
       - name: Package governance candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1507,6 +1507,10 @@ jobs:
     # minutes on CI (PostgreSQL 17), so CI is at least about 1.7x local; at
     # 1.7-2.2x a leg is expected at about 13-21 minutes of pytest against a
     # 40-minute timeout. Measurement headroom, not an SLA.
+    # Raised from five to seven shards on 2026-12-29: the selection had grown to
+    # 3,000 tests, a leg took 21-39 minutes on CI, and one was cancelled at 40
+    # on main (run 52581378587) with no test failed. Seven legs are expected at
+    # about 19 minutes on average. No test is added, dropped or skipped by it.
     # Skipped only on a docs-only PR (see `classify`).
     if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.classify.result == 'success' && needs.classify.outputs.docs_only == 'true') }}
     needs:
@@ -1516,7 +1520,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     services:
       postgres:
         image: postgres:17
@@ -1589,7 +1593,7 @@ jobs:
           MY_PA_DATABASE_URL: postgresql+psycopg://my_pa@localhost:5432/my_pa_ci
           MY_PA_MIGRATION_DATABASE_URL: postgresql+psycopg://my_pa@localhost:5432/my_pa_ci
           PGPASSWORD: ci_throwaway_not_a_secret
-          CI_SHARD: ${{ matrix.shard }}/5
+          CI_SHARD: ${{ matrix.shard }}/7
         run: >-
           python -m pytest -m "migration_edge or migration"
           --ci-shard "$CI_SHARD" --ci-shard-lane migration --durations=50

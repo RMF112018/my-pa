@@ -77,6 +77,7 @@ __all__ = [
     "SECTIONS",
     "TRANSCRIPTION_SCHEMA",
     "DueNotebook",
+    "EditionAtPath",
     "InkSet",
     "NotebookFormatError",
     "NotebookPage",
@@ -666,6 +667,22 @@ class DueNotebook:
     operating_date: date | None = None
     document_id: str | None = None
     pdf_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EditionAtPath:
+    """The immutable notebook edition that has a cloud path (MPI-DDEP), as it was confirmed.
+
+    It is read like every notebook, but only when the document there is exactly this one, and
+    nothing is ever written into it.
+    """
+
+    edition_id: str
+    meeting_id: str
+    #: The cloud's own id of the document that was read back when it was confirmed.
+    document_id: str | None
+    #: Another ledger, the older step's or the daily report's, has the same path as well.
+    also_older: bool
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Joint-stage causal capacity replay; isolated counterfactual, not D2 production scheduler."""
+import argparse
+import heapq
+import json
+import math
+from pathlib import Path
+
+def replay(scenario):
+    slots = scenario["slots"]
+    stall = scenario["stall_minutes"]
+    if type(slots) is not int or slots < 1 or not math.isfinite(stall) or stall < 0:
+        raise ValueError("invalid capacity or stall")
+    jobs = scenario["jobs"]
+    ids = set()
+    for job in jobs:
+        if job["id"] in ids:
+            raise ValueError("duplicate job")
+        ids.add(job["id"])
+        if not all(math.isfinite(job[k]) for k in ("release", "duration", "deadline", "meeting_start")) or job["duration"] < 0:
+            raise ValueError("invalid time")
+        if not job["id"].endswith(("-I", "-R")):
+            raise ValueError("unknown phase")
+    future = sorted(jobs, key=lambda j: (j["release"], j["id"]))
+    ready = []
+    free = [(min((j["release"] for j in jobs), default=0), i) for i in range(slots)]
+    heapq.heapify(free)
+    rows = []
+    clock = min((j["release"] for j in jobs), default=0)
+    while future or ready:
+        available, slot = heapq.heappop(free)
+        available = max(available, clock)
+        if not ready and future and future[0]["release"] > available:
+            available = future[0]["release"]
+        while future and future[0]["release"] <= available:
+            j = future.pop(0)
+            # Native-completion EDF is an explicit alternative; this replay preserves
+            # the original D4 local-target ordering to isolate the release bug.
+            heapq.heappush(ready, (j["deadline"], j["release"], j["id"], j))
+        if not ready:
+            raise AssertionError("no causally ready job")
+        _, _, _, j = heapq.heappop(ready)
+        start = available
+        clock = start
+        finish = start + j["duration"] + stall
+        native = j["meeting_start"] - (180 if j["id"].endswith("-I") else 55)
+        if finish <= j["deadline"]:
+            status = "on_time_local_counterfactual"
+        elif finish < j["meeting_start"]:
+            status = "late_pre_meeting_counterfactual"
+        else:
+            status = "post_start_no_effect"
+        rows.append({"id": j["id"], "slot": slot, "release": j["release"], "start": start,
+                     "finish": finish, "duration": j["duration"], "stall": stall,
+                     "queue_wait": start - j["release"], "native_target": native,
+                     "native_target_met": finish <= native, "local_target": j["deadline"],
+                     "local_target_met": finish <= j["deadline"], "meeting_start": j["meeting_start"],
+                     "status": status, "prior_start": j["start"], "prior_pre_release": j["start"] < j["release"],
+                     "actual_admission": "not_tested", "actual_device_ready": "unknown",
+                     "claim_limit_90_exceeded": finish-start > 90, "claim_limit_150_exceeded": finish-start > 150})
+        heapq.heappush(free, (finish, slot))
+    assert len(rows) == len(jobs)
+    assert all(r["queue_wait"] >= 0 and r["start"] >= r["release"] and r["finish"] >= r["start"] for r in rows)
+    for slot in range(slots):
+        intervals = [r for r in rows if r["slot"] == slot]
+        assert all(a["finish"] <= b["start"] for a,b in zip(intervals, intervals[1:]))
+    return {"scenario": scenario["scenario"], "parent_slots": slots, "child_capacity": "unmeasured",
+            "jobs": rows, "native_targets_met": sum(r["native_target_met"] for r in rows),
+            "local_targets_met": sum(r["local_target_met"] for r in rows),
+            "prior_pre_release_rows": sum(r["prior_pre_release"] for r in rows),
+            "pre_release_rows": sum(r["start"] < r["release"] for r in rows),
+            "post_start_no_effect_counterfactual": sum(r["status"]=="post_start_no_effect" for r in rows),
+            "actual_admission": "not_tested", "actual_device_ready": "unknown"}
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("forecast", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    source = json.loads(args.forecast.read_text())
+    result = [replay(s) for s in source]
+    assert sum(x["prior_pre_release_rows"] for x in result) == 6
+    assert sum(x["pre_release_rows"] for x in result) == 0
+    args.output.write_text(json.dumps({"method":"causal nonpreemptive EDF; forecast only; original local target priority; all demand simulated including impossible post-start work, no effect",
+        "scenarios": result, "limitations":["single parent service duration; actual child resource availability, queue delay, source tasks and delivery unmeasured",
+        "counterfactual all-demand workload not D2 admission, never real write", "60/20 and 90/150 assumptions provisional; not device readiness"]}, indent=2) + "\n")
+    for x in result:
+        print(x["scenario"], x["native_targets_met"], x["local_targets_met"], x["prior_pre_release_rows"], x["pre_release_rows"])
+
+if __name__ == "__main__":
+    main()
+

@@ -1,0 +1,653 @@
+{
+ "about": "MPI-DDEP-07 service integration, focused correction R02: what each case must give. Written before the code. Invented content only. Every line case is tried in a plain brief, and in one with layout codes. An empty list: admitted. Else exactly these reasons, by their beginnings, no prep, no notebook and no upload.",
+ "lines": [
+  {
+   "id": "K2-1",
+   "where": "detail",
+   "text": "FICT-001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-2",
+   "where": "detail",
+   "text": "Zoe Lind handles FICT-001.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-3",
+   "where": "detail",
+   "text": "FICT-001: cancel the crane order.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-4",
+   "where": "detail",
+   "text": "The closed item FICT-001 needs nothing.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-5",
+   "where": "detail",
+   "text": "FICT-001 has been closed.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-6",
+   "where": "detail",
+   "text": "FICT-001 - Zoe Lind",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-7",
+   "where": "topic",
+   "text": "Call Zoe Lind about FICT-001.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-8",
+   "where": "topic",
+   "text": "FICT-001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-9",
+   "where": "detail",
+   "text": "FICT-001 slipped to 03/30/27.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "K2-10",
+   "where": "detail",
+   "text": "FICT-001 is with Vance Mechanical, due 03/23/27.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "L-1",
+   "where": "detail",
+   "text": "FICT-001. Owner: Zoe Lind.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-2",
+   "where": "detail",
+   "text": "FICT-001, Confirm the anchor bolt pattern at grid C4. Owner: Evan Bode. Due: 03/30/27. Status: Closed.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001",
+    "open_item_due_differs:FICT-001",
+    "open_item_status_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-3",
+   "where": "detail",
+   "text": "FICT-001. Action: Cancel the crane order.",
+   "reasons": [
+    "open_item_asks_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-4",
+   "where": "detail",
+   "text": "FICT-001. Owner: Vance Mechanical and Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "L-5",
+   "where": "detail",
+   "text": "FICT-001. Owner: Not known.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-6",
+   "where": "detail",
+   "text": "FICT-024. Owner: Zoe Lind.",
+   "reasons": [
+    "open_item_owner_differs:FICT-024"
+   ]
+  },
+  {
+   "id": "L-7",
+   "where": "detail",
+   "text": "FICT-002. Due: 03/16/27.",
+   "reasons": [
+    "open_item_due_differs:FICT-002"
+   ]
+  },
+  {
+   "id": "L-8",
+   "where": "detail",
+   "text": "FICT-001. Source: Fictional RFI log, rev 3, row 1.",
+   "reasons": [
+    "open_item_source_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-9",
+   "where": "topic",
+   "text": "Overdue: FICT-001.",
+   "reasons": [
+    "open_item_due_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-10",
+   "where": "topic",
+   "text": "Confirm the anchor bolt pattern at grid C4. Owner: Zoe Lind.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "L-11",
+   "where": "detail",
+   "text": "FICT-001. Answer the question on the slab edge at the loading dock.",
+   "reasons": [
+    "open_item_asks_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "I-1",
+   "where": "detail",
+   "text": "FICT-099. Owner: Zoe Lind.",
+   "reasons": [
+    "open_item_not_in_the_record:"
+   ]
+  },
+  {
+   "id": "I-2",
+   "where": "detail",
+   "text": "fict 001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "I-3",
+   "where": "detail",
+   "text": "FICT-1 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "I-4",
+   "where": "detail",
+   "text": "FICT\u2011001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "I-5",
+   "where": "detail",
+   "text": "FICT\u200b-001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "I-6",
+   "where": "detail",
+   "text": "FICT-001 and FICT-002. Owner: Vance Mechanical.",
+   "reasons": [
+    "open_item_ambiguous:"
+   ]
+  },
+  {
+   "id": "I-7",
+   "where": "detail",
+   "text": "**FICT-**001 is with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "I-8",
+   "where": "detail",
+   "text": "FICT-001\nis with Zoe Lind.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "U-1",
+   "where": "detail",
+   "text": "- FICT-001.\n  - Zoe Lind has it.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "U-2",
+   "where": "detail",
+   "text": "### FICT-001\n\nIt has been closed.",
+   "reasons": [
+    "open_item_form:FICT-001"
+   ]
+  },
+  {
+   "id": "U-3",
+   "where": "detail",
+   "text": "- FICT-001.\n  - Owner: Zoe Lind.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "U-4",
+   "where": "detail",
+   "text": "FICT-001.\n\nOwner: Zoe Lind.",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "T-1",
+   "where": "detail",
+   "text": "| Step | Item | Status |\n| --- | --- | --- |\n| Call first | FICT-001 | Open |",
+   "reasons": [
+    "open_item_column_not_known:FICT-001"
+   ]
+  },
+  {
+   "id": "T-2",
+   "where": "detail",
+   "text": "| Item | Who |\n| --- | --- |\n| FICT-001 | Zoe Lind |",
+   "reasons": [
+    "open_item_owner_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "T-3",
+   "where": "detail",
+   "text": "| Item | When |\n| --- | --- |\n| FICT-001 | 03/30/27 |",
+   "reasons": [
+    "open_item_due_differs:FICT-001"
+   ]
+  },
+  {
+   "id": "T-4",
+   "where": "detail",
+   "text": "| Step | Note |\n| --- | --- |\n| 1 | FICT-001, held by Zoe Lind |",
+   "reasons": [
+    "open_item_column_not_known:FICT-001"
+   ]
+  },
+  {
+   "id": "S-1",
+   "where": "detail",
+   "text": "Nine items are blocked and four items are closed.",
+   "reasons": [
+    "open_item_sum_differs:"
+   ]
+  },
+  {
+   "id": "S-2",
+   "where": "detail",
+   "text": "Eight items are blocked.",
+   "reasons": [
+    "open_item_sum_differs:"
+   ]
+  },
+  {
+   "id": "S-3",
+   "where": "detail",
+   "text": "All items are closed.",
+   "reasons": [
+    "open_item_sum_not_known:"
+   ]
+  },
+  {
+   "id": "S-4",
+   "where": "detail",
+   "text": "Most items are assigned.",
+   "reasons": [
+    "open_item_sum_not_known:"
+   ]
+  },
+  {
+   "id": "S-5",
+   "where": "detail",
+   "text": "12 critical items need a decision.",
+   "reasons": [
+    "open_item_sum_not_known:"
+   ]
+  },
+  {
+   "id": "S-6",
+   "where": "topic",
+   "text": "25 are due by Friday.",
+   "reasons": [
+    "open_item_sum_differs:"
+   ]
+  },
+  {
+   "id": "S-7",
+   "where": "detail",
+   "text": "45 of 60 items are assigned.",
+   "reasons": [
+    "open_item_sum_differs:"
+   ]
+  },
+  {
+   "id": "O-1",
+   "where": "detail",
+   "text": "FICT-002. Due: Not known. Other record: \"item 4: something nobody wrote\" (Fictional coordination minutes, rev 2, item 4).",
+   "reasons": [
+    "other_record_not_found:"
+   ]
+  },
+  {
+   "id": "O-2",
+   "where": "detail",
+   "text": "Other record: \"@MIN4@\" (Fictional coordination minutes, rev 2, item 4).",
+   "reasons": [
+    "other_record_without_its_item:"
+   ]
+  },
+  {
+   "id": "O-3",
+   "where": "detail",
+   "text": "FICT-024. Due: 03/16/27. Other record: \"@MIN4@\" (Zoe Lind has it, rev 2, item 4).",
+   "reasons": [
+    "other_record_not_found:"
+   ]
+  },
+  {
+   "id": "G-1",
+   "where": "detail",
+   "text": "FICT-001. Confirm the anchor bolt pattern at grid C4. Owner: Vance Mechanical. Status: Open. Due: 03/23/27. Source: Fictional RFI log, rev 4, row 1.",
+   "reasons": []
+  },
+  {
+   "id": "G-2",
+   "where": "detail",
+   "text": "FICT-024. Order the missing form ties. Owner: Not on record. Status: Open. Due: 03/16/27.",
+   "reasons": []
+  },
+  {
+   "id": "G-3",
+   "where": "detail",
+   "text": "FICT-002. Owner: Harlow Steel. Due: No due date.",
+   "reasons": []
+  },
+  {
+   "id": "G-4",
+   "where": "topic",
+   "text": "FICT-001. Confirm the anchor bolt pattern at grid C4. Owner: Vance Mechanical.",
+   "reasons": []
+  },
+  {
+   "id": "G-5",
+   "where": "detail",
+   "text": "Items: FICT-001, FICT-002 and FICT-003.",
+   "reasons": []
+  },
+  {
+   "id": "G-6",
+   "where": "detail",
+   "text": "### FICT-001\n\nOwner: Vance Mechanical. Due: March 23, 2027.",
+   "reasons": []
+  },
+  {
+   "id": "G-7",
+   "where": "detail",
+   "text": "| Item | Who | When |\n| --- | --- | --- |\n| FICT-001 | Vance Mechanical | 03/23/27 |",
+   "reasons": []
+  },
+  {
+   "id": "G-8",
+   "where": "detail",
+   "text": "FICT-024. Due: 03/16/27. Other record: \"@MIN4@\" (Fictional coordination minutes, rev 2, item 4).",
+   "reasons": []
+  },
+  {
+   "id": "G-9",
+   "where": "detail",
+   "text": "The crew can only pour when the pump is there. Ask who brings it.",
+   "reasons": []
+  },
+  {
+   "id": "G-10",
+   "where": "detail",
+   "text": "Nine items are blocked, and 51 of 60 items are assigned.",
+   "reasons": []
+  },
+  {
+   "id": "G-11",
+   "where": "detail",
+   "text": "FICT-045. Schedule the footing inspection. Owner: Unassigned. Due: 03/17/27 2:30 PM.",
+   "reasons": []
+  },
+  {
+   "id": "G-12",
+   "where": "detail",
+   "text": "FICT-001. Owner: Vance Mechanical. FICT-002. Owner: Harlow Steel.",
+   "reasons": []
+  }
+ ],
+ "path": [
+  {
+   "id": "P-1",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-2",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- ACC-001. Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27. Source: Constraint ACC-001, rev 1, register row.\n- ACC-002. Name the lift operator. Owner: Not stated. Status: Identified. Due: 01/25/27.\n",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-3",
+   "phase": "initial",
+   "form": "coded",
+   "added": "- ACC-001. Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27. Source: Constraint ACC-001, rev 1, register row.\n- ACC-002. Name the lift operator. Owner: Not stated. Status: Identified. Due: 01/25/27.\n",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-4",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- ACC-001, Order the gate hinge. Owner: Evan Bode. Due: 01/30/27. Status: closed.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_owner_differs:ACC-001",
+    "items:open_item_due_differs:ACC-001",
+    "items:open_item_status_differs:ACC-001"
+   ]
+  },
+  {
+   "id": "P-5",
+   "phase": "initial",
+   "form": "coded",
+   "added": "- ACC-001, Order the gate hinge. Owner: Evan Bode. Due: 01/30/27. Status: closed.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_owner_differs:ACC-001",
+    "items:open_item_due_differs:ACC-001",
+    "items:open_item_status_differs:ACC-001"
+   ]
+  },
+  {
+   "id": "P-6",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- ACC-001 is with Evan Bode now.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_form:ACC-001"
+   ]
+  },
+  {
+   "id": "P-7",
+   "phase": "initial",
+   "form": "coded",
+   "added": "- ACC-001 is with Evan Bode now.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_form:ACC-001"
+   ]
+  },
+  {
+   "id": "P-8",
+   "phase": "initial",
+   "form": "plain",
+   "added": "<!-- notebook-document -->\n- ACC-001, Order the gate hinge. Owner: Evan Bode. Due: 01/30/27. Status: closed.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_owner_differs:ACC-001",
+    "items:open_item_due_differs:ACC-001",
+    "items:open_item_status_differs:ACC-001"
+   ]
+  },
+  {
+   "id": "P-9",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- Three items are open.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_sum_differs:"
+   ]
+  },
+  {
+   "id": "P-10",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- ACC-003. Status: In progress.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_status_differs:ACC-003"
+   ]
+  },
+  {
+   "id": "P-11",
+   "phase": "initial",
+   "form": "plain",
+   "added": "- ACC-001. Due: 01/20/27. Other record: \"The hinge arrives on January 20.\" (fern-mail, 1, line 3)\n",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-12",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": "changed_after_the_reading",
+   "reasons": [
+    "record_not_admitted"
+   ]
+  },
+  {
+   "id": "P-13",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": "changed_before_the_write",
+   "reasons": [
+    "register_changed"
+   ]
+  },
+  {
+   "id": "P-14",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": "none",
+   "reasons": [
+    "register_is_empty"
+   ]
+  },
+  {
+   "id": "P-15",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": "of_another_project",
+   "reasons": [
+    "register_of_another_project"
+   ]
+  },
+  {
+   "id": "P-16",
+   "phase": "initial",
+   "form": "plain",
+   "added": "",
+   "register": "meeting_without_a_project",
+   "reasons": [
+    "no_project_register"
+   ]
+  },
+  {
+   "id": "P-17",
+   "phase": "refresh",
+   "form": "plain",
+   "added": "- ACC-001. Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27. Source: Constraint ACC-001, rev 1, register row.\n- ACC-002. Name the lift operator. Owner: Not stated. Status: Identified. Due: 01/25/27.\n",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-18",
+   "phase": "refresh",
+   "form": "plain",
+   "added": "- ACC-001, Order the gate hinge. Owner: Evan Bode. Due: 01/30/27. Status: closed.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_owner_differs:ACC-001",
+    "items:open_item_due_differs:ACC-001",
+    "items:open_item_status_differs:ACC-001"
+   ]
+  },
+  {
+   "id": "P-19",
+   "phase": "refresh",
+   "form": "coded",
+   "added": "- ACC-001. Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27. Source: Constraint ACC-001, rev 1, register row.\n- ACC-002. Name the lift operator. Owner: Not stated. Status: Identified. Due: 01/25/27.\n",
+   "register": null,
+   "reasons": []
+  },
+  {
+   "id": "P-20",
+   "phase": "refresh",
+   "form": "coded",
+   "added": "- ACC-001 is with Evan Bode now.\n",
+   "register": null,
+   "reasons": [
+    "items:open_item_form:ACC-001"
+   ]
+  }
+ ]
+}

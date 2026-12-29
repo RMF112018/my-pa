@@ -1,0 +1,140 @@
+"""SCI-owned proposed reusable COR-01 and COR-03 boundaries. No native IO."""
+from __future__ import annotations
+import hashlib, json, re
+from datetime import datetime
+
+def digest(value):
+    return hashlib.sha256((json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n').encode()).hexdigest()
+
+def instant(value):
+    if not isinstance(value,str): raise ValueError("missing instant")
+    t=datetime.fromisoformat(value.replace('Z','+00:00'))
+    if t.tzinfo is None: raise ValueError("timezone required")
+    return t
+
+def need(condition,reason):
+    if not condition: raise ValueError(reason)
+
+def atomic_key(namespace,origin,span,proposition):
+    """The source proposition is identified once against immutable original text.
+    Never key by due, priority, display position, status, or model paraphrase."""
+    need(bool(namespace and origin and proposition),"unbound origin or proposition")
+    need(len(span)==2 and 0<=span[0]<span[1],"invalid source span")
+    return digest([namespace,origin,list(span),digest(proposition)])
+
+def bind_obligation(message,namespace,span,proposition,proposition_ordinal,thread,scope):
+    need(message['message_id']==message['origin_message_id'],"forward cannot create origin")
+    need(message['body'][span[0]:span[1]]==proposition,"source proposition mismatch")
+    need(isinstance(proposition_ordinal,int) and proposition_ordinal>0,"invalid origination ordinal")
+    return dict(key=atomic_key(namespace,message['message_id'],span,proposition),namespace=namespace,
+                origin_message_id=message['message_id'],origin_digest=digest(message),span=list(span),
+                proposition_sha256=digest(proposition),source_ordinal=proposition_ordinal,thread=thread,scope=scope)
+
+def reconcile(bindings,prior,aliases):
+    """Allocate deterministic new IDs; explicitly verified legacy alias map only.
+    prior/aliases keyed by canonical obligation key, never order. Fail closed on collision."""
+    index={}; seen={}
+    for b in bindings:
+        k=b['key']
+        if k in index:
+            need(index[k]==b,"incompatible duplicate obligation")
+            continue
+        index[k]=b
+    for mapping in (prior,aliases):
+        need(set(mapping)<=set(index),"orphan or stale mapping")
+    output={}
+    for k,b in index.items():
+        legacy=aliases.get(k)
+        action=prior.get(k,{}).get('action_id') or 'SCI-ACT-'+k
+        if prior.get(k,{}).get('obligation_id') and legacy:
+            need(prior[k]['obligation_id']==legacy,"legacy ID conflict")
+        oid=prior.get(k,{}).get('obligation_id') or legacy or 'SCI-OBL-'+k
+        for tag,v in [('obligation',oid),('action',action)]:
+            need((tag,v) not in seen or seen[tag,v]==k,"ID collision")
+            seen[tag,v]=k
+        output[k]={**b,'obligation_id':oid,'action_id':action}
+    return output
+
+def verify_forward(forward,origin):
+    need(forward['origin_message_id']==origin['message_id']==origin['origin_message_id'],"wrong origin")
+    need(instant(forward['sent_at'])>=instant(origin['sent_at']),"stale forward")
+    return origin['message_id'] # forward is not proof of a distinct obligation or closure
+
+def verify_projection(row,binding):
+    for field in ('key','obligation_id','action_id','origin_message_id','scope'):
+        need(row.get(field)==binding[field],f"projection {field} mismatch")
+
+def verify_receipt_close(edge,target,current_version,cutoff,verified_source):
+    """Only receipt status; no approval or technical release."""
+    for field in ('key','scope','origin_message_id','action_id'):
+        need(edge.get(field)==target[field],"wrong closure target "+field)
+    need(edge.get('target_version')==current_version,"stale closure")
+    need(edge.get('kind')=='transmission_receipt_only',"non-receipt closure")
+    need(verified_source.get('independent') is True,"unverified source")
+    for field in ('source_id','version','sha256','locator','scope','available_at'):
+        need(edge.get(field)==verified_source.get(field) and bool(edge.get(field)),"closure source mismatch "+field)
+    need(instant(edge['available_at'])<instant(cutoff),"late closure")
+    need(edge.get('affirmative_receipt') is True and edge.get('same_requested_record') is True,"no exact receipt")
+    return 'closed_transmission_receipt_only'
+
+def cell_key(row):
+    return tuple(row.get(x) for x in ('lane','topic_id','scope_id','extension_id'))
+
+def verify_coverage(assignment,report,independent,cutoff,*,pipeline):
+    """Worker read_from maps to coverage_start_at. Evidence is an independently
+    verified actual read log, not assignment or worker self-attestation."""
+    need(cell_key(assignment)==cell_key(report)==cell_key(independent),"wrong cell")
+    end=instant(cutoff)
+    is_history=assignment.get('history_rule')=='all dates; no limit back in time'
+    start=assignment.get('search_window_start')
+    if is_history:
+        need(pipeline=='meeting' and assignment.get('history_rationale_pin'),"all-history not authorized")
+        need(start is None and 'coverage_start_at' in report and report['coverage_start_at'] is None,"invalid history receipt")
+        need(independent.get('all_history') is True,"unproven all-history")
+    else:
+        need(start is not None and instant(start)<end,"no_valid_window_asked")
+        need(report.get('coverage_start_at') is not None,"no_coverage_start")
+        need(instant(report['coverage_start_at'])==instant(start),"another_coverage_start")
+        need(independent.get('read_from') is not None and instant(independent['read_from'])==instant(start),"window_not_read")
+    need(independent.get('actual_read_evidence_verified') is True and independent.get('trace_pin'),"no independent read trace")
+    need(instant(report.get('coverage_end_at'))==end and instant(independent.get('read_end'))==end,"window_not_read")
+    if assignment.get('extension_id'):
+        need(assignment.get('authorization_pin') and independent.get('authorization_pin')==assignment['authorization_pin'],"extension not independently bound")
+        need(independent.get('extension_read_verified') is True,"extension window not independently read")
+    need(report.get('terminal') is True and independent.get('terminal') is True,"nonterminal")
+    need(assignment.get('partitions') and sorted(report.get('partitions',[]))==sorted(assignment['partitions'])==sorted(independent.get('partitions',[])),"partition mismatch")
+    def source_set(rows):
+        fields=('source_id','version','sha256','locator','partition','scope_id','available_at')
+        keys=[]
+        for r in rows:
+            need(all(r.get(k) for k in fields),"incomplete source identity")
+            need(r['scope_id']==assignment['scope_id'] and r['partition'] in assignment['partitions'],"source scope/partition mismatch")
+            need(instant(r['available_at'])<end,"post-cutoff source")
+            keys.append(tuple(r[k] for k in fields))
+        need(len(keys)==len(set(keys)),"duplicate source")
+        return set(keys)
+    rs=source_set(report.get('sources',[])); ins=source_set(independent.get('sources',[]))
+    need(rs==ins and report.get('read_count')==independent.get('read_count')==len(rs),"source enumeration mismatch")
+    need(report.get('candidate_count')==independent.get('candidate_count')==len(rs),"candidate enumeration mismatch")
+    return 'conformant'
+
+def verify_question_edge(question,edge,verified_source,cutoff):
+    """Individual closure, not topic-wide. Cross-scope allowed only through explicit, verified dependency."""
+    for f in ('question_id','topic_id','record_id','proposition_key','question_scope'):
+        need(question.get(f) and edge.get(f)==question[f],"question binding mismatch "+f)
+    need(edge.get('answer_scope')==verified_source.get('scope'),"answer scope mismatch")
+    if edge['answer_scope']!=question['question_scope']:
+        need(edge.get('dependency_pin') and edge['dependency_pin']==question.get('dependency_pin'),"unverified cross-scope edge")
+    need(edge.get('closure_kind')==question.get('permitted_closure_kind')=='transmission_receipt_only',"closure beyond question")
+    need(verified_source.get('independent') is True and verified_source.get('affirmative_receipt') is True,"no independent affirmative receipt")
+    for f in ('source_id','version','sha256','locator','available_at'):
+        need(edge.get(f) and edge[f]==verified_source.get(f),"source binding mismatch "+f)
+    need(instant(edge['available_at'])<instant(cutoff),"late answer")
+    return 'closed_transmission_receipt_only'
+
+def account_questions(questions,open_ids,edges):
+    required={q['question_id'] for q in questions}
+    closed=[e['question_id'] for e in edges]
+    need(len(required)==len(questions) and len(closed)==len(set(closed)) and len(open_ids)==len(set(open_ids)),"duplicate question disposition")
+    need(not set(closed)&set(open_ids) and required==set(closed)|set(open_ids),"unaccounted question")
+    return {'open':len(open_ids),'closed':len(closed)}

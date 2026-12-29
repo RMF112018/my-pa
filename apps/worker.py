@@ -212,6 +212,17 @@ accept.
     `project_id` in place (`application.mail_project_links`), with one counts-only
     `mail_project_links.run` line (plus stage and error class on a failure). It
     never fails the step.
+  - the report-only prep dispatch step (`MY_PA_PREP_DISPATCH_REPORT_ENABLED`,
+    MPI-DDEP D2; no model): every `MY_PA_PREP_DISPATCH_REPORT_INTERVAL_SECONDS`
+    (default 900, and at once on start), under its own lock
+    (`PREP_DISPATCH_REPORT_LOCK_KEY`), one read of the native Meetings that keeps
+    `prep_dispatch_jobs` in step and logs one counts-only `prep_dispatch_report.run`
+    line. It offers, wakes and writes no prep, and cannot. It never fails the step.
+  - the prep dispatcher and the immutable notebooks (`MY_PA_PREP_DISPATCH_ENABLED`,
+    `MY_PA_NOTEBOOK_EDITIONS_ENABLED`, MPI-DDEP; both off by default): up to three steps
+    every `MY_PA_PREP_DISPATCH_INTERVAL_SECONDS`, for the series that
+    `MY_PA_PREP_ENROLLED_SERIES_IDS` names and for no other. With the first switch off
+    nothing of it is composed. No model, wake or mail; see `bootstrap.prep_notebooks`.
   - the Project Document Intelligence admission step
     (`MY_PA_PDI_ADMISSION_ENABLED`, WP-PDI-1; no model): every
     `MY_PA_PDI_ADMISSION_POLL_SECONDS` (default 900, and at once on start),
@@ -366,6 +377,7 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from types import FrameType, MappingProxyType
@@ -401,6 +413,7 @@ from my_pa.application.meeting_notebook_reads import NotebookReadsPull, PullRepo
 from my_pa.application.meeting_notebook_writes import NotebookWriter, WriteReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.meeting_transcript_retry import TranscriptRetrySweep
+from my_pa.application.prep_dispatch_report import LedgerInUseError, PrepDispatchReport
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
@@ -459,6 +472,21 @@ from my_pa.bootstrap.meeting_notebooks import (
 from my_pa.bootstrap.meeting_transcript_retry import (
     TRANSCRIPT_RETRY_LOCK_KEY,
     transcript_retry_sweep,
+)
+from my_pa.bootstrap.prep_dispatch_report import (
+    PREP_DISPATCH_REPORT_LOCK_KEY,
+    prep_dispatch_report,
+    report_counts,
+)
+from my_pa.bootstrap.prep_notebooks import (
+    NOTEBOOK_NOTICES_LOCK_KEY,
+    PREP_DISPATCH_LOCK_KEY,
+    PREP_WORKER_LOCK_KEY,
+    PrepNotebooks,
+    PrepPorts,
+    compose_prep_notebooks,
+    dispatch_counts,
+    edition_counts,
 )
 from my_pa.bootstrap.project_document_classification import (
     PDI_CLASSIFICATION_LOCK_KEY,
@@ -1069,6 +1097,166 @@ def mail_project_links_steps(
             run_once=lambda: _run_mail_project_links(links, principal_id),
         )
     ]
+
+
+def _run_prep_dispatch_report(service: PrepDispatchReport) -> bool:
+    """Run one report-only prep dispatch pass without ever failing the step.
+
+    One closed line of counts (`prep_dispatch_report.run`): no Meeting, title or time.
+    """
+    try:
+        _log_line({"event": "prep_dispatch_report.run", **report_counts(service.run())})
+    except LedgerInUseError:
+        _log_line({"event": "prep_dispatch_report.run", "refused": "ledger_in_use"})
+    except Exception as exc:
+        _log_line(
+            {
+                "event": "prep_dispatch_report.run",
+                "counts": {"run_failed": 1},
+                "error": type(exc).__name__,
+            }
+        )
+    return True
+
+
+def prep_dispatch_report_steps(
+    settings: Settings, engine: Engine, principal_id: str
+) -> list[IntervalStep]:
+    """The report-only prep dispatch step (MPI-DDEP D2): on only with its own switch.
+
+    It reads the native Meetings and writes the job ledger. It holds its own advisory
+    lock and never the production prep lock, which it has no way to name.
+    """
+    if not settings.prep_dispatch_report_enabled:
+        return []
+    service = prep_dispatch_report(settings, engine, principal_id)
+    return [
+        IntervalStep(
+            name="prep_dispatch_report",
+            event="prep_dispatch_report",
+            lock_key=PREP_DISPATCH_REPORT_LOCK_KEY,
+            interval_seconds=settings.prep_dispatch_report_interval_seconds,
+            run_once=lambda: _run_prep_dispatch_report(service),
+        )
+    ]
+
+
+def _run_prep_dispatch(parts: PrepNotebooks) -> bool:
+    try:
+        parts.look_again()
+        report = parts.dispatch.tick()
+        _log_line({"event": "prep_dispatch.tick", **dispatch_counts(report)})
+        parts.beat("prep_dispatch")
+    except Exception:
+        _log_line({"event": "prep_dispatch.tick", "outcome": "run_failed"})
+    return True
+
+
+def _run_prep_workers(parts: PrepNotebooks) -> bool:
+    """Each worker's own turn. One that fails leaves its stage stored, and the others run."""
+    done = 0
+    try:
+        parts.look_again()
+    except Exception:
+        _log_line({"event": "prep_worker.turn", "outcome": "run_failed"})
+        return True
+    for one in parts.workers:
+        try:
+            _log_line({"event": "prep_worker.turn", "worker": one.name, "outcome": one.run_once()})
+            done += 1
+        except Exception:
+            _log_line({"event": "prep_worker.turn", "worker": one.name, "outcome": "run_failed"})
+    with suppress(Exception):
+        if done == len(parts.workers):
+            parts.beat("prep_worker")
+    return True
+
+
+def _run_notebook_editions(parts: PrepNotebooks) -> bool:
+    """The immutable notebooks, then the notices of what is held. Each fails by itself."""
+    try:
+        tick = parts.run_editions()
+        if tick is not None:
+            _log_line({"event": "notebook_editions.tick", **edition_counts(tick)})
+            parts.beat("notebook_editions")
+    except Exception:
+        _log_line({"event": "notebook_editions.tick", "outcome": "run_failed"})
+    return True
+
+
+def _run_notebook_notices(parts: PrepNotebooks) -> bool:
+    try:
+        if parts.notices is not None:
+            parts.notices.run()  # it logs its own heartbeat
+            parts.beat("notebook_notices")
+    except Exception:
+        _log_line({"event": "notebook_notices.tick", "outcome": "run_failed"})
+    return True
+
+
+def prep_notebook_steps(
+    settings: Settings, engine: Engine, principal_id: str, ports: PrepPorts | None = None
+) -> list[IntervalStep]:
+    """MPI-DDEP: the prep dispatcher, the immutable notebooks and their notices.
+
+    With `MY_PA_PREP_DISPATCH_ENABLED` off there is no step, and nothing is composed, read or
+    opened. The report-only step above does not depend on any of it. A failed composition
+    leaves these steps out, with one closed line, and the rest of the plane runs.
+    """
+    if not settings.prep_dispatch_enabled:
+        return []
+    try:
+        parts = compose_prep_notebooks(settings, engine, principal_id, ports=ports, log=_log_line)
+    except FileWorkspaceRootError:
+        _log_line({"event": "prep_notebooks.disabled", "reason": "workspace_misconfigured"})
+        return []
+    except NotebookCompositionError as error:
+        _log_line({"event": "prep_notebooks.disabled", "reason": error.code})
+        return []
+    except Exception:
+        _log_line({"event": "prep_notebooks.disabled", "reason": "composition_failed"})
+        return []
+    seconds = settings.prep_dispatch_interval_seconds
+    steps = [
+        IntervalStep(
+            name="prep_dispatch",
+            event="prep_dispatch",
+            lock_key=PREP_DISPATCH_LOCK_KEY,
+            interval_seconds=seconds,
+            run_once=lambda: _run_prep_dispatch(parts),
+        )
+    ]
+    if parts.workers:
+        steps.append(
+            IntervalStep(
+                name="prep_worker",
+                event="prep_worker",
+                lock_key=PREP_WORKER_LOCK_KEY,
+                interval_seconds=seconds,
+                run_once=lambda: _run_prep_workers(parts),
+            )
+        )
+    if parts.editions is not None:
+        # The lock of every notebook step: one process at a time uses the cloud's credential.
+        steps.append(
+            IntervalStep(
+                name="notebook_editions",
+                event="notebook_editions",
+                lock_key=MEETING_NOTEBOOKS_LOCK_KEY,
+                interval_seconds=seconds,
+                run_once=lambda: _run_notebook_editions(parts),
+            )
+        )
+        steps.append(
+            IntervalStep(
+                name="notebook_notices",
+                event="notebook_notices",
+                lock_key=NOTEBOOK_NOTICES_LOCK_KEY,
+                interval_seconds=seconds,
+                run_once=lambda: _run_notebook_notices(parts),
+            )
+        )
+    return steps
 
 
 def _run_entity_proposals(proposals: EntityProposalPass, principal_id: str) -> bool:
@@ -1926,7 +2114,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_TRANSCRIPT_RETRY_ENABLED`,
     `MY_PA_ENTITY_LINKS_ENABLED`,
-    `MY_PA_MAIL_PROJECT_LINKS_ENABLED`,
+    `MY_PA_MAIL_PROJECT_LINKS_ENABLED`, `MY_PA_PREP_DISPATCH_REPORT_ENABLED`,
+    `MY_PA_PREP_DISPATCH_ENABLED`,
     `MY_PA_PDI_ADMISSION_ENABLED`, `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`,
     `MY_PA_PDI_EXTRACTION_ENABLED`, `MY_PA_PDI_CLASSIFICATION_ENABLED`,
     `MY_PA_PDI_CONTENT_WRITER_ENABLED`,
@@ -1955,6 +2144,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.transcript_retry_enabled
         or settings.entity_links_enabled
         or settings.mail_project_links_enabled
+        or settings.prep_dispatch_report_enabled
+        or settings.prep_dispatch_enabled
         or settings.pdi_admission_enabled
         or settings.pdi_mirror_reconcile_enabled
         or settings.pdi_extraction_enabled
@@ -2049,6 +2240,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
         steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_grading_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_lessons_steps(settings, engine, local_principal().principal_id))
+        steps.extend(prep_dispatch_report_steps(settings, engine, local_principal().principal_id))
+        steps.extend(prep_notebook_steps(settings, engine, local_principal().principal_id))
         if settings.meeting_notebooks_enabled:
             # Review round 1, finding 10: a notebook composition failure disables
             # this step only (one closed line); the rest of the plane runs.

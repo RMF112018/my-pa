@@ -146,6 +146,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # the over-budget reopen DELETE and UPDATE through `partition_criterion`,
         # every insert through `principal_bound_values`.
         "infrastructure/persistence/prep_reviews.py",
+        # MPI-DDEP 07: a Meeting's prep versions, and one project's Constraints with their
+        # parties and entities, all read-only. Every read through `principal_scoped`, every
+        # join through `matching_partition_criterion`; it writes nothing.
+        "infrastructure/persistence/prep_sources.py",
         # PREPLOOP WP5/WP6: gap searches and reports, lessons and lesson events.
         # Reads through `principal_scoped`, the applied-runs join through
         # `matching_partition_criterion`, the lesson CAS UPDATE through
@@ -283,6 +287,23 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # delivery-to-Meeting, read-to-Meeting and newest-transcription joins
         # `matching_partition_criterion`.
         "infrastructure/persistence/meeting_notebook_reads.py",
+        # MPI-DDEP D2's prep job ledger and its Meeting roster read: every SELECT
+        # composes `principal_scoped`, the UPDATE `partition_criterion`, the INSERT
+        # `principal_bound_values`, the Meeting-to-series join
+        # `matching_partition_criterion`. No DELETE, no hand-written comparison.
+        "infrastructure/persistence/prep_dispatch.py",
+        # MPI-DDEP 07's protected write, worker rows, research records and watch: every
+        # SELECT composes `principal_scoped`, each UPDATE and DELETE `partition_criterion`,
+        # each INSERT `principal_bound_values`. No hand-written comparison.
+        "infrastructure/persistence/prep_writes.py",
+        "infrastructure/persistence/prep_service.py",
+        "infrastructure/persistence/prep_watch.py",
+        # MPI-DDEP D3 R02B's notebook edition ledger and its Meeting read: every SELECT
+        # composes `principal_scoped`, the UPDATE `partition_criterion`, the INSERT
+        # `principal_bound_values`; so do the holds of older notebooks and the outbox of
+        # the notices, whose one join to the Meeting composes
+        # `matching_partition_criterion`. No DELETE, no hand-written comparison.
+        "infrastructure/persistence/meeting_notebook_editions.py",
         # SCI-EB's daily report notebook ledger: every SELECT and UPDATE composes
         # `_mine`, every INSERT `_bound`. No join, no DELETE.
         "infrastructure/persistence/report_notebooks.py",
@@ -800,6 +821,38 @@ PER_MODULE_ONLY: Final = {
         "`partition_criterion`, every INSERT `principal_bound_values`. The evidence link and "
         "its no-op receipt are inserted through the same bound values."
     ),
+    "infrastructure/persistence/prep_dispatch.py": (
+        "MPI-DDEP D2: every SELECT over the job ledger and the Meeting roster composes "
+        "`principal_scoped`, the compare-and-set UPDATE `partition_criterion` (the module's "
+        "`_mine`), the INSERT `principal_bound_values`, the Meeting-to-series join "
+        "`matching_partition_criterion`; it never deletes. Per module because the predicate "
+        "is composed by local helpers."
+    ),
+    "infrastructure/persistence/prep_writes.py": (
+        "MPI-DDEP 07: every SELECT over jobs, orders, receipts and the commit lock composes "
+        "`principal_scoped`, the lock's DELETE `partition_criterion`, each INSERT "
+        "`principal_bound_values`. The `LOCK TABLE` statement names tables and reads no row. "
+        "Per module because the predicate is composed by local helpers."
+    ),
+    "infrastructure/persistence/prep_service.py": (
+        "MPI-DDEP 07: every SELECT over the worker's rows and the research records composes "
+        "`principal_scoped`, the membership and withdrawal subqueries `partition_criterion`, "
+        "the compare-and-set UPDATE `partition_criterion`, each INSERT "
+        "`principal_bound_values`. Per module because the predicate is composed by local helpers."
+    ),
+    "infrastructure/persistence/prep_watch.py": (
+        "MPI-DDEP 07: every SELECT over heartbeats, alerts, the inbox, enrolment checks and "
+        "upload attempts composes `principal_scoped`, each UPDATE and DELETE "
+        "`partition_criterion`, each INSERT `principal_bound_values`. Per module because the "
+        "predicate is composed by local helpers."
+    ),
+    "infrastructure/persistence/meeting_notebook_editions.py": (
+        "MPI-DDEP D3 R02B: every SELECT over the edition ledger, the holds, the notices, the "
+        "older deliveries and the Meeting inputs composes `principal_scoped`, each "
+        "compare-and-set UPDATE `partition_criterion`, each INSERT `principal_bound_values`, "
+        "the notice-to-Meeting join `matching_partition_criterion`; it never deletes. Per "
+        "module because the predicate is composed by local helpers."
+    ),
     "infrastructure/persistence/standup_snapshots.py": (
         "WP-SUS-1: every SELECT composes `principal_scoped` over the snapshot, item and "
         "transcript tables it reads (the Meeting candidates come from the Meeting "
@@ -864,6 +917,12 @@ PER_MODULE_ONLY: Final = {
         "failure ledger's "
         "`ON CONFLICT DO UPDATE` keys include `principal_id`. Per module because the "
         "statements are built through those local helpers."
+    ),
+    "infrastructure/persistence/prep_sources.py": (
+        "MPI-DDEP 07: three SELECTs and no write. Each is composed first and scoped by "
+        "`principal_scoped` where it is executed; its joins to prep runs, Constraints and "
+        "entities compose `matching_partition_criterion`. Another Principal's register is "
+        "tested to read as empty (`tests/database/test_prep_notebook_service.py`)."
     ),
     "infrastructure/persistence/prep_lessons.py": (
         "PREPLOOP WP5/WP6: every SELECT composes `principal_scoped` over the gap search, "

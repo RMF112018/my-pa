@@ -16,6 +16,10 @@ each one decides, builds, checks, copies to the NAS and uploads:
   ledger shows that one was delivered (`legacy_primary`) or may have been
   (`legacy_unresolved`), for any prep version, the Meeting gets no ordinary
   notebook and its rows are left alone (`_legacy_standup`).
+* **Immutable editions** (MPI-DDEP D3): a Meeting for which one was, or may have been, sent
+  is left alone (`edition_owned`), in the scheduled step and in `deliver`. This is asked
+  again in the transaction that stores `uploading`, under the lock that the edition step
+  takes too.
 * **A standup notebook is kept** (owner decision 2026-12-27, `keep_series_id`): once
   the ordinary notebook of a Meeting of that series is delivered, or may have been,
   nothing replaces it and the Meeting gets no second one, whatever changes: prep,
@@ -67,9 +71,12 @@ each one decides, builds, checks, copies to the NAS and uploads:
   is counted and never blocks the upload.
 * **Layout codes** (MPI-NCS 1.0): a prep whose brief carries `<!-- notebook:... -->`
   codes is laid out by `domain.meeting.notebook_enriched`, from the exact brief its
-  prep run sent. One that cannot be laid out faithfully is `failed` with reason
-  `check` and one `meeting_notebooks.layout_held` line that says why; nothing is
-  uploaded until the prep changes. Its codes are never printed as text.
+  prep run sent. One that cannot be laid out faithfully goes out in the standard layout
+  instead, without its codes, and one `meeting_notebooks.layout_fallback` line says why
+  (owner, 2026-12-28). There are two exceptions, which get no notebook in either layout and a
+  `meeting_notebooks.layout_held` line: a body that is not the brief its prep run sent
+  (`brief_is_not_the_one_sent`), and a standard layout that fails too. Only this step falls
+  back: an immutable edition is held instead.
 
 Log lines carry closed codes, counts and Meeting ids only: never a title, an
 attendee, prep text or tool output.
@@ -117,6 +124,7 @@ from my_pa.domain.meeting.notebook_enriched import (
     build_uncoded_notebook,
     has_codes,
 )
+from my_pa.domain.meeting.prep_roster import Ownership
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
@@ -149,6 +157,10 @@ UPLOAD_STALE: Final = timedelta(minutes=10)
 #: so does a throttled one (`rate_limited`, WP-RMNT-2b).
 CIRCUIT_OPEN: Final = timedelta(minutes=5)
 CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable", "rate_limited"})
+
+
+class _EditionOwnedError(Exception):
+    """An immutable edition of the Meeting was sent since this run looked."""
 
 
 class _Keep:
@@ -271,6 +283,10 @@ class NotebookSettings:
     replace_cutoff: timedelta = timedelta(minutes=15)
     #: The MeetingSeries whose delivered notebooks are never replaced; empty: none.
     keep_series_id: str = ""
+    #: What the edition step has now (MPI-DDEP), asked for each Meeting: a check can end while
+    #: this process runs. This step sends nothing for it, so a Meeting has one writer from its
+    #: first notebook on. Without any, only a Meeting that has an edition is left to that step.
+    edition_owner: Callable[[], Ownership] = Ownership
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,6 +526,10 @@ class MeetingNotebookDelivery:
         legacy = self._legacy_standup(principal_id, meeting)
         if legacy is not None:
             return legacy
+        if self._settings.edition_owner().has(
+            meeting.meeting_id, meeting.meeting_series_id
+        ) or self._has_edition(principal_id, meeting.meeting_id):
+            return NotebookOutcome(meeting.meeting_id, "edition_owned", kind)
         kept = self._kept_standup(
             principal_id, meeting, now=now, operator=operator, deadline=deadline, recheck=recheck
         )
@@ -629,6 +649,8 @@ class MeetingNotebookDelivery:
                 now=now,
                 deadline=deadline,
             )
+        except _EditionOwnedError:
+            return NotebookOutcome(meeting.meeting_id, "edition_owned", built.kind)
         except NotebookDeliveryError as error:
             reason, detail = error.code, error.redacted_excerpt
         except Exception:
@@ -677,6 +699,10 @@ class MeetingNotebookDelivery:
                     )
                 return NotebookOutcome(meeting.meeting_id, "legacy_unresolved", row.kind)
         return None
+
+    def _has_edition(self, principal_id: str, meeting_id: str) -> bool:
+        with self._unit_of_work() as unit:
+            return unit.meeting_notebooks.claimed_by_an_edition(principal_id, meeting_id)
 
     def _keeps(self, meeting: NotebookMeetingInput) -> bool:
         series = self._settings.keep_series_id
@@ -1170,7 +1196,12 @@ class MeetingNotebookDelivery:
         if status is NotebookDeliveryStatus.DELIVERED and delivered_at is not None:
             record = replace(record, updated_at=max(delivered_at, created))
         with self._unit_of_work() as unit:
-            unit.meeting_notebooks.save_delivery(principal_id, record)
+            ledger = unit.meeting_notebooks
+            if status is NotebookDeliveryStatus.UPLOADING and ledger.claimed_by_an_edition(
+                principal_id, meeting.meeting_id
+            ):
+                raise _EditionOwnedError  # nothing was sent, and nothing is recorded
+            ledger.save_delivery(principal_id, record)
 
     # ---- the files workspace ------------------------------------------------------------
 

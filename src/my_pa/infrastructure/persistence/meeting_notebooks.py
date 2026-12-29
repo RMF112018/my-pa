@@ -17,12 +17,13 @@ hand-written partition comparison.
 
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Final
 
-from sqlalchemy import ColumnElement, Table, and_, select
+from sqlalchemy import ColumnElement, Table, and_, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, RowMapping
 
@@ -35,6 +36,7 @@ from my_pa.contracts.ports import (
     NotebookMeetingInput,
 )
 from my_pa.domain.meeting.model import MeetingStatus
+from my_pa.domain.meeting.notebook_edition import EditionState
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
@@ -46,17 +48,25 @@ from my_pa.infrastructure.persistence.principal_scope import (
 from my_pa.infrastructure.persistence.tables import (
     meeting_attendees,
     meeting_notebook_deliveries,
+    meeting_notebook_editions,
     meeting_prep_versions,
     meetings,
     prep_runs,
 )
 
-__all__ = ["MAX_SELF_ADDRESSES", "SqlMeetingNotebookRepository"]
+__all__ = ["MAX_SELF_ADDRESSES", "SqlMeetingNotebookRepository", "notebook_sending_key"]
 
 #: The owner-address cap, the Meeting context's own (`MAX_SELF_ADDRESSES`, 50).
 MAX_SELF_ADDRESSES: Final = 50
 
 deliveries = meeting_notebook_deliveries
+editions = meeting_notebook_editions
+
+
+def notebook_sending_key(principal_id: str, meeting_id: str) -> int:
+    """The advisory lock under which either step says that it is about to send a notebook."""
+    name = f"my-pa-notebook-sending:{principal_id}:{meeting_id}".encode()
+    return int.from_bytes(hashlib.sha256(name).digest()[:8], "big", signed=True)
 
 
 _NO_PREP: Final = (0, None, None)
@@ -312,6 +322,22 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
             .one_or_none()
         )
         return None if row is None else _record(row)
+
+    def claimed_by_an_edition(self, principal_id: str, meeting_id: str) -> bool:
+        self._connection.execute(
+            select(func.pg_advisory_xact_lock(notebook_sending_key(principal_id, meeting_id)))
+        )
+        sent = [state.value for state in EditionState if state.possibly_sent]
+        statement = (
+            select(editions.c.edition_id)
+            .where(
+                _mine(editions, principal_id),
+                editions.c.meeting_id == meeting_id,
+                editions.c.state.in_(sent),
+            )
+            .limit(1)
+        )
+        return self._connection.execute(statement).first() is not None
 
     def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
         values: dict[str, object] = {

@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 
 from my_pa.domain.common.citation import citation
 from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.meeting.prep import RUN_FOOTER_START
 
 __all__ = [
     "AUTHOR",
@@ -59,6 +60,8 @@ __all__ = [
     "NO_PREP_MARKDOWN",
     "PAGE_HEIGHT",
     "PAGE_WIDTH",
+    "TAG_CLOSE",
+    "TAG_OPEN",
     "DetailItem",
     "FieldNotesInfo",
     "Font",
@@ -71,9 +74,11 @@ __all__ = [
     "RailSection",
     "Rect",
     "Text",
+    "build_ordinary_notebook",
     "build_regular_notebook",
     "build_standup_prep",
     "date_label",
+    "marked_source_tags",
     "notebook_file_name",
     "parse_prep",
     "rail_item_text",
@@ -329,6 +334,11 @@ _FILE_TAG: Final = re.compile(
 )
 
 
+#: Stand in for the brackets of a source tag, so that a tag can be told from the text.
+TAG_OPEN: Final = "\ue000"
+TAG_CLOSE: Final = "\ue001"
+
+
 def _file_label(match: re.Match[str]) -> str:
     """The label, else the file name in the address, else only that it was a file."""
     label = (match.group(3) or "").strip()
@@ -359,16 +369,39 @@ def readable_source_tags(markdown: str) -> str:
     return _BARE_ID.sub("", text)
 
 
+def marked_source_tags(markdown: str) -> str:
+    """As `readable_source_tags`, with every tag in `TAG_OPEN` and `TAG_CLOSE`."""
+
+    def mark(match: re.Match[str]) -> str:
+        whole = match.group(0)
+        tag = whole.lstrip(" \t")
+        gap = whole[: len(whole) - len(tag)]
+        shown = readable_source_tags(tag).strip()
+        return f"{gap}{TAG_OPEN}{shown[1:-1]}{TAG_CLOSE}" if shown.startswith("[") else ""
+
+    text = _EMPTY_TAG.sub("", _LINK.sub(r"\1", markdown))
+    for pattern in (_ID_TAG, _FILE_TAG, _BRACKETED_TAG):
+        text = pattern.sub(mark, text)
+    return _BARE_ID.sub("", text)
+
+
 # --- section 8.1: parsing ----------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class DetailItem:
-    """One parsed line: a `bullet` (with its level), a `subheading` or a `paragraph`."""
+    """One parsed line: a `bullet`, a `subheading` or a `paragraph`.
+
+    `level` is the indentation. Only a bullet is drawn with it.
+    """
 
     kind: str
     text: str
     level: int = 0
+    #: A blank line stands before it. It is not drawn, and is no difference.
+    apart: bool = field(default=False, compare=False)
+    #: How many `#` a subheading has. Every subheading is drawn alike.
+    depth: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,9 +410,11 @@ class PrepSection:
 
     title: str | None
     items: tuple[DetailItem, ...]
+    #: A `#` line inside the document, above the `##` sections that follow.
+    top: bool = field(default=False, compare=False)
 
 
-_HEADING: Final = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+HEADING: Final = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _BULLET_LINE: Final = re.compile(r"^( *)[-*+]\s+(.*)$")
 
 
@@ -411,7 +446,7 @@ def _is_row(line: str) -> bool:
     bullet = _BULLET_LINE.match(line)
     if bullet is not None and not bullet.group(2).startswith("|"):
         return False
-    return "|" in line and _HEADING.match(line.strip()) is None
+    return "|" in line and HEADING.match(line.strip()) is None
 
 
 def _table_row(headers: Sequence[str], line: str) -> str:
@@ -439,21 +474,23 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
     title: str | None = None
     items: list[DetailItem] = []
     headers: list[str] | None = None
-    seen = False
+    seen = top = apart = False
 
     def close() -> None:
         if title is not None and title.casefold() == "sources" and not (citations and items):
             return
         if title is not None or items:
-            sections.append(PrepSection(title=title, items=tuple(items)))
+            sections.append(PrepSection(title=title, items=tuple(items), top=top))
 
-    def add(kind: str, text: str, level: int = 0) -> None:
-        items.append(DetailItem(kind=kind, text=_ESCAPED.sub(r"\1", text), level=level))
+    def add(kind: str, text: str, level: int = 0, depth: int = 0) -> None:
+        text = _ESCAPED.sub(r"\1", text)
+        items.append(DetailItem(kind, text, level, apart, depth))
 
     for index, raw in enumerate(lines):
         if not raw.strip():
             headers = None
             continue
+        apart = index > 0 and not lines[index - 1].strip()
         expanded = raw.replace("\t", "  ")
         if headers is not None:
             if index > 0 and _is_table(lines, index - 1):
@@ -469,7 +506,7 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
                 add("paragraph", "; ".join(header for header in headers if header))
             continue
         first, seen = not seen, True
-        heading = _HEADING.match(expanded.strip())
+        heading = HEADING.match(expanded.strip())
         if heading is not None:
             level = len(heading.group(1))
             name = heading.group(2).strip()
@@ -477,15 +514,15 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
                 continue
             if level <= 2:
                 close()
-                title, items = _ESCAPED.sub(r"\1", name), []
+                title, items, top = _ESCAPED.sub(r"\1", name), [], level == 1
             elif name:
-                add("subheading", name)
+                add("subheading", name, depth=level)
             continue
         bullet = _BULLET_LINE.match(expanded)
         if bullet is not None and bullet.group(2).strip():
             add("bullet", bullet.group(2).strip(), len(bullet.group(1)) // 2)
         elif expanded.strip() not in ("-", "*", "+"):  # a bullet that was only a tag
-            add("paragraph", expanded.strip())
+            add("paragraph", expanded.strip(), (len(expanded) - len(expanded.lstrip())) // 2)
     close()
     return tuple(sections)
 
@@ -724,12 +761,12 @@ class RailSection:
     items: tuple[tuple[str, ...], ...] = field(default_factory=tuple)
 
 
-def rail_item_text(text: str) -> str:
+def rail_item_text(text: str, limit: int = RAIL_ITEM_MAX) -> str:
     """Section 7.5d: plain text, cut at 105 characters on a word, never inside an open `(`."""
     item = plain_text(text).strip()
-    if len(item) <= RAIL_ITEM_MAX:
+    if len(item) <= limit:
         return item
-    cut = item[:RAIL_ITEM_MAX]
+    cut = item[:limit]
     space = cut.rfind(" ")
     if space > 0:
         cut = cut[:space]
@@ -757,7 +794,11 @@ def _rail_lines(text: str, measure: Measure) -> tuple[str, ...]:
 
 
 def rail_sections(
-    sections: Sequence[PrepSection], measure: Measure, *, budget: float = RAIL_BUDGET
+    sections: Sequence[PrepSection],
+    measure: Measure,
+    *,
+    budget: float = RAIL_BUDGET,
+    item_max: int = RAIL_ITEM_MAX,
 ) -> tuple[RailSection, ...]:
     """Section 7.5a-f: candidates, priority, item cut, round-robin under the budget."""
     candidates = [
@@ -769,9 +810,14 @@ def rail_sections(
     ordered = sorted(candidates, key=lambda section: _rank(section.title or ""))
     pools = [
         [
-            _rail_lines(rail_item_text(item.text), measure)
+            _rail_lines(rail_item_text(item.text, item_max), measure)
             for item in section.items
-            if item.kind in ("bullet", "paragraph") and plain_text(item.text).strip()
+            if item.kind in ("bullet", "paragraph")
+            and plain_text(item.text).strip()
+            # How the prep was made is in the detail; page 1 is for the Meeting.
+            and not item.text.startswith(RUN_FOOTER_START)
+            # "Options:" without the options says nothing there.
+            and not plain_text(item.text).rstrip().endswith(":")
         ]
         for section in ordered
     ]
@@ -827,6 +873,7 @@ def _page_one(
     number: int,
     total: int,
     measure: Measure,
+    item_max: int = RAIL_ITEM_MAX,
 ) -> Page:
     ops = _header(meeting, "Meeting Notes", measure)
     ops.append(Text(LEFT, 610.127, "Notes", Font.BOLD, 11, INK))
@@ -836,7 +883,7 @@ def _page_one(
         ops.append(Text(268 - width, 610.127, marker, Font.REGULAR, 7.4, GRAY))
     ops.append(Line(278, 621.127, 278, 222.127, 0.45, DARK))
     ops.extend(Line(LEFT, 593.127 - 17 * k, 268, 593.127 - 17 * k, 0.38, LIGHT) for k in range(22))
-    ops.extend(_rail_ops(rail_sections(sections, measure), measure))
+    ops.extend(_rail_ops(rail_sections(sections, measure, item_max=item_max), measure))
     ops.append(Text(RAIL_X, 232.127, pointer, Font.REGULAR, 7.4, GRAY))
     ops.extend(_todo_block(*_PAGE1_TODO))
     footer_title = truncate(meeting.title.upper(), Font.BOLD, 7, 260, measure)
@@ -905,7 +952,7 @@ def _text_block(
 
 #: The most lines one detail heading is drawn on. A heading block is never split
 #: over pages, so the rest of a longer one follows as a (splittable) paragraph.
-_MAX_HEADING_LINES: Final = 4
+_MAXHEADING_LINES: Final = 4
 
 
 def _heading_lines(
@@ -913,8 +960,8 @@ def _heading_lines(
 ) -> tuple[tuple[str, ...], list[_Block]]:
     """A detail heading in full, never cut: its lines, and the paragraph of any overflow."""
     lines = wrap(((plain_text(text), Font.BOLD),), size, width, measure)
-    head = tuple("".join(piece for piece, _ in line) for line in lines[:_MAX_HEADING_LINES])
-    rest = list(lines[_MAX_HEADING_LINES:])
+    head = tuple("".join(piece for piece, _ in line) for line in lines[:_MAXHEADING_LINES])
+    rest = list(lines[_MAXHEADING_LINES:])
     return head, [_text_block(rest, x0, None, measure)] if rest else []
 
 
@@ -1062,9 +1109,33 @@ def build_regular_notebook(
     `marker` is a short notice above the notes on page 1.
     """
     markdown = NO_PREP_MARKDOWN if prep_markdown is None else prep_markdown
-    sections = parse_prep(markdown)
-    details = _detail_pages(
+    return build_ordinary_notebook(
+        meeting,
+        parse_prep(markdown),
         parse_prep(markdown, citations=True),
+        measure,
+        name=notebook_file_name(meeting),
+        marker=marker,
+    )
+
+
+def build_ordinary_notebook(
+    meeting: NotebookMeeting,
+    rail: Sequence[PrepSection],
+    detail: Sequence[PrepSection],
+    measure: Measure,
+    *,
+    name: str,
+    pointer: str = "Full prep on page 3.",
+    item_max: int = RAIL_ITEM_MAX,
+    marker: str | None = None,
+) -> NotebookLayout:
+    """The ordinary notebook over parsed sections: `rail` on page 1, `detail` in full.
+
+    `item_max`: where an item of the rail is cut. An update has few items, each to be read.
+    """
+    details = _detail_pages(
+        detail,
         notes_block=True,
         first_number=3,
         total=lambda count: 4 + count,
@@ -1075,12 +1146,13 @@ def build_regular_notebook(
     pages = (
         _page_one(
             meeting,
-            sections,
-            pointer="Full prep on page 3.",
+            rail,
+            pointer=pointer,
             marker=marker,
             number=1,
             total=total,
             measure=measure,
+            item_max=item_max,
         ),
         _page_two(meeting, measure),
         *details,
@@ -1088,7 +1160,7 @@ def build_regular_notebook(
         _blank_page(),
     )
     return NotebookLayout(
-        name=notebook_file_name(meeting),
+        name=name,
         title=meeting.title,
         author=AUTHOR,
         subject=_subject(meeting),

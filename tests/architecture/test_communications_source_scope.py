@@ -133,6 +133,8 @@ IMPORTERS = {
     # WP-RMNB: the notebook skip rule compares attendee emails with the owner's
     # address set through `address_match_key` (operator answer Q2).
     "application/meeting_notebook_delivery.py",
+    # MPI-DDEP D3 R02B: the editions apply the same attendee rule the same way.
+    "application/meeting_notebook_editions.py",
     # WP-MS1: the operator aggregate counts signal rows by the contract's
     # last-verb names and the signal pass version.
     "infrastructure/persistence/communications.py",

@@ -47,6 +47,7 @@ from my_pa.domain.reports.revision import ReportPatch, UpdateRequest
 from my_pa.domain.reports.vocabulary import ContentFormat
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
+from my_pa.infrastructure.persistence.meeting_notebook_reads import SqlNotebookReadStore
 from my_pa.infrastructure.persistence.tables import (
     meeting_notebook_deliveries,
     report_notebook_deliveries,
@@ -253,6 +254,21 @@ def test_one_day_one_notebook_read_back_and_never_again(world: World) -> None:
     world.file("DELIVERY.json").unlink()
     world.run()
     assert world.file("DELIVERY.json").read_bytes() == said
+
+
+def test_the_daily_notebook_is_not_one_of_a_meetings(world: World) -> None:
+    """MPI-DDEP 07 T07: the handwriting pull of the Meetings neither lists nor reads it."""
+    world.day()
+    assert world.run().outcome == "delivered"
+    with world.engine.connect() as connection:
+        reads = SqlNotebookReadStore(connection)
+        due = reads.due_notebooks(
+            world.mine,
+            ended_after=world.now - timedelta(days=60),
+            ended_before=world.now + timedelta(days=60),
+            limit=100,
+        )
+        assert due == () and reads.edition_at(world.mine, f"{FOLDER}/{NAME}") is None
 
 
 def test_a_large_report_is_read_whole_from_its_own_store(world: World, tmp_path: Path) -> None:

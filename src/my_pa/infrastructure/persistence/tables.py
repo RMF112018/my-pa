@@ -16271,6 +16271,593 @@ meeting_notebook_deliveries = Table(
     ),
 )
 
+#: MPI-DDEP D2: the prep job ledger. One row per phase of one schedule revision of a
+#: Meeting; `job_id` is a digest of exactly those. `body` is the whole job, with no title,
+#: person or prep text; the columns beside it are what a statement selects or orders by.
+#: `row_version` is compared by every update. Mutable, and written only by
+#: `infrastructure.persistence.prep_dispatch`.
+prep_dispatch_jobs = Table(
+    "prep_dispatch_jobs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("provenance", Text, nullable=False),
+    Column("job_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("phase", Text, nullable=False),
+    Column("schedule_revision", Integer, nullable=False),
+    Column("native_deadline", DateTime(timezone=True), nullable=False),
+    Column("is_open", Boolean, nullable=False),
+    Column("row_version", Integer, nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "provenance", "job_id", name="prep_dispatch_jobs_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("job_id ~ '^pdj_[0-9a-f]{32}$'", name="a_prep_job_id_is_a_digest"),
+    CheckConstraint(
+        "provenance IN ('report_only', 'dispatch')", name="a_prep_job_has_a_provenance"
+    ),
+    CheckConstraint(
+        "provenance = 'dispatch' OR coalesce(body ->> 'state' IN "
+        "('planned', 'held', 'missed', 'superseded', 'cancelled'), false)",
+        name="a_reported_prep_job_is_never_worked_on",
+    ),
+    CheckConstraint("phase IN ('initial', 'refresh')", name="a_prep_job_phase_is_known"),
+    CheckConstraint("schedule_revision >= 1", name="a_prep_job_revision_is_positive"),
+    CheckConstraint("row_version >= 1", name="a_prep_job_row_version_is_positive"),
+    CheckConstraint(
+        "coalesce(body ->> 'job_id' = job_id, false)", name="a_prep_job_body_is_its_own"
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "provenance",
+        "meeting_id",
+        "schedule_revision",
+        "phase",
+        name="one_prep_job_per_phase_of_a_schedule",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_job_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "prep_dispatch_jobs_open",
+        "principal_id",
+        "provenance",
+        "native_deadline",
+        "job_id",
+        postgresql_where=text("is_open"),
+    ),
+)
+
+#: MPI-DDEP D3 R02B: immutable notebook editions, one primary per Meeting and its updates.
+#: `body` is the whole edition; its name, like `remote_path`, contains the Meeting's title,
+#: and it holds no prep text or address. The columns beside it are what a statement selects
+#: by. `row_version` is compared by every update. Written only by
+#: `infrastructure.persistence.meeting_notebook_editions`, which nothing composes yet.
+meeting_notebook_editions = Table(
+    "meeting_notebook_editions",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("edition_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("phase", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("remote_path", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("row_version", Integer, nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "edition_id", name="meeting_notebook_editions_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("edition_id ~ '^ned_[0-9a-f]{32}$'", name="a_notebook_edition_id_is_a_digest"),
+    CheckConstraint("phase IN ('primary', 'update')", name="a_notebook_edition_phase_is_known"),
+    CheckConstraint(
+        "state IN ('planned', 'held', 'obsolete', 'missed', 'sending', 'uncertain', 'confirmed')",
+        name="a_notebook_edition_state_is_known",
+    ),
+    CheckConstraint(
+        "length(remote_path) BETWEEN 1 AND 500", name="a_notebook_edition_path_is_bounded"
+    ),
+    CheckConstraint("row_version >= 1", name="a_notebook_edition_row_version_is_positive"),
+    CheckConstraint(
+        "coalesce(body ->> 'edition_id' = edition_id AND body ->> 'state' = state, false)",
+        name="a_notebook_edition_body_is_its_own",
+    ),
+    UniqueConstraint("principal_id", "remote_path", name="one_notebook_edition_per_path"),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_notebook_edition_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "one_primary_notebook_edition_per_meeting",
+        "principal_id",
+        "meeting_id",
+        unique=True,
+        postgresql_where=text("phase = 'primary'"),
+    ),
+    Index("meeting_notebook_editions_by_meeting", "principal_id", "meeting_id", "created_at"),
+)
+
+#: MPI-DDEP 07: what is held of a newer prep whose notebook the older step delivered. One row
+#: for each Meeting; the older step's own rows are not changed.
+meeting_notebook_holds = Table(
+    "meeting_notebook_holds",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("row_version", Integer, nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "meeting_id", name="meeting_notebook_holds_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("row_version >= 1", name="a_notebook_hold_row_version_is_positive"),
+    CheckConstraint(
+        "coalesce(body ->> 'meeting_id' = meeting_id "
+        "AND jsonb_typeof(body -> 'held_refreshes') = 'array', false)",
+        name="a_notebook_hold_body_is_its_own",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_notebook_hold_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: MPI-DDEP 07: the outbox of the notices on held refreshes, of both notebook ledgers.
+meeting_notebook_notices = Table(
+    "meeting_notebook_notices",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("notice_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("ledger", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("row_version", Integer, nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "notice_id", name="meeting_notebook_notices_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("notice_id ~ '^ntc_[0-9a-f]{32}$'", name="a_notebook_notice_id_is_a_digest"),
+    CheckConstraint("ledger IN ('editions', 'older')", name="a_notebook_notice_ledger_is_known"),
+    CheckConstraint(
+        "state IN ('pending', 'sending', 'uncertain', 'sent', 'withdrawn')",
+        name="a_notebook_notice_state_is_known",
+    ),
+    CheckConstraint(
+        "state <> 'sending' OR next_attempt_at IS NOT NULL",
+        name="a_notebook_notice_that_is_being_told_has_a_lease",
+    ),
+    CheckConstraint("row_version >= 1", name="a_notebook_notice_row_version_is_positive"),
+    CheckConstraint(
+        "coalesce(body ->> 'notice_id' = notice_id AND body ->> 'state' = state "
+        "AND (state = 'sent') = (body ->> 'sent_at' IS NOT NULL), false)",
+        name="a_notebook_notice_body_is_its_own",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_notebook_notice_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index("meeting_notebook_notices_by_meeting", "principal_id", "meeting_id", "created_at"),
+    Index(
+        "meeting_notebook_notices_to_tell",
+        "principal_id",
+        "created_at",
+        postgresql_where=text("state IN ('pending', 'sending', 'uncertain')"),
+    ),
+)
+
+#: MPI-DDEP 07: what one attempt of one prep job may write, laid before the write and never
+#: changed. `body` is the whole order with the brief's own text.
+prep_write_orders = Table(
+    "prep_write_orders",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("job_id", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("body_sha256", Text, nullable=False),
+    Column("register_id", Text, nullable=False),
+    Column("register_version", Text, nullable=False),
+    Column(
+        "laid_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "job_id", "attempt", name="prep_write_orders_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("job_id ~ '^pdj_[0-9a-f]{32}$'", name="a_prep_order_job_id_is_a_digest"),
+    CheckConstraint("attempt >= 1", name="a_prep_order_attempt_is_positive"),
+    CheckConstraint("body_sha256 ~ '^[0-9a-f]{64}$'", name="a_prep_order_body_digest_is_a_digest"),
+    CheckConstraint(
+        "register_version ~ '^sha256:[0-9a-f]{64}$'",
+        name="a_prep_order_names_a_register_version",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_order_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: MPI-DDEP 07: stored in the transaction of the prep version that it proves, and only there.
+prep_write_receipts = Table(
+    "prep_write_receipts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("job_id", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("expected_head", Integer, nullable=False),
+    Column("committed_version", Integer, nullable=False),
+    Column("prep_version_id", Text, nullable=False),
+    Column("prep_run_id", Text, nullable=False),
+    Column("body_sha256", Text, nullable=False),
+    Column("stored_sha256", Text, nullable=False),
+    Column("register_id", Text, nullable=False),
+    Column("expected_register_version", Text, nullable=False),
+    Column("committed_register_version", Text, nullable=False),
+    Column("committed_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "job_id", "attempt", name="prep_write_receipts_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint(
+        "expected_head >= 0 AND committed_version = expected_head + 1",
+        name="a_prep_receipt_follows_its_head",
+    ),
+    CheckConstraint(
+        "committed_register_version = expected_register_version",
+        name="a_prep_receipt_has_the_register_that_was_expected",
+    ),
+    UniqueConstraint(
+        "principal_id", "meeting_id", "committed_version", name="one_prep_receipt_per_version"
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "job_id", "attempt"],
+        [
+            f"{SCHEMA}.prep_write_orders.principal_id",
+            f"{SCHEMA}.prep_write_orders.job_id",
+            f"{SCHEMA}.prep_write_orders.attempt",
+        ],
+        ondelete="RESTRICT",
+        name="a_prep_receipt_has_its_order",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_receipt_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: MPI-DDEP 07: who may commit a prep of this principal now. No row: nobody.
+prep_commit_locks = Table(
+    "prep_commit_locks",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("holder", Text, nullable=False),
+    Column(
+        "taken_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    PrimaryKeyConstraint("principal_id", name="prep_commit_locks_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("length(holder) BETWEEN 1 AND 200", name="a_prep_commit_lock_has_a_holder"),
+)
+
+#: MPI-DDEP 07: one piece of work of a prep worker and the stage it is in (`domain/meeting/
+#: prep_run.py`). A worker has one open row; `body` also has the claim's token.
+prep_worker_runs = Table(
+    "prep_worker_runs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("worker", Text, nullable=False),
+    Column("stage", Text, nullable=False),
+    Column("is_open", Boolean, nullable=False),
+    Column("job_id", Text),
+    Column("attempt", Integer),
+    Column("row_version", Integer, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "run_id", name="prep_worker_runs_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("run_id ~ '^pwr_[0-9a-f]{32}$'", name="a_prep_worker_run_id_is_a_digest"),
+    CheckConstraint("length(worker) BETWEEN 1 AND 100", name="a_prep_worker_has_a_name"),
+    CheckConstraint(
+        "stage IN ('claiming', 'wanting_request', 'researching', 'handing_over', 'ended')",
+        name="a_prep_worker_run_stage_is_known",
+    ),
+    CheckConstraint("is_open = (stage <> 'ended')", name="a_prep_worker_run_ends_once"),
+    CheckConstraint(
+        "(job_id IS NULL) = (attempt IS NULL)"
+        " AND (job_id IS NOT NULL OR stage IN ('claiming', 'ended'))",
+        name="a_prep_worker_run_has_its_job",
+    ),
+    CheckConstraint("row_version >= 1", name="a_prep_worker_run_version_is_positive"),
+    UniqueConstraint("principal_id", "job_id", "attempt", name="one_prep_worker_run_per_attempt"),
+    Index(
+        "one_open_run_per_prep_worker",
+        "principal_id",
+        "worker",
+        unique=True,
+        postgresql_where=text("is_open"),
+    ),
+)
+
+#: MPI-DDEP 07: research attempts that were judged once. None counts a second time.
+prep_research_attempts = Table(
+    "prep_research_attempts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("attempt_id", Text, nullable=False),
+    Column(
+        "used_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    PrimaryKeyConstraint("principal_id", "attempt_id", name="prep_research_attempts_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("length(attempt_id) BETWEEN 1 AND 200", name="a_research_attempt_has_a_name"),
+)
+
+#: MPI-DDEP 07: what a researcher handed in for one attempt. Nothing in it is believed.
+prep_research_returns = Table(
+    "prep_research_returns",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("job_id", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("body", LargeBinary, nullable=False),
+    Column(
+        "returned_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    PrimaryKeyConstraint("principal_id", "job_id", "attempt", name="prep_research_returns_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "sha256 = encode(sha256(body), 'hex')", name="a_research_return_has_its_own_digest"
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "job_id", "attempt"],
+        [
+            f"{SCHEMA}.prep_worker_runs.principal_id",
+            f"{SCHEMA}.prep_worker_runs.job_id",
+            f"{SCHEMA}.prep_worker_runs.attempt",
+        ],
+        ondelete="RESTRICT",
+        name="a_research_return_answers_a_run",
+    ),
+)
+
+#: MPI-DDEP 07: the evidence and the brief of a first prep, which its refresh is compared with.
+prep_research_earlier = Table(
+    "prep_research_earlier",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("body", LargeBinary, nullable=False),
+    Column(
+        "kept_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    PrimaryKeyConstraint("principal_id", "meeting_id", name="prep_research_earlier_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="earlier_research_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: MPI-DDEP 07: which database login has which part in the research of a principal. The product
+#: only reads it.
+research_role_members = Table(
+    "research_role_members",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("member", Text, nullable=False),
+    Column("part", Text, nullable=False),
+    Column(
+        "granted_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    Column("revoked_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("principal_id", "member", name="research_role_members_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("length(member) BETWEEN 1 AND 63", name="a_research_member_has_a_name"),
+    CheckConstraint(
+        "part IN ('owner', 'controller', 'reader', 'worker')", name="a_research_part_is_known"
+    ),
+    CheckConstraint(
+        "revoked_at IS NULL OR revoked_at >= granted_at",
+        name="a_research_member_is_revoked_after_its_grant",
+    ),
+)
+
+#: MPI-DDEP 07: what the owner, the controllers and the readers stored. A trigger sets the
+#: writer, the moment and the digest, and refuses a kind that is not the login's own; another
+#: one refuses every change (migration `f0b7d24c8e16`).
+research_records = Table(
+    "research_records",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("record_no", BigInteger, Identity(always=True), nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("request_id", Text),
+    Column("name", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("body", LargeBinary, nullable=False),
+    Column("written_by", Text, nullable=False),
+    Column("written_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "record_no", name="research_records_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "kind IN ('request', 'policy', 'authorization', 'approval', 'evidence', 'capture',"
+        " 'judgement', 'finished', 'withdrawal')",
+        name="a_research_record_kind_is_known",
+    ),
+    CheckConstraint("length(name) BETWEEN 1 AND 400", name="a_research_record_has_a_name"),
+    CheckConstraint(
+        "request_id IS NOT NULL OR kind IN ('policy', 'approval', 'withdrawal')",
+        name="a_research_record_belongs_to_a_request",
+    ),
+    Index("research_records_by_request", "principal_id", "request_id", "kind"),
+    Index("research_records_by_name", "principal_id", "kind", "name"),
+)
+
+#: MPI-DDEP 07: when each part of the prep service last ended a turn without an error.
+prep_service_heartbeats = Table(
+    "prep_service_heartbeats",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("part", Text, nullable=False),
+    Column("at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "part", name="prep_service_heartbeats_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("length(part) BETWEEN 1 AND 60", name="a_prep_service_part_has_a_name"),
+)
+
+#: MPI-DDEP 07: one fact that somebody has to know, once, whoever found it (`prep_watchdog`).
+prep_service_alerts = Table(
+    "prep_service_alerts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("notice_id", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("meeting_id", Text),
+    Column("state", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("row_version", Integer, nullable=False),
+    Column("body", JSONB, nullable=False),
+    PrimaryKeyConstraint("principal_id", "notice_id", name="prep_service_alerts_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("notice_id ~ '^ntc_[0-9a-f]{32}$'", name="a_prep_alert_id_is_a_digest"),
+    CheckConstraint("kind ~ '^[a-z_]{3,40}$'", name="a_prep_alert_kind_is_a_word"),
+    CheckConstraint(
+        "state IN ('pending', 'sending', 'uncertain', 'sent', 'withdrawn')",
+        name="a_prep_alert_state_is_known",
+    ),
+    CheckConstraint(
+        "state <> 'sending' OR next_attempt_at IS NOT NULL",
+        name="a_prep_alert_that_is_being_told_has_a_lease",
+    ),
+    CheckConstraint("row_version >= 1", name="a_prep_alert_row_version_is_positive"),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_alert_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "prep_service_alerts_to_tell",
+        "principal_id",
+        "created_at",
+        postgresql_where=text("state IN ('pending', 'sending', 'uncertain')"),
+    ),
+)
+
+#: MPI-DDEP 07: the receiver of notices inside My PA. Once by its id.
+prep_notice_inbox = Table(
+    "prep_notice_inbox",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("notice_id", Text, nullable=False),
+    Column("content", JSONB, nullable=False),
+    Column(
+        "received_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    Column("acknowledged_at", DateTime(timezone=True)),
+    Column("acknowledged_by", Text),
+    PrimaryKeyConstraint("principal_id", "notice_id", name="prep_notice_inbox_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("notice_id ~ '^ntc_[0-9a-f]{32}$'", name="a_received_notice_id_is_a_digest"),
+    CheckConstraint(
+        "(acknowledged_at IS NULL) = (acknowledged_by IS NULL)",
+        name="a_notice_is_acknowledged_by_somebody",
+    ),
+)
+
+#: MPI-DDEP 07: each check of a series before the new notebook step may own it. The last counts.
+prep_enrollment_checks = Table(
+    "prep_enrollment_checks",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("check_no", BigInteger, Identity(always=True), nullable=False),
+    Column("meeting_series_id", Text, nullable=False),
+    Column("settings_sha256", Text, nullable=False),
+    Column("passed", Boolean, nullable=False),
+    Column("reasons", JSONB, nullable=False),
+    Column("checked_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "check_no", name="prep_enrollment_checks_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "meeting_series_id ~ '^mser_[A-Za-z0-9]{8,64}$'", name="a_prep_enrollment_names_a_series"
+    ),
+    CheckConstraint(
+        "settings_sha256 ~ '^[0-9a-f]{64}$'", name="a_prep_enrollment_names_its_settings"
+    ),
+    CheckConstraint(
+        "jsonb_typeof(reasons) = 'array' AND passed = (jsonb_array_length(reasons) = 0)",
+        name="a_prep_enrollment_passes_without_a_reason",
+    ),
+    Index("prep_enrollment_checks_by_series", "principal_id", "meeting_series_id", "check_no"),
+)
+
+#: MPI-DDEP 07: each notebook upload that was begun, beside the record in the attempts' folder
+#: (`edition_rmapi`). While a row is here its path has had its one upload.
+notebook_upload_attempts = Table(
+    "notebook_upload_attempts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("path_sha256", Text, nullable=False),
+    Column("edition_id", Text, nullable=False),
+    Column("document_id", Text, nullable=False),
+    Column("pdf_sha256", Text, nullable=False),
+    Column("acknowledged", Boolean, nullable=False, server_default=text("false")),
+    Column(
+        "begun_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    ),
+    PrimaryKeyConstraint("principal_id", "path_sha256", name="notebook_upload_attempts_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "path_sha256 ~ '^[0-9a-f]{64}$' AND pdf_sha256 ~ '^[0-9a-f]{64}$'",
+        name="an_upload_attempt_has_digests",
+    ),
+    UniqueConstraint("principal_id", "document_id", name="one_upload_attempt_per_document"),
+)
+
 #: Daily report notebooks (delivery contract R06): one row for an operating day, whatever the
 #: report's version, so a day can never have two. It names a standalone report and never a
 #: Meeting; `meeting_notebook_deliveries` is the Meetings' own ledger. The digests bind the

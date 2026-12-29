@@ -1,0 +1,21 @@
+Fictional RFI log, rev 4. Invented for tests; no real project.
+row 1: FICT-001. Confirm the anchor bolt pattern at grid C4. Owner: Vance Mechanical. Status: Open. Due: 2027-03-23.
+row 2: FICT-002. Answer the question on the slab edge at the loading dock. Owner: Harlow Steel. Status: Blocked. Due: no date is given.
+row 3: FICT-003. Give the lintel size over door 114. Owner: nobody is named. Status: In review. Due: 2027-03-23.
+row 4: FICT-004. Confirm the fire rating of the shaft wall on level 2. Owner: Ruth Sandoval. Status: Open. Due: 2027-03-16.
+row 5: FICT-005. Clear the beam and duct conflict at grid E7. Owner: Evan Bode. Status: Open. Due: 2027-03-23.
+row 6: FICT-006. Say which waterproofing detail governs at the pit. Owner: Quill Architects. Status: Waiting for answer. Due: no date is given.
+row 7: FICT-007. Confirm the embed plate elevation at the north stair. Owner: Pike Electric. Status: Open. Due: 2027-03-23.
+row 8: FICT-008. Give the paint system for the exposed steel. Owner: Alice Crane. Status: Open. Due: 2027-03-16.
+row 9: FICT-009. Confirm the depth of the trench at the west gate. Owner: Vance Mechanical. Status: Blocked. Due: 2027-03-23.
+row 10: FICT-010. Say whether the canopy needs a second drain. Owner: nobody is named. Status: In review. Due: no date is given.
+row 11: FICT-011. Confirm the glass type at the lobby entrance. Owner: Noor Haddad. Status: Open. Due: 2027-03-23.
+row 12: FICT-012. Give the slope of the roof drain line at grid B2. Owner: Ruth Sandoval. Status: Open. Due: 2027-03-16.
+row 13: FICT-013. Answer the question on the handrail return. Owner: Evan Bode. Status: Waiting for answer. Due: 2027-03-23.
+row 14: FICT-014. Confirm the curb height at the mechanical yard. Owner: Quill Architects. Status: Open. Due: no date is given.
+row 15: FICT-015. Say which door hardware set applies to room 210. Owner: Pike Electric. Status: Open. Due: 2027-03-23T14:30:00-04:00.
+row 16: FICT-016. Confirm the load on the hanging ceiling grid. Owner: Alice Crane. Status: Blocked. Due: 2027-03-16.
+row 17: FICT-017. Give the size of the sleeve through the footing. Owner: nobody is named. Status: In review. Due: 2027-03-23.
+row 18: FICT-018. Confirm the tile layout in the west restroom. Owner: Harlow Steel. Status: Open. Due: no date is given.
+row 19: FICT-019. Say whether the elevator pit needs a sump. Owner: Noor Haddad. Status: Open. Due: 2027-03-23.
+row 20: FICT-020. Confirm the conduit route under the ramp. Owner: Ruth Sandoval. Status: Waiting for answer. Due: 2027-03-16.

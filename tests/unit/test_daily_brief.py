@@ -355,6 +355,17 @@ def test_a_chart_prints_every_digit_of_its_table() -> None:
     assert "All: Now, 57 items" in texts
 
 
+def test_a_change_to_a_meetings_charts_leaves_a_reports_charts_alone() -> None:
+    """Its line has no printed scale, and a value stands where the approved pages have it."""
+    line = _bars(kind="line", title="Trend", rows=[["Mon", "1001"], ["Tue", "1004.50"]])
+    drawn = _draw(_one(_bars(), line)).layout
+    texts = [t for t in drawn.pages[1].operations if isinstance(t, Text)]
+    said = {t.text for t in texts}
+    assert {"$1,001", "$1,004.50", "Mon", "Tue"} <= said
+    assert not [text for text in said if text.startswith("Scale:")]
+    assert {t.x for t in texts if t.text in ("$342,766.91", "$422,766.91")} == {390}
+
+
 def test_a_body_of_another_title_or_with_a_broken_code_holds() -> None:
     body, measure = compose(_one(_bars()), day=DAY).body, notebook_pdf().measure
     for old, new, code in (

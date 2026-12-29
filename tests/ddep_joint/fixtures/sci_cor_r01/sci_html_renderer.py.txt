@@ -1,0 +1,45 @@
+"""Reusable SCI producer renderer, separate from source/research/synthesis/register IO."""
+import base64,html
+from datetime import date
+from pathlib import Path
+import hashlib
+E=html.escape
+SHA_COLOR='3428115f6ad93e5a905a3d28a6e15b76ddf4d73da14d10486246e7b1577cc29b'
+SHA_WHITE='8e01a0ae9c65cb08f0da7b6b8a3b4a7f495bf9f57c6a888525551caa72583e58'
+# Use fixed foreground and background in every screen mode; force light print even
+# when the browser suppresses backgrounds or inherits dark/Outlook selectors.
+CSS="""
+*{box-sizing:border-box}body{margin:0;background:#F6F3EF;color:#1F3038;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.43}
+table{border-collapse:collapse;width:100%;table-layout:fixed} .outer{background:#F6F3EF}.shell{width:100%;max-width:770px;background:#FFFFFF;margin:auto}.pad{padding:20px 28px;color:#1F3038;background:#FFFFFF}
+h1{font-size:28px;line-height:1.16;margin:14px 0 7px;color:#204227}h2{font-size:20px;line-height:1.2;margin:15px 0 7px;color:#204227}h3{font-size:17px;line-height:1.25;margin:0 0 6px;color:#204227}
+p{margin:5px 0}ul{margin:5px 0;padding-left:20px}li{margin:3px 0} .meta,.cite,.label{font-size:13px;color:#546E59} .label{font-weight:bold}.item{border-top:1px solid #BBC5BC;padding:11px 0}.urgent{background:#FCF8F2;color:#1F3038;border-left:4px solid #866D4B;padding:12px}.head{border-bottom:3px solid #866D4B;padding-bottom:12px} .logo-light,.logo-dark{width:144px;height:auto;max-width:100%}.logo-dark{display:none;mso-hide:all}.footer{border-top:1px solid #BBC5BC;margin-top:15px;padding-top:10px}.citation{color:#546E59}
+@media only screen and (max-width:480px){.pad{padding:16px 15px}h1{font-size:25px}h2{font-size:19px}h3{font-size:17px} .urgent{padding:10px}}
+@media screen and (prefers-color-scheme:dark){body,.outer{background:#1F3038!important;color:#FCF8F2!important}.shell,.pad,.item{background:#204227!important;color:#FCF8F2!important}.urgent{background:#1F3038!important;color:#FCF8F2!important;border-color:#D6A95A!important}h1,h2,h3,.meta,.cite,.label,.citation{color:#FCF8F2!important}.item,.footer{border-color:#87998B!important}.head{border-color:#D6A95A!important}.logo-light{display:none!important}.logo-dark{display:block!important}}
+@media screen{[data-ogsc] .outer,[data-ogsc] .urgent{background:#1F3038!important;color:#FCF8F2!important}[data-ogsc] .shell,[data-ogsc] .pad,[data-ogsc] .item{background:#204227!important;color:#FCF8F2!important}[data-ogsc] h1,[data-ogsc] h2,[data-ogsc] h3,[data-ogsc] .meta,[data-ogsc] .cite,[data-ogsc] .label,[data-ogsc] .citation{color:#FCF8F2!important}[data-ogsc] .logo-light{display:none!important}[data-ogsc] .logo-dark{display:block!important}}
+@page{size:Letter;margin:0.65in}
+@media print{html body,html body *,html body [data-ogsc] *,html[data-ogsc] body *{color:#1F3038!important;background:#FFFFFF!important;background-color:#FFFFFF!important;text-shadow:none!important;-webkit-text-fill-color:#1F3038!important}html body .shell{width:100%!important;max-width:none!important}html body .pad{padding:0!important}html body .urgent{border:1.5pt solid #866D4B!important;border-left:4pt solid #866D4B!important;padding:8pt!important}html body .item{break-inside:avoid;page-break-inside:avoid;border-top:1pt solid #BBC5BC!important}html body h1,html body h2,html body h3{color:#204227!important;break-after:avoid;page-break-after:avoid}html body .cite,html body .meta,html body .label{color:#204227!important;font-size:10pt!important}html body .logo-light{display:block!important}html body .logo-dark{display:none!important}html body{font-size:11pt;line-height:1.35}html body .head{border-bottom:2pt solid #866D4B!important}}
+"""
+def encode_logo(b,expected):
+    if hashlib.sha256(b).hexdigest()!=expected:raise ValueError('unverified logo')
+    return 'data:image/png;base64,'+base64.b64encode(b).decode()
+def render(projection,layout,logo_color,logo_white):
+    light=encode_logo(logo_color,SHA_COLOR);dark=encode_logo(logo_white,SHA_WHITE)
+    sections={b['id']:b for b in projection['brief']}
+    if set(sections)!=set(layout['items']):raise ValueError('unaccounted projected material')
+    seen=set()
+    result=['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>TBR Executive Briefing</title><style>'+CSS+'</style></head><body style="margin:0;background:#F6F3EF;color:#1F3038"><table role="presentation" class="outer" width="100%" bgcolor="#F6F3EF"><tr><td align="center"><table role="presentation" class="shell" width="100%" bgcolor="#FFFFFF" style="width:100%;max-width:770px;background:#FFFFFF"><tr><td class="pad" style="color:#1F3038;background:#FFFFFF"><div class="head"><img class="logo-light" width="144" alt="Moss" src="'+light+'"><img class="logo-dark" width="144" alt="Moss" style="display:none;mso-hide:all" src="'+dark+'"><h1>TBR Executive Briefing</h1><p class="meta">'+E(layout['date_label'])+' | Fictional exercise | '+E(layout['cutoff_label'])+'</p></div>']
+    def item(i):
+        if i in seen:raise ValueError('duplicate item')
+        seen.add(i);b=sections[i];m=layout['items'][i]
+        if m['category'] not in ('Decision','Action','Risk / Constraint','Update','Monitor'):raise ValueError('invalid category')
+        # Text, facts, qualifications and citation from exact frozen projection.
+        return '<div class="item'+(' urgent' if m.get('urgent') else '')+'"><p class="label">'+E(m['category'])+'</p><h3>'+E(b['title'])+'</h3><ul><li>'+E(b['text'])+'</li></ul><p class="cite">Sources: '+E(b['cite'])+'</p></div>'
+    for g in layout['groups']:
+        result.append('<h2>'+E(g['title'])+'</h2>')
+        for i in g['items']:result.append(item(i))
+        if g.get('meetings'):
+            for m in g['meetings']:
+                result.append('<div class="item"><p>'+E(m['text'])+'</p><p class="cite">Sources: '+E(m['cite'])+'</p></div>')
+    if seen!=set(sections):raise ValueError('unplaced projected material')
+    result.append('<div class="footer"><p>Separate supporting PDFs: Project Pulse Drilldown and Correspondence Follow-up.</p><p class="meta">Forecast dates are not commitments. Unresolved controlling approvals remain open. Research-window start could not be independently verified; treat this as a qualified briefing, not complete coverage.</p></div></td></tr></table></td></tr></table></body></html>')
+    return ''.join(result)

@@ -420,6 +420,12 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "file_publication_snapshots",
         # BWFP WP7 stacks who may watch one.
         "file_publication_observers",
+        # MPI-DDEP D2 stacks the prep job ledger.
+        "prep_dispatch_jobs",
+        # MPI-DDEP D3 R02B stacks the notebook edition ledger.
+        "meeting_notebook_editions",
+        "meeting_notebook_holds",
+        "meeting_notebook_notices",
         "meeting_prep_versions",
         "meeting_series_provider_bindings",
         "meeting_provider_bindings",

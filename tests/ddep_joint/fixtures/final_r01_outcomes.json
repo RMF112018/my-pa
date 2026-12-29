@@ -1,0 +1,53 @@
+{
+ "schema": "final-service-r01-expected-outcomes-v1",
+ "written": "before any code of this milestone; base ebc9e20da",
+ "source": "I1 to I7 of SERVICE_CAPABILITY_ACCEPTANCE_R01 (claude-497d02); P, W, Q and R are its case names",
+ "refused_means": "no brief laid, no native prep, no receipt of a write, no notebook with a prep, no upload; earlier preps and notebooks unchanged",
+ "I1": {
+  "P1": {"case": "in the details, item ACC-001 with its action, then a true and judged claim about the lift key: Evan Bode has it.", "expect": "refused, also when the reader passed the whole brief"},
+  "P2": {"case": "the same on page 1 of a coded brief", "expect": "refused, also when the reader passed the whole brief"},
+  "P3": {"case": "a claim made for topic T3 stands under topic T1, or under a heading of no topic", "expect": "refused"},
+  "P3b": {"case": "the same on page 1, and in the change pages of an update", "expect": "refused"},
+  "P2b": {"case": "a claim with a clear subject on page 1 and in its own details", "expect": "verified; page 1 names its source in words, the details cite its place"},
+  "P2c": {"case": "a claim on page 1 that its own details do not have, or whose source has no name for a reader", "expect": "refused"},
+  "V1": {"case": "nobody read the finished brief", "expect": "refused"},
+  "V2": {"case": "the reading is of other bytes, another attempt, another job, another cutoff, other items or another change summary", "expect": "refused"},
+  "V3": {"case": "the reading was made by the worker or by a reader without that part", "expect": "refused"},
+  "V4": {"case": "the reading says refused, was withdrawn, or a later one is malformed", "expect": "refused"},
+  "V5": {"case": "the reading is taken back after the last look and before the write", "expect": "refused by the write itself"},
+  "V6": {"case": "an order that names no reading reaches the write", "expect": "refused by the write itself"},
+  "useful": {"case": "B3, C5, E12 and E13 of the milestone before, each with its reading", "expect": "verified"}
+ },
+ "I2": {
+  "Q1": {"case": "no research arrives, both preps are missed, a blank notebook is there", "expect": "two stored alerts of a missed prep, one for each phase, told once"},
+  "Q6": {"case": "six Meetings at one time and no research", "expect": "12 alerts of missed preps, each once, also after a new process"},
+  "W5": {"case": "a prep whose comparison basis is not there", "expect": "one alert for it, and one for the refresh once its deadline passed"},
+  "held": {"case": "a job that is held at its deadline", "expect": "the missed prep is told beside the hold"},
+  "excluded": {"case": "a Meeting that the rules leave out", "expect": "no alert of a prep"},
+  "done": {"case": "both phases done, or the refresh found no change", "expect": "no alert"}
+ },
+ "I3": {
+  "W5": {"case": "the process ends right after the commit; a new one makes the refresh", "expect": "one prep and one receipt before, the refresh verified after, two preps in all"},
+  "W6": {"case": "the answer of the commit is lost", "expect": "one prep, one receipt, the refresh verified"},
+  "W5b": {"case": "the write fails after the basis was stored", "expect": "no prep, no receipt and no basis"},
+  "gone": {"case": "the basis is not there or is of another brief", "expect": "refresh refused, nothing written, told by the watchdog"}
+ },
+ "I4": {
+  "Q2": {"case": "check of 30 days ago, reader revoked, volume gone; and each of the three alone", "expect": "not owned"},
+  "new": {"case": "the check lapses while the process runs, before anybody took the Meeting's job", "expect": "the job is withdrawn and the older step owns the Meeting, without a restart"},
+  "begun": {"case": "the check lapses after the prep was begun", "expect": "the new step keeps the Meeting; the older step sends nothing; one notebook"},
+  "again": {"case": "the check is made again and passes", "expect": "owned again"}
+ },
+ "I5": {
+  "P5": {"case": "a later withdrawn with one key too many", "expect": "refused"},
+  "P5b": {"case": "a later record that is no JSON, names no text, or names another request", "expect": "every text judged before it stands no more"},
+  "P5c": {"case": "a valid judgement after the malformed one", "expect": "the text stands again"},
+  "P5d": {"case": "a malformed record that a worker wrote", "expect": "it changes nothing"}
+ },
+ "I6": {
+  "R1": {"case": "rights on single columns of the records or the parts", "expect": "research side not composed"},
+  "R2": {"case": "rights of a role that the login has, or can take", "expect": "research side not composed"},
+  "R3": {"case": "the login may create roles, or one part's login has another part's role", "expect": "research side not composed"}
+ },
+ "I7": {"S8": {"case": "a record that is not marked synthetic", "expect": "refused by the product; the gate is open and is named in the report"}}
+}

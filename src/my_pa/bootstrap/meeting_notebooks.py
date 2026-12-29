@@ -51,9 +51,11 @@ from my_pa.application.meeting_notebook_delivery import (
 )
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work, ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.prep_ownership import ownership
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.notebook_enriched import ContentHoldError
+from my_pa.domain.meeting.prep_roster import Ownership
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
 from my_pa.infrastructure.meeting_notebooks.render import NotebookPdf, locate_fonts
@@ -91,7 +93,10 @@ def notebook_pdf(settings: Settings) -> NotebookPdf:
     return NotebookPdf(fonts)
 
 
-def notebook_settings(settings: Settings) -> NotebookSettings:
+def notebook_settings(
+    settings: Settings, owned: Callable[[], Ownership] = Ownership
+) -> NotebookSettings:
+    """`owned`: what the immutable step has (`prep_ownership.ownership`)."""
     return NotebookSettings(
         lead=timedelta(minutes=settings.meeting_notebooks_lead_minutes),
         remote_folder=settings.meeting_notebooks_remote_folder,
@@ -103,6 +108,7 @@ def notebook_settings(settings: Settings) -> NotebookSettings:
             if settings.meeting_notebooks_keep_standup
             else ""
         ),
+        edition_owner=owned,
     )
 
 
@@ -128,7 +134,10 @@ def meeting_notebook_delivery(
             if config
             else None
         ),
-        settings=notebook_settings(settings),
+        settings=notebook_settings(
+            settings,
+            lambda: ownership(settings, engine, local_principal().principal_id, clock()),
+        ),
         clock=clock,
         log=log,
     )

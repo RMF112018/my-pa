@@ -26,6 +26,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import astuple, dataclass, replace
 from datetime import date
+from itertools import pairwise
 from typing import Final, NoReturn
 
 from my_pa.domain.meeting import notebook as nb
@@ -399,7 +400,66 @@ class _ReportPages(coded._Pages):
     def chart_height(self, block: Block) -> float:
         if block.props["type"] == "stacked-bar" and len(block.rows) == 2:
             return 21.5 + 24 + 13.0 * ((len(block.props["series"]) + 1) // 2)
-        return super().chart_height(block)
+        return super().chart_height(block) - (28.0 if block.props["type"] == "line" else 0.0)
+
+    # A report's bars and lines are drawn as when its pages were approved (2026-12-28), and a
+    # producer's kit draws the same: `layout_sha256` is compared. A Meeting's have changed since.
+
+    def values_at(self, shown: Sequence[str]) -> float | None:
+        room = nb.RIGHT - coded._VALUES_X
+        fits = all(self.measure(text, Font.BOLD, 7.0) <= room for text in shown)
+        return coded._VALUES_X if fits else None
+
+    def value(self, text: str, beside: float, base: float) -> None:
+        size = coded._CELL
+        while size > 7 and self.measure(text, Font.BOLD, size) > nb.RIGHT - beside:
+            size = max(7.0, size - 0.5)
+        # An integer, as it was: the digest tells 390 from 390.0.
+        self.ops.append(Text(int(beside), base + 3, text, Font.BOLD, size, nb.INK))
+
+    def trend_ends(self, chart: coded._Chart) -> tuple[float, float] | None:
+        wide = [self.measure(name, Font.REGULAR, coded._CELL) for name in chart.names]
+        if len(chart.keys) == 1:
+            values = [self.measure(row[0], Font.BOLD, 7.5) for row in chart.raw]
+            wide = [max(pair) for pair in zip(wide, values, strict=True)]
+        left = _X0 + max(14.0, wide[0] / 2)
+        right = nb.RIGHT - max(14.0, wide[-1] / 2)
+        if len(wide) == 1:
+            if wide[0] > _WIDTH - 28:
+                return None
+            return (left + right) / 2, (left + right) / 2
+        step = (right - left) / (len(wide) - 1)
+        if any((a + b) / 2 + 4 > step for a, b in pairwise(wide)):
+            return None
+        return left, right
+
+    def trend(self, chart: coded._Chart, unit: str) -> None:
+        left, right = self.trend_ends(chart) or (_X0, nb.RIGHT)
+        values = [value for row in chart.values for value in row]
+        low, high = min(values), max(values)
+        if low == high:
+            pad = max(0.5, abs(low) * 0.1)
+            low, high = low - pad, high + pad
+        base = self.y - 130
+        step = (right - left) / max(1, len(chart.names) - 1)
+        self.ops.append(Line(_X0, base, nb.RIGHT, base, 0.6, nb.GRAY))
+        for series in range(len(chart.keys)):
+            points = [
+                (left + step * i, base + 8 + 108 * (row[series] - low) / (high - low))
+                for i, row in enumerate(chart.values)
+            ]
+            for start, end in pairwise(points):
+                self.dashed(start, end, series)
+            for x, y in points:
+                self.ops.append(Rect(x - 2.2, y - 2.2, 4.4, 4.4, nb.INK))
+            if len(chart.keys) == 1:
+                for (x, y), row in zip(points, chart.raw, strict=True):
+                    width = self.measure(row[0], Font.BOLD, 7.5)
+                    self.ops.append(Text(x - width / 2, y + 5, row[0], Font.BOLD, 7.5, nb.INK))
+        for index, name in enumerate(chart.names):
+            x = left + step * index - self.measure(name, Font.REGULAR, coded._CELL) / 2
+            self.ops.append(Text(x, base - 12, name, Font.REGULAR, coded._CELL, nb.INK))
+        self.y = base - 16
 
     def chart(self, block: Block) -> None:
         if block.props["type"] == "stacked-bar" and len(block.rows) == 2:

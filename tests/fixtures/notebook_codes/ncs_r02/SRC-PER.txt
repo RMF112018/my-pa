@@ -1,0 +1,21 @@
+Fictional permit tracker, rev 7. Invented for tests; no real project.
+line 1: FICT-041. File the crane permit renewal. Owner: Noor Haddad. Status: Blocked. Due: 2027-03-23.
+line 2: FICT-042. Answer the plan review comment on egress. Owner: Ruth Sandoval. Status: In review. Due: no date is given.
+line 3: FICT-043. Get the street closure approval for the pour. Owner: Evan Bode. Status: Open. Due: 2027-03-23.
+line 4: FICT-044. Send the fire alarm shop drawings to the reviewer. Owner: Quill Architects. Status: Open. Due: 2027-03-16.
+line 5: FICT-045. Schedule the footing inspection. Owner: nobody is named. Status: Waiting for answer. Due: 2027-03-17T14:30:00-04:00.
+line 6: FICT-046. Pay the fee for the sidewalk permit. Owner: Alice Crane. Status: Open. Due: no date is given.
+line 7: FICT-047. Resubmit the sprinkler calculation. Owner: Vance Mechanical. Status: Open. Due: 2027-03-23.
+line 8: FICT-048. Get the signed noise variance. Owner: Harlow Steel. Status: Blocked. Due: 2027-03-16.
+line 9: FICT-049. Send the as-built sketch of the storm line. Owner: Noor Haddad. Status: In review. Due: 2027-03-23.
+line 10: FICT-050. Schedule the rough plumbing inspection. Owner: Ruth Sandoval. Status: Open. Due: no date is given.
+line 11: FICT-051. Give the reviewer the soil report addendum. Owner: Evan Bode. Status: Open. Due: 2027-03-23.
+line 12: FICT-052. Renew the dewatering permit. Owner: nobody is named. Status: Waiting for answer. Due: 2027-03-16.
+line 13: FICT-053. Get the letter from the utility for the new service. Owner: Pike Electric. Status: Open. Due: 2027-03-23.
+line 14: FICT-054. Send the elevator permit application. Owner: Alice Crane. Status: Open. Due: no date is given.
+line 15: FICT-055. Schedule the shear wall inspection. Owner: Vance Mechanical. Status: Blocked. Due: 2027-03-23.
+line 16: FICT-056. Answer the health department question on the kitchen. Owner: Harlow Steel. Status: In review. Due: 2027-03-16.
+line 17: FICT-057. Get the approval for the temporary heat. Owner: Noor Haddad. Status: Open. Due: 2027-03-23.
+line 18: FICT-058. Send the revised site logistics plan. Owner: Ruth Sandoval. Status: Open. Due: no date is given.
+line 19: FICT-059. Schedule the roof deck inspection. Owner: nobody is named. Status: Waiting for answer. Due: 2027-03-23.
+line 20: FICT-060. Close the expired trailer permit. Owner: Quill Architects. Status: Open. Due: 2027-03-23T14:30:00-04:00.

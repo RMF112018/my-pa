@@ -34,14 +34,17 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Final
 
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
+import reportlab  # type: ignore[import-untyped]
 from reportlab.pdfbase import pdfmetrics  # type: ignore[import-untyped]
 from reportlab.pdfbase.ttfonts import TTFont  # type: ignore[import-untyped]
 from reportlab.pdfgen import canvas  # type: ignore[import-untyped]
 
+from my_pa.domain.meeting import notebook, notebook_enriched
 from my_pa.domain.meeting.notebook import (
     DETAIL_BOTTOM,
     FOOTER_BASELINE,
@@ -57,6 +60,7 @@ from my_pa.domain.meeting.notebook import (
     Rect,
     Text,
 )
+from my_pa.domain.meeting.notebook_binding import LayoutIdentity
 
 __all__ = [
     "FONT_FILES",
@@ -64,6 +68,7 @@ __all__ = [
     "FontFiles",
     "NotebookPdf",
     "PdfText",
+    "layout_identity",
     "locate_fonts",
     "page_texts",
 ]
@@ -175,6 +180,30 @@ def page_texts(page: Any) -> list[PdfText]:  # noqa: ANN401 - a pdfium page
     finally:
         textpage.close()
     return out
+
+
+def layout_identity(fonts: FontFiles) -> LayoutIdentity:
+    """What this process draws coded notebooks with, from the installed files themselves."""
+
+    def digest(*parts: bytes) -> str:
+        whole = hashlib.sha256()
+        for part in parts:
+            whole.update(len(part).to_bytes(8, "big") + part)
+        return whole.hexdigest()
+
+    def source(module: ModuleType) -> bytes:
+        return Path(str(module.__file__)).read_bytes()
+
+    return LayoutIdentity(
+        template_sha256=digest(source(notebook)),
+        renderer_sha256=digest(
+            source(notebook_enriched),
+            Path(__file__).read_bytes(),
+            fonts.regular.read_bytes(),
+            fonts.bold.read_bytes(),
+            reportlab.Version.encode(),
+        ),
+    )
 
 
 class NotebookPdf:
@@ -352,6 +381,8 @@ def _is_dejavu(name: str) -> bool:
     return base in ("DejaVuSans", "DejaVuSans-Bold")
 
 
+#: How the last line of page 1 begins: an update has no full prep to point at.
+_POINTERS: Final = ("Full prep on page", "Details and sources on page")
 #: The content box text must stay inside, with half a point for glyph overhang.
 _BOX: Final = (23.5, 465.5)
 #: The lowest rail baseline the section 7 budget allows (588.127 - 341.127).
@@ -387,7 +418,7 @@ def _layout_failures(
         if any(not 1 <= link.page <= len(layout.pages) for link in page.links):
             failures.append("pointer_missing")
         if page.kind == "rail":
-            pointer = [t for t in texts if t.text.startswith("Full prep on page")]
+            pointer = [t for t in texts if t.text.startswith(_POINTERS)]
             rail = [t for t in texts if t.x >= 289.99 and 240 < t.y < 600]
             if not pointer:
                 failures.append("pointer_missing")

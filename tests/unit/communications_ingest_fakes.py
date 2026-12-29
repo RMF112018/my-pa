@@ -1439,14 +1439,16 @@ class FakeCommunications(CommunicationsRepository):
         return tuple(rows[: query.limit])
 
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
+        self, principal_id: str, message_ids: Sequence[str], *, only: Sequence[str] | None = None
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
         lanes: dict[str, set[tuple[str, str]]] = {}
         for (owner, _), item in self.w.items.items():
             if owner != principal_id or item.message_id not in message_ids:
                 continue
             for observation in self.w.mine(principal_id, self.w.observations):
-                if observation.item_id == item.item_id and observation.snapshot_id not in without:
+                if observation.item_id == item.item_id and (
+                    only is None or observation.snapshot_id in only
+                ):
                     lanes.setdefault(item.message_id, set()).add(
                         (observation.folder_role, observation.lane_verification)
                     )
@@ -1475,6 +1477,11 @@ class FakeCommunications(CommunicationsRepository):
             if held is None or (candidate[0], held[1]) > (held[0], candidate[1]):
                 best[item.message_id] = candidate
         return {message_id: chosen[2] for message_id, chosen in best.items()}
+
+    def list_text_known(
+        self, principal_id: str, message_ids: Sequence[str], snapshot_ids: Sequence[str]
+    ) -> frozenset[str]:
+        raise NotImplementedError("proved on PostgreSQL only")
 
     def count_text_replaced(
         self,

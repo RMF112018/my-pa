@@ -893,8 +893,14 @@ def check_inventory(
     threads: Mapping[str, object],
     register: Register,
     lanes: Sequence[str],
+    *,
+    held: bool = False,
 ) -> dict[str, int]:
-    """Every candidate of every lane went somewhere; the count of each lane."""
+    """Every candidate of every lane went somewhere; the count of each lane.
+
+    `held`: some may be named as not settled, because the caller says so in the report.
+    """
+    settled = ("closed", "excluded", "held") if held else ("closed", "excluded")
     known = {item.id for item in register.items} | set(register.next_day)
     seen: set[str] = set()
     counts: Counter[str] = Counter()
@@ -909,7 +915,7 @@ def check_inventory(
         if one["goes_to"] in ("obligation", "duplicate"):
             if one["obligation"] not in known:
                 _refuse("candidate_without_its_obligation", name)
-        elif one["goes_to"] not in ("closed", "excluded", "held") or not str(one["reason"]).strip():
+        elif one["goes_to"] not in settled or not str(one["reason"]).strip():
             _refuse("candidate_not_disposed", name)
     placed = {one["obligation"] for one in inventory if one["goes_to"] == "obligation"}
     for item in register.items:

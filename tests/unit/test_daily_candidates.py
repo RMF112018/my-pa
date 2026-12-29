@@ -26,12 +26,14 @@ from my_pa.domain.reports.daily_candidates import (
     Work,
     batch,
     counts,
+    follows,
     inventory,
     ledger_document,
     plan,
     read_ledger,
     settle,
     thread_counts,
+    unsettled,
 )
 from tests.daily_accountability_fixtures import DAY, empty_register, item, said
 from tests.unit.test_daily_accountability import _planned
@@ -236,6 +238,71 @@ def test_closed_and_opened_again_on_later_evidence() -> None:
         assert (line.disposition, line.obligations) == (how, owed)
 
 
+def test_a_changed_candidate_that_nobody_read_is_not_settled() -> None:
+    ledger, seen = _first_day()
+    places = {one.candidate: i for i, one in enumerate(seen)}
+    closed = next(line.candidate for line in ledger.lines if line.thread_class == "resolved")
+    for name in (closed, "other-0001"):
+        seen[places[name]] = replace(seen[places[name]], version="v2")
+    # A second look at what is settled and unchanged leaves it settled when it is not reached.
+    work = _plan(ledger, seen, days=1, overlap={"meeting-0001", "other-0002"})
+    after = _next(ledger, work, [])
+    lines = {line.candidate: line for line in after.lines}
+    for name, stands in ((closed, "unclear"), ("other-0001", None)):
+        line = lines[name]
+        assert (line.disposition, line.reason, line.thread_class) == ("waiting", "", stands)
+    assert (thread_counts(after)["resolved"], thread_counts(after)["unclear"]) == (38, 246)
+    before = {line.candidate: line for line in ledger.lines}
+    assert all(lines[name] == before[name] for name in ("meeting-0001", "other-0002"))
+    reasons = {one["candidate"]: one["reason"] for one in inventory(after)}
+    assert reasons[closed] == "Seen and not read, days waited: 1."
+    assert unsettled(after) == {MAIL: 245 + 38 + 2}
+    follows(ledger, after)
+
+
+def test_a_ledger_that_lost_something_since_an_earlier_day_is_refused() -> None:
+    ledger, seen = _first_day()
+    after = _next(ledger, _plan(ledger, seen, days=1), [])
+    for lost, code in (
+        (after.lines[1:], "candidate_dropped"),
+        (tuple(replace(line, obligations=()) for line in after.lines), "obligation_lost"),
+    ):
+        with _refused(code):
+            follows(ledger, replace(after, lines=lost))
+    with _refused("register_is_not_earlier"):
+        follows(after, ledger)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"candidates": None}, "wrong_fields"),
+        ({"candidates": ["t1"]}, "wrong_fields"),
+        ({"operating_date": 5}, "bad_date"),
+        ({"operating_date": "today"}, "bad_date"),
+        ({"obligations": "OB-1"}, "wrong_fields"),
+        ({"obligations": [1]}, "wrong_fields"),
+        ({"reason": None}, "wrong_fields"),
+        ({"waited": "1"}, "wrong_fields"),
+        ({"thread_class": "done"}, "wrong_fields"),
+        ({"disposition": "done"}, "wrong_fields"),
+        ({"readable_by": "yesterday"}, "bad_date"),
+        ({"due": "soon"}, "bad_date"),
+        ({"read_on": 3}, "bad_date"),
+    ],
+)
+def test_a_malformed_ledger_is_refused_by_a_closed_code(change: dict[str, Any], code: str) -> None:
+    ledger = settle(EMPTY, _plan(EMPTY, _ONE), [], day=D1, expected=EMPTY.digest)
+    said_of = json.loads(json.dumps(ledger_document(ledger)))
+    assert read_ledger(said_of) == ledger
+    if set(change) <= set(said_of):
+        said_of |= change
+    else:
+        said_of["candidates"][0] |= change
+    with _refused(code):
+        read_ledger(said_of)
+
+
 _ONE: Final = [_seen("t1", MAIL), _seen("m1", MEETINGS), _seen("m2", MEETINGS)]
 
 
@@ -315,8 +382,20 @@ def test_the_daily_report_counts_the_ledger_itself() -> None:
         "t1": "held",
     }
     day = _reported(ledger)
-    register, _ = _day(day)
-    assert check_inventory(day["inventory"], day["threads"], register, LANES)[CONTROLS] == 3
+    register, made = _day(day)
+    lanes = check_inventory(day["inventory"], day["threads"], register, LANES, held=True)
+    assert lanes[CONTROLS] == 3
+    # The day said it covered everything; two items are not settled, so it did not.
+    assert day["coverage"]["gaps"] == []
+    shown = json.dumps(made.projection)
+    gap = "2 items found and not settled yet (correspondence 1, project controls 1)."
+    assert f"Not complete: {gap}" in shown
+    assert "all six research lanes, complete" not in shown
+    assert "in all that was checked" not in shown
+    # Without the ledger nothing counts them, so none may be left open.
+    bare = {name: value for name, value in day.items() if name != "candidates"}
+    with _refused("candidate_not_disposed"):
+        _day(bare)
     # What the day says of itself is counted again, never taken as said.
     for planted in (
         {"threads": day["threads"] | {"unclear": 0, "resolved": 1}},
@@ -327,11 +406,28 @@ def test_the_daily_report_counts_the_ledger_itself() -> None:
             _day(day | planted)
 
 
-def _day(day: dict[str, Any]) -> Any:  # noqa: ANN401
-    return _planned(day, DAY, prior=empty_register())
+def _day(day: dict[str, Any], **more: Any) -> Any:  # noqa: ANN401
+    return _planned(day, DAY, prior=empty_register(), **more)
 
 
 def test_an_older_report_without_a_ledger_is_read_as_before() -> None:
     assert "candidates" not in said([item("HB-A")])
+    with pytest.raises(DailyBriefHold, match="candidates_missing"):
+        _day(said([item("HB-A")]), earlier=ledger_document(EMPTY))
     register, _ = _day(said([item("HB-A")]))
     assert [one.id for one in register.items] == ["HB-A"]
+
+
+def test_the_report_compares_its_ledger_with_the_earlier_one() -> None:
+    seen = [_seen("m1", MEETINGS), _seen("r1", CONTROLS)]
+    found = [
+        Finding("m1", "new", ("HB-m",)),
+        Finding("r1", "new", ("HB-r",)),
+    ]
+    ledger = settle(EMPTY, _plan(EMPTY, seen), found, day=DAY, expected=EMPTY.digest)
+    _, made = _day(_reported(ledger), earlier=ledger_document(EMPTY))
+    assert "all six research lanes, complete" in json.dumps(made.projection)
+    lost = ledger_document(replace(ledger, day=EMPTY.day))
+    lost["candidates"] = [*lost["candidates"], lost["candidates"][0] | {"candidate": "gone"}]
+    with _refused("candidate_dropped at gone"):
+        _day(_reported(ledger), earlier=lost)

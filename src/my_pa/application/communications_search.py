@@ -70,6 +70,8 @@ from my_pa.contracts.ports import (
     CommunicationConversationStatusRecord,
     CommunicationMessageRecord,
     CommunicationMessageStatusRecord,
+    CommunicationObservationRecord,
+    CommunicationProjection,
     CommunicationSearchQuery,
     CommunicationSearchRow,
     CommunicationStatusSummary,
@@ -108,6 +110,7 @@ from my_pa.domain.communications.cursor import (
     search_position,
     thread_position,
 )
+from my_pa.domain.communications.diagnostics import ReasonCode
 from my_pa.domain.communications.forward_keywords import FORWARD_KEYWORDS_VERSION
 from my_pa.domain.communications.identifiers import (
     IDENTIFIER_VERSION,
@@ -320,8 +323,12 @@ class AsKnown:
     #: Stored batches by whether they were readable before the cutoff.
     batches: Mapping[str, int]
     withheld: tuple[Withheld, ...] = ()
-    #: Search: messages of the range whose earlier text is no longer held.
-    text_unavailable: int = 0
+    #: Search, first page only: messages of the range whose earlier text is no longer held.
+    text_unavailable: int | None = None
+    #: Read: messages whose text is now stored from a later copy. A copy readable before
+    #: the cutoff named the same body by digest; whether it also showed the text (an export
+    #: may withhold a body) is not stored.
+    text_by_digest: tuple[str, ...] = ()
     #: Coverage: the last covered second reached from the range's start without a gap.
     complete_through: datetime | None = None
     #: Coverage: the stage delays of the batches readable before the cutoff, latest last.
@@ -864,12 +871,31 @@ class _Cutoff:
         return eligibility(self.clocks.get(snapshot_id), self.before)
 
     @property
-    def excluded(self) -> tuple[str, ...]:
-        return tuple(s for s in sorted(self.clocks) if self.of(s) is not Eligibility.BEFORE)
+    def proven(self) -> tuple[str, ...]:
+        """What may be used. A batch committed after the clocks were read is not on it."""
+        return tuple(s for s in sorted(self.clocks) if self.of(s) is Eligibility.BEFORE)
 
     def as_known(self, **found: object) -> AsKnown:
         batches = _counted(self.of(s).value for s in self.clocks)
         return replace(AsKnown(self.before, batches), **found)  # type: ignore[arg-type]
+
+
+def _record_of(
+    observations: Iterable[CommunicationObservationRecord], text: CommunicationProjection
+) -> CommunicationObservationRecord | None:
+    """The observation of the record a stored text comes from."""
+    source = (text.text_snapshot_id, text.text_record_ordinal)
+    return next((o for o in observations if (o.snapshot_id, o.record_ordinal) == source), None)
+
+
+def _same_body(one: CommunicationObservationRecord, other: CommunicationObservationRecord) -> bool:
+    """As `CommunicationsRepository.list_text_known` compares two copies."""
+    cut = ReasonCode.BODY_TRUNCATED.value
+    return (one.body_sha256, one.unique_body_sha256, cut in one.reasons) == (
+        other.body_sha256,
+        other.unique_body_sha256,
+        cut in other.reasons,
+    )
 
 
 class CommunicationsReads:
@@ -929,9 +955,9 @@ class CommunicationsReads:
     def _summary(
         self, unit: UnitOfWork, principal_id: str, sources: Sequence[str], cutoff: _Cutoff | None
     ) -> CoverageSummary:
-        without = () if cutoff is None else cutoff.excluded
+        only = None if cutoff is None else cutoff.proven
         return summarize_coverage(
-            coverage_facts(unit, principal_id, sources, without=without),
+            coverage_facts(unit, principal_id, sources, only=only),
             now=self._clock() if cutoff is None else cutoff.before,
         )
 
@@ -982,7 +1008,7 @@ class CommunicationsReads:
             repository = unit.communications
             versions = self._versions(unit, principal_id)
             cutoff = self._cutoff(unit, principal_id, normalized.known_before)
-            without = () if cutoff is None else cutoff.excluded
+            only = None if cutoff is None else cutoff.proven
             summary = self._coverage(unit, principal_id, cutoff)
             coverage = range_view(summary, normalized.from_utc, normalized.to_utc)
             identifiers = tuple(identifier.normalized for identifier in normalized.identifiers)
@@ -1033,7 +1059,7 @@ class CommunicationsReads:
                     collapse=normalized.collapse == "conversation",
                     statuses=normalized.statuses,
                     automated_senders=self._automated,
-                    without_snapshots=without,
+                    only_snapshots=only,
                     after=None
                     if position is None
                     else (
@@ -1048,14 +1074,16 @@ class CommunicationsReads:
             )
             page = rows[: normalized.limit]
             lanes = repository.list_message_lanes(
-                principal_id, [row.message_id for row in page], without=without
+                principal_id, [row.message_id for row in page], only=only
             )
             as_known = None
-            if cutoff is not None:
+            if cutoff is not None and position is not None:
+                as_known = cutoff.as_known()
+            elif cutoff is not None:
                 as_known = cutoff.as_known(
                     text_unavailable=repository.count_text_replaced(
                         principal_id,
-                        without,
+                        cutoff.proven,
                         from_utc=normalized.from_utc,
                         to_utc=normalized.to_utc,
                     )
@@ -1227,17 +1255,20 @@ class CommunicationsReads:
     ) -> tuple[Sequence[CommunicationMessageRecord], AsKnown | None]:
         """The messages readable, as stored, before the cutoff; every other one withheld.
 
-        A message's own columns come from the snapshot that created it and its text from
-        the one the projection names, so both must have been readable. When an earlier
-        text was replaced, the records of the original exports that carry it are named.
+        A message's own columns come from the snapshot that created it, which must have been
+        readable, and its text must be proven by one that was (`list_text_known`). When an
+        earlier text was replaced, the records of the original exports that carry it are named.
         """
         if cutoff is None:
             return messages, None
+        proven = unit.communications.list_text_known(
+            principal_id, [message.message_id for message in messages], cutoff.proven
+        )
         known: list[CommunicationMessageRecord] = []
         withheld: list[Withheld] = []
         for message in messages:
-            needed = (message.first_snapshot_id, message.projection.text_snapshot_id)
-            if all(cutoff.of(snapshot_id) is Eligibility.BEFORE for snapshot_id in needed):
+            first = cutoff.of(message.first_snapshot_id)
+            if first is Eligibility.BEFORE and message.message_id in proven:
                 known.append(message)
                 continue
             seen = unit.communications.list_observations(principal_id, message.message_id)
@@ -1255,7 +1286,14 @@ class CommunicationsReads:
             elif Eligibility.UNPROVEN in states or not states:
                 reason = Eligibility.UNPROVEN.value
             withheld.append(Withheld(message.message_id, reason, tuple(exports)))
-        return known, cutoff.as_known(withheld=tuple(withheld))
+        return known, cutoff.as_known(
+            withheld=tuple(withheld),
+            text_by_digest=tuple(
+                message.message_id
+                for message in known
+                if cutoff.of(message.projection.text_snapshot_id) is not Eligibility.BEFORE
+            ),
+        )
 
     def _assemble(
         self,
@@ -1289,12 +1327,18 @@ class CommunicationsReads:
             projection = message.projection
             observations = repository.list_observations(principal_id, message.message_id)
             latest_snapshot_id = message.latest_snapshot_id
+            pointed = _record_of(observations, projection)
             if cutoff is not None:
                 observations = tuple(
                     o for o in observations if cutoff.of(o.snapshot_id) is Eligibility.BEFORE
                 )
+                if pointed is not None and pointed not in observations:
+                    # The copy that proves the text (`_known`), never the later one.
+                    pointed = next((o for o in observations if _same_body(o, pointed)), None)
                 if cutoff.of(latest_snapshot_id) is not Eligibility.BEFORE:
-                    latest_snapshot_id = projection.text_snapshot_id
+                    latest_snapshot_id = (
+                        projection.text_snapshot_id if pointed is None else pointed.snapshot_id
+                    )
             participants = tuple(
                 ParticipantView(
                     field=participant.field,
@@ -1317,16 +1361,9 @@ class CommunicationsReads:
                     for observation in observations
                 )
             )
-            pointed = next(
-                (
-                    observation
-                    for observation in observations
-                    if (observation.snapshot_id, observation.record_ordinal)
-                    == (projection.text_snapshot_id, projection.text_record_ordinal)
-                ),
-                None,
-            )
-            snapshot_id = projection.text_snapshot_id
+            snapshot_id, ordinal = projection.text_snapshot_id, projection.text_record_ordinal
+            if pointed is not None:
+                snapshot_id, ordinal = pointed.snapshot_id, pointed.record_ordinal
             if snapshot_id not in windows:
                 window = unit.ingestion.get_coverage_window(principal_id, snapshot_id)
                 windows[snapshot_id] = MessageCoverage(
@@ -1385,7 +1422,7 @@ class CommunicationsReads:
                         sent_utc=None if pointed is None else pointed.sent_utc,
                     ),
                     text_snapshot_id=snapshot_id,
-                    text_record_ordinal=projection.text_record_ordinal,
+                    text_record_ordinal=ordinal,
                     first_snapshot_id=message.first_snapshot_id,
                     latest_snapshot_id=latest_snapshot_id,
                     coverage=windows[snapshot_id],
@@ -1802,6 +1839,10 @@ def _range_coverage(view: RangeCoverageView) -> dict[str, object]:
     }
 
 
+#: What an answer with a cutoff still says as it stands now: no earlier state is stored.
+_AS_OF_NOW: Final = ("flags", "identifiers", "search_text_version")
+
+
 def _as_known(found: AsKnown | None, **parts: object) -> dict[str, object]:
     """The `as_known` block of an answer with a cutoff; nothing at all without one."""
     if found is None:
@@ -1874,7 +1915,11 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
         "coverage": _range_coverage(answer.coverage),
         "status_state": answer.status_state.state,
         "status_stale": answer.status_state.stale,
-        **_as_known(found, text_unavailable=0 if found is None else found.text_unavailable),
+        **_as_known(
+            found,
+            text_unavailable=None if found is None else found.text_unavailable,
+            as_of_now=list(_AS_OF_NOW),
+        ),
     }
 
 
@@ -1958,6 +2003,8 @@ def read_payload(answer: ReadAnswer) -> dict[str, object]:
         },
         **_as_known(
             answer.as_known,
+            as_of_now=list(_AS_OF_NOW),
+            text_by_digest=[] if answer.as_known is None else list(answer.as_known.text_by_digest),
             withheld=[
                 {
                     "message_id": one.message_id,

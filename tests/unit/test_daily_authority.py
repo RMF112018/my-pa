@@ -40,6 +40,7 @@ SIGNED: Final = Source(
     acts=frozenset({"sign change order"}),
     instrument="agreement",
     revision=1,
+    in_force_from=date(2026, 6, 1),
 )
 
 
@@ -72,6 +73,9 @@ def test_nothing_else_ever_does(basis: Basis) -> None:
         ({"limit": Decimal(5000)}, {"amount": Decimal(5001)}, Standing.OVER_LIMIT),
         ({"limit": Decimal(5000)}, {"amount": Decimal(5000)}, Standing.AUTHORIZED),
         ({"limit": Decimal(5000)}, {}, Standing.LIMIT_UNKNOWN),
+        ({}, {"amount": Decimal(1)}, Standing.LIMIT_NOT_STATED),
+        ({"unlimited": True}, {"amount": Decimal(10**9)}, Standing.AUTHORIZED),
+        ({"in_force_from": None}, {}, Standing.START_NOT_STATED),
         ({}, {"act": "sign the agreement"}, Standing.NOT_VERIFIED),
         ({"project": "North Pier"}, {}, Standing.NOT_VERIFIED),
         ({"entity_id": KIM}, {}, Standing.NOT_VERIFIED),
@@ -96,7 +100,33 @@ def test_the_last_executed_revision_speaks_and_a_later_draft_does_not() -> None:
     assert _standing(SIGNED, replace(replaced, readable_by=CUTOFF)) is Standing.AUTHORIZED
     # A revised date moves the authority with it.
     moved = replace(SIGNED, revision=2, in_force_from=date(2027, 3, 1))
-    assert _standing(SIGNED, moved) is Standing.NOT_YET
+    assert _standing(moved) is Standing.NOT_YET
+    # Until then the one in force speaks, and from then on only the new one.
+    assert _standing(SIGNED, moved) is Standing.AUTHORIZED
+    gone = replace(moved, entity_id=KIM)
+    assert _standing(SIGNED, gone) is Standing.AUTHORIZED
+    assert _standing(SIGNED, gone, on_day=date(2027, 3, 1)) is Standing.NOT_VERIFIED
+
+
+def test_a_power_taken_away_is_said() -> None:
+    ended = replace(
+        SIGNED,
+        instrument="notice",
+        acts=frozenset(),
+        revokes="agreement",
+        in_force_from=date(2027, 2, 9),
+    )
+    found = resolve(ASKED, [SIGNED, ended])
+    assert (found.standing, found.basis) == (Standing.REVOKED, (SIGNED, ended))
+    assert found.next_probe
+    for still in (
+        replace(ended, in_force_from=date(2027, 2, 10)),
+        replace(ended, entity_id=KIM),
+        replace(ended, basis=Basis.DRAFT_INSTRUMENT),
+        replace(ended, readable_by=CUTOFF),
+        replace(ended, revokes="another"),
+    ):
+        assert _standing(SIGNED, still) is Standing.AUTHORIZED
 
 
 def test_two_documents_that_disagree_are_a_conflict() -> None:
@@ -105,7 +135,11 @@ def test_two_documents_that_disagree_are_a_conflict() -> None:
     assert found.standing is Standing.CONFLICT
     assert {one.entity_id for one in found.basis} == {DANA, KIM}
     limited = replace(SIGNED, instrument="letter", limit=Decimal(100))
-    assert _standing(SIGNED, limited, amount=Decimal(200)) is Standing.CONFLICT
+    boundless = replace(SIGNED, unlimited=True)
+    assert _standing(boundless, limited, amount=Decimal(200)) is Standing.CONFLICT
+    # One that says nothing of a limit agrees with nobody and contradicts nobody.
+    assert _standing(SIGNED, limited, amount=Decimal(50)) is Standing.AUTHORIZED
+    assert _standing(SIGNED, limited, amount=Decimal(200)) is Standing.LIMIT_NOT_STATED
     # An expired rival is none.
     assert _standing(SIGNED, replace(sole, in_force_to=date(2027, 1, 1))) is Standing.AUTHORIZED
 

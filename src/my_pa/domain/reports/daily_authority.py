@@ -6,8 +6,9 @@ force that day and was readable before the cutoff. A draft, a job title, a copy 
 meeting's attendance, a proposed roster, a routing lead or a sender shows who to ask, never
 what they may sign; My PA's own roles and assignments say who works on what, and no more.
 
-Everything else is said as what it is: expired, not yet in force, over its limit, in
-conflict, or not verified; and an ambiguous name is nobody until somebody says who it is.
+Everything else is said as what it is: expired, revoked, not yet in force, over its limit, a
+limit or a start that nobody stated, in conflict, or not verified; and an ambiguous name is
+nobody until somebody says who it is.
 """
 
 from __future__ import annotations
@@ -61,6 +62,10 @@ class Standing(StrEnum):
     NOT_YET = "not_yet_in_force"
     OVER_LIMIT = "over_limit"
     LIMIT_UNKNOWN = "amount_not_stated"
+    #: The source says neither a limit nor that there is none.
+    LIMIT_NOT_STATED = "limit_not_stated"
+    START_NOT_STATED = "start_not_stated"
+    REVOKED = "revoked"
     CONFLICT = "conflict"
     NOT_VERIFIED = "not_verified"
     AMBIGUOUS_PERSON = "ambiguous_person"
@@ -83,10 +88,14 @@ class Source:
     instrument: str = ""
     revision: int = 0
     limit: Decimal | None = None
+    #: It says in words that no limit applies. Without that, no `limit` is an unknown one.
+    unlimited: bool = False
     in_force_from: date | None = None
     in_force_to: date | None = None
     #: This person alone may do these acts.
     sole: bool = False
+    #: The instrument whose powers it takes from this person, from `in_force_from` on.
+    revokes: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +132,9 @@ def one_person(name: str, known: Mapping[str, Iterable[str]]) -> str | Standing:
 
 
 def _day_in(source: Source, day: date) -> Standing:
-    if source.in_force_from is not None and day < source.in_force_from:
+    if source.in_force_from is None:
+        return Standing.START_NOT_STATED
+    if day < source.in_force_from:
         return Standing.NOT_YET
     if source.in_force_to is not None and day > source.in_force_to:
         return Standing.EXPIRED
@@ -132,8 +143,10 @@ def _day_in(source: Source, day: date) -> Standing:
 
 def _allows(source: Source, asked: Question) -> Standing:
     held = _day_in(source, asked.on_day)
-    if held is not Standing.AUTHORIZED or source.limit is None:
+    if held is not Standing.AUTHORIZED or source.unlimited:
         return held
+    if source.limit is None:
+        return held if asked.amount is None else Standing.LIMIT_NOT_STATED
     if asked.amount is None:
         return Standing.LIMIT_UNKNOWN
     return Standing.OVER_LIMIT if asked.amount > source.limit else held
@@ -142,12 +155,17 @@ def _allows(source: Source, asked: Question) -> Standing:
 #: The reason to give when no source authorizes: the one nearest to doing so.
 _NEAREST: Final = (
     Standing.LIMIT_UNKNOWN,
+    Standing.LIMIT_NOT_STATED,
+    Standing.START_NOT_STATED,
     Standing.OVER_LIMIT,
     Standing.NOT_YET,
     Standing.EXPIRED,
 )
 _PROBE: Final = {
     Standing.LIMIT_UNKNOWN: "find the amount: this authority has a limit",
+    Standing.LIMIT_NOT_STATED: "find the limit, or the words that there is none",
+    Standing.START_NOT_STATED: "find the date from which it is in force",
+    Standing.REVOKED: "ask who holds the authority now",
     Standing.OVER_LIMIT: "ask who may act above this limit",
     Standing.NOT_YET: "ask who holds the authority until it starts",
     Standing.EXPIRED: "ask for its renewal or the present signer",
@@ -165,12 +183,22 @@ def resolve(asked: Question, sources: Sequence[Source]) -> Authority:
         and one.readable_by < asked.cutoff
     ]
     controlling = [one for one in readable if one.basis in _CONTROLLING]
-    # Within one document, only its last executed revision speaks.
-    last = {
-        one.instrument: max(o.revision for o in controlling if o.instrument == one.instrument)
+    # Within one document, only its last executed revision speaks that is in force that day;
+    # while none is, the first to come.
+    last: dict[str, int] = {}
+    for name in {one.instrument for one in controlling if one.instrument}:
+        found = [one for one in controlling if one.instrument == name]
+        begun = [
+            one.revision for one in found if _day_in(one, asked.on_day) is not Standing.NOT_YET
+        ]
+        last[name] = max(begun) if begun else min(one.revision for one in found)
+    ended = [
+        one
         for one in controlling
-        if one.instrument
-    }
+        if one.revokes
+        and one.entity_id == asked.entity_id
+        and _day_in(one, asked.on_day) in (Standing.AUTHORIZED, Standing.START_NOT_STATED)
+    ]
     speaking = [
         one
         for one in controlling
@@ -178,14 +206,17 @@ def resolve(asked: Question, sources: Sequence[Source]) -> Authority:
     ]
     mine = [one for one in speaking if one.entity_id == asked.entity_id]
     other = tuple(one for one in readable if one.entity_id == asked.entity_id and one not in mine)
-    allowed = {one: _allows(one, asked) for one in mine}
+    gone = {one.revokes for one in ended}
+    allowed = {
+        one: Standing.REVOKED if one.instrument in gone else _allows(one, asked) for one in mine
+    }
     yes = tuple(one for one in mine if allowed[one] is Standing.AUTHORIZED)
     rivals = tuple(
         one
         for one in speaking
         if one.entity_id != asked.entity_id
         and one.sole
-        and _day_in(one, asked.on_day) is Standing.AUTHORIZED
+        and _day_in(one, asked.on_day) in (Standing.AUTHORIZED, Standing.START_NOT_STATED)
     )
     # Documents in force that day that answer this same question differently.
     denied = tuple(
@@ -197,9 +228,11 @@ def resolve(asked: Question, sources: Sequence[Source]) -> Authority:
     if yes:
         return Authority(Standing.AUTHORIZED, yes, other)
     for standing in _NEAREST:
-        found = tuple(one for one in mine if allowed[one] is standing)
-        if found:
-            return Authority(standing, found, other, _PROBE[standing])
+        nearest = tuple(one for one in mine if allowed[one] is standing)
+        if nearest:
+            return Authority(standing, nearest, other, _PROBE[standing])
+    if mine:  # every one of them was taken away
+        return Authority(Standing.REVOKED, (*mine, *ended), other, _PROBE[Standing.REVOKED])
     return Authority(Standing.NOT_VERIFIED, (), other, _PROBE[Standing.NOT_VERIFIED])
 
 

@@ -125,8 +125,6 @@ def reconcile_range(
             export.publication,
             export.file_sha256,
             readable_by=readable_by,
-            # The importer had not met the file before then.
-            not_before=min((one.first_seen_at for one in batches), default=None),
         )
         in_range = {
             item.primary_ordinal
@@ -139,9 +137,14 @@ def reconcile_range(
             window = export.publication.window
             state = export.publication.coverage_overall.value
             windows.append(WindowFact(window.start_utc, window.end_utc, state, ()))
-    copies += [_native(message, clocks) for message in _stored(unit, principal_id, start, end)]
-    late = [s for s, c in clocks.items() if eligibility(c, cutoff) is not Eligibility.BEFORE]
-    windows += coverage_facts(unit, principal_id, sources, without=late)
+    proven = [s for s, c in clocks.items() if eligibility(c, cutoff) is Eligibility.BEFORE]
+    stored = _stored(unit, principal_id, start, end)
+    known: set[str] = set()
+    for page in range(0, len(stored), _PAGE):
+        ids = [message.message_id for message in stored[page : page + _PAGE]]
+        known |= unit.communications.list_text_known(principal_id, ids, proven)
+    copies += [_native(message, clocks, message.message_id in known) for message in stored]
+    windows += coverage_facts(unit, principal_id, sources, only=proven)
     covered = summarize_coverage(windows, now=cutoff)
     whole = range_coverage(covered.intervals, start=start, end=end).state is RangeState.COMPLETE
     return reconcile_exports(copies, cutoff=cutoff, range_covered=whole, unusable=unusable)
@@ -188,10 +191,17 @@ class ExportComparison:
             return reconcile_range(unit, principal_id, exports, start=start, end=end, cutoff=cutoff)
 
 
-def _native(message: CommunicationMessageRecord, clocks: dict[str, SnapshotClocks]) -> Copy:
-    """The stored message: readable once both its own and its text's snapshot were."""
+def _native(
+    message: CommunicationMessageRecord, clocks: dict[str, SnapshotClocks], text_known: bool
+) -> Copy:
+    """The stored message: readable once its own snapshot was, and one that proves its text.
+
+    `text_known`: one readable before the cutoff proves it (`list_text_known`).
+    """
     text = message.projection
-    needed = [clocks.get(message.first_snapshot_id), clocks.get(text.text_snapshot_id)]
+    needed = [clocks.get(message.first_snapshot_id)]
+    if not text_known:
+        needed.append(clocks.get(text.text_snapshot_id))
     proven = [None if one is None else one.proven_at for one in needed]
     recorded = [one.recorded_at for one in needed if one is not None and one.recorded_at]
     return Copy(
@@ -202,6 +212,7 @@ def _native(message: CommunicationMessageRecord, clocks: dict[str, SnapshotClock
         sender=message.sender_address,
         body_sha256=text.body_sha256,
         whole_body=text.body_state in _WHOLE,
+        cut=text.body_state == BodyState.TRUNCATED.value,
         file_sha256="",
         ordinal=text.text_record_ordinal,
         readable_by=None if None in proven else max(one for one in proven if one is not None),

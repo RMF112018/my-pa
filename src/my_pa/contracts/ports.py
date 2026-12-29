@@ -17125,10 +17125,12 @@ class CommunicationSearchQuery:
     #: filter), after stage B over `automated_senders` (case-folded ASCII).
     statuses: tuple[str, ...] = ()
     automated_senders: tuple[str, ...] = ()
-    #: Snapshots the reader could not have read before its cutoff. A message first stored
-    #: by one, or whose text comes from one, is no candidate; an observation or a
-    #: participant that only one of them carries matches nothing.
-    without_snapshots: tuple[str, ...] = ()
+    #: The only snapshots a reader with a cutoff may use, `None` for no cutoff. They are
+    #: named, not the others, so a batch committed while the search runs is never in. A
+    #: message first stored by another, or whose text no named one proves
+    #: (`list_text_known`), is no candidate; an observation or a participant that only
+    #: another carries matches nothing.
+    only_snapshots: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -17742,11 +17744,22 @@ class CommunicationsRepository(ABC):
 
     @abstractmethod
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
+        self, principal_id: str, message_ids: Sequence[str], *, only: Sequence[str] | None = None
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
         """Per message, its distinct observed `(folder_role, lane_verification)`, sorted.
 
-        Observations of the snapshots in `without` are left out.
+        With `only`, the observations of those snapshots alone.
+        """
+
+    @abstractmethod
+    def list_text_known(
+        self, principal_id: str, message_ids: Sequence[str], snapshot_ids: Sequence[str]
+    ) -> frozenset[str]:
+        """Those of the messages whose stored text one of these snapshots proves.
+
+        The text comes from one of them, or one of them carried the same body and the same
+        unique body by digest, cut or not cut alike. A text the producer derived is proven
+        by its own snapshot only: no digest of it is stored.
         """
 
     @abstractmethod
@@ -17758,10 +17771,10 @@ class CommunicationsRepository(ABC):
         from_utc: datetime | None,
         to_utc: datetime | None,
     ) -> int:
-        """Messages of the range whose text one of these snapshots replaced.
+        """Messages of the range first stored by one of these snapshots, whose text none proves.
 
-        They were stored before by another snapshot, so an earlier text existed and is
-        no longer held (`to_utc` is inclusive of its whole second).
+        An earlier text existed and is no longer held (`list_text_known`; `to_utc` is
+        inclusive of its whole second).
         """
 
     @abstractmethod

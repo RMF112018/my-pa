@@ -33,7 +33,8 @@ class MeetingAvailability(StrEnum):
     TRANSCRIPT_ONLY = "transcript_only"
     #: Nothing before the cutoff, and something after it: for the next edition.
     AFTER_CUTOFF = "after_cutoff"
-    #: Handwriting on its notebook was pulled and is not read yet.
+    #: Handwriting on its notebook was pulled and did not reach its notes: not read yet,
+    #: read and not added, or failed.
     HANDWRITING_PENDING = "handwriting_pending"
     CANCELLED = "cancelled"
     #: It had not ended at the cutoff.
@@ -55,6 +56,7 @@ class MeetingFacts:
     version: int
     later_notes: int = 0
     later_transcripts: int = 0
+    #: Its notebooks with handwriting that did not reach the notes.
     pending_handwriting: int = 0
 
 
@@ -73,7 +75,8 @@ _NEXT: Final = {
     MeetingAvailability.TRANSCRIPT_ONLY: NextStep(None, None),
     MeetingAvailability.AFTER_CUTOFF: NextStep("next edition", "read it for the next edition"),
     MeetingAvailability.HANDWRITING_PENDING: NextStep(
-        "handwriting reader", "read the record again when the pending page is read"
+        "handwriting reader",
+        "handwriting is stored and not in the notes: see how far its reading got",
     ),
     MeetingAvailability.CANCELLED: NextStep(None, None),
     MeetingAvailability.NOT_ENDED: NextStep(None, "read the record after the Meeting ends"),

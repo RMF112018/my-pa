@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, insert, select, text
 
 from my_pa.application.communications_exports import Export, reconcile_range
 from my_pa.application.communications_search import (
@@ -24,10 +24,11 @@ from my_pa.application.communications_search import (
     read_payload,
     search_payload,
 )
+from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.errors import ConflictError, InvalidRequestError
 from my_pa.bootstrap.communications_ingest import parse_for_ingestion
 from my_pa.infrastructure.persistence.ingestion import SqlIngestionRepository
-from my_pa.infrastructure.persistence.tables import communication_messages
+from my_pa.infrastructure.persistence.tables import communication_messages, meeting_notebook_reads
 from tests.database import test_meeting_record as meetings
 from tests.database.test_communications_ingestion_application import DIRECTORY, P, Scene
 from tests.database.test_meeting_record import RECORD, V1_ONE, V1_TWO, World
@@ -52,6 +53,12 @@ def _record(n: int, *, thread: int | None = None, day: int = 17, **more: Any) ->
     at = _z(datetime(2026, 11, day, 6, tzinfo=UTC) + timedelta(seconds=n))
     record = s.message(n, selected=at, subject=f"Synthetic matter {n}", **more)
     record["conversation_id"] = f"conv-{n if thread is None else thread:04}"
+    return record
+
+
+def _derived(record: dict[str, Any], words: str) -> dict[str, Any]:
+    digest = meetings._digest(words.encode())
+    record["body_derived_plain_text"] = {"derived": True, "text": words, "sha256": digest}
     return record
 
 
@@ -100,8 +107,12 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
     first = _file([_record(n) for n in range(EARLY)])
     proven = mail.put("a", first)
     late = [_record(1000 + n, thread=n % 31) for n in range(LATE)]
-    # The second export repeats 20 messages and ends later, so their stored text is now its.
-    again = _file([_record(n) for n in range(20)] + late, end=END + timedelta(hours=1))
+    # The second export ends later and repeats 20 messages. The stored text is now its: of
+    # ten the same body, and of ten a text the producer derived otherwise.
+    again = _file(
+        [_record(n) if n < 10 else _derived(_record(n), "Other words.") for n in range(20)] + late,
+        end=END + timedelta(hours=1),
+    )
     mail.put("b", again)
     cutoff = proven + TICK
 
@@ -109,35 +120,38 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
     assert len(now) == len(set(now)) == EARLY + LATE
     assert "as_known" not in search_payload(plain)
     known, answer = mail.everything(known_before=cutoff)
-    assert len(known) == len(set(known)) == EARLY - 20
+    assert len(known) == len(set(known)) == EARLY - 10
     assert not {mail.id_of(1000 + n) for n in range(3)} & set(known)
     assert answer.as_known is not None
     assert (answer.as_known.text_unavailable, dict(answer.as_known.batches)) == (
-        20,
+        10,
         {"after_cutoff": 1, "before_cutoff": 1},
     )
     assert all(one.status is None for one in answer.results)
     # The same cutoff to the microsecond: at the moment of proof it is not proven before.
     assert mail.everything(known_before=proven)[0] == []
 
-    asked = [mail.id_of(300), mail.id_of(3), mail.id_of(1000)]
+    asked = [mail.id_of(300), mail.id_of(13), mail.id_of(1000), mail.id_of(3)]
     read = read_payload(mail.reads().read(P, ReadRequest(message_ids=asked, known_before=cutoff)))
     messages, block = read["messages"], read["as_known"]
     assert isinstance(messages, list)
     assert isinstance(block, dict)
-    assert [one["message_id"] for one in messages] == [asked[0]]
+    assert {one["message_id"] for one in messages} == {asked[0], asked[3]}
+    assert block["text_by_digest"] == [asked[3]]  # the same body, stored from the later copy
+    assert block["as_of_now"] == ["flags", "identifiers", "search_text_version"]
     replaced, later = block["withheld"]
     # The text of the first export was replaced: the export's own record is named instead.
     assert (replaced["message_id"], replaced["reason"]) == (
         asked[1],
         HISTORICAL_VERSION_UNAVAILABLE,
     )
-    assert replaced["exports"] == [{"file_sha256": meetings._digest(first), "record_ordinal": 3}]
+    assert replaced["exports"] == [{"file_sha256": meetings._digest(first), "record_ordinal": 13}]
     assert later == {"message_id": asked[2], "reason": "after_cutoff", "exports": []}
     assert read["not_found"] == []
     assert "as_known" not in read_payload(mail.reads().read(P, ReadRequest(message_ids=asked)))
 
-    # Both files together: nothing late, nothing twice, and the 20 texts are back.
+    # Both files together: nothing twice, and the ten texts are back. When the second file
+    # was first readable nobody knows, so what only it holds is open.
     exports = [
         Export(meetings._digest(data), publication)
         for data in (first, again)
@@ -146,9 +160,12 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
     with mail.scene.unit() as unit:
         ledger = reconcile_range(unit, P, exports, start=FROM, end=END, cutoff=cutoff)
         without = reconcile_range(unit, P, exports[1:], start=FROM, end=END, cutoff=cutoff)
-    assert ledger.messages == {"after_cutoff": LATE, "from_export": 20, "native": EARLY - 20}
-    assert (ledger.conversations, ledger.complete) == (EARLY, True)
-    assert without.messages == {"after_cutoff": LATE + 20, "native": EARLY - 20}
+        stored = reconcile_range(unit, P, exports[:1], start=FROM, end=END, cutoff=cutoff)
+    assert ledger.messages == {"from_export": 10, "native": EARLY - 10, "unproven": LATE}
+    assert (ledger.conversations, ledger.complete) == (EARLY, False)
+    assert without.messages == {"native": EARLY - 10, "unproven": LATE + 10}
+    assert stored.messages == {"after_cutoff": LATE, "from_export": 10, "native": EARLY - 10}
+    assert (stored.conversations, stored.complete) == (EARLY, True)
 
 
 def test_a_thread_read_and_its_cursor_keep_to_the_cutoff(mail: Mail) -> None:
@@ -163,6 +180,96 @@ def test_a_thread_read_and_its_cursor_keep_to_the_cutoff(mail: Mail) -> None:
     assert [one.reason for one in rest.as_known.withheld] == ["after_cutoff"] * 5
     with pytest.raises(ConflictError):  # a cursor never goes on under another cutoff
         mail.reads().read(P, ReadRequest(conversation_id="conv-0001", cursor=first.next_cursor))
+
+
+def test_a_batch_committed_during_the_read_is_not_in_it(
+    mail: Mail, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proven = mail.put("a", _file([_record(n) for n in range(3)]))
+    late = _file([_record(10 + n) for n in range(4)], start=END, end=END + timedelta(hours=5))
+    clocks, puts = SqlIngestionRepository.list_snapshot_clocks, iter([late])
+
+    def and_an_import(*args: Any) -> Any:  # noqa: ANN401
+        found = clocks(*args)
+        if (data := next(puts, None)) is not None:
+            mail.put("b", data)
+        return found
+
+    monkeypatch.setattr(SqlIngestionRepository, "list_snapshot_clocks", and_an_import)
+    asked: dict[str, Any] = {"from_utc": FROM, "to_utc": END + timedelta(hours=5)}
+    found, answer = mail.everything(known_before=proven + TICK, **asked)
+    assert (len(found), answer.coverage.state) == (3, "partial")
+    assert len(mail.everything()[0]) == 7  # it was committed
+
+    # The comparison with the exports reads the coverage the same way.
+    puts = iter([_file([], start=FROM - timedelta(hours=9), end=FROM)])
+    with mail.scene.unit() as unit:
+        early = FROM - timedelta(hours=9)
+        ledger = reconcile_range(unit, P, [], start=early, end=END, cutoff=mail.scene.now)
+    assert not ledger.range_covered
+
+
+def test_a_later_copy_of_a_message_adds_nothing_before_the_cutoff(mail: Mail) -> None:
+    first = _file([_record(1)])
+    proven = mail.put("a", first)
+    later = _record(1, folder="sent")
+    later["cc"] = s.field([s.person("charlie@example.invalid")])
+    mail.put("b", _file([later], end=END + timedelta(hours=1)))
+    before: dict[str, Any] = {"known_before": proven + TICK}
+    one = mail.id_of(1)
+
+    def lanes(**fields: Any) -> list[str]:  # noqa: ANN401
+        (found,) = mail.reads().search(P, SearchRequest(**fields)).results
+        return [lane.folder_role for lane in found.lanes]
+
+    assert (lanes(), lanes(**before)) == (["inbox", "sent"], ["inbox"])
+    for asked in ({"participants": ["charlie@example.invalid"]}, {"folder_role": "sent"}):
+        assert mail.everything(**asked)[0] == [one]
+        assert mail.everything(**asked, **before)[0] == []
+    (now,) = mail.reads().read(P, ReadRequest([one])).messages
+    (then,) = mail.reads().read(P, ReadRequest([one], **before)).messages
+    addresses = [{who.address for who in read.participants} for read in (now, then)]
+    assert addresses[0] - addresses[1] == {"charlie@example.invalid"}
+    assert (now.observations.count, then.observations.count) == (2, 1)
+    assert now.latest_snapshot_id == now.text_snapshot_id != now.first_snapshot_id
+    # What it rests on is the first copy, not the one its text is stored from now.
+    assert then.latest_snapshot_id == then.text_snapshot_id == now.first_snapshot_id
+    assert then.coverage.snapshot_id == now.first_snapshot_id
+    assert then.search_text == now.search_text
+    CommunicationsRestatus(unit_of_work=mail.scene.unit).restatus(P)
+    assert mail.reads().read(P, ReadRequest([one])).messages[0].status is not None
+    assert mail.reads().read(P, ReadRequest([one], **before)).messages[0].status is None
+
+
+@pytest.mark.parametrize("what", ["cut", "unique", "derived", "nothing"])
+def test_a_later_copy_proves_the_text_only_when_it_is_the_same(mail: Mail, what: str) -> None:
+    first, later = _record(1), _record(1)
+    if what == "cut":  # the same digest, and the first copy said that its body was cut
+        first["body"]["body_completeness"] = "truncated_unknown"
+    elif what == "unique":
+        later["unique_body"] = s.body("<p>A part.</p>", "html")
+    elif what == "derived":
+        later = _derived(later, "Other words.")
+    proven = mail.put("a", _file([first]))
+    mail.put("b", _file([later], end=END + timedelta(hours=1)))
+    before: dict[str, Any] = {"known_before": proven + TICK}
+    answer = mail.reads().read(P, ReadRequest([mail.id_of(1)], **before))
+    assert answer.as_known is not None
+    withheld = [one.reason for one in answer.as_known.withheld]
+    known = what == "nothing"
+    assert withheld == ([] if known else [HISTORICAL_VERSION_UNAVAILABLE])
+    assert len(mail.everything(**before)[0]) == len(answer.messages) == int(known)
+
+
+def test_late_coverage_does_not_complete_the_comparison(mail: Mail) -> None:
+    proven = mail.put("a", _file([_record(1)]))
+    day = timedelta(days=1)
+    mail.put("b", _file([_record(2, day=18)], start=FROM + day, end=END + day))
+    with mail.scene.unit() as unit:
+        ledger = reconcile_range(unit, P, [], start=FROM, end=END + day, cutoff=proven + TICK)
+        now = reconcile_range(unit, P, [], start=FROM, end=END + day, cutoff=mail.scene.now + TICK)
+    assert (ledger.range_covered, ledger.complete) == (False, False)
+    assert (now.range_covered, now.complete) == (True, True)
 
 
 def test_a_run_that_never_ended_proves_nothing_until_a_later_one_does(
@@ -314,3 +421,44 @@ def test_a_meeting_with_nothing_says_whom_to_ask(world: World) -> None:
     assert one["availability"]["state"] == "nothing_recorded"
     assert one["availability"]["next_probe"]
     assert one["availability"]["pending_handwriting"] == 0
+
+
+def _read_of(world: World, meeting: str, status: str) -> dict[str, Any]:
+    at = datetime(2026, 12, 4, 15, tzinfo=UTC)
+    read: dict[str, Any] = {
+        "read_id": "nbrd_aaaa0001aaaa0001",
+        "principal_id": world.mine,
+        "meeting_id": meeting,
+        "remote_path": "/Synthetic/one",
+        "notebook_name": "one",
+        "version": 1,
+        "status": status,
+        "ink_set_sha256": "a" * 64,
+        "ink_pages": [1],
+        "page_count": 2,
+        "document_id": "synthetic-document",
+        "annotations_sha256": "b" * 64,
+        "created_at": at,
+        "updated_at": at,
+    }
+    if status == "appended":
+        read |= {
+            "appended_transcription_id": "nbtx_aaaa0001aaaa0001",
+            "appended_first_page": 1,
+            "appended_page_count": 1,
+            "appended_at": at,
+        }
+    return read
+
+
+@pytest.mark.parametrize("status", ["pending", "transcribed", "failed", "stale", "appended"])
+def test_handwriting_that_did_not_reach_the_notes_is_said(world: World, status: str) -> None:
+    meeting = world.meeting()
+    with world.engine.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        connection.execute(insert(meeting_notebook_reads).values(_read_of(world, meeting, status)))
+    before = {"meeting_ids": [meeting], "known_before": "2026-12-04T15:00:01Z"}
+    (one,) = world.ok(RECORD, before)["meetings"]
+    said = one["availability"]
+    expected = ("nothing_recorded", 0) if status == "appended" else ("handwriting_pending", 1)
+    assert (said["state"], said["pending_handwriting"]) == expected

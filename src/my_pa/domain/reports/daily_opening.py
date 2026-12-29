@@ -623,7 +623,7 @@ class _Day:
                 "right": ["Threads"],
             }
         )
-        blocks.append({"type": "heading", "level": 3, "text": "Items examined by lane"})
+        blocks.append({"type": "heading", "level": 3, "text": "Items found by lane"})
         rows = [[_lane(name), str(count)] for name, count in lanes.items()]
         blocks.append(
             {

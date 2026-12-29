@@ -102,7 +102,9 @@ from my_pa.contracts.ports import (
     RepositoryFailureError,
     TitleTermFrequencies,
 )
+from my_pa.domain.communications.diagnostics import ReasonCode
 from my_pa.domain.communications.model import LAST_VERB_NAMES, SIGNALS_VERSION
+from my_pa.domain.communications.search_text import SearchTextBasis
 from my_pa.domain.meeting.context import TitleMatch
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
@@ -1591,7 +1593,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
 
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
+        self, principal_id: str, message_ids: Sequence[str], *, only: Sequence[str] | None = None
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
         if not message_ids:
             return {}
@@ -1607,7 +1609,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(observations, principal_id),
                 items.c.message_id.in_(list(message_ids)),
-                *_not_of(observations.c.snapshot_id, without),
+                *_only_of(observations.c.snapshot_id, only),
             )
             .order_by(
                 items.c.message_id, observations.c.folder_role, observations.c.lane_verification
@@ -1617,6 +1619,22 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         for row in rows:
             lanes.setdefault(row.message_id, []).append((row.folder_role, row.lane_verification))
         return {message_id: tuple(found) for message_id, found in lanes.items()}
+
+    def list_text_known(
+        self, principal_id: str, message_ids: Sequence[str], snapshot_ids: Sequence[str]
+    ) -> frozenset[str]:
+        if not message_ids or not snapshot_ids:
+            return frozenset()
+        messages = communication_messages
+        return frozenset(
+            self._connection.execute(
+                select(messages.c.message_id).where(
+                    _mine(messages, principal_id),
+                    messages.c.message_id.in_(message_ids),
+                    _text_known(principal_id, snapshot_ids),
+                )
+            ).scalars()
+        )
 
     def count_text_replaced(
         self,
@@ -1631,8 +1649,8 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         messages = communication_messages
         statement = select(func.count()).where(
             _mine(messages, principal_id),
-            messages.c.text_snapshot_id.in_(snapshot_ids),
-            messages.c.first_snapshot_id.not_in(snapshot_ids),
+            messages.c.first_snapshot_id.in_(snapshot_ids),
+            ~_text_known(principal_id, snapshot_ids),
         )
         if from_utc is not None:
             statement = statement.where(messages.c.message_time >= from_utc)
@@ -2697,9 +2715,49 @@ def _total_order(columns: _Columns) -> tuple[ColumnElement[Any], ...]:
     )
 
 
-def _not_of(column: ColumnElement[Any], snapshot_ids: Sequence[str]) -> list[ColumnElement[bool]]:
-    """`column` names none of these snapshots; no criterion when there are none."""
-    return [column.not_in(list(snapshot_ids))] if snapshot_ids else []
+def _only_of(
+    column: ColumnElement[Any], snapshot_ids: Sequence[str] | None
+) -> list[ColumnElement[bool]]:
+    """`column` names one of these snapshots; no criterion for `None`, nothing for none."""
+    return [] if snapshot_ids is None else [column.in_(list(snapshot_ids))]
+
+
+def _text_known(principal_id: str, snapshot_ids: Sequence[str]) -> ColumnElement[bool]:
+    """One of these snapshots proves the message's stored text (`list_text_known`)."""
+    messages, items = communication_messages, communication_mailbox_items
+    earlier = cast(Table, communication_observations.alias("text_earlier"))
+    shown = cast(Table, communication_observations.alias("text_shown"))
+    cut = literal(ReasonCode.BODY_TRUNCATED.value)
+    same = exists(
+        select(literal(1))
+        .select_from(earlier)
+        .join(
+            items,
+            matching_partition_criterion(items, earlier) & (items.c.item_id == earlier.c.item_id),
+        )
+        .join(
+            shown,
+            matching_partition_criterion(shown, earlier)
+            & (shown.c.snapshot_id == messages.c.text_snapshot_id)
+            & (shown.c.record_ordinal == messages.c.text_record_ordinal),
+        )
+        .where(
+            _mine(earlier, principal_id),
+            items.c.message_id == messages.c.message_id,
+            earlier.c.snapshot_id.in_(list(snapshot_ids)),
+            earlier.c.body_sha256 == shown.c.body_sha256,
+            earlier.c.unique_body_sha256.is_not_distinct_from(shown.c.unique_body_sha256),
+            (cut == any_(earlier.c.reasons)) == (cut == any_(shown.c.reasons)),
+        )
+        .correlate(messages)
+    )
+    return or_(
+        messages.c.text_snapshot_id.in_(list(snapshot_ids)),
+        and_(
+            messages.c.search_text_basis != SearchTextBasis.PRODUCER_DERIVED_TEXT.value,
+            same,
+        ),
+    )
 
 
 def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Select[Any]:
@@ -2756,9 +2814,10 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
         criteria.append(_not_excluded(query.excluded))
 
     # What the reader could not have read before its cutoff is no candidate at all.
-    without = query.without_snapshots
-    criteria += _not_of(messages.c.first_snapshot_id, without)
-    criteria += _not_of(messages.c.text_snapshot_id, without)
+    only = query.only_snapshots
+    criteria += _only_of(messages.c.first_snapshot_id, only)
+    if only is not None:
+        criteria.append(_text_known(principal_id, only))
 
     # Structured filters intersect.
     if query.from_utc is not None:
@@ -2781,7 +2840,7 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
                     _mine(observations, principal_id),
                     items.c.message_id == messages.c.message_id,
                     observations.c.folder_role == query.folder_role,
-                    *_not_of(observations.c.snapshot_id, without),
+                    *_only_of(observations.c.snapshot_id, only),
                 )
             )
         )
@@ -2798,14 +2857,14 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
                 participants.c.address.in_(list(query.participants)),
                 *(
                     [
-                        participants.c.first_observation_id.not_in(
+                        participants.c.first_observation_id.in_(
                             select(observations.c.observation_id).where(
                                 _mine(observations, principal_id),
-                                observations.c.snapshot_id.in_(without),
+                                observations.c.snapshot_id.in_(only),
                             )
                         )
                     ]
-                    if without
+                    if only is not None
                     else []
                 ),
             )

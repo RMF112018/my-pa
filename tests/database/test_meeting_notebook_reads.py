@@ -98,7 +98,7 @@ class Reads:
     now: datetime = AFTER
     logs: list[dict[str, object]] = field(default_factory=list)
 
-    def service(self) -> NotebookReadsPull:
+    def service(self, *, meetings: bool = True) -> NotebookReadsPull:
         store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         return NotebookReadsPull(
             sessions=notebook_read_sessions(self.world.engine),
@@ -106,7 +106,7 @@ class Reads:
             stores=lambda _workspace: store,
             pull=self.puller,
             renderer=PdfiumNotebookPages(),
-            settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE),
+            settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE, meetings=meetings),
             clock=lambda: self.now,
             log=lambda fields: self.logs.append(dict(fields)),
         )
@@ -141,6 +141,13 @@ def _rows(engine: Engine) -> list[tuple[int, str]]:
                 )
             )
         ]
+
+
+def test_the_meetings_reading_switch_leaves_their_notebooks_unread(reads: Reads) -> None:
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    off = reads.service(meetings=False).run_due(reads.world.mine)
+    assert (off.due, dict(off.counts), _rows(reads.world.engine)) == (0, {}, [])
+    assert reads.service().run_due(reads.world.mine).due == 1
 
 
 def test_a_new_ink_set_is_one_pending_read_with_png_pages_and_a_nas_copy(reads: Reads) -> None:

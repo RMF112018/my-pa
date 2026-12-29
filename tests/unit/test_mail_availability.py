@@ -147,7 +147,12 @@ def test_cut_bodies_conflicts_and_lost_identities_are_held_by_name() -> None:
         corpus[n] = replace(corpus[n], whole_body=False)
     corpus.append(_copy(200, file_sha256="f" * 64, body_sha256="d" * 64))
     corpus.append(_copy(201, file_sha256="f" * 64, sender="bravo@example.invalid"))
-    corpus.append(_copy(0, file_sha256="f" * 64))  # the whole body of a cut one
+    # The whole body of a cut one, whose digest is of the part.
+    corpus[0] = replace(corpus[0], cut=True)
+    corpus.append(_copy(0, file_sha256="f" * 64, body_sha256="c" * 64))
+    # Two that are cut at different places: neither says the other is wrong.
+    corpus[1] = replace(corpus[1], cut=True)
+    corpus.append(_copy(1, file_sha256="f" * 64, body_sha256="c" * 64, cut=True, whole_body=False))
     ledger = reconcile_exports(
         corpus, cutoff=CUTOFF, range_covered=True, unusable=[("f" * 64, 9), ("f" * 64, 9)]
     )
@@ -168,3 +173,9 @@ def test_a_correction_after_the_cutoff_is_no_conflict_before_it() -> None:
     ledger = reconcile_exports([*_corpus(), later], cutoff=CUTOFF, range_covered=True)
     assert ledger.messages["native"] == 478
     assert "conflict" not in ledger.messages
+
+
+def test_messages_that_name_no_conversation_are_each_their_own() -> None:
+    corpus = [_copy(n, native=True, conversation_id=None) for n in range(3)]
+    ledger = reconcile_exports([*corpus, _copy(9)], cutoff=CUTOFF, range_covered=True)
+    assert ledger.conversations == 4

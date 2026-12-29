@@ -6,6 +6,8 @@ walk reads each root once, whatever is written while it runs. All text is synthe
 
 from __future__ import annotations
 
+import base64
+import json
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -160,11 +162,16 @@ def test_a_cursor_is_only_a_place_and_only_its_owners(runtime: Runtime, owner: s
         datetime.now(UTC) + timedelta(days=1), roots[0], principal_id=owner, lifecycle=Which.ALL
     )
     assert len(_page(runtime, owner, Which.ALL, cursor)[0]) == 3
+    # A changed one, at the edge of the calendar.
+    place = json.loads(base64.urlsafe_b64decode(cursor))
+    place[1] = "0001-01-01T00:00:00+14:00"
+    edge = base64.urlsafe_b64encode(json.dumps(place).encode()).decode()
     for principal, which, token in (
         (other, Which.ALL, cursor),
         (owner, Which.ACTIVE, cursor),
         (owner, Which.ALL, cursor[:-8]),
         (owner, Which.ALL, "not a cursor"),
+        (owner, Which.ALL, edge),
     ):
         refused = runtime.invoke(
             ListCaptures(page_size=PAGE, lifecycle=which, cursor=token), principal_id=principal

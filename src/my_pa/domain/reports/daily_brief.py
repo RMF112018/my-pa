@@ -48,7 +48,14 @@ from my_pa.domain.reports.daily_brief_notebook import (
     build_report_notebook,
     changed_texts,
 )
-from my_pa.domain.reports.daily_candidates import inventory, read_ledger, thread_counts
+from my_pa.domain.reports.daily_candidates import (
+    Ledger,
+    follows,
+    inventory,
+    read_ledger,
+    thread_counts,
+    unsettled,
+)
 from my_pa.domain.reports.daily_feedback import (
     Anchor,
     Anchors,
@@ -630,6 +637,18 @@ _DAY_FIELDS: Final = frozenset(
 )
 
 
+def _covered(said: Mapping[str, Any], ledger: Ledger | None) -> Coverage:
+    """What the day says it covered. A candidate that is not settled makes it incomplete,
+    whatever the day says: it may be anything, the owner's own action too."""
+    covered = Coverage(**{**said, "gaps": tuple(said["gaps"])})
+    if ledger is None or not (left := unsettled(ledger)):
+        return covered
+    many = sum(left.values())
+    lanes = ", ".join(f"{lane.replace('_', ' ').lower()} {count}" for lane, count in left.items())
+    gap = f"{many} item{'s' if many > 1 else ''} found and not settled yet ({lanes})."
+    return Coverage(actions=False, replies=False, others=False, gaps=(*covered.gaps, gap))
+
+
 def next_day(
     day: date,
     said: object,
@@ -638,11 +657,13 @@ def next_day(
     feedback: Sequence[bytes],
     measure: Measure,
     limited: bool,
+    earlier: object = None,
 ) -> tuple[Register, Plan]:
     """The day's register and projection, from what the synthesis said and the owner wrote.
 
     `prior` is the previous register's own document, `feedback` the files of every notebook
-    that the worker has read. The refusals are `AccountabilityError`'s and `ProjectionError`'s.
+    that the worker has read, `earlier` the candidate ledger of an earlier day. The refusals are
+    `AccountabilityError`'s and `ProjectionError`'s.
     """
     if not isinstance(said, dict) or said.get("schema") != ACCOUNTABILITY_SCHEMA:
         _hold("accountability_fields")
@@ -660,6 +681,7 @@ def next_day(
         rechecks=said["rechecks"],
         roster=said["roster"],
     )
+    ledger: Ledger | None = None
     if "candidates" in said:
         # The lanes' own ledger: what the day states of it is counted, never taken as said.
         ledger = read_ledger(said["candidates"])
@@ -669,8 +691,14 @@ def next_day(
             or said["threads"] != thread_counts(ledger)
         ):
             _hold("candidates_do_not_add_up")
+        if earlier is not None:
+            follows(read_ledger(earlier), ledger)
+    elif earlier is not None:
+        _hold("candidates_missing")
     measure = cache(measure)  # the opening is drawn until it fits, with the same words
-    lanes = check_inventory(said["inventory"], said["threads"], register, LANES)
+    lanes = check_inventory(
+        said["inventory"], said["threads"], register, LANES, held=ledger is not None
+    )
 
     def fits(projection: dict[str, Any]) -> int | str:
         try:
@@ -685,7 +713,7 @@ def next_day(
 
     made = plan(
         register,
-        coverage=Coverage(**{**said["coverage"], "gaps": tuple(said["coverage"]["gaps"])}),
+        coverage=_covered(said["coverage"], ledger),
         threads=said["threads"],
         lanes=lanes,
         pulse=said["pulse"],

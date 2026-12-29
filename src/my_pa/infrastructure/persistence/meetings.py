@@ -1933,8 +1933,10 @@ class SqlMeetingRepository(MeetingRepository):
         """Each Meeting's schedule and what came at or after the cutoff, in one statement."""
         context = capture_context(principal_id)
 
-        def later(table: Table, *criteria: ColumnElement[bool]) -> ColumnElement[Any]:
-            counted = select(func.count()).where(
+        def later(
+            table: Table, *criteria: ColumnElement[bool], each: ColumnElement[Any] | None = None
+        ) -> ColumnElement[Any]:
+            counted = select(func.count() if each is None else func.count(each.distinct())).where(
                 matching_partition_criterion(table, meetings),
                 table.c.meeting_id == meetings.c.meeting_id,
                 *criteria,
@@ -1961,8 +1963,10 @@ class SqlMeetingRepository(MeetingRepository):
                     ),
                     later(
                         reads,
-                        reads.c.status == NotebookReadStatus.PENDING.value,
+                        # Whatever became of the read: its ink is not in the notes.
+                        reads.c.status != NotebookReadStatus.APPENDED.value,
                         reads.c.created_at < known_before,
+                        each=reads.c.document_id,
                     ).label("ink"),
                 ),
                 meetings,

@@ -39,12 +39,14 @@ __all__ = [
     "Work",
     "batch",
     "counts",
+    "follows",
     "inventory",
     "ledger_document",
     "plan",
     "read_ledger",
     "settle",
     "thread_counts",
+    "unsettled",
 ]
 
 LEDGER_SCHEMA: Final = "tbr-daily-candidate-ledger/1.0"
@@ -271,15 +273,20 @@ def settle(
     for name in work.read:
         seen, line = work.seen[name], before.get(name)
         one = found.get(name)
+        if one is None and line is not None and work.read[name] == "overlap":
+            continue  # settled and unchanged: only the second look is missing
         if one is None:
             waiting = line or Line(name, seen.lane, seen.version, str(seen.readable_by), "waiting")
-            lines[name] = replace(
-                waiting,
-                # A held one keeps its reason; a changed one is no longer settled.
-                disposition="held" if waiting.disposition == "held" else "waiting",
-                due=seen.due,
-                waited=waiting.waited + 1,
-            )
+            if waiting.disposition != "held":
+                # Its source has changed: no longer settled, and what settled it is not
+                # shown for the new version. Its obligations stay.
+                waiting = replace(
+                    waiting,
+                    disposition="waiting",
+                    reason="",
+                    thread_class="unclear" if waiting.thread_class is not None else None,
+                )
+            lines[name] = replace(waiting, due=seen.due, waited=waiting.waited + 1)
             continue
         _checked(one, seen.lane, line)
         lines[name] = Line(
@@ -339,6 +346,24 @@ def thread_counts(ledger: Ledger) -> dict[str, int]:
     return {name: found[name] for name in THREAD_CLASSES}
 
 
+def unsettled(ledger: Ledger) -> dict[str, int]:
+    """Per lane, how many candidates are held, not read yet or not seen any more."""
+    found = Counter(line.lane for line in ledger.lines if line.disposition in _UNSETTLED)
+    return dict(sorted(found.items()))
+
+
+def follows(earlier: Ledger, ledger: Ledger) -> None:
+    """Refuses a ledger that lost a candidate, or an obligation, of an earlier day's."""
+    if date.fromisoformat(earlier.day) >= date.fromisoformat(ledger.day):
+        _refuse("register_is_not_earlier")
+    now = {line.candidate: line for line in ledger.lines}
+    for line in earlier.lines:
+        if line.candidate not in now:
+            _refuse("candidate_dropped", line.candidate)
+        if not set(line.obligations) <= set(now[line.candidate].obligations):
+            _refuse("obligation_lost", line.candidate)
+
+
 def inventory(ledger: Ledger) -> list[dict[str, Any]]:
     """The ledger as `daily_accountability.check_inventory` reads it.
 
@@ -353,9 +378,14 @@ def inventory(ledger: Ledger) -> list[dict[str, Any]]:
                 said.append(_entry(candidate, line.lane, "obligation", name, line.reason))
             continue
         goes_to = {"resolved": "closed", "irrelevant": "excluded"}.get(line.disposition, "held")
-        reason = line.reason or f"{line.disposition.replace('_', ' ')} since {ledger.day}"
-        said.append(_entry(line.candidate, line.lane, goes_to, None, reason))
+        said.append(_entry(line.candidate, line.lane, goes_to, None, line.reason or _since(line)))
     return said
+
+
+def _since(line: Line) -> str:
+    if line.disposition == "not_observed":
+        return f"Not seen any more; last read {line.read_on or 'never'}."
+    return f"Seen and not read, days waited: {line.waited}."
 
 
 def _entry(
@@ -383,12 +413,44 @@ def read_ledger(value: object) -> Ledger:
         _refuse("another_ledger")
     if set(value) != {"schema", "operating_date", "candidates"}:
         _refuse("wrong_fields")
-    names = {field.name for field in fields(Line)}
-    lines: list[Line] = []
-    for one in value["candidates"]:
-        if set(one) != names or one["disposition"] not in _DISPOSITIONS:
-            _refuse("wrong_fields", str(one.get("candidate")))
-        lines.append(Line(**{**one, "obligations": tuple(one["obligations"])}))
+    if not isinstance(value["candidates"], list):
+        _refuse("wrong_fields")
+    lines = [_line(one) for one in value["candidates"]]
     if len({line.candidate for line in lines}) != len(lines):
         _refuse("candidate_named_twice")
-    return Ledger(date.fromisoformat(value["operating_date"]).isoformat(), tuple(lines))
+    return Ledger(_day(value["operating_date"], "operating_date"), tuple(lines))
+
+
+def _day(value: object, where: str) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        _refuse("bad_date", where)
+
+
+_TEXTS: Final = frozenset(
+    {"candidate", "lane", "version", "readable_by", "disposition", "reason", "probe"}
+    | {"same_because"}
+)
+
+
+def _line(one: object) -> Line:
+    names = {field.name for field in fields(Line)}
+    if not isinstance(one, Mapping) or set(one) != names:
+        _refuse("wrong_fields")
+    name, owed, waited = str(one["candidate"]), one["obligations"], one["waited"]
+    if (
+        not all(isinstance(one[field], str) for field in _TEXTS)
+        or one["disposition"] not in _DISPOSITIONS
+        or one["thread_class"] not in (None, *THREAD_CLASSES)
+        or not isinstance(owed, list | tuple)
+        or not all(isinstance(each, str) for each in owed)
+        or type(waited) is not int
+        or waited < 0
+    ):
+        _refuse("wrong_fields", name)
+    _moment(one["readable_by"], name)
+    for field in ("due", "read_on"):
+        if one[field] is not None:
+            _day(one[field], name)
+    return Line(**{**one, "obligations": tuple(owed)})

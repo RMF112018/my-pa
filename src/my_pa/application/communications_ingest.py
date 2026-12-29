@@ -828,18 +828,18 @@ def coverage_facts(
     principal_id: str,
     ingest_source_ids: Sequence[str],
     *,
-    without: Collection[str] = (),
+    only: Collection[str] | None = None,
 ) -> tuple[WindowFact, ...]:
     """The stored windows of the given sources, inside the caller's unit of work (WP4-S4).
 
-    The windows of the snapshots in `without` are left out: a batch the reader could not
-    have read before its cutoff covers nothing for it.
+    With `only`, the windows of those snapshots alone: for a reader with a cutoff, a batch
+    that is not proven readable before it covers nothing.
     """
     return tuple(
         window_fact(window)
         for source_id in sorted(set(ingest_source_ids))
         for window in unit.ingestion.list_coverage_windows(principal_id, source_id)
-        if window.snapshot_id not in without
+        if only is None or window.snapshot_id in only
     )
 
 

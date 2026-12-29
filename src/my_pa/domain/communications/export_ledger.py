@@ -7,7 +7,8 @@ lines is the denominator; `complete` is true only when no line is open and the c
 the range has no hole, so a corpus with a gap is never called complete.
 
 An export counts only with the moment by which it was proven readable: its own snapshot's
-clocks, or a verified publication receipt. A file date proves nothing.
+clocks, or a verified publication receipt. A file date proves nothing, and when the importer
+first met a file does not show that nobody could read it before.
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ class Copy:
     #: It was not readable before then; `None` is not known.
     not_before: datetime | None = None
     native: bool = False
+    #: Its body is cut, so its digest is of the part and says nothing of the whole.
+    cut: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,8 +91,13 @@ class ExportLedger:
 
     @property
     def conversations(self) -> int:
-        """The distinct conversations with at least one message proven before the cutoff."""
-        return len({line.conversation_id for line in self.lines if line.rests_on is not None})
+        """The distinct conversations with at least one message proven before the cutoff.
+
+        A message that names no conversation is one of its own.
+        """
+        return len(
+            {line.conversation_id or line.key for line in self.lines if line.rests_on is not None}
+        )
 
     @property
     def complete(self) -> bool:
@@ -105,7 +113,6 @@ def copies_of(
     file_sha256: str,
     *,
     readable_by: datetime | None,
-    not_before: datetime | None = None,
 ) -> tuple[tuple[Copy, ...], tuple[tuple[str, int], ...]]:
     """An export's messages, one copy per mailbox item, and its unusable records.
 
@@ -128,7 +135,7 @@ def copies_of(
                 file_sha256=file_sha256,
                 ordinal=item.primary_ordinal,
                 readable_by=readable_by,
-                not_before=not_before,
+                cut=message.body.state is BodyState.TRUNCATED,
             )
         )
     lost = tuple(
@@ -147,7 +154,7 @@ def _line(key: CanonicalKey, copies: Sequence[Copy], cutoff: datetime) -> Ledger
         state = MessageState.AFTER_CUTOFF if later else MessageState.UNPROVEN
         return LedgerLine(key, state, named, None, len(copies))
     senders = {c.sender for c in known if c.sender is not None}
-    if len({c.body_sha256 for c in known}) > 1 or len(senders) > 1:
+    if len({c.body_sha256 for c in known if not c.cut}) > 1 or len(senders) > 1:
         return LedgerLine(key, MessageState.CONFLICT, named, None, len(copies))
     # The stored copy first, then the earliest export; a whole body before a cut one.
     best = min(known, key=lambda c: (not c.whole_body, not c.native, c.readable_by, c.file_sha256))

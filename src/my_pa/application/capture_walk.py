@@ -60,7 +60,13 @@ def decode_cursor(
         binding, created_at, capture_id = said
         validate_identifier(capture_id, IdKind.CAPTURE)
         position = ensure_utc(datetime.fromisoformat(created_at)), str(capture_id)
-    except (binascii.Error, InvalidIdentifierError, TypeError, ValueError):
+    except (
+        binascii.Error,
+        InvalidIdentifierError,
+        OverflowError,
+        TypeError,
+        ValueError,
+    ):
         raise InvalidRequestError(SafeDetail.CURSOR) from None
     if binding != _binding(principal_id, lifecycle):
         raise InvalidRequestError(SafeDetail.CURSOR)

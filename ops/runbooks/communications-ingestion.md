@@ -110,7 +110,15 @@ docker compose -p my-pa-remote-mcp -f ... \
 Output is one JSON line: source ids, run ids, closed codes, counts and UTC timestamps. Exit `0`
 done, `1` refused (`{"refused": CODE}`), `2` usage, `3` a run finished `partial` or `failed`
 (for `rederive`, a snapshot group failed: `messages_failed`).
-`coverage` and `aggregate` refuse `source_not_found` for a source id that was never admitted.
+`coverage`, `reconcile` and `aggregate` refuse `source_not_found` for a source id that was never
+admitted.
+
+`reconcile --source isrc_... --file NAME --from ... --to ... --known-before ...` is read-only. It
+counts the messages of a range, as stored and as in the named original exports, by what was
+proven readable before a moment: `native`, `from_export`, `body_partial`, `conflict`,
+`after_cutoff` and `unproven`. `complete` is `true` only when none is open and the coverage of
+the range has no hole. A file that was never ingested has no proven moment, so its own messages
+count as `unproven`.
 
 ## 5. Admission
 

@@ -120,13 +120,13 @@ class Operator:
             return int(connection.execute(text(sql)).scalar_one())
 
 
-def _admit(operator: Operator, prefix: str, pattern: str) -> str:
+def _admit(operator: Operator, prefix: str, pattern: str, workspace_id: str = "mcp") -> str:
     code, out, _ = operator(
         "admit",
         "--consumer",
         "communications_evidence_v2",
         "--workspace",
-        "mcp",
+        workspace_id,
         "--path-prefix",
         prefix + "/",
         "--file-pattern",
@@ -331,3 +331,52 @@ def test_run_once_and_backfill_refuse_lock_held_while_another_session_holds_the_
         ).scalar_one()
         probe.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": COMMS_INGEST_LOCK_KEY})
         probe.commit()
+
+
+def test_reconcile_counts_the_exports_of_both_workspaces_once(
+    migrated_engine: Engine,
+    workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`work` holds a mirror of one file of `mcp`, and a file no batch holds yet."""
+    other = tmp_path / "work"
+    (other / CANONICAL).mkdir(parents=True)
+    mirror = (workspace / CANONICAL / "20261117-comms.json").read_bytes()
+    (other / CANONICAL / "mirror-comms.json").write_bytes(mirror)
+    late = s.publication(
+        [s.message(4, selected="2026-11-18T04:59:59Z"), s.message(901)],
+        s.window("2026-11-17T05:00:00Z", "2026-11-18T04:59:59Z", 24, "weekday"),
+    )
+    (other / CANONICAL / "new-comms.json").write_bytes(s.encode(late))
+    monkeypatch.setenv(
+        "MY_PA_FILES_WORKSPACES", f"mcp={workspace};mode=direct,work={other};mode=direct"
+    )
+    operator = Operator(migrated_engine, capsys)
+    first = _admit(operator, CANONICAL, "*-comms.json")
+    second = _admit(operator, CANONICAL, "mirror-*.json", workspace_id="work")
+    for source in (first, second):
+        assert operator("backfill", "--source", source)[0] == cli.EXIT_OK
+    stored = operator.counts()
+
+    def reconcile(source: str, before: str, *names: str) -> tuple[int, dict[str, Any], str]:
+        files = [part for name in names for part in ("--file", name)]
+        window = ["--from", "2026-11-17T05:00:00Z", "--to", "2026-11-18T04:59:59Z"]
+        return operator("reconcile", "--source", source, *files, *window, "--known-before", before)
+
+    code, mine, _ = reconcile(first, "2100-01-01T00:00:00Z", "20261117-comms.json")
+    assert code == cli.EXIT_OK
+    _, mirrored, _ = reconcile(second, "2100-01-01T00:00:00Z", "mirror-comms.json")
+    assert mirrored["messages"] == mine["messages"]  # the mirror adds no message
+    assert mine["messages_total"] == sum(mine["messages"].values()) > 0
+    _, before, _ = reconcile(first, "2000-01-01T00:00:00Z", "20261117-comms.json")
+    assert before["messages"] == {"after_cutoff": mine["messages_total"]}
+    # The new file has no proven moment: its own message is open, never counted as known.
+    _, new, raw = reconcile(second, "2100-01-01T00:00:00Z", "mirror-comms.json", "new-comms.json")
+    assert new["messages"]["unproven"] == 1
+    assert (new["messages_total"], new["complete"]) == (mine["messages_total"] + 1, False)
+    assert not any(value in raw for value in _forbidden())
+    assert operator.counts() == stored  # and nothing was written
+    refused = reconcile(first, "2100-01-01T00:00:00Z", "missing.json")
+    assert (refused[0], refused[1]["refused"]) == (cli.EXIT_REFUSED, "export_unreadable")

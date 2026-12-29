@@ -32,7 +32,7 @@ plans link here instead of restating them.
 | Capabilities | 371 |
 | Purposes | 85 |
 | IdKinds | 222 |
-| SafeDetails | 605 |
+| SafeDetails | 606 |
 | ChatLLM data profile version | `chatllm-data-v40` |
 | ChatLLM policy entries | 371 |
 | ChatLLM `CHATLLM_COMPATIBILITY_ONLY` entries | 2 |
@@ -48,7 +48,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 371 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 66 |
+| Acceptance ledger entries | 71 |
 
 ## Test tiers and corpora
 

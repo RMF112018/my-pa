@@ -347,7 +347,7 @@ Conformance requires denial of traversal/containment escape; denial of unknown/a
 | `capture.create` | capture admission | policy, UoW, capture repository, capture jobs/outbox, audit | HTTP/MCP/CLI |
 | `capture.revise` | capture supersession | policy, UoW, capture repository, capture jobs/outbox, audit | HTTP/MCP/CLI |
 | `capture.read` | capture version read | policy, capture repository, audit | HTTP/MCP/CLI |
-| `capture.list` | capture listing | policy, capture repository, audit | HTTP/MCP/CLI |
+| `capture.list` | capture listing, page by page (`cursor`, `application/capture_walk.py`) | policy, capture repository, audit | HTTP/MCP/CLI |
 
 
 ## 9. Future capability ownership

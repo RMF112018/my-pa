@@ -1925,6 +1925,7 @@ class _Captures(CaptureRepository):
         limit: int,
         principal_id: str,
         lifecycle: CaptureLifecycleSelector = CaptureLifecycleSelector.ACTIVE,
+        after: tuple[datetime, str] | None = None,
     ) -> tuple[CaptureSummary, ...]:
         self._world.fail("capture_page")
         summaries: list[CaptureSummary] = []
@@ -1951,7 +1952,16 @@ class _Captures(CaptureRepository):
                     project_id=project_id,
                 )
             )
-        summaries.sort(key=lambda s: (s.created_at, s.capture_id), reverse=True)
+        # The real order: `created_at` descending, then `capture_id` ascending.
+        summaries.sort(key=lambda s: s.capture_id)
+        summaries.sort(key=lambda s: s.created_at, reverse=True)
+        if after is not None:
+            at, last = after
+            summaries = [
+                s
+                for s in summaries
+                if s.created_at < at or (s.created_at == at and s.capture_id > last)
+            ]
         return tuple(summaries[:limit])
 
     def search(self, request: CaptureSearchRequest, *, principal_id: str) -> CaptureSearchOutcome:
@@ -9795,6 +9805,7 @@ class _Meetings:
         *,
         transcript_offset: int,
         transcript_limit: int,
+        known_before: datetime | None = None,
     ) -> tuple[MeetingRecordHead, ...]:
         heads: list[MeetingRecordHead] = []
         for meeting_id in dict.fromkeys(meeting_ids):

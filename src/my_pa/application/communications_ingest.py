@@ -89,7 +89,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
@@ -824,13 +824,22 @@ def communications_source_ids(unit: UnitOfWork, principal_id: str) -> tuple[str,
 
 
 def coverage_facts(
-    unit: UnitOfWork, principal_id: str, ingest_source_ids: Sequence[str]
+    unit: UnitOfWork,
+    principal_id: str,
+    ingest_source_ids: Sequence[str],
+    *,
+    without: Collection[str] = (),
 ) -> tuple[WindowFact, ...]:
-    """The stored windows of the given sources, inside the caller's unit of work (WP4-S4)."""
+    """The stored windows of the given sources, inside the caller's unit of work (WP4-S4).
+
+    The windows of the snapshots in `without` are left out: a batch the reader could not
+    have read before its cutoff covers nothing for it.
+    """
     return tuple(
         window_fact(window)
         for source_id in sorted(set(ingest_source_ids))
         for window in unit.ingestion.list_coverage_windows(principal_id, source_id)
+        if window.snapshot_id not in without
     )
 
 

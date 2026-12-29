@@ -73,6 +73,7 @@ from my_pa.contracts.ports import (
     TitleTermFrequencies,
     UnitOfWork,
 )
+from my_pa.domain.communications.availability import SnapshotClocks
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
@@ -523,6 +524,11 @@ class FakeIngestion(IngestionRepository):
             if link.run_id == run_id
         ]
         return tuple(sorted(rows, key=lambda link: (link.recorded_at, link.snapshot_id)))
+
+    def list_snapshot_clocks(
+        self, principal_id: str, ingest_source_ids: Sequence[str]
+    ) -> tuple[SnapshotClocks, ...]:
+        raise NotImplementedError("proved on PostgreSQL only")
 
     def insert_coverage_window(self, principal_id: str, window: IngestCoverageWindowRecord) -> None:
         self.w.write("insert_coverage_window")
@@ -1433,14 +1439,14 @@ class FakeCommunications(CommunicationsRepository):
         return tuple(rows[: query.limit])
 
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str]
+        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
         lanes: dict[str, set[tuple[str, str]]] = {}
         for (owner, _), item in self.w.items.items():
             if owner != principal_id or item.message_id not in message_ids:
                 continue
             for observation in self.w.mine(principal_id, self.w.observations):
-                if observation.item_id == item.item_id:
+                if observation.item_id == item.item_id and observation.snapshot_id not in without:
                     lanes.setdefault(item.message_id, set()).add(
                         (observation.folder_role, observation.lane_verification)
                     )
@@ -1469,6 +1475,16 @@ class FakeCommunications(CommunicationsRepository):
             if held is None or (candidate[0], held[1]) > (held[0], candidate[1]):
                 best[item.message_id] = candidate
         return {message_id: chosen[2] for message_id, chosen in best.items()}
+
+    def count_text_replaced(
+        self,
+        principal_id: str,
+        snapshot_ids: Sequence[str],
+        *,
+        from_utc: datetime | None,
+        to_utc: datetime | None,
+    ) -> int:
+        raise NotImplementedError("proved on PostgreSQL only")
 
     def list_messages(
         self, principal_id: str, message_ids: Sequence[str]

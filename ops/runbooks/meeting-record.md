@@ -90,6 +90,14 @@ end). Page a long transcript by calling again with
 `not_found`. The response's note and transcript text are omitted from the remote
 interaction log, as `files.write_text` text is.
 
+With the optional `known_before` (an ISO-8601 instant with an offset) the notes and the
+transcript are the newest versions stored strictly before it, and each Meeting adds
+`availability`: its state (`ready`, `notes_only`, `transcript_only`, `after_cutoff`,
+`handwriting_pending`, `cancelled`, `not_ended`, `nothing_recorded`), how many later
+versions and unread pages there are, and who can supply what is missing. An empty record
+never says that a Meeting was not held. A Meeting stores no earlier schedule:
+`schedule.as_known` is `false` when its row changed at or after the instant.
+
 ## 4. Settings
 
 | Variable | Default | Validation | Secret |

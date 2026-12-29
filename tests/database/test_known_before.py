@@ -1,0 +1,316 @@
+"""Reads that answer only what was readable before a cutoff, on PostgreSQL.
+
+The mail goes in through the real parser, handler and lifecycle, so the clocks under test
+are the ones the import itself writes. Every value is synthetic.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+
+import pytest
+from sqlalchemy import Engine, select
+
+from my_pa.application.communications_exports import Export, reconcile_range
+from my_pa.application.communications_search import (
+    HISTORICAL_VERSION_UNAVAILABLE,
+    CommunicationsReads,
+    CoverageRequest,
+    ReadRequest,
+    SearchAnswer,
+    SearchRequest,
+    coverage_payload,
+    read_payload,
+    search_payload,
+)
+from my_pa.application.errors import ConflictError, InvalidRequestError
+from my_pa.bootstrap.communications_ingest import parse_for_ingestion
+from my_pa.infrastructure.persistence.ingestion import SqlIngestionRepository
+from my_pa.infrastructure.persistence.tables import communication_messages
+from tests.database import test_meeting_record as meetings
+from tests.database.test_communications_ingestion_application import DIRECTORY, P, Scene
+from tests.database.test_meeting_record import RECORD, V1_ONE, V1_TWO, World
+from tests.fixtures.communications_evidence import synthetic as s
+
+pytestmark = pytest.mark.database
+
+world = meetings.world
+
+TICK: Final = timedelta(microseconds=1)
+FROM: Final = datetime(2026, 11, 17, 5, tzinfo=UTC)
+END: Final = datetime(2026, 11, 18, 4, 59, 59, tzinfo=UTC)
+#: 437 messages arrive in time and 41 more, in 31 of their conversations, come late.
+EARLY, LATE = 437, 41
+
+
+def _z(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _record(n: int, *, thread: int | None = None, day: int = 17, **more: Any) -> dict[str, Any]:  # noqa: ANN401
+    at = _z(datetime(2026, 11, day, 6, tzinfo=UTC) + timedelta(seconds=n))
+    record = s.message(n, selected=at, subject=f"Synthetic matter {n}", **more)
+    record["conversation_id"] = f"conv-{n if thread is None else thread:04}"
+    return record
+
+
+def _file(records: list[dict[str, Any]], *, start: datetime = FROM, end: datetime = END) -> bytes:
+    hours = round((end - start) / timedelta(hours=1))
+    return s.encode(s.publication(records, s.window(_z(start), _z(end), hours, "weekday")))
+
+
+class Mail:
+    def __init__(self, engine: Engine) -> None:
+        self.scene = Scene(engine)
+
+    def put(self, name: str, data: bytes) -> datetime:
+        """One import of one file; the moment its run ended."""
+        self.scene.store.put(f"{DIRECTORY}/{name}-comms.json", data)
+        self.scene.backfill()
+        return self.scene.now
+
+    def reads(self) -> CommunicationsReads:
+        return CommunicationsReads(unit_of_work=self.scene.unit, clock=lambda: self.scene.now)
+
+    def everything(self, **fields: Any) -> tuple[list[str], SearchAnswer]:  # noqa: ANN401
+        """Every result of a search, page by page, and its first answer."""
+        fields = {"collapse": "none", "limit": 50} | fields
+        first = answer = self.reads().search(P, SearchRequest(**fields))
+        found = [one.message_id for one in answer.results]
+        while answer.next_cursor is not None:
+            answer = self.reads().search(P, SearchRequest(**fields, cursor=answer.next_cursor))
+            found += [one.message_id for one in answer.results]
+        return found, first
+
+    def id_of(self, n: int) -> str:
+        named = select(communication_messages.c.message_id).where(
+            communication_messages.c.identity_value == f"<synthetic-{n:04d}@example.invalid>"
+        )
+        with self.scene.engine.connect() as connection:
+            return str(connection.execute(named).scalar_one())
+
+
+@pytest.fixture
+def mail(migrated_engine: Engine) -> Mail:
+    return Mail(migrated_engine)
+
+
+def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
+    first = _file([_record(n) for n in range(EARLY)])
+    proven = mail.put("a", first)
+    late = [_record(1000 + n, thread=n % 31) for n in range(LATE)]
+    # The second export repeats 20 messages and ends later, so their stored text is now its.
+    again = _file([_record(n) for n in range(20)] + late, end=END + timedelta(hours=1))
+    mail.put("b", again)
+    cutoff = proven + TICK
+
+    now, plain = mail.everything()
+    assert len(now) == len(set(now)) == EARLY + LATE
+    assert "as_known" not in search_payload(plain)
+    known, answer = mail.everything(known_before=cutoff)
+    assert len(known) == len(set(known)) == EARLY - 20
+    assert not {mail.id_of(1000 + n) for n in range(3)} & set(known)
+    assert answer.as_known is not None
+    assert (answer.as_known.text_unavailable, dict(answer.as_known.batches)) == (
+        20,
+        {"after_cutoff": 1, "before_cutoff": 1},
+    )
+    assert all(one.status is None for one in answer.results)
+    # The same cutoff to the microsecond: at the moment of proof it is not proven before.
+    assert mail.everything(known_before=proven)[0] == []
+
+    asked = [mail.id_of(300), mail.id_of(3), mail.id_of(1000)]
+    read = read_payload(mail.reads().read(P, ReadRequest(message_ids=asked, known_before=cutoff)))
+    messages, block = read["messages"], read["as_known"]
+    assert isinstance(messages, list)
+    assert isinstance(block, dict)
+    assert [one["message_id"] for one in messages] == [asked[0]]
+    replaced, later = block["withheld"]
+    # The text of the first export was replaced: the export's own record is named instead.
+    assert (replaced["message_id"], replaced["reason"]) == (
+        asked[1],
+        HISTORICAL_VERSION_UNAVAILABLE,
+    )
+    assert replaced["exports"] == [{"file_sha256": meetings._digest(first), "record_ordinal": 3}]
+    assert later == {"message_id": asked[2], "reason": "after_cutoff", "exports": []}
+    assert read["not_found"] == []
+    assert "as_known" not in read_payload(mail.reads().read(P, ReadRequest(message_ids=asked)))
+
+    # Both files together: nothing late, nothing twice, and the 20 texts are back.
+    exports = [
+        Export(meetings._digest(data), publication)
+        for data in (first, again)
+        if (publication := parse_for_ingestion(data).publication) is not None
+    ]
+    with mail.scene.unit() as unit:
+        ledger = reconcile_range(unit, P, exports, start=FROM, end=END, cutoff=cutoff)
+        without = reconcile_range(unit, P, exports[1:], start=FROM, end=END, cutoff=cutoff)
+    assert ledger.messages == {"after_cutoff": LATE, "from_export": 20, "native": EARLY - 20}
+    assert (ledger.conversations, ledger.complete) == (EARLY, True)
+    assert without.messages == {"after_cutoff": LATE + 20, "native": EARLY - 20}
+
+
+def test_a_thread_read_and_its_cursor_keep_to_the_cutoff(mail: Mail) -> None:
+    proven = mail.put("a", _file([_record(n, thread=1) for n in range(30)]))
+    mail.put("b", _file([_record(100 + n, thread=1) for n in range(5)]))
+    request: dict[str, Any] = {"conversation_id": "conv-0001", "known_before": proven + TICK}
+    first = mail.reads().read(P, ReadRequest(**request))
+    assert (len(first.messages), first.next_cursor is None) == (25, False)
+    rest = mail.reads().read(P, ReadRequest(**request, cursor=first.next_cursor))
+    assert len(rest.messages) == 5
+    assert rest.as_known is not None
+    assert [one.reason for one in rest.as_known.withheld] == ["after_cutoff"] * 5
+    with pytest.raises(ConflictError):  # a cursor never goes on under another cutoff
+        mail.reads().read(P, ReadRequest(conversation_id="conv-0001", cursor=first.next_cursor))
+
+
+def test_a_run_that_never_ended_proves_nothing_until_a_later_one_does(
+    mail: Mail, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(*_: object, **__: object) -> None:
+        raise RuntimeError("the process stopped here")
+
+    data = _file([_record(n) for n in range(3)])
+    with monkeypatch.context() as patched:
+        patched.setattr(SqlIngestionRepository, "finish_run", crash)
+        with pytest.raises(RuntimeError, match="stopped here"):
+            mail.put("a", data)
+    stored = mail.scene.counts()
+    after = mail.scene.now + timedelta(hours=1)
+    assert len(mail.everything()[0]) == 3  # stored, and readable now
+    found, answer = mail.everything(known_before=after)
+    assert found == []
+    assert answer.as_known is not None
+    assert answer.as_known.batches == {"unproven": 1}
+    # The next run finds the batch there: no row twice, and from then on it is proven.
+    mail.scene.now = after
+    mail.scene.backfill()
+    replayed = mail.scene.counts()
+    assert {k: v for k, v in replayed.items() if k.startswith("comm")} == {
+        k: v for k, v in stored.items() if k.startswith("comm")
+    }
+    assert mail.everything(known_before=after)[0] == []
+    assert len(mail.everything(known_before=mail.scene.now)[0]) == 3
+
+
+def test_a_corrected_body_never_replaces_the_stored_one(mail: Mail) -> None:
+    proven = mail.put("a", _file([_record(1)]))
+    changed = _file([_record(1, content="<p>Another body.</p>")], end=END + timedelta(hours=2))
+    mail.put("b", changed)
+    answer = mail.reads().read(P, ReadRequest([mail.id_of(1)], known_before=proven + TICK))
+    (message,) = answer.messages
+    assert "Another" not in str(message.search_text)
+    assert message.flags.identity_conflict  # and the disagreement is said
+    publication = parse_for_ingestion(changed).publication
+    assert publication is not None
+    exports = [Export("f" * 64, publication, readable_by=proven)]
+    with mail.scene.unit() as unit:
+        ledger = reconcile_range(unit, P, exports, start=FROM, end=END, cutoff=proven + TICK)
+    assert (dict(ledger.messages), ledger.complete) == ({"conflict": 1}, False)
+
+
+def test_coverage_before_a_cutoff_stops_at_the_hole(mail: Mail) -> None:
+    day = timedelta(days=1)
+    mail.put("a", _file([_record(1)]))
+    third = [_record(3, day=19)]
+    proven = mail.put("c", _file(third, start=FROM + 2 * day, end=END + 2 * day))
+    second = [_record(2, day=18)]
+    mail.put("b", _file(second, start=FROM + day, end=END + day))  # the hole, filled late
+    asked: dict[str, Any] = {"from_utc": FROM, "to_utc": END + 2 * day}
+    whole = mail.reads().coverage(P, CoverageRequest(**asked))
+    assert (whole.coverage.state, whole.as_known) == ("complete", None)
+    known = mail.reads().coverage(P, CoverageRequest(**asked, known_before=proven + TICK))
+    assert (known.coverage.state, known.coverage.gaps_total) == ("partial", 1)
+    block = coverage_payload(known)["as_known"]
+    assert isinstance(block, dict)
+    assert block["complete_through"] == _z(END).replace("Z", ".000Z")
+    delays = block["batch_delays"]
+    assert [one["eligibility"] for one in delays] == [
+        "before_cutoff",
+        "before_cutoff",
+        "after_cutoff",
+    ]
+    assert all(one["seconds"]["recorded_to_proven"] > 0 for one in delays)
+    assert delays[0]["not_recorded"] == ["export_finalized", "export_durable"]
+
+
+def test_a_status_is_not_filtered_before_a_cutoff(mail: Mail) -> None:
+    with pytest.raises(InvalidRequestError):
+        mail.reads().search(P, SearchRequest(status=["resolved"], known_before=FROM))
+    with pytest.raises(InvalidRequestError):
+        mail.reads().search(P, SearchRequest(known_before=datetime(2026, 11, 20)))
+
+
+# --- the Meeting record ----------------------------------------------------------------------
+
+
+def test_a_meeting_record_before_a_cutoff(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    hour = timedelta(hours=1)
+    start = meetings.NOW
+    held = world.meeting(notes="First notes")
+    path = world.put("a/transcript.md", V1_ONE)
+    world.attach(held, path, V1_ONE)
+    empty = world.meeting()
+    cancelled = world.meeting()
+    monkeypatch.setattr(meetings, "NOW", start + hour)
+    world.write_notes(held, "Second notes")
+    world.attach(held, world.put("a/two.md", V1_TWO), V1_TWO)
+    world.write_notes(empty, "Written later")
+    world.ok(
+        "meetings.update",
+        {
+            "meeting_id": cancelled,
+            "expected_version": 1,
+            "idempotency_key": "synthetic-cancel",
+            "status": "cancelled",
+        },
+    )
+
+    ids = [held, empty, cancelled]
+
+    def known(before: datetime, **more: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+        said = {"meeting_ids": ids, "known_before": before.isoformat(), **more}
+        found = world.ok(RECORD, said)["meetings"]
+        assert isinstance(found, list)
+        return found
+
+    first, second, third = known(start + hour)  # exactly at the later writes: not before
+    assert first["notes"]["text"] == "First notes"
+    assert (first["transcript"]["version_number"], first["transcript"]["text"]) == (
+        1,
+        V1_ONE.decode(),
+    )
+    assert first["availability"]["state"] == "ready"
+    assert first["availability"]["later_versions"] == {"notes": 1, "transcripts": 1}
+    assert (second["notes"], second["availability"]["state"]) == (None, "after_cutoff")
+    # It was changed since, so what its schedule said before is not known.
+    assert third["availability"]["state"] == "cancelled"
+    assert third["availability"]["schedule"]["as_known"] is False
+
+    first, second, _ = known(start + hour + TICK)
+    assert first["notes"]["text"] == "Second notes"
+    assert first["transcript"]["text"] == V1_TWO.decode()
+    assert second["availability"]["state"] == "notes_only"
+    assert [one["notes"] for one in known(start)] == [None, None, None]
+
+    # Page by page, the older transcript is whole; without a cutoff nothing is added.
+    pages, offset = "", 0
+    while offset is not None:
+        page = known(start + hour, transcript_offset=offset, transcript_limit=40)[0]["transcript"]
+        pages, offset = pages + page["text"], page["next_offset"]
+    assert pages == V1_ONE.decode()
+    plain = world.ok(RECORD, {"meeting_ids": ids})["meetings"]
+    assert all("availability" not in one for one in plain)
+    assert plain[0]["transcript"]["version_number"] == 2
+    refused = world.refused(RECORD, {"meeting_ids": ids, "known_before": "2026-12-04T15:00:00"})
+    assert refused == ("invalid_request", ["known_before"])
+
+
+def test_a_meeting_with_nothing_says_whom_to_ask(world: World) -> None:
+    meeting = world.meeting()
+    before = {"meeting_ids": [meeting], "known_before": "2026-12-04T15:00:01Z"}
+    (one,) = world.ok(RECORD, before)["meetings"]
+    assert one["availability"]["state"] == "nothing_recorded"
+    assert one["availability"]["next_probe"]
+    assert one["availability"]["pending_handwriting"] == 0

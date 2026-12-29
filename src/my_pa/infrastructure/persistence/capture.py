@@ -59,8 +59,10 @@ from sqlalchemy import (
     Row,
     Table,
     Text,
+    and_,
     column,
     func,
+    or_,
     select,
     table,
 )
@@ -674,6 +676,7 @@ def capture_page(
     limit: int,
     context: PrincipalContext,
     lifecycle: CaptureLifecycleSelector = CaptureLifecycleSelector.ACTIVE,
+    after: tuple[datetime, str] | None = None,
 ) -> tuple[CaptureSummary, ...]:
     """One bounded page of the context Principal's captures, newest first.
 
@@ -716,6 +719,18 @@ def capture_page(
     )
     if selected is not None:
         statement = statement.where(selected)
+    if after is not None:
+        # The order above, so the comparison uses the same collation as the sort.
+        created_at, capture_id = after
+        statement = statement.where(
+            or_(
+                _capture_roots.c.created_at < created_at,
+                and_(
+                    _capture_roots.c.created_at == created_at,
+                    _capture_roots.c.capture_id > capture_id,
+                ),
+            )
+        )
     rows = connection.execute(
         principal_scoped(statement, cast(Table, _capture_roots), context)
     ).all()

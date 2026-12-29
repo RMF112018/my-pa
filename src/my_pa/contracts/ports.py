@@ -94,6 +94,7 @@ from my_pa.domain.common.classification import Classification
 from my_pa.domain.common.identifiers import IdKind, validate_identifier
 from my_pa.domain.common.provenance import Provenance
 from my_pa.domain.common.time import ensure_utc
+from my_pa.domain.communications.availability import SnapshotClocks
 from my_pa.domain.context.preference import (
     ContextPreferenceAdmission,
     ContextPreferenceCurrent,
@@ -138,6 +139,7 @@ from my_pa.domain.lineage.vocabulary import (
     RelationType,
     SituationKind,
 )
+from my_pa.domain.meeting.availability import MeetingFacts
 from my_pa.domain.meeting.context import ContextText, HistoryTarget, PastOccurrence
 from my_pa.domain.meeting.model import (
     MeetingListRequest,
@@ -4419,11 +4421,14 @@ class CaptureRepository(ABC):
         limit: int,
         principal_id: str,
         lifecycle: CaptureLifecycleSelector = CaptureLifecycleSelector.ACTIVE,
+        after: tuple[datetime, str] | None = None,
     ) -> tuple[CaptureSummary, ...]:
         """One bounded page of the Principal's own captures, newest first.
 
         `lifecycle` (CRL-WP-03, CW-012) selects active (the default), archived
-        or all roots, applied before the limit.
+        or all roots, applied before the limit. `after` is the `(created_at,
+        capture_id)` of the last capture of the page before, in the fixed order
+        `created_at` descending, `capture_id` ascending.
         """
 
     @abstractmethod
@@ -13046,6 +13051,8 @@ class MeetingRecordHead:
     notes: MeetingRecordNoteHead | None
     transcript: MeetingTranscriptRecord | None
     transcript_text: str = field(repr=False, default="")
+    #: Only with a cutoff.
+    facts: MeetingFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -13679,8 +13686,13 @@ class MeetingRepository(ABC):
         *,
         transcript_offset: int,
         transcript_limit: int,
+        known_before: datetime | None = None,
     ) -> tuple[MeetingRecordHead, ...]:
         """The record of every named Meeting of this Principal, in request order.
+
+        With `known_before`, the notes and transcript are the newest versions stored
+        strictly before it, and `facts` says what the Meeting's schedule is and what
+        came later.
 
         An absent or foreign id is missing from the answer. Each head carries
         the current notes head (text and metadata), the current transcript's
@@ -16632,6 +16644,16 @@ class IngestionRepository(ABC):
         """Every snapshot link of one run, ordered by `recorded_at`, then snapshot id."""
 
     @abstractmethod
+    def list_snapshot_clocks(
+        self, principal_id: str, ingest_source_ids: Sequence[str]
+    ) -> tuple[SnapshotClocks, ...]:
+        """When each ingested snapshot of these sources became readable, by snapshot id.
+
+        `domain.communications.availability` states what the clocks prove. Rejected and
+        pending snapshots are omitted: they stored no message.
+        """
+
+    @abstractmethod
     def insert_coverage_window(self, principal_id: str, window: IngestCoverageWindowRecord) -> None:
         """Record an ingested snapshot's declared window."""
 
@@ -17103,6 +17125,10 @@ class CommunicationSearchQuery:
     #: filter), after stage B over `automated_senders` (case-folded ASCII).
     statuses: tuple[str, ...] = ()
     automated_senders: tuple[str, ...] = ()
+    #: Snapshots the reader could not have read before its cutoff. A message first stored
+    #: by one, or whose text comes from one, is no candidate; an observation or a
+    #: participant that only one of them carries matches nothing.
+    without_snapshots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -17716,9 +17742,27 @@ class CommunicationsRepository(ABC):
 
     @abstractmethod
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str]
+        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
-        """Per message, its distinct observed `(folder_role, lane_verification)`, sorted."""
+        """Per message, its distinct observed `(folder_role, lane_verification)`, sorted.
+
+        Observations of the snapshots in `without` are left out.
+        """
+
+    @abstractmethod
+    def count_text_replaced(
+        self,
+        principal_id: str,
+        snapshot_ids: Sequence[str],
+        *,
+        from_utc: datetime | None,
+        to_utc: datetime | None,
+    ) -> int:
+        """Messages of the range whose text one of these snapshots replaced.
+
+        They were stored before by another snapshot, so an earlier text existed and is
+        no longer held (`to_utc` is inclusive of its whole second).
+        """
 
     @abstractmethod
     def list_open_provider_ids(

@@ -132,6 +132,7 @@ from my_pa.contracts.v1.meetings import (
     MeetingView,
 )
 from my_pa.domain.documents.managed import DocumentState, LifecycleTransition
+from my_pa.domain.meeting.availability import MeetingFacts
 from my_pa.domain.meeting.context import (
     HISTORY_EXCLUDED_STATUSES,
     HISTORY_TITLE_PREFIXES,
@@ -154,6 +155,7 @@ from my_pa.domain.meeting.model import (
     MeetingStatus,
     MeetingTimeScope,
 )
+from my_pa.domain.meeting.notebook_reads import NotebookReadStatus
 from my_pa.domain.meeting_sync.model import ProviderBindingState, ProviderEventIdFormat
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
@@ -171,6 +173,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_attendees,
     meeting_history,
     meeting_note_versions,
+    meeting_notebook_reads,
     meeting_prep_versions,
     meeting_provider_bindings,
     meeting_provider_review_marks,
@@ -1842,6 +1845,7 @@ class SqlMeetingRepository(MeetingRepository):
         *,
         transcript_offset: int,
         transcript_limit: int,
+        known_before: datetime | None = None,
     ) -> tuple[MeetingRecordHead, ...]:
         wanted = list(dict.fromkeys(meeting_ids))
         if not wanted:
@@ -1868,7 +1872,15 @@ class SqlMeetingRepository(MeetingRepository):
                 ),
                 meeting_note_versions,
                 context,
-            ).where(meeting_note_versions.c.meeting_id.in_(wanted), _has_no_successor())
+            )
+            .where(
+                meeting_note_versions.c.meeting_id.in_(wanted),
+                _has_no_successor()
+                if known_before is None
+                else meeting_note_versions.c.recorded_at < known_before,
+            )
+            # With a cutoff, the last row of a Meeting is its newest version.
+            .order_by(meeting_note_versions.c.version_number)
         ):
             notes[row.meeting_id] = MeetingRecordNoteHead(
                 note_version_id=row.note_version_id,
@@ -1882,15 +1894,23 @@ class SqlMeetingRepository(MeetingRepository):
             meeting_transcripts.c.content_text, transcript_offset + 1, transcript_limit
         ).label("transcript_slice")
         for row in self._connection.execute(
-            principal_scoped(
-                select(*_TRANSCRIPT_COLUMNS, sliced), meeting_transcripts, context
-            ).where(meeting_transcripts.c.meeting_id.in_(wanted), meeting_transcripts.c.is_current)
+            principal_scoped(select(*_TRANSCRIPT_COLUMNS, sliced), meeting_transcripts, context)
+            .where(
+                meeting_transcripts.c.meeting_id.in_(wanted),
+                meeting_transcripts.c.is_current
+                if known_before is None
+                else meeting_transcripts.c.attached_at < known_before,
+            )
+            .order_by(meeting_transcripts.c.version_number)
         ):
             mapping = row._mapping
             transcripts[mapping["meeting_id"]] = (
                 _transcript_record(mapping),
                 mapping["transcript_slice"] or "",
             )
+        facts = (
+            {} if known_before is None else self._record_facts(principal_id, wanted, known_before)
+        )
         heads: list[MeetingRecordHead] = []
         for meeting_id in wanted:
             if meeting_id not in owned:
@@ -1902,9 +1922,66 @@ class SqlMeetingRepository(MeetingRepository):
                     notes=notes.get(meeting_id),
                     transcript=None if current is None else current[0],
                     transcript_text="" if current is None else current[1],
+                    facts=facts.get(meeting_id),
                 )
             )
         return tuple(heads)
+
+    def _record_facts(
+        self, principal_id: str, meeting_ids: Sequence[str], known_before: datetime
+    ) -> dict[str, MeetingFacts]:
+        """Each Meeting's schedule and what came at or after the cutoff, in one statement."""
+        context = capture_context(principal_id)
+
+        def later(table: Table, *criteria: ColumnElement[bool]) -> ColumnElement[Any]:
+            counted = select(func.count()).where(
+                matching_partition_criterion(table, meetings),
+                table.c.meeting_id == meetings.c.meeting_id,
+                *criteria,
+            )
+            return counted.correlate(meetings).scalar_subquery()
+
+        notes, transcripts, reads = (
+            meeting_note_versions,
+            meeting_transcripts,
+            meeting_notebook_reads,
+        )
+        rows = self._connection.execute(
+            principal_scoped(
+                select(
+                    meetings.c.meeting_id,
+                    meetings.c.status,
+                    meetings.c.start_at,
+                    meetings.c.end_at,
+                    meetings.c.updated_at,
+                    meetings.c.version,
+                    later(notes, notes.c.recorded_at >= known_before).label("notes"),
+                    later(transcripts, transcripts.c.attached_at >= known_before).label(
+                        "transcripts"
+                    ),
+                    later(
+                        reads,
+                        reads.c.status == NotebookReadStatus.PENDING.value,
+                        reads.c.created_at < known_before,
+                    ).label("ink"),
+                ),
+                meetings,
+                context,
+            ).where(meetings.c.meeting_id.in_(meeting_ids))
+        )
+        return {
+            row.meeting_id: MeetingFacts(
+                cancelled=row.status == MeetingStatus.CANCELLED.value,
+                start_at=row.start_at,
+                end_at=row.end_at,
+                updated_at=row.updated_at,
+                version=row.version,
+                later_notes=row.notes,
+                later_transcripts=row.transcripts,
+                pending_handwriting=row.ink,
+            )
+            for row in rows
+        }
 
     # --- provider bindings (communications intelligence WP2) -----------------
 

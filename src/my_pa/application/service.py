@@ -127,6 +127,8 @@ from my_pa.application import goodnotes_browse
 from my_pa.application.authorization import Authorization, authorize
 from my_pa.application.capabilities import build_capability_manifest, build_readiness_report
 from my_pa.application.capture_lifecycle import transition_capture
+from my_pa.application.capture_walk import decode_cursor as decode_capture_cursor
+from my_pa.application.capture_walk import encode_cursor as encode_capture_cursor
 from my_pa.application.citations import (
     CITED_READS,
     CONTENT_SUBMISSIONS,
@@ -7205,9 +7207,17 @@ class ApplicationService:
         """
         page_size = self._page_size(command.page_size)
         principal_id = authorization.principal.principal_id
+        after = None
+        if command.cursor is not None:
+            after = decode_capture_cursor(
+                command.cursor, principal_id=principal_id, lifecycle=command.lifecycle
+            )
         with _translated():
             found = unit_of_work.captures.captures(
-                limit=page_size + 1, principal_id=principal_id, lifecycle=command.lifecycle
+                limit=page_size + 1,
+                principal_id=principal_id,
+                lifecycle=command.lifecycle,
+                after=after,
             )
         truncated = len(found) > page_size
         page = found[:page_size]
@@ -7240,9 +7250,17 @@ class ApplicationService:
                 authorization.at,
                 trust_basis=_CAPTURE_TRUST_BASIS,
                 truncation=Truncation(
-                    is_truncated=truncated, reason="page_size_reached" if truncated else None
+                    is_truncated=truncated,
+                    reason="page_size_reached" if truncated else None,
+                    next_cursor=encode_capture_cursor(
+                        page[-1].created_at,
+                        page[-1].capture_id,
+                        principal_id=principal_id,
+                        lifecycle=command.lifecycle,
+                    )
+                    if truncated
+                    else None,
                 ),
-                extra_limitations=((Limitation.LISTING_HAS_NO_CONTINUATION,) if truncated else ()),
             ),
         )
 

@@ -909,7 +909,7 @@ def check_inventory(
         if one["goes_to"] in ("obligation", "duplicate"):
             if one["obligation"] not in known:
                 _refuse("candidate_without_its_obligation", name)
-        elif one["goes_to"] not in ("closed", "excluded") or not str(one["reason"]).strip():
+        elif one["goes_to"] not in ("closed", "excluded", "held") or not str(one["reason"]).strip():
             _refuse("candidate_not_disposed", name)
     placed = {one["obligation"] for one in inventory if one["goes_to"] == "obligation"}
     for item in register.items:

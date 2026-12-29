@@ -1591,7 +1591,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
 
     def list_message_lanes(
-        self, principal_id: str, message_ids: Sequence[str]
+        self, principal_id: str, message_ids: Sequence[str], *, without: Sequence[str] = ()
     ) -> Mapping[str, tuple[tuple[str, str], ...]]:
         if not message_ids:
             return {}
@@ -1604,7 +1604,11 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                 matching_partition_criterion(items, observations)
                 & (items.c.item_id == observations.c.item_id),
             )
-            .where(_mine(observations, principal_id), items.c.message_id.in_(list(message_ids)))
+            .where(
+                _mine(observations, principal_id),
+                items.c.message_id.in_(list(message_ids)),
+                *_not_of(observations.c.snapshot_id, without),
+            )
             .order_by(
                 items.c.message_id, observations.c.folder_role, observations.c.lane_verification
             )
@@ -1613,6 +1617,28 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         for row in rows:
             lanes.setdefault(row.message_id, []).append((row.folder_role, row.lane_verification))
         return {message_id: tuple(found) for message_id, found in lanes.items()}
+
+    def count_text_replaced(
+        self,
+        principal_id: str,
+        snapshot_ids: Sequence[str],
+        *,
+        from_utc: datetime | None,
+        to_utc: datetime | None,
+    ) -> int:
+        if not snapshot_ids:
+            return 0
+        messages = communication_messages
+        statement = select(func.count()).where(
+            _mine(messages, principal_id),
+            messages.c.text_snapshot_id.in_(snapshot_ids),
+            messages.c.first_snapshot_id.not_in(snapshot_ids),
+        )
+        if from_utc is not None:
+            statement = statement.where(messages.c.message_time >= from_utc)
+        if to_utc is not None:
+            statement = statement.where(messages.c.message_time < to_utc + timedelta(seconds=1))
+        return int(self._connection.execute(statement).scalar_one())
 
     def list_open_provider_ids(
         self, principal_id: str, message_ids: Sequence[str]
@@ -2671,6 +2697,11 @@ def _total_order(columns: _Columns) -> tuple[ColumnElement[Any], ...]:
     )
 
 
+def _not_of(column: ColumnElement[Any], snapshot_ids: Sequence[str]) -> list[ColumnElement[bool]]:
+    """`column` names none of these snapshots; no criterion when there are none."""
+    return [column.not_in(list(snapshot_ids))] if snapshot_ids else []
+
+
 def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Select[Any]:
     """One statement: candidates, tiers, collapse, keyset, page, snippets (module docstring)."""
     messages = communication_messages
@@ -2724,6 +2755,11 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
     if query.excluded is not None:
         criteria.append(_not_excluded(query.excluded))
 
+    # What the reader could not have read before its cutoff is no candidate at all.
+    without = query.without_snapshots
+    criteria += _not_of(messages.c.first_snapshot_id, without)
+    criteria += _not_of(messages.c.text_snapshot_id, without)
+
     # Structured filters intersect.
     if query.from_utc is not None:
         criteria.append(messages.c.message_time >= query.from_utc)
@@ -2745,6 +2781,7 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
                     _mine(observations, principal_id),
                     items.c.message_id == messages.c.message_id,
                     observations.c.folder_role == query.folder_role,
+                    *_not_of(observations.c.snapshot_id, without),
                 )
             )
         )
@@ -2759,6 +2796,18 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
                 _mine(participants, principal_id),
                 participants.c.message_id == messages.c.message_id,
                 participants.c.address.in_(list(query.participants)),
+                *(
+                    [
+                        participants.c.first_observation_id.not_in(
+                            select(observations.c.observation_id).where(
+                                _mine(observations, principal_id),
+                                observations.c.snapshot_id.in_(without),
+                            )
+                        )
+                    ]
+                    if without
+                    else []
+                ),
             )
             .scalar_subquery()
         )

@@ -48,6 +48,7 @@ from my_pa.domain.reports.daily_brief_notebook import (
     build_report_notebook,
     changed_texts,
 )
+from my_pa.domain.reports.daily_candidates import inventory, read_ledger, thread_counts
 from my_pa.domain.reports.daily_feedback import (
     Anchor,
     Anchors,
@@ -645,7 +646,7 @@ def next_day(
     """
     if not isinstance(said, dict) or said.get("schema") != ACCOUNTABILITY_SCHEMA:
         _hold("accountability_fields")
-    if set(said) != _DAY_FIELDS or said["operating_date"] != day.isoformat():
+    if set(said) - {"candidates"} != _DAY_FIELDS or said["operating_date"] != day.isoformat():
         _hold("accountability_fields")
     notes: list[Note] = [note for data in feedback for note in read_feedback(data)[1]]
     register = advance(
@@ -659,6 +660,15 @@ def next_day(
         rechecks=said["rechecks"],
         roster=said["roster"],
     )
+    if "candidates" in said:
+        # The lanes' own ledger: what the day states of it is counted, never taken as said.
+        ledger = read_ledger(said["candidates"])
+        if (
+            ledger.day != day.isoformat()
+            or said["inventory"] != inventory(ledger)
+            or said["threads"] != thread_counts(ledger)
+        ):
+            _hold("candidates_do_not_add_up")
     measure = cache(measure)  # the opening is drawn until it fits, with the same words
     lanes = check_inventory(said["inventory"], said["threads"], register, LANES)
 

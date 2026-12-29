@@ -235,7 +235,7 @@
     "chatllm_policy_entries": 371,
     "id_kind": 222,
     "purpose": 85,
-    "safe_detail": 605
+    "safe_detail": 606
   },
   "vocabulary": {
     "capability": [
@@ -1203,6 +1203,7 @@
       "kinds",
       "knowledge_id",
       "known_at",
+      "known_before",
       "label",
       "lease_expired",
       "lease_held",

@@ -48,8 +48,10 @@ from my_pa.contracts.ports import (
     IngestSourceRecord,
     RepositoryFailureError,
 )
+from my_pa.domain.communications.availability import SnapshotClocks
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
+    matching_partition_criterion,
     principal_bound_values,
 )
 from my_pa.infrastructure.persistence.smoke_fixture_visibility import (
@@ -530,6 +532,69 @@ class SqlIngestionRepository(IngestionRepository):
             .order_by(ingest_run_snapshots.c.recorded_at, ingest_run_snapshots.c.snapshot_id)
         )
         return tuple(_to_run_snapshot(row) for row in rows)
+
+    def list_snapshot_clocks(
+        self, principal_id: str, ingest_source_ids: Sequence[str]
+    ) -> tuple[SnapshotClocks, ...]:
+        if not ingest_source_ids:
+            return ()
+        links, runs = ingest_run_snapshots, ingest_runs
+        stored = links.c.outcome == IngestRunSnapshotOutcome.INGESTED.value
+        known = links.c.outcome == IngestRunSnapshotOutcome.ALREADY_KNOWN.value
+        clocks = (
+            select(
+                links.c.snapshot_id,
+                func.min(links.c.recorded_at).filter(stored).label("recorded_at"),
+                # `least` ignores NULL: the end of the storing run, or the first later
+                # run that found the snapshot committed.
+                func.least(
+                    func.min(runs.c.finished_at).filter(stored),
+                    func.min(links.c.recorded_at).filter(known),
+                ).label("proven_at"),
+            )
+            .join(
+                runs,
+                matching_partition_criterion(runs, links) & (runs.c.run_id == links.c.run_id),
+            )
+            .where(_mine(links, principal_id), links.c.ingest_source_id.in_(ingest_source_ids))
+            .group_by(links.c.snapshot_id)
+            .subquery("clocks")
+        )
+        snapshots, windows = ingest_snapshots, ingest_coverage_windows
+        rows = self._connection.execute(
+            select(
+                snapshots.c.snapshot_id,
+                snapshots.c.first_seen_at,
+                clocks.c.recorded_at,
+                clocks.c.proven_at,
+                windows.c.end_utc,
+            )
+            .select_from(
+                snapshots.outerjoin(
+                    clocks, clocks.c.snapshot_id == snapshots.c.snapshot_id
+                ).outerjoin(
+                    windows,
+                    matching_partition_criterion(windows, snapshots)
+                    & (windows.c.snapshot_id == snapshots.c.snapshot_id),
+                )
+            )
+            .where(
+                _mine(snapshots, principal_id),
+                snapshots.c.ingest_source_id.in_(ingest_source_ids),
+                snapshots.c.status == IngestSnapshotStatus.INGESTED.value,
+            )
+            .order_by(snapshots.c.snapshot_id)
+        )
+        return tuple(
+            SnapshotClocks(
+                snapshot_id=row.snapshot_id,
+                first_seen_at=row.first_seen_at,
+                recorded_at=row.recorded_at,
+                proven_at=row.proven_at,
+                window_end=row.end_utc,
+            )
+            for row in rows
+        )
 
     # --- coverage --------------------------------------------------------------
 

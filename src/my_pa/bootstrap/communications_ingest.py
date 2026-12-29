@@ -47,6 +47,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import Engine, event
 
+from my_pa.application.communications_exports import ExportComparison
 from my_pa.application.communications_ingest import (
     CommunicationsCoverageReader,
     CommunicationsEvidenceHandler,
@@ -242,6 +243,16 @@ def communications_rederiver(settings: Settings, engine: Engine) -> Communicatio
     """The WP4 rederive over the ingestion transactions, stores and parser (no audit)."""
     return CommunicationsRederiver(
         unit_of_work=ingest_unit_of_work(engine),
+        stores=ingest_workspace_stores(settings, engine),
+        parse=parse_for_ingestion,
+        max_bytes=MAX_PUBLICATION_BYTES,
+    )
+
+
+def export_comparison(settings: Settings, engine: Engine) -> ExportComparison:
+    """The store against named original exports; every transaction is `READ ONLY`."""
+    return ExportComparison(
+        unit_of_work=ingest_unit_of_work(engine.execution_options(postgresql_readonly=True)),
         stores=ingest_workspace_stores(settings, engine),
         parse=parse_for_ingestion,
         max_bytes=MAX_PUBLICATION_BYTES,

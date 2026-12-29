@@ -53,6 +53,7 @@ from my_pa.domain.reports.daily_feedback import (
     read_anchors,
     read_feedback,
     resolved,
+    same_words,
 )
 from my_pa.domain.reports.daily_opening import ADDITIONAL
 from my_pa.infrastructure.meeting_notebooks.pages import compare_pages, grayscale_png
@@ -722,6 +723,35 @@ def test_done_in_a_later_notebook_ends_a_question_the_owner_has_seen() -> None:
     assert len(_next(first, 2, later).asked) == 1
 
 
+def test_the_notebook_that_asks_is_told_by_its_cutoff() -> None:
+    """S2: words read at 1 a.m. are asked in that day's notebook, and `Done` there ends them."""
+    (question,) = _notes(_entry("Pat has the old drawings", "1"))
+    start = _on(read_register(empty_register()), 0, _RFI)  # `Done` does not close an RFI
+    done = _note(
+        "HB-A", "done", operating_date="2027-02-10", available_at="2027-02-10T23:00:00+00:00"
+    )
+    for hour, left in (("06:00", 0), ("07:44", 0), ("07:45", 1)):  # 2:45 a.m. in New York
+        read = replace(question, available_at=f"2027-02-10T{hour}:00+00:00")
+        asked = _on(start, 1 if left == 0 else 2, notes=[read])
+        assert len(asked.asked) == 1
+        assert len(_next(asked, 3, done).asked) == left, hour
+
+
+@pytest.mark.parametrize("directive", ["done", "withdraw"])
+def test_a_question_on_an_action_that_is_over_is_asked_once_more(directive: str) -> None:
+    """S2: there is no row left to answer it on."""
+    who = _note("HB-A", "delegate", value={"person": "Zed", "task": "call"}, key="ntf_who")
+    (ink,) = _all_notes(bands=((495, 480),))
+    first = _next(_on(read_register(empty_register()), 0, _MINE), 1, who, ink)
+    assert len(first.asked) == 2
+    end = _note("HB-A", directive, available_at="2027-02-10T23:00:00+00:00")
+    over = _next(first, 2, end)
+    assert not over.items[0].is_open and len(over.asked) == 2
+    kept = read_register(json.loads(json.dumps(register_document(over))))
+    # Unread ink is still on its page, to be read or wiped.
+    assert [one.note.key for one in _next(kept, 3).asked] == [ink.key]
+
+
 def test_a_request_is_answered_only_by_the_same_request() -> None:
     def to(person: str, task: str) -> Note:
         value = {"person": person, "task": task}
@@ -735,6 +765,11 @@ def test_a_request_is_answered_only_by_the_same_request() -> None:
             assert not _settled(question, other, together=together, roster=roster)
         same = to("Lee", "price the pump")
         assert _settled(question, same, together=together, roster=roster)
+        # A8: read a little differently before, it is the same request.
+        otherwise = replace(question, reason="read_otherwise_before", text="Lee to price the pump")
+        near = replace(to("Lee", "price the pumps"), text="Lee to price the pumps")
+        assert _settled(otherwise, near, together=together, roster=roster)
+        assert not _settled(question, near, together=together, roster=roster)
 
 
 @pytest.mark.parametrize("together", [True, False])
@@ -763,6 +798,33 @@ def test_words_read_better_later_settle_their_question() -> None:
     assert new.value["settles"] == [old.key]
 
 
+def test_a_note_after_the_cutoff_replaces_nothing_yet() -> None:
+    """A14."""
+    (old,) = _notes(_entry("Pat has the old drawings", "1"))
+    (new,) = _notes(_entry("2/12", "1"), fresh=((495, 480),), before=(old,))
+    first = _on(read_register(empty_register()), 0, _MINE, notes=[old])
+    late = replace(new, available_at="2027-02-11T08:00:00+00:00")
+    second = _next(first, 1, late)
+    assert [one.result for one in second.outcomes] == ["next_day"]
+    assert [one.note.key for one in second.asked] == [old.key]
+    assert _next(second, 2, late).asked == ()
+
+
+def test_a_note_and_its_opposite_are_not_the_same_words() -> None:
+    """S4."""
+    assert not same_words("RFI 12 not approved", "RFI 12 approved")
+    assert not same_words("Lee can't send the drawings", "Lee can send the drawings")
+    assert same_words("RFI 12 approved?", "RFI 12 approved")
+    assert same_words("RFI No. 12 approved", "RFI No 12 approved")
+    (no,) = _notes(_entry("RFI 12 not approved", "1"))
+    (yes,) = _notes(_entry("RFI 12 approved", "1"), fresh=((495, 480),), before=(no,))
+    yes = replace(yes, available_at="2027-02-10T01:00:00+00:00")
+    start = _on(read_register(empty_register()), 0, _MINE)
+    morning = _next(start, 1, no, yes)
+    assert [one.note.key for one in morning.asked] == [no.key]  # shown once
+    assert _next(morning, 2).asked == ()
+
+
 def test_another_number_is_another_thing() -> None:
     (doubt,) = _notes(_entry("RFI 12 closed?", "1"))
     (other,), (same,) = _notes(_entry("RFI 13 closed", "1")), _notes(_entry("RFI 12 closed", "1"))
@@ -775,6 +837,9 @@ def test_an_earlier_note_does_not_answer_a_later_question() -> None:
     doubt = replace(doubt, available_at="2027-02-10T01:00:00+00:00")
     first = _on(read_register(empty_register()), 0, _MINE)
     assert [one.note.key for one in _next(first, 1, done, doubt).asked] == [doubt.key]
+    # A4: at one moment nobody knows which came first.
+    same = replace(done, available_at=doubt.available_at)
+    assert [one.note.key for one in _next(first, 1, same, doubt).asked] == [doubt.key]
     done = replace(done, available_at="2027-02-10T02:00:00+00:00")
     assert _next(first, 1, done, doubt).asked == ()
 
@@ -873,10 +938,8 @@ def _open(*reads: tuple[Note, ...]) -> list[tuple[str | None, str]]:
         for at, read in enumerate(reads)
     ]
     start = _on(read_register(empty_register()), 0, _MINE, item("HB-B"), item("HB-C"))
-    known: dict[str, Note] = {}
-    for read in all_:
-        known = {note.key: note for note in read} | known
-    once = _next(start, len(reads) + 1, *known.values())
+    # Every file's notes, as the producer hands them over: a note read twice is there twice.
+    once = _next(start, len(reads) + 1, *(note for read in all_ for note in read))
     apart = start
     for at, read in enumerate(all_):
         apart = _next(apart, at + 1, *read)
@@ -924,6 +987,80 @@ def test_a_page_still_unreadable_keeps_its_question() -> None:
     said_ = {1: [_entry("Done", "1")]}
     _, after = _fed(2, {1: (_TWO, _ROW)}, said_, unreadable=(1,), earlier=(first,))
     assert (None, "page_not_read") in _open(asked, after)
+
+
+def test_the_same_words_read_again_settle_the_questions_about_their_ink() -> None:
+    """S1: the register has the note already; what its later reading settles still counts."""
+    first, one = _fed(1, {1: (_ROW, None)}, {1: [_entry("Done", "1")]})
+    second, two = _fed(2, {1: (_ROW, _ROW)}, {1: []}, earlier=(first,))
+    assert {note.reason for note in two} == {"ink_not_read", "erased"}
+    third, three = _fed(3, {1: (_ROW, _ROW)}, {1: [_entry("Done", "1")]}, earlier=(second, first))
+    assert three[0].key == one[0].key and _open(one, two, three) == []
+    # Wiped after that, it is asked about again, under a key of its own.
+    _, four = _fed(4, {1: ([], _ROW)}, {}, earlier=(third, second, first))
+    assert [note.reason for note in four] == ["erased"]
+    assert four[0].key not in {note.key for note in two}
+    start = _on(read_register(empty_register()), 0, _MINE)
+    for at, read in enumerate((one, two, three, four)):
+        seen = [replace(note, available_at=f"2027-02-{9 + at:02d}T23:00:00+00:00") for note in read]
+        start = _next(start, at + 1, *seen)
+    assert [one.note.key for one in start.asked] == [four[0].key]
+
+
+def test_a_page_read_again_with_nothing_new_is_a_page_read() -> None:
+    """S1: `Done` was read, and the page was listed as unreadable too."""
+    said_ = {1: [_entry("Done", "1")]}
+    first, one = _fed(1, {1: (_ROW, None)}, said_, unreadable=(1,))
+    assert _open(one) == [(None, "page_not_read")]
+    second, two = _fed(2, {1: (_ROW, None)}, said_, earlier=(first,))
+    assert _open(one, two) == []
+    # Unreadable, then without row 1, then whole.
+    first, one = _fed(1, {1: (_ROW, None)}, said_)
+    second, two = _fed(2, {1: (_ROW, _ROW)}, {}, unreadable=(1,), earlier=(first,))
+    third, three = _fed(3, {1: (_ROW, [])}, {1: []}, earlier=(second, first))
+    assert _open(one, two, three) == [("1", "ink_not_read")]
+    _, four = _fed(4, {1: (_ROW, [])}, said_, earlier=(third, second, first))
+    assert _open(one, two, three, four) == []
+
+
+def test_only_the_ink_of_an_unread_page_is_new_again() -> None:
+    """B4: page 1 was not read; what page 2 said is not read a second time."""
+    first, one = _fed(1, {1: (_ROW, None), 2: (_ROW, None)}, {2: [_entry("Done", "3")]})
+    _, two = _fed(2, {1: (_ROW, []), 2: (_ROW, [])}, {1: [], 2: []}, earlier=(first,))
+    assert _open(one, two) == [("1", "ink_not_read")]
+
+
+def test_a_note_on_another_page_reads_no_ink_of_this_one() -> None:
+    """B14."""
+    first, one = _fed(1, {1: (_SIDE, None), 2: ([], None)}, {1: [], 2: []})
+    _, two = _fed(
+        2, {1: (_SIDE, []), 2: (_ROW, _ROW)}, {1: [], 2: [_entry("Done", "3")]}, earlier=(first,)
+    )
+    assert _open(one, two) == [(None, "ink_not_read")]
+
+
+def test_a_wiped_note_that_is_back_is_no_question() -> None:
+    """S1: only a later reading brings it back, not the first one handed over again."""
+    star = {1: [_entry("★", "1")]}
+    first, one = _fed(1, {1: (_ROW, None)}, star)
+    second, two = _fed(2, {1: ([], _ROW)}, {}, earlier=(first,))
+    _, three = _fed(3, {1: (_ROW, _ROW)}, star, earlier=(second, first))
+    assert [note.reason for note in two] == ["erased"] and three[0].key == one[0].key
+    day = _next(_on(read_register(empty_register()), 0, _MINE), 1, *one)
+    asked = _next(day, 2, *one, *two)
+    assert [one.note.key for one in asked.asked] == [two[0].key]
+    assert _next(asked, 3, *one, *two, *three).asked == ()
+    assert _next(day, 2, *one, *two, *three).outcomes == ()
+
+
+def test_only_a_clear_note_on_the_row_replaces_words() -> None:
+    """B10, B12: not other held words, and not a note beside the rows that names the action."""
+    (old,) = _notes(_entry("Pat has the old drawings", "1"))
+    (held,) = _notes(_entry("blue", "1"), fresh=((495, 480),), before=(old,))
+    (free,) = _notes(_entry("No. 1: due 2/12"), fresh=((150, 100),), before=(old,))
+    assert held.status == "held" and (free.label, free.status) == ("1", "clear")
+    for note in (held, free):
+        assert not {"replaces", "settles"} & set(note.value)
 
 
 def test_a_note_can_settle_two_questions() -> None:
@@ -1055,6 +1192,31 @@ def _all_notes(
         (_entry("wait for Lee, sent Monday", "1", blocked=True), "block", ""),
         (_entry("inspection to be completed", "1", blocked=True), "block", ""),
         (_entry("Lee's answer", "1", blocked=True), "block", ""),
+        (_entry("for Lee's answer", "1", blocked=True), "block", ""),
+        (_entry("needs approved submittal", "1", blocked=True), "block", ""),
+        (_entry("on hold, invoice not paid", "1", blocked=True), "unknown", "in_doubt"),
+        *(
+            (_entry(words, "1", blocked=True), "unknown", "hold_and_words")
+            for words in (
+                "Email to Lee sent",
+                "Reply to Dana sent 2/9",
+                "Invoice for the pump done",
+                "RFI to architect sent",
+                "For Lee: done",
+                "To Lee: sent",
+                "RFI 12 closed!",
+                "Resolved",
+                "closed",
+                "Paid",
+                "approved",
+                "released",
+                "hold released",
+                "ok",
+                "no hold",
+                "go ahead",
+                "cancelled",
+            )
+        ),
         (_entry("Done", "1", confidence="low"), "unknown", "low_confidence"),
         (_entry("(line)", "1", cancel=True), "unknown", "struck_out"),
         (_entry("blue", "1"), "unknown", "not_understood"),

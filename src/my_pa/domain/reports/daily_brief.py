@@ -35,6 +35,7 @@ from my_pa.domain.reports.daily_accountability import (
     Register,
     advance,
     check_inventory,
+    cutoff_of,
     read_register,
 )
 from my_pa.domain.reports.daily_brief_markdown import COMPOSER, Composed, compose
@@ -183,7 +184,7 @@ def day_times(day: date) -> DayTimes:
     def at(hour: int, minute: int) -> datetime:
         return datetime.combine(day, time(hour, minute), tzinfo=ZONE).astimezone(UTC)
 
-    return DayTimes(at(2, 45), at(4, 15), at(5, 30))
+    return DayTimes(cutoff_of(day), at(4, 15), at(5, 30))
 
 
 def client_intent_id(day: date) -> str:

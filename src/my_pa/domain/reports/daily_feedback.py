@@ -279,10 +279,15 @@ _STAR: Final = re.compile(r"(?:★|☆|⭐|\*|star|starred|circled|highlighted|!
 _WITHDRAWN: Final = re.compile(r"(?:no longer needed|not needed(?: any ?more)?|drop this)")
 #: Words that are no reason to wait.
 _NO_HOLD: Final = re.compile("|".join(one.pattern for one in (_DONE, _STAR, _WITHDRAWN)))
-#: Words that say it is over, unless they stand in what is waited for.
-_OVER: Final = re.compile(rf"\b(?:{_DONE.pattern}|no longer needed|not needed|drop this)(?!\w)")
+#: Words that say it is over, or may go on, unless they stand in what is waited for.
+_OVER: Final = re.compile(
+    rf"(?:\b|(?<=\W)|^)(?:{_DONE.pattern}|no longer needed|not needed|drop this"
+    r"|closed|approved|released|accepted|passed|resolved|paid|received|cancell?ed|ok|okay"
+    r"|go ahead|proceed|no hold|(?:hold )?(?:is )?(?:lifted|released|over))(?!\w)"
+)
+#: Only words that wait: "to" and "for" alone also stand in "email to Lee sent".
 _AWAITED: Final = re.compile(
-    r"\b(?:until|till|after|before|when|once|if|for|to|pending|wait\w*|hold|needs?)\b"
+    r"\b(?:until|till|after|before|when|once|if|pending|wait\w*|hold|needs?|to be)\b"
 )
 _HOLD: Final = re.compile(r"(?:hold|on hold|wait)(?:,)? ((?:until|for|pending) .+)")
 _CLOSED: Final = re.compile(
@@ -313,6 +318,11 @@ _BEFORE_A_NUMBER: Final = re.compile(
     r"about|actions?|and|by|closed?|completed?|done|drop|finish(?:ed)?|for|hold|in|items?|mark|move"
     r"|of|on|or|re|regarding|see|sent|to|wait|with|withdraw",
     re.IGNORECASE,
+)
+#: Words that turn a note into its opposite; the "No." of a number is none.
+_NEGATED: Final = re.compile(
+    r"\b(?:not|never|cannot|no(?!\.|\s*\d)"
+    r"|(?:ca|wo|do|does|did|is|was|are|were|has|have|had|should|could|would)n['\u2019]?t)\b"
 )
 #: How alike two readings of one free note are.
 _NEAR: Final = 0.8
@@ -457,7 +467,7 @@ def _is_free(entry: Mapping[str, Any]) -> bool:
 def _no_reason_to_wait(text: str) -> bool:
     """Whether words marked as a hold say that it is over, or nothing to wait for."""
     said = _plain(text)
-    if _NO_HOLD.fullmatch(said) or _CLOSED.fullmatch(said):
+    if _NO_HOLD.fullmatch(said):
         return True
     over = _OVER.search(said)
     return over is not None and _AWAITED.search(said[: over.start()]) is None
@@ -468,9 +478,13 @@ def _nearly_same(one: str, other: str) -> bool:
 
 
 def same_words(one: str, other: str) -> bool:
-    """Whether two notes are the same words and numbers, but for a letter or a mark."""
+    """Whether two notes are the same words and numbers, but for a letter or a mark.
+
+    A "not" more or less is no letter: it says the opposite.
+    """
     numbers = [re.findall(r"\d+", text) for text in (one, other)]
-    return numbers[0] == numbers[1] and _nearly_same(one, other)
+    negated = [len(_NEGATED.findall(_plain(text))) for text in (one, other)]
+    return numbers[0] == numbers[1] and negated[0] == negated[1] and _nearly_same(one, other)
 
 
 def _read_aloud(text: str, printed: str) -> bool:
@@ -535,6 +549,7 @@ def interpret(
 
     days = (date.fromisoformat(edition), observed)
     notes: dict[str, Note] = {}
+    read_now: set[str] = set()  # by this reading, and not only kept from the one before
     for page in transcription["pages"]:
         number = page["page"]
         rows = anchors.on(number)
@@ -606,6 +621,7 @@ def interpret(
                         key = same[0].key
                     elif again:  # changed since: the same words later are a new change
                         key = _key(key, read_version)
+                read_now.add(key)
                 notes[key] = Note(
                     key=key,
                     operating_date=edition,
@@ -644,7 +660,8 @@ def interpret(
         if question.key in notes:
             continue  # asked again by this same reading
         for note in list(notes.values()):
-            if note.key not in old_keys and _reads(
+            # Also the words of before, read again: they are what the ink says.
+            if (note.key in read_now or note.key not in old_keys) and _reads(
                 note, question, anchors.on(question.page), ink.get(question.page)
             ):
                 settle(note, question)
@@ -860,7 +877,8 @@ def erased(
             continue  # nothing changed on that row: only this reading left it out
         gone.append(
             Note(
-                key=_key(note.key, "erased"),
+                # The reading it was last in: written again and wiped again is asked again.
+                key=_key(note.key, "erased", note.read_version),
                 operating_date=note.operating_date,
                 page=note.page,
                 label=note.label,

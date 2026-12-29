@@ -122,6 +122,12 @@ def test_the_daily_notebook_is_read_only_by_its_own_switch(
         assert ("notebook_reads" in seen, len(pull.calls)) == (meetings or daily, meetings or daily)
 
 
+def test_the_daily_switch_alone_starts_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    pull = _Pull()
+    code, seen = _run_reads(monkeypatch, pull, {**_ON, _MEETINGS: "false", _DAILY: "true"})
+    assert (code, "notebook_reads" in seen, len(pull.calls)) == (0, True, 1)
+
+
 def test_the_daily_switch_is_off_by_default_and_checked_like_the_other() -> None:
     assert load_settings(_ON).report_notebook_reads_enabled is False
     with pytest.raises(SettingsError, match="RMAPI_CONFIG"):

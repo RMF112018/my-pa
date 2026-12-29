@@ -17763,6 +17763,10 @@ class CommunicationsRepository(ABC):
         """
 
     @abstractmethod
+    def text_snapshots(self, principal_id: str, message_ids: Sequence[str]) -> Mapping[str, str]:
+        """The snapshot each message's stored text comes from, without the message itself."""
+
+    @abstractmethod
     def count_text_replaced(
         self,
         principal_id: str,

@@ -790,6 +790,93 @@ def test_a_note_that_ended_an_action_can_still_be_taken_back() -> None:
     assert [one.note.key for one in _next(day, 2).asked] == ["ntf_a"]
 
 
+def _days(register: Register, first: int, last: int, *notes: Note) -> list[int]:
+    """How many questions each of these mornings asks."""
+    asked = []
+    for days in range(first, last + 1):
+        document = json.loads(json.dumps(register_document(register)))
+        register = _next(read_register(document), days, *notes)
+        asked.append(len(register.asked))
+    return asked
+
+
+def test_a_wiped_mark_that_holds_no_more_is_not_asked_about_for_ever() -> None:
+    """REVIEW-R03 P1: a lane opened the action again, so the wiped "Done" is taken back."""
+    new = {"evidence": "Lee wrote that nothing came.", "available_at": "2027-02-11T15:00:00+00:00"}
+    for words in ("Done", "no longer needed", "hold until Lee calls"):
+        first, one = _fed(1, {1: (_ROW, None)}, {1: [_entry(words, "1")]})
+        _, wiped = _fed(2, {1: ([], _ROW)}, {}, earlier=(first,))
+        gone = [replace(note, available_at="2027-02-10T23:00:00+00:00") for note in wiped]
+        day = _next(_on(read_register(empty_register()), 0, _MINE), 1, *one)
+        day = _next(day, 2, *gone)
+        assert [note.note.reason for note in day.asked] == ["erased"]
+        assert _days(day, 3, 5) == [1, 1, 1], words  # nothing has taken it back yet
+        opened = _on(day, 3, rechecks={"HB-A": new})
+        assert (opened.items[0].state, opened.items[0].change) == ("open", "reopened")
+        assert len(opened.asked) == 1 and _days(opened, 4, 5) == [0, 0], words
+
+
+@pytest.mark.parametrize(
+    ("words", "one"),
+    [("Done", _THEIRS), ("Done", _RFI), ("no longer needed", _ASKED), ("due 2/12", _MINE)],
+)
+def test_a_wiped_mark_on_an_action_it_left_open_is_asked_about(
+    words: str, one: dict[str, Any]
+) -> None:
+    first, notes = _fed(1, {1: (_ROW, None)}, {1: [_entry(words, "1")]})
+    _, wiped = _fed(2, {1: ([], _ROW)}, {}, earlier=(first,))
+    gone = [replace(note, available_at="2027-02-10T23:00:00+00:00") for note in wiped]
+    day = _next(_on(read_register(empty_register()), 0, one), 1, *notes)
+    assert day.items[0].is_open
+    assert _days(_next(day, 2, *gone), 3, 5) == [1, 1, 1]
+
+
+def test_unclear_words_wiped_from_an_action_that_is_over_end_their_question() -> None:
+    """REVIEW-R03 P1: "Done" stands, and only the words written after it are wiped."""
+    unclear = _entry("Pat has the old drawings", "1")
+    first, done = _fed(1, {1: (_ROW, None)}, {1: [_entry("Done", "1")]})
+    both = {1: [_entry("Done", "1"), unclear]}
+    second, added = _fed(2, {1: (_ROW, _ROW)}, both, earlier=(first,))
+    third, wiped = _fed(3, {1: (_ROW, _ROW)}, {1: [_entry("Done", "1")]}, earlier=(second, first))
+    (question,) = [note for note in added if note.status == "held"]
+    (gone,) = [note for note in wiped if note.reason == "held_words_gone"]
+    assert (gone.value, gone.question) == ({"gone": [question.key]}, "")
+
+    def at(day: int, *notes: Note) -> list[Note]:
+        return [replace(note, available_at=f"2027-02-{day:02}T23:00:00+00:00") for note in notes]
+
+    start = _next(_on(read_register(empty_register()), 0, _MINE), 1, *done)
+    asked = _next(start, 2, *at(10, question))
+    assert not asked.items[0].is_open
+    assert _days(asked, 3, 5) == [1, 1, 1]
+    assert _days(asked, 3, 5, *at(11, gone)) == [1, 0, 0]
+    late = _next(asked, 3, *at(12, gone))  # read after that day's cutoff: no word of it yet
+    assert len(late.asked) == 1 and late.outcomes == ()
+    # On an open action the question stays: there is a row to answer on.
+    open_ = _next(_on(read_register(empty_register()), 0, _MINE), 2, *at(10, question))
+    assert _days(open_, 3, 5, *at(11, gone)) == [1, 1, 1]
+
+    # Written once more, the same words are a new question, and the same one ever after.
+    fourth, again = _fed(4, {1: (_ROW, _ROW)}, both, earlier=(third, second, first))
+    (new,) = [note for note in again if note.status == "held" and note.reason != gone.reason]
+    assert new.text == question.text and new.key != question.key
+    assert _days(_next(asked, 3, *at(11, gone)), 4, 6, *at(12, new)) == [1, 1, 1]
+    _, fifth = _fed(5, {1: (_ROW, _ROW)}, both, earlier=(fourth, third, second, first))
+    assert new.key in {note.key for note in fifth}
+
+
+def test_held_words_that_may_only_be_left_out_are_not_called_gone() -> None:
+    first, (question,) = _fed(1, {1: (_ROW, None)}, {1: [_entry("Pat has the drawings", "1")]})
+    done = {1: [_entry("Done", "1")]}
+    for fresh in ([], None):  # no new ink on that row, or nobody knows where it is
+        _, notes = _fed(2, {1: (_ROW, fresh)}, done, earlier=(first,))
+        assert "held_words_gone" not in {note.reason for note in notes}
+    # Read a little differently: the words are still there, and the question is settled.
+    other = {1: [_entry("Pat has the drawing", "1")]}
+    _, notes = _fed(2, {1: (_ROW, _ROW)}, other, earlier=(first,))
+    assert [note.value for note in notes] == [{"settles": [question.key]}]
+
+
 def test_a_request_is_answered_only_by_the_same_request() -> None:
     def to(person: str, task: str) -> Note:
         value = {"person": person, "task": task}
@@ -855,6 +942,17 @@ def test_a_note_and_its_opposite_are_not_the_same_words() -> None:
     for one, other in (("unapproved", "approved"), ("disapproved", "approved"), ("able", "unable")):
         assert not same_words(f"RFI 12 is {one} now", f"RFI 12 is {other} now")
     assert not same_words("the set is incomplete", "the set is complete")
+    for one, other in (
+        ("Un-approved", "approved"),
+        ("dis-approved", "approved"),
+        ("illegal", "legal"),
+        ("il-legal", "legal"),
+        ("without", "with"),
+        ("with", "without"),
+        ("non-compliant", "compliant"),
+    ):
+        assert not same_words(f"RFI 12 is {one} drawings", f"RFI 12 is {other} drawings")
+    assert same_words("pour without the pump truck", "pour without the pump truk")
     assert same_words("the under slab drawings", "the undr slab drawings")
     assert same_words("RFI 12 approved?", "RFI 12 approved")
     assert same_words("RFI No. 12 approved", "RFI No 12 approved")
@@ -1241,6 +1339,18 @@ def _all_notes(
         (_entry("needs approved submittal", "1", blocked=True), "block", ""),
         (_entry("on hold, invoice not paid", "1", blocked=True), "unknown", "in_doubt"),
         *(
+            (_entry(words, "1", blocked=True), "block", "")
+            for words in (
+                "approved drawings from Lee",
+                "approved shop drawings from Lee",
+                "no approved drawings",
+                "no paid invoice yet",
+                "Lee to have it released",
+                "Dana ok first",
+                "Dana ok first.",
+            )
+        ),
+        *(
             (_entry(words, "1", blocked=True), "unknown", "hold_and_words")
             for words in (
                 "Email to Lee sent",
@@ -1260,6 +1370,19 @@ def _all_notes(
                 "no hold",
                 "go ahead",
                 "cancelled",
+                # Like reasons to wait, and yet it may be over: asked.
+                "approved drawings",
+                "approved the drawings from Lee",
+                "approved my drawings from Lee",
+                "approved drawings from Lee received",
+                "sent drawings from Lee",
+                "approved per Lee",
+                "no approved drawings, go ahead",
+                "Lee was able to have it released",
+                "Lee to have it released, done",
+                "Dana ok",
+                "ok first",
+                "Dana ok first, sent",
             )
         ),
         (_entry("Done", "1", confidence="low"), "unknown", "low_confidence"),

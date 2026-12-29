@@ -1483,6 +1483,9 @@ class FakeCommunications(CommunicationsRepository):
     ) -> frozenset[str]:
         raise NotImplementedError("proved on PostgreSQL only")
 
+    def text_snapshots(self, principal_id: str, message_ids: Sequence[str]) -> Mapping[str, str]:
+        raise NotImplementedError("proved on PostgreSQL only")
+
     def count_text_replaced(
         self,
         principal_id: str,

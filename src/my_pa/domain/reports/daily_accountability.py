@@ -27,7 +27,14 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
 
-from my_pa.domain.reports.daily_feedback import UNREAD, Note, note_of, printable, same_words
+from my_pa.domain.reports.daily_feedback import (
+    UNREAD,
+    WORDS_GONE,
+    Note,
+    note_of,
+    printable,
+    same_words,
+)
 
 __all__ = [
     "ANSWERS",
@@ -729,7 +736,7 @@ def advance(
         if note.reason == "erased" and not _back(note, in_time)
     }
     for note in read:
-        if note.key in done:
+        if note.key in done or note.reason == WORDS_GONE:  # that one says nothing by itself
             continue
         if note.reason == "erased" and _back(note, in_time):
             done.append(note.key)  # it stands there again: nothing to ask
@@ -837,7 +844,8 @@ def _asked_still(
     words another note replaced is asked in one report, and then no more. So is one on an action
     that is over, which has no row to answer on any more. Not so ink that nobody read, which is
     still on its page to be read or wiped, nor what the owner wrote or wiped after the note
-    that ended the action: that may take the note back, and silence must not decide it.
+    that ended the action: that may take the note back, and silence must not decide it. Unless
+    those words are gone again, or the wiped mark holds no more (`_undone`): one report more.
 
     `read` is every reading in time. Words read before are no new note, but reading them again
     can settle a question all the same."""
@@ -855,11 +863,17 @@ def _asked_still(
         for key in one.note.value.get("replaces", ())
     } | {key for note in read for key in note.value.get("replaces", ())}
 
+    gone = {key for note in read for key in note.value.get("gone", ())}
+
     def over(question: Note) -> bool:
         name = question.item or ""
-        if name not in items or items[name].is_open or question.reason in UNREAD:
+        if name not in items or question.reason in UNREAD:
             return False
+        if items[name].is_open:
+            return _undone(question, items[name])
         if items[name].state == "closed":  # on its own evidence, whatever the notes say
+            return True
+        if question.key in gone:
             return True
         return name in ended and _moment(question.available_at, question.key) <= ended[name]
 
@@ -889,6 +903,22 @@ def _asked_still(
         ):
             left.append(last(one) if one.note.key in replaced or over(one.note) else one)
     return tuple(left)
+
+
+def _undone(question: Note, item: Obligation) -> bool:
+    """Whether a wiped mark no longer holds on an open action, so that nothing is left to undo.
+
+    Only of a mark that did change the action: "done" on another's work, or on a controlled
+    record, never did, and a wiped date may still stand.
+    """
+    if question.reason != "erased":
+        return False
+    was, mine = question.value.get("was"), item.kind in PERSONAL
+    return (
+        (was == "done" and mine and not item.controlling_record)
+        or (was == "withdraw" and mine and item.requester is None)
+        or (was == "block" and item.state != "blocked")
+    )
 
 
 def _gives(note: Note, question: Note, *, shown: bool = False) -> bool:

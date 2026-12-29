@@ -17,6 +17,7 @@ import pytest
 from my_pa.domain.reports.daily_accountability import (
     AccountabilityError,
     check_inventory,
+    register_document,
 )
 from my_pa.domain.reports.daily_brief import LANES, DailyBriefHold
 from my_pa.domain.reports.daily_candidates import (
@@ -34,6 +35,7 @@ from my_pa.domain.reports.daily_candidates import (
     settle,
     thread_counts,
     unknown_arrival,
+    unknown_order,
     unsettled,
 )
 from tests.daily_accountability_fixtures import DAY, empty_register, item, said
@@ -229,18 +231,29 @@ def test_what_arrived_nobody_knows_when_is_read_and_said() -> None:
     seen[320] = replace(seen[320], version="v2", readable_by=None)
     seen.append(_seen("meeting-new", MEETINGS, at=None))
     work = _plan(ledger, seen, days=1)
-    assert (work.next_day, [work.read[name] for name in names]) == ((), ["changed", "new"])
+    assert (work.next_day, [work.read[name] for name in names]) == ((), ["unordered", "new"])
     found = [
         Finding(names[0], "irrelevant", (), "Another job."),
         Finding("meeting-new", "new", ("OB-new",)),
     ]
     after = _next(ledger, work, found)
     assert unknown_arrival(after) == {MAIL: 1, MEETINGS: 1}
+    assert unknown_order(after) == {MAIL: 1}  # the new one has no earlier version
     assert read_ledger(json.loads(json.dumps(ledger_document(after)))) == after
     # Read and settled, it is said on that day only; a known version after it is a change.
-    assert unknown_arrival(_next(after, _plan(after, seen, days=2), [], 2)) == {}
+    quiet = _next(after, _plan(after, seen, days=2), [], 2)
+    assert (unknown_arrival(quiet), unknown_order(quiet)) == ({}, {})
+    # The ledger's version is the one without an arrival now: which is newer is as unknown.
     seen[320] = replace(seen[320], version="v3", readable_by=EARLY)
-    assert _plan(after, seen, days=2).read[names[0]] == "changed"
+    work = _plan(after, seen, days=2)
+    assert work.read[names[0]] == "unordered"
+    third = _next(after, work, [found[0]], 2)
+    assert (unknown_arrival(third), unknown_order(third)) == ({}, {MAIL: 1})
+    # Both known again: a change like any other.
+    seen[320] = replace(seen[320], version="v4")
+    work = _plan(third, seen, days=3)
+    assert work.read[names[0]] == "changed"
+    assert unknown_order(_next(third, work, [found[0]], 3)) == {}
 
 
 def test_closed_and_opened_again_on_later_evidence() -> None:
@@ -305,10 +318,12 @@ def test_a_ledger_that_lost_something_since_an_earlier_day_is_refused() -> None:
         ({"obligations": [1]}, "wrong_fields"),
         ({"reason": None}, "wrong_fields"),
         ({"waited": "1"}, "wrong_fields"),
+        ({"unordered": 1}, "wrong_fields"),
         ({"thread_class": "done"}, "wrong_fields"),
         ({"disposition": "done"}, "wrong_fields"),
         ({"readable_by": "yesterday"}, "bad_date"),
         ({"basis": None}, "wrong_fields"),
+        ({"schema": "tbr-daily-candidate-ledger/1.0"}, "another_ledger"),
         ({"enumerated": "MEETINGS"}, "wrong_fields"),
         ({"enumerated": [1]}, "wrong_fields"),
         ({"due": "soon"}, "bad_date"),
@@ -479,6 +494,28 @@ def test_a_day_is_complete_only_when_its_ledger_says_so() -> None:
     shown = _shown(ledger)
     assert "1 item used without knowing when received (meetings 1)." in shown
     assert complete not in shown
+    assert "read again" not in shown
+
+    # Which of two versions is newer is not known: read again, and the report says why.
+    prior = settle(start, _plan(start, seen), _BOTH, day=DAY - _A_DAY, expected=start.digest)
+    prior = replace(prior, lines=(replace(prior.lines[0], readable_by=None), prior.lines[1]))
+    work = _plan(prior, [replace(seen[0], version="v2"), seen[1]])
+    ledger = settle(prior, work, _BOTH[:1], day=DAY, expected=prior.digest)
+    shown = _shown(ledger, earlier=ledger_document(prior))
+    assert "1 item read again: which of two versions is newer is not known (meetings 1)." in shown
+
+
+def test_a_ledger_begun_afresh_on_a_later_day_was_compared_with_nothing() -> None:
+    seen = [_seen("m1", MEETINGS), _seen("r1", CONTROLS)]
+    ledger = settle(EMPTY, _plan(EMPTY, seen), _BOTH, day=DAY, expected=EMPTY.digest)
+    register, _ = _planned(said([item("HB-A")]), DAY, prior=empty_register())
+    assert register.items
+    prior = register_document(replace(register, day=(DAY - _A_DAY).isoformat()))
+    for more in ({}, {"earlier": ledger_document(EMPTY)}):
+        _, made = _planned(_reported(ledger), DAY, prior=prior, **more)
+        shown = json.dumps(made.projection)
+        assert "The items were not compared with those of the day before." in shown
+        assert "all six research lanes, complete" not in shown
 
 
 _A_DAY: Final = timedelta(days=1)

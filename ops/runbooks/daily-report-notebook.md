@@ -112,8 +112,11 @@ by its key and does nothing twice. The accountability document must answer each 
 `--ledger` is the candidate ledger of the day before. Leave it out only on the first day.
 `plan` compares the two, so that no candidate goes missing unseen; a day made on an earlier
 ledger that `plan` was not given, or was given another one, is delivered as "Not complete".
+So is a day whose ledger was begun afresh although the register already holds actions.
 So is a day with a lane not read to its end, with candidates not settled, or with a candidate
-used although nobody knows when it arrived; each is named on the page.
+used although nobody knows when it arrived; each is named on the page. The page also names
+the candidates read again because nobody knows which of their two versions is the newer.
+A ledger of schema 1.0 is refused (`another_ledger`): begin again without `--ledger`.
 
 The zip is reproducible and holds only the composer, gate, layout, renderer, two fonts and
 `daily_brief_producer.py`. **Build it from the commit that is deployed**: another composer or

@@ -402,7 +402,7 @@ applied and `report_notebook_deliveries` has delivered days.
   A question is settled by a lane's answer, or by what the owner writes, and is asked again
   each morning until then:
   * words not understood: by nearly the same words on the same action ("Done?", then "Done"),
-    but not by their opposite ("not approved", then "approved"). Any other note there leaves the
+    but not by their opposite ("not approved" or "un-approved", then "approved"). Any other note there leaves the
     question open, except that "done" or "no longer needed" ends it when it is written in a
     notebook whose cutoff (2:45 a.m.) came after the question was known;
   * words that a clear note replaced on the row: asked in one report, then no more;
@@ -411,7 +411,13 @@ applied and `report_notebook_deliveries` has delivered days.
   * words on an action that is over: asked in one report more, as it has no row to answer on.
     Not so what was written or wiped after the note that ended the action: a wiped "Done", or
     "Done" changed to "not approved", is asked until the action is closed on its own evidence,
-    the words are back, or "done" is written again;
+    the words are back, or "done" is written again. It is asked in one report more and then
+    ends when later evidence has opened the action again, so that the wiped mark holds no more,
+    or when the words themselves are wiped. The feedback file names wiped words that were a
+    question already (`held_words_gone`); written again, they are a new question;
+  * words marked as a hold that say it is over ("Lee ok", "sent to Dana") are asked about.
+    "Approved drawings from Lee", "no approved drawings", "Lee to have it released" and "Dana
+    ok first" are reasons to wait and set the hold;
   * unread ink: only when it is read or wiped. Ink beside the rows is read by a note beside
     them, a row's ink by a note on that row. When a page that could not be read is read, each
     row with ink and no words gets a question of its own. The same words as before count too.

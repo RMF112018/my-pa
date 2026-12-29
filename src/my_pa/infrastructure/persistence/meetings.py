@@ -1967,14 +1967,33 @@ class SqlMeetingRepository(MeetingRepository):
                         # is stale now may have been added before.
                         reads.c.appended_at.is_(None),
                         reads.c.created_at < known_before,
-                        # A notebook is read whole each time: only the newest read counts.
+                        # A notebook is read whole each time: only the newest read counts,
+                        # also of one that was moved. The same ink under another path is the
+                        # same handwriting: in the notes from there, it is in the notes.
                         ~(
                             select(literal(1))
                             .where(
                                 matching_partition_criterion(newer, reads),
-                                newer.c.remote_path == reads.c.remote_path,
-                                newer.c.version > reads.c.version,
                                 newer.c.created_at < known_before,
+                                or_(
+                                    and_(
+                                        newer.c.remote_path == reads.c.remote_path,
+                                        newer.c.version > reads.c.version,
+                                    ),
+                                    and_(
+                                        newer.c.meeting_id == reads.c.meeting_id,
+                                        newer.c.created_at > reads.c.created_at,
+                                        or_(
+                                            newer.c.document_id == reads.c.document_id,
+                                            newer.c.ink_set_sha256 == reads.c.ink_set_sha256,
+                                        ),
+                                    ),
+                                    and_(
+                                        newer.c.meeting_id == reads.c.meeting_id,
+                                        newer.c.ink_set_sha256 == reads.c.ink_set_sha256,
+                                        newer.c.appended_at.is_not(None),
+                                    ),
+                                ),
                             )
                             .exists()
                         ),

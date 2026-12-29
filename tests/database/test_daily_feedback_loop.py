@@ -229,7 +229,7 @@ class Loop:
         cloud.load()["entries"][_path(day)]["modified"] = at.isoformat()
         cloud.save()
 
-    def service(self) -> NotebookReadsPull:
+    def service(self, **switches: bool) -> NotebookReadsPull:
         store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         return NotebookReadsPull(
             sessions=self.sessions,
@@ -237,7 +237,9 @@ class Loop:
             stores=lambda _workspace: store,
             pull=self.world.cloud.delivery(),
             renderer=PdfiumNotebookPages(),
-            settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE, days_root=DAYS),
+            settings=NotebookReadSettings(
+                workspace_id="mcp", timezone=ZONE, days_root=DAYS, **switches
+            ),
             clock=lambda: self.world.now,
             log=self.log.append,
         )
@@ -775,6 +777,29 @@ def test_a_reading_after_the_cutoff_waits_a_day(loop: Loop) -> None:
     found = said(_second_found()["proposals"], day=THIRD) | {"answers": _answers([note])}
     register, _, _ = loop.day(THIRD, found)
     assert {i.id: i.state for i in register.items}["HB-SIGN"] == "owner_reported_done"
+
+
+def test_the_daily_notebook_has_a_reading_switch_of_its_own(loop: Loop) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.world.now = at
+    mine = loop.world.mine
+    # The Meetings' switch alone leaves the daily notebook unread, and nothing pending.
+    off = loop.service(meetings=True, reports=False).run_due(mine)
+    assert (off.due, dict(off.counts), loop.pending()) == (0, {}, [])
+    # Its own switch alone reads it, with the ink written while it was off.
+    assert loop.service(meetings=False, reports=True).run_due(mine).counts == {"pulled": 1}
+    assert len(loop.pending()) == 1
+    # Switched off again: the read already made is finished, and new ink is not read.
+    (note,) = loop.read({1: [_entry("Done", 3)]})
+    assert (note.text, note.status) == ("Done", "clear")
+    loop.mark(DAY, 6, page=1)
+    loop.sync(DAY, at + timedelta(hours=1))
+    loop.world.now = at + timedelta(hours=2)
+    assert loop.service(meetings=True, reports=False).run_due(mine).due == 0
+    assert loop.pending() == []
 
 
 def test_ink_without_its_anchors_is_kept_and_tried_again(loop: Loop) -> None:

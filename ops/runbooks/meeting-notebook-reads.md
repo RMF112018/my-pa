@@ -90,7 +90,8 @@ The daily report's notebook is read by the same step: section 10.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MY_PA_NOTEBOOK_READS_ENABLED` | `false` | The pull step. Needs `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` (absolute) and a configured `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`. |
+| `MY_PA_NOTEBOOK_READS_ENABLED` | `false` | The pull step, for the Meetings' notebooks. Needs `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` (absolute) and a configured `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`. |
+| `MY_PA_REPORT_NOTEBOOK_READS_ENABLED` | `false` | The same step, for the daily report's notebooks (section 10). Needs the same two. |
 | `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS` | `3600` | 300..86400. |
 | `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S` | `60` | 10..600. |
 
@@ -410,9 +411,11 @@ applied and `report_notebook_deliveries` has delivered days.
 * **Logs.** Counts and closed codes only: `feedback_without_anchors` (the day has no anchors
   file), `feedback_anchors_mismatch` (it is of another PDF), `feedback_files_unavailable` (an
   earlier file could not be read now; tried again), `foreign_document`.
-* **No switch of its own.** Where `MY_PA_NOTEBOOK_READS_ENABLED` is on for Meetings, reading
-  starts with the first delivered daily notebook, and goes on when the delivery is switched
-  off. It shares the Meetings' run budget. Decide on both before the first delivery.
+* **Its own switch.** `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`, default `false`. It needs neither
+  the Meetings' switch nor the delivery to be on, and neither turns it on. Off, no daily
+  notebook is pulled; a read pulled before stays pending, and what is transcribed of it is
+  still exported while the Meetings' pull runs. On, every daily notebook delivered so far is
+  read, also those from before. Both pulls share one step, interval and run budget.
 
 Not shown yet with a real tablet: that `rmapi geta` draws the printed page and the ink where
 the anchors say. Read one real marked page and compare before relying on row binding; until

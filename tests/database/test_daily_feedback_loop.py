@@ -634,6 +634,27 @@ def test_a_page_nobody_read_is_asked_about(loop: Loop, how: str) -> None:
     assert register.asked == () and "could not be read" not in body
 
 
+def test_words_and_unread_ink_are_asked_about_whatever_follows(loop: Loop) -> None:
+    """Both come before one morning's report, with a later clear note on the same row."""
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    words = _entry("Pat has the old drawings", 3)
+    (held,) = loop.read({1: [words]})
+    assert (held.status, held.reason) == ("held", "not_understood")
+    loop.mark(DAY, 3, page=1, left=200)
+    loop.mark(DAY, 7, page=2)
+    loop.sync(DAY, at + timedelta(hours=1))
+    loop.look(at + timedelta(hours=1))
+    notes = loop.read({1: [words, _entry("Move to 2/20", 3)]}, unreadable=(2,))
+    assert [n.reason for n in notes] == ["not_understood", "", "page_not_read"]
+    register, _, body = loop.day(SECOND, _second_found() | {"answers": _answers(notes)})
+    assert {one.note.key for one in register.asked} == {held.key, notes[2].key}
+    assert "Pat has the old drawings" in body and "could not be read" in body
+
+
 def test_a_wiped_page_the_client_leaves_out_is_asked_about(loop: Loop) -> None:
     loop.day(DAY, full_day())
     loop.mark(DAY, 3, page=1)

@@ -1599,7 +1599,12 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             return {}
         observations, items = communication_observations, communication_mailbox_items
         rows = self._connection.execute(
-            select(items.c.message_id, observations.c.folder_role, observations.c.lane_verification)
+            select(
+                items.c.message_id,
+                observations.c.folder_role,
+                observations.c.lane_verification,
+                *([] if only is None else [observations.c.snapshot_id]),
+            )
             .distinct()
             .join(
                 items,
@@ -1609,16 +1614,20 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(observations, principal_id),
                 items.c.message_id.in_(list(message_ids)),
-                *_only_of(observations.c.snapshot_id, only),
             )
             .order_by(
                 items.c.message_id, observations.c.folder_role, observations.c.lane_verification
             )
         )
-        lanes: dict[str, list[tuple[str, str]]] = {}
+        # A cutoff's snapshots are looked up here and not in the statement: as a criterion
+        # they lead the planner to read every observation of theirs.
+        named = None if only is None else frozenset(only)
+        lanes: dict[str, set[tuple[str, str]]] = {}
         for row in rows:
-            lanes.setdefault(row.message_id, []).append((row.folder_role, row.lane_verification))
-        return {message_id: tuple(found) for message_id, found in lanes.items()}
+            if named is None or row.snapshot_id in named:
+                lane = (row.folder_role, row.lane_verification)
+                lanes.setdefault(row.message_id, set()).add(lane)
+        return {message_id: tuple(sorted(found)) for message_id, found in lanes.items()}
 
     def list_text_known(
         self, principal_id: str, message_ids: Sequence[str], snapshot_ids: Sequence[str]

@@ -547,6 +547,7 @@ class _Captures(CaptureRepository):
         limit: int,
         principal_id: str,
         lifecycle: CaptureLifecycleSelector = CaptureLifecycleSelector.ACTIVE,
+        after: tuple[datetime, str] | None = None,
     ) -> tuple[CaptureSummary, ...]:
         return _read(
             lambda: capture_page(
@@ -554,6 +555,7 @@ class _Captures(CaptureRepository):
                 limit=limit,
                 context=capture_context(principal_id),
                 lifecycle=lifecycle,
+                after=after,
             )
         )
 

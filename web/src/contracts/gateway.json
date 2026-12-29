@@ -70,7 +70,7 @@
     },
     "capture.list": {
       "purpose": "capture_review",
-      "payloadFields": ["page_size", "lifecycle"],
+      "payloadFields": ["page_size", "lifecycle", "cursor"],
       "probe": { "page_size": 25 }
     },
     "capture.search": {

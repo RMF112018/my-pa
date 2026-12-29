@@ -164,7 +164,9 @@ def test_the_tool_schemas_publish_the_section_16_bounds() -> None:
         assert (cursor["minLength"], cursor["maxLength"]) == (1, 2048)
     coverage = tools[COVERAGE.value]
     assert coverage["required"] == ["from_utc", "to_utc"]
-    assert set(coverage["properties"]) == {"from_utc", "to_utc", "source"}
+    assert set(coverage["properties"]) == {"from_utc", "to_utc", "source", "known_before"}
+    for reader in (properties, read, coverage["properties"]):
+        assert reader["known_before"]["format"] == "date-time"
 
 
 @pytest.mark.parametrize(

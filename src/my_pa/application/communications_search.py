@@ -54,7 +54,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Final
 from urllib.parse import quote
@@ -70,6 +70,8 @@ from my_pa.contracts.ports import (
     CommunicationConversationStatusRecord,
     CommunicationMessageRecord,
     CommunicationMessageStatusRecord,
+    CommunicationObservationRecord,
+    CommunicationProjection,
     CommunicationSearchQuery,
     CommunicationSearchRow,
     CommunicationStatusSummary,
@@ -78,6 +80,13 @@ from my_pa.contracts.ports import (
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.common.time import format_rfc3339, utc_now
+from my_pa.domain.communications.availability import (
+    Eligibility,
+    SnapshotClocks,
+    complete_through,
+    eligibility,
+    stages,
+)
 from my_pa.domain.communications.corpus import Interval
 from my_pa.domain.communications.coverage import (
     CoverageSummary,
@@ -101,6 +110,7 @@ from my_pa.domain.communications.cursor import (
     search_position,
     thread_position,
 )
+from my_pa.domain.communications.diagnostics import ReasonCode
 from my_pa.domain.communications.forward_keywords import FORWARD_KEYWORDS_VERSION
 from my_pa.domain.communications.identifiers import (
     IDENTIFIER_VERSION,
@@ -219,6 +229,8 @@ SCOPE_CHANGED_RESTART_REQUIRED: Final = "scope_changed_restart_required"
 TEXT_NOT_REQUESTED: Final = "not_requested"
 TEXT_NONE: Final = "no_text"
 TEXT_ANSWER_CAP: Final = "answer_cap"
+#: A message was readable before the cutoff, but the text it had then was replaced since.
+HISTORICAL_VERSION_UNAVAILABLE: Final = "HISTORICAL_VERSION_UNAVAILABLE"
 _NO_TEXT_BODY_STATES: Final = frozenset({"withheld", "truncated"})
 PARTICIPANT_MODES: Final = ("any", "all")
 COLLAPSE_MODES: Final = ("conversation", "none")
@@ -268,6 +280,7 @@ class SearchRequest:
     cursor: str | None = None
     #: WP-MS2: keep only conversations whose final status is one of these.
     status: Sequence[str] = ()
+    known_before: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +289,7 @@ class ReadRequest:
     conversation_id: str | None = None
     include_text: bool = True
     cursor: str | None = None
+    known_before: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,9 +297,45 @@ class CoverageRequest:
     from_utc: datetime
     to_utc: datetime
     source: str | None = None
+    known_before: datetime | None = None
 
 
 # --- answers -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Withheld:
+    """A message the reader could not have read, as it is stored, before its cutoff."""
+
+    message_id: str
+    #: `after_cutoff`, `unproven` or `HISTORICAL_VERSION_UNAVAILABLE`.
+    reason: str
+    #: The original export records proven readable before the cutoff that carry it: each
+    #: snapshot's file digest and the record's ordinal in that file.
+    exports: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AsKnown:
+    """What an answer with `known_before` leaves out, and what that rests on."""
+
+    before: datetime
+    #: Stored batches by whether they were readable before the cutoff.
+    batches: Mapping[str, int]
+    #: The batches of which nobody knows whether they were readable before the cutoff: left
+    #: out, and named, so that a reader can say so. The newest ones when there are many.
+    unproven: tuple[str, ...] = ()
+    withheld: tuple[Withheld, ...] = ()
+    #: Search, first page only: messages of the range whose earlier text is no longer held.
+    text_unavailable: int | None = None
+    #: Read, and a search's own page: messages whose text is now stored from a later copy.
+    #: A copy readable before the cutoff named the same body by digest; whether it also
+    #: showed the text (an export may withhold a body) is not stored.
+    text_by_digest: tuple[str, ...] = ()
+    #: Coverage: the last covered second reached from the range's start without a gap.
+    complete_through: datetime | None = None
+    #: Coverage: the stage delays of the batches readable before the cutoff, latest last.
+    delays: tuple[SnapshotClocks, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +488,7 @@ class SearchAnswer:
     versions: Versions
     coverage: RangeCoverageView
     status_state: StatusState = StatusState(STATUS_NOT_COMPUTED, 0)
+    as_known: AsKnown | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,12 +569,14 @@ class ReadAnswer:
     identifier_version: str
     status_state: StatusState = StatusState(STATUS_NOT_COMPUTED, 0)
     automated_senders_count: int = 0
+    as_known: AsKnown | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CoverageAnswer:
     source: str | None
     coverage: RangeCoverageView
+    as_known: AsKnown | None = None
 
 
 # --- normalization -----------------------------------------------------------------------
@@ -563,6 +616,15 @@ def _conversation_id(value: object) -> str | None:
     return value
 
 
+def _known_before(value: object) -> datetime | None:
+    """The cutoff, at full precision: the comparison is strict, so a microsecond counts."""
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise InvalidRequestError(SafeDetail.KNOWN_BEFORE)
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class _Search:
     query: str | None
@@ -576,6 +638,7 @@ class _Search:
     collapse: str
     limit: int
     statuses: tuple[str, ...] = ()
+    known_before: datetime | None = None
 
     def document(self) -> dict[str, object]:
         """The request without cursor and limit, as the binding covers it.
@@ -595,7 +658,13 @@ class _Search:
             "status": list(self.statuses),
             "status_rule": RULE_VERSION,
             "to_utc": None if self.to_utc is None else instant_token(self.to_utc),
+            **_bound_cutoff(self.known_before),
         }
+
+
+def _bound_cutoff(known_before: datetime | None) -> dict[str, object]:
+    """The cutoff in a cursor's binding; nothing without one, so earlier cursors still bind."""
+    return {} if known_before is None else {"known_before": known_before.isoformat()}
 
 
 def normalize_search(request: SearchRequest, identifier_version: str | None) -> _Search:
@@ -647,6 +716,10 @@ def normalize_search(request: SearchRequest, identifier_version: str | None) -> 
     if request.cursor is not None and not isinstance(request.cursor, str):
         raise InvalidRequestError(SafeDetail.CURSOR)
     statuses = _statuses(request.status)
+    known_before = _known_before(request.known_before)
+    if known_before is not None and statuses:
+        # A status is derived from every message held now, later ones included.
+        raise InvalidRequestError(SafeDetail.STATUS)
     return _Search(
         query=query,
         identifiers=tuple(sorted(requested)),
@@ -659,6 +732,7 @@ def normalize_search(request: SearchRequest, identifier_version: str | None) -> 
         collapse=collapse,
         limit=limit,
         statuses=statuses,
+        known_before=known_before,
     )
 
 
@@ -685,6 +759,7 @@ def check_read_request(request: ReadRequest) -> tuple[str | None, tuple[str, ...
     """
     if type(request.include_text) is not bool:
         raise InvalidRequestError(SafeDetail.INCLUDE_TEXT)
+    _known_before(request.known_before)
     conversation_id = _conversation_id(request.conversation_id)
     ids: object = request.message_ids
     has_ids = not (isinstance(ids, Sequence) and not isinstance(ids, str) and len(ids) == 0)
@@ -709,6 +784,7 @@ def check_coverage_request(request: CoverageRequest) -> tuple[datetime, datetime
         raise InvalidRequestError(SafeDetail.FROM_UTC)
     if end is None or end < start or end - start > timedelta(days=MAX_COVERAGE_DAYS):
         raise InvalidRequestError(SafeDetail.TO_UTC)
+    _known_before(request.known_before)
     source = request.source
     if source is not None:
         try:
@@ -787,6 +863,57 @@ def range_view(
 # --- the service -------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _Cutoff:
+    """The stored batches against one reader's cutoff (`domain.communications.availability`)."""
+
+    before: datetime
+    clocks: Mapping[str, SnapshotClocks]
+
+    def of(self, snapshot_id: str) -> Eligibility:
+        return eligibility(self.clocks.get(snapshot_id), self.before)
+
+    @property
+    def proven(self) -> tuple[str, ...]:
+        """What may be used. A batch committed after the clocks were read is not on it."""
+        return tuple(s for s in sorted(self.clocks) if self.of(s) is Eligibility.BEFORE)
+
+    def by_digest(self, messages: Iterable[CommunicationMessageRecord]) -> tuple[str, ...]:
+        """Those whose text is stored from a copy that was not readable before the cutoff."""
+        return tuple(
+            message.message_id
+            for message in messages
+            if self.of(message.projection.text_snapshot_id) is not Eligibility.BEFORE
+        )
+
+    def as_known(self, **found: object) -> AsKnown:
+        batches = _counted(self.of(s).value for s in self.clocks)
+        unproven = sorted(
+            (c for s, c in self.clocks.items() if self.of(s) is Eligibility.UNPROVEN),
+            key=lambda clocks: (clocks.first_seen_at, clocks.snapshot_id),
+        )
+        named = tuple(clocks.snapshot_id for clocks in unproven[-MAX_COVERAGE_ITEMS:])
+        return replace(AsKnown(self.before, batches, named), **found)  # type: ignore[arg-type]
+
+
+def _record_of(
+    observations: Iterable[CommunicationObservationRecord], text: CommunicationProjection
+) -> CommunicationObservationRecord | None:
+    """The observation of the record a stored text comes from."""
+    source = (text.text_snapshot_id, text.text_record_ordinal)
+    return next((o for o in observations if (o.snapshot_id, o.record_ordinal) == source), None)
+
+
+def _same_body(one: CommunicationObservationRecord, other: CommunicationObservationRecord) -> bool:
+    """As `CommunicationsRepository.list_text_known` compares two copies."""
+    cut = ReasonCode.BODY_TRUNCATED.value
+    return (one.body_sha256, one.unique_body_sha256, cut in one.reasons) == (
+        other.body_sha256,
+        other.unique_body_sha256,
+        cut in other.reasons,
+    )
+
+
 class CommunicationsReads:
     """The three reads (module docstring)."""
 
@@ -835,9 +962,34 @@ class CommunicationsReads:
     def _scope(grants: Iterable[tuple[str, str | None]] | None) -> str:
         return scope_digest(grant_digest(grants))
 
-    def _coverage(self, unit: UnitOfWork, principal_id: str) -> CoverageSummary:
+    def _coverage(
+        self, unit: UnitOfWork, principal_id: str, cutoff: _Cutoff | None
+    ) -> CoverageSummary:
         sources = communications_source_ids(unit, principal_id)
-        return summarize_coverage(coverage_facts(unit, principal_id, sources), now=self._clock())
+        return self._summary(unit, principal_id, sources, cutoff)
+
+    def _summary(
+        self, unit: UnitOfWork, principal_id: str, sources: Sequence[str], cutoff: _Cutoff | None
+    ) -> CoverageSummary:
+        only = None if cutoff is None else cutoff.proven
+        return summarize_coverage(
+            coverage_facts(unit, principal_id, sources, only=only),
+            now=self._clock() if cutoff is None else cutoff.before,
+        )
+
+    @staticmethod
+    def _cutoff(
+        unit: UnitOfWork,
+        principal_id: str,
+        known_before: datetime | None,
+        sources: Sequence[str] | None = None,
+    ) -> _Cutoff | None:
+        if known_before is None:
+            return None
+        if sources is None:
+            sources = communications_source_ids(unit, principal_id)
+        found = unit.ingestion.list_snapshot_clocks(principal_id, sources)
+        return _Cutoff(known_before, {clocks.snapshot_id: clocks for clocks in found})
 
     def _versions(self, unit: UnitOfWork, principal_id: str) -> Versions:
         repository = unit.communications
@@ -871,7 +1023,9 @@ class CommunicationsReads:
         with self._unit_of_work() as unit:
             repository = unit.communications
             versions = self._versions(unit, principal_id)
-            summary = self._coverage(unit, principal_id)
+            cutoff = self._cutoff(unit, principal_id, normalized.known_before)
+            only = None if cutoff is None else cutoff.proven
+            summary = self._coverage(unit, principal_id, cutoff)
             coverage = range_view(summary, normalized.from_utc, normalized.to_utc)
             identifiers = tuple(identifier.normalized for identifier in normalized.identifiers)
             status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
@@ -921,6 +1075,7 @@ class CommunicationsReads:
                     collapse=normalized.collapse == "conversation",
                     statuses=normalized.statuses,
                     automated_senders=self._automated,
+                    only_snapshots=only,
                     after=None
                     if position is None
                     else (
@@ -934,10 +1089,27 @@ class CommunicationsReads:
                 ),
             )
             page = rows[: normalized.limit]
-            lanes = repository.list_message_lanes(principal_id, [row.message_id for row in page])
+            lanes = repository.list_message_lanes(
+                principal_id, [row.message_id for row in page], only=only
+            )
+            as_known = None
+            if cutoff is not None and position is not None:
+                as_known = cutoff.as_known()
+            elif cutoff is not None:
+                as_known = cutoff.as_known(
+                    text_unavailable=repository.count_text_replaced(
+                        principal_id,
+                        cutoff.proven,
+                        from_utc=normalized.from_utc,
+                        to_utc=normalized.to_utc,
+                    )
+                )
+            if as_known is not None and cutoff is not None and page:
+                stored = repository.list_messages(principal_id, [row.message_id for row in page])
+                as_known = replace(as_known, text_by_digest=cutoff.by_digest(stored))
             statuses = self._statuses(
                 repository.list_status_views(principal_id, [row.message_id for row in page])
-                if page and state.state != STATUS_NOT_COMPUTED
+                if page and state.state != STATUS_NOT_COMPUTED and cutoff is None
                 else (),
                 status_summary,
                 summary,
@@ -967,6 +1139,7 @@ class CommunicationsReads:
             versions=versions,
             coverage=coverage,
             status_state=state,
+            as_known=as_known,
         )
 
     # --- status (WP-MS2, D0 section 5) ---------------------------------------------------
@@ -1012,7 +1185,11 @@ class CommunicationsReads:
                 for message in unit.communications.list_messages(principal_id, message_ids)
             }
             ordered = [found[message_id] for message_id in message_ids if message_id in found]
-            messages, state = self._assemble(unit, principal_id, ordered, request.include_text)
+            cutoff = self._cutoff(unit, principal_id, request.known_before)
+            known, as_known = self._known(unit, principal_id, ordered, cutoff)
+            messages, state = self._assemble(
+                unit, principal_id, known, request.include_text, cutoff
+            )
         return ReadAnswer(
             messages=messages,
             not_found=tuple(message_id for message_id in message_ids if message_id not in found),
@@ -1021,6 +1198,7 @@ class CommunicationsReads:
             identifier_version=self._identifier_version,
             status_state=state,
             automated_senders_count=len(self._automated),
+            as_known=as_known,
         )
 
     def _read_thread(
@@ -1033,7 +1211,11 @@ class CommunicationsReads:
         binding = cursor_binding(
             capability=COMMUNICATIONS_READ,
             principal_id=principal_id,
-            request={"conversation_id": conversation_id, "include_text": request.include_text},
+            request={
+                "conversation_id": conversation_id,
+                "include_text": request.include_text,
+                **_bound_cutoff(request.known_before),
+            },
             identifier_version=self._identifier_version,
         )
         scope = self._scope(grants)
@@ -1056,7 +1238,11 @@ class CommunicationsReads:
                 limit=THREAD_PAGE_SIZE + 1,
             )
             page = rows[:THREAD_PAGE_SIZE]
-            messages, state = self._assemble(unit, principal_id, page, request.include_text)
+            cutoff = self._cutoff(unit, principal_id, request.known_before)
+            known, as_known = self._known(unit, principal_id, page, cutoff)
+            messages, state = self._assemble(
+                unit, principal_id, known, request.include_text, cutoff
+            )
         next_cursor = None
         if len(rows) > THREAD_PAGE_SIZE:
             last = page[-1]
@@ -1076,6 +1262,52 @@ class CommunicationsReads:
             identifier_version=self._identifier_version,
             status_state=state,
             automated_senders_count=len(self._automated),
+            as_known=as_known,
+        )
+
+    @staticmethod
+    def _known(
+        unit: UnitOfWork,
+        principal_id: str,
+        messages: Sequence[CommunicationMessageRecord],
+        cutoff: _Cutoff | None,
+    ) -> tuple[Sequence[CommunicationMessageRecord], AsKnown | None]:
+        """The messages readable, as stored, before the cutoff; every other one withheld.
+
+        A message's own columns come from the snapshot that created it, which must have been
+        readable, and its text must be proven by one that was (`list_text_known`). When an
+        earlier text was replaced, the records of the original exports that carry it are named.
+        """
+        if cutoff is None:
+            return messages, None
+        proven = unit.communications.list_text_known(
+            principal_id, [message.message_id for message in messages], cutoff.proven
+        )
+        known: list[CommunicationMessageRecord] = []
+        withheld: list[Withheld] = []
+        for message in messages:
+            first = cutoff.of(message.first_snapshot_id)
+            if first is Eligibility.BEFORE and message.message_id in proven:
+                known.append(message)
+                continue
+            seen = unit.communications.list_observations(principal_id, message.message_id)
+            exports = sorted(
+                (snapshot.file_sha256, observation.record_ordinal)
+                for observation in seen
+                if cutoff.of(observation.snapshot_id) is Eligibility.BEFORE
+                and (snapshot := unit.ingestion.get_snapshot(principal_id, observation.snapshot_id))
+                is not None
+            )
+            states = {cutoff.of(observation.snapshot_id) for observation in seen}
+            reason = Eligibility.AFTER.value
+            if exports:
+                reason = HISTORICAL_VERSION_UNAVAILABLE
+            elif Eligibility.UNPROVEN in states or not states:
+                reason = Eligibility.UNPROVEN.value
+            withheld.append(Withheld(message.message_id, reason, tuple(exports)))
+        return known, cutoff.as_known(
+            withheld=tuple(withheld),
+            text_by_digest=cutoff.by_digest(known),
         )
 
     def _assemble(
@@ -1084,6 +1316,7 @@ class CommunicationsReads:
         principal_id: str,
         messages: Sequence[CommunicationMessageRecord],
         include_text: bool,
+        cutoff: _Cutoff | None = None,
     ) -> tuple[tuple[ReadMessage, ...], StatusState]:
         repository = unit.communications
         status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
@@ -1092,7 +1325,7 @@ class CommunicationsReads:
         # search's alone (D0 section 5: at most 2 extra statements).
         statuses = self._statuses(
             repository.list_status_views(principal_id, [m.message_id for m in messages])
-            if messages and state.state != STATUS_NOT_COMPUTED
+            if messages and state.state != STATUS_NOT_COMPUTED and cutoff is None
             else (),
             status_summary,
             None,
@@ -1108,6 +1341,19 @@ class CommunicationsReads:
         for message in messages:
             projection = message.projection
             observations = repository.list_observations(principal_id, message.message_id)
+            latest_snapshot_id = message.latest_snapshot_id
+            pointed = _record_of(observations, projection)
+            if cutoff is not None:
+                observations = tuple(
+                    o for o in observations if cutoff.of(o.snapshot_id) is Eligibility.BEFORE
+                )
+                if pointed is not None and pointed not in observations:
+                    # The copy that proves the text (`_known`), never the later one.
+                    pointed = next((o for o in observations if _same_body(o, pointed)), None)
+                if cutoff.of(latest_snapshot_id) is not Eligibility.BEFORE:
+                    latest_snapshot_id = (
+                        projection.text_snapshot_id if pointed is None else pointed.snapshot_id
+                    )
             participants = tuple(
                 ParticipantView(
                     field=participant.field,
@@ -1124,17 +1370,15 @@ class CommunicationsReads:
                     ),
                 )
                 for participant in repository.list_participants(principal_id, message.message_id)
-            )
-            pointed = next(
-                (
-                    observation
+                if cutoff is None
+                or any(
+                    participant.address in observation.participants.get(participant.field, ())
                     for observation in observations
-                    if (observation.snapshot_id, observation.record_ordinal)
-                    == (projection.text_snapshot_id, projection.text_record_ordinal)
-                ),
-                None,
+                )
             )
-            snapshot_id = projection.text_snapshot_id
+            snapshot_id, ordinal = projection.text_snapshot_id, projection.text_record_ordinal
+            if pointed is not None:
+                snapshot_id, ordinal = pointed.snapshot_id, pointed.record_ordinal
             if snapshot_id not in windows:
                 window = unit.ingestion.get_coverage_window(principal_id, snapshot_id)
                 windows[snapshot_id] = MessageCoverage(
@@ -1193,9 +1437,9 @@ class CommunicationsReads:
                         sent_utc=None if pointed is None else pointed.sent_utc,
                     ),
                     text_snapshot_id=snapshot_id,
-                    text_record_ordinal=projection.text_record_ordinal,
+                    text_record_ordinal=ordinal,
                     first_snapshot_id=message.first_snapshot_id,
-                    latest_snapshot_id=message.latest_snapshot_id,
+                    latest_snapshot_id=latest_snapshot_id,
                     coverage=windows[snapshot_id],
                     identifiers=identifiers,
                     search_text_version=projection.search_text_version,
@@ -1240,10 +1484,25 @@ class CommunicationsReads:
                 if source not in sources:  # unknown and foreign alike
                     raise NotFoundError(SafeDetail.SOURCE)
                 sources = (source,)
-            summary = summarize_coverage(
-                coverage_facts(unit, principal_id, sources), now=self._clock()
+            cutoff = self._cutoff(unit, principal_id, request.known_before, sources)
+            summary = self._summary(unit, principal_id, sources, cutoff)
+        as_known = None
+        if cutoff is not None:
+            delays = sorted(
+                (
+                    clocks
+                    for clocks in cutoff.clocks.values()
+                    if clocks.window_end is None or clocks.window_end >= start
+                ),
+                key=lambda clocks: (clocks.first_seen_at, clocks.snapshot_id),
             )
-        return CoverageAnswer(source=source, coverage=range_view(summary, start, end))
+            as_known = cutoff.as_known(
+                complete_through=complete_through(summary.intervals, start),
+                delays=tuple(delays[-MAX_COVERAGE_ITEMS:]),
+            )
+        return CoverageAnswer(
+            source=source, coverage=range_view(summary, start, end), as_known=as_known
+        )
 
 
 def message_statuses(
@@ -1595,8 +1854,45 @@ def _range_coverage(view: RangeCoverageView) -> dict[str, object]:
     }
 
 
+#: What an answer with a cutoff still says as it stands now: no earlier state is stored.
+_AS_OF_NOW: Final = ("flags", "identifiers", "search_text_version")
+
+
+def _as_known(found: AsKnown | None, **parts: object) -> dict[str, object]:
+    """The `as_known` block of an answer with a cutoff; nothing at all without one."""
+    if found is None:
+        return {}
+    return {
+        "as_known": {
+            "before": found.before.isoformat(),
+            "batches": dict(found.batches),
+            "unproven_batches": list(found.unproven),
+            **parts,
+        }
+    }
+
+
+def _delay(clocks: SnapshotClocks, before: datetime) -> dict[str, object]:
+    measured = stages(clocks)
+    return {
+        "snapshot_id": clocks.snapshot_id,
+        "eligibility": eligibility(clocks, before).value,
+        "window_end": _when(clocks.window_end),
+        "first_seen": clocks.first_seen_at.isoformat(),
+        "recorded": None if clocks.recorded_at is None else clocks.recorded_at.isoformat(),
+        "proven_readable": None if clocks.proven_at is None else clocks.proven_at.isoformat(),
+        "seconds": {
+            "window_end_to_seen": measured.window_end_to_seen,
+            "seen_to_recorded": measured.seen_to_recorded,
+            "recorded_to_proven": measured.recorded_to_proven,
+        },
+        "not_recorded": ["export_finalized", "export_durable"],
+    }
+
+
 def search_payload(answer: SearchAnswer) -> dict[str, object]:
     """What `communications.search` answers."""
+    found = answer.as_known
     return {
         "results": [
             {
@@ -1639,6 +1935,12 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
         "coverage": _range_coverage(answer.coverage),
         "status_state": answer.status_state.state,
         "status_stale": answer.status_state.stale,
+        **_as_known(
+            found,
+            text_unavailable=None if found is None else found.text_unavailable,
+            text_by_digest=[] if found is None else list(found.text_by_digest),
+            as_of_now=list(_AS_OF_NOW),
+        ),
     }
 
 
@@ -1720,6 +2022,22 @@ def read_payload(answer: ReadAnswer) -> dict[str, object]:
             "forward_keywords": FORWARD_KEYWORDS_VERSION,
             "automated_senders_count": answer.automated_senders_count,
         },
+        **_as_known(
+            answer.as_known,
+            as_of_now=list(_AS_OF_NOW),
+            text_by_digest=[] if answer.as_known is None else list(answer.as_known.text_by_digest),
+            withheld=[
+                {
+                    "message_id": one.message_id,
+                    "reason": one.reason,
+                    "exports": [
+                        {"file_sha256": digest, "record_ordinal": ordinal}
+                        for digest, ordinal in one.exports
+                    ],
+                }
+                for one in (() if answer.as_known is None else answer.as_known.withheld)
+            ],
+        ),
     }
 
 
@@ -1757,4 +2075,15 @@ def override_status_payload(
 
 def coverage_payload(answer: CoverageAnswer) -> dict[str, object]:
     """What `communications.coverage` answers."""
-    return {"source": answer.source, "coverage": _range_coverage(answer.coverage)}
+    found = answer.as_known
+    return {
+        "source": answer.source,
+        "coverage": _range_coverage(answer.coverage),
+        **_as_known(
+            found,
+            complete_through=None if found is None else _when(found.complete_through),
+            batch_delays=[]
+            if found is None
+            else [_delay(clocks, found.before) for clocks in found.delays],
+        ),
+    }

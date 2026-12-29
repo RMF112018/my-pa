@@ -39,6 +39,7 @@ from my_pa.infrastructure.persistence.tables import (
 )
 from tests.database.test_meeting_application import ZONE, Harness, _partition
 from tests.database.test_meeting_notebooks import START, World, _record
+from tests.database.test_meeting_record import World as RecordWorld
 from tests.notebook_reads_fixtures import annotated_pdf, rmdoc, transcription, unopened_rmdoc
 
 pytestmark = pytest.mark.database
@@ -97,7 +98,7 @@ class Reads:
     now: datetime = AFTER
     logs: list[dict[str, object]] = field(default_factory=list)
 
-    def service(self) -> NotebookReadsPull:
+    def service(self, *, meetings: bool = True) -> NotebookReadsPull:
         store = FilesystemFileWorkspaceStore(self.world.root, disk_reserve_bytes=0)
         return NotebookReadsPull(
             sessions=notebook_read_sessions(self.world.engine),
@@ -105,7 +106,7 @@ class Reads:
             stores=lambda _workspace: store,
             pull=self.puller,
             renderer=PdfiumNotebookPages(),
-            settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE),
+            settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE, meetings=meetings),
             clock=lambda: self.now,
             log=lambda fields: self.logs.append(dict(fields)),
         )
@@ -140,6 +141,13 @@ def _rows(engine: Engine) -> list[tuple[int, str]]:
                 )
             )
         ]
+
+
+def test_the_meetings_reading_switch_leaves_their_notebooks_unread(reads: Reads) -> None:
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    off = reads.service(meetings=False).run_due(reads.world.mine)
+    assert (off.due, dict(off.counts), _rows(reads.world.engine)) == (0, {}, [])
+    assert reads.service().run_due(reads.world.mine).due == 1
 
 
 def test_a_new_ink_set_is_one_pending_read_with_png_pages_and_a_nas_copy(reads: Reads) -> None:
@@ -558,3 +566,24 @@ def test_a_throttled_cloud_opens_the_circuit_and_logs_the_redacted_detail(
     reads.puller.calls.clear()
     assert dict(service.run_due(reads.world.mine).counts) == {"circuit_open": 1}
     assert reads.puller.calls == []
+
+
+def test_a_meeting_record_before_a_cutoff_says_its_ink_is_unread(reads: Reads) -> None:
+    """The one reason a person can end today: somebody has to read the pages."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    assert dict(reads.service().run_due(reads.world.mine).counts) == {"pulled": 1}
+    mine = reads.world
+    record = RecordWorld(mine.engine, mine.engine, mine.root, mine.mine, mine.theirs)
+
+    def known(before: datetime) -> dict[str, object]:
+        asked = {"meeting_ids": [reads.meeting_id], "known_before": before.isoformat()}
+        (one,) = record.ok("meetings.record.read", asked)["meetings"]
+        found = one["availability"]
+        assert isinstance(found, dict)
+        return found
+
+    pulled = reads.now
+    after = known(pulled + timedelta(microseconds=1))
+    assert (after["state"], after["pending_handwriting"]) == ("handwriting_pending", 1)
+    assert after["next_probe"]
+    assert known(pulled)["pending_handwriting"] == 0  # it was not there yet

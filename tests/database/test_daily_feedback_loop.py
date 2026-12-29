@@ -785,6 +785,25 @@ def test_a_correction_is_kept_when_new_ink_came_meanwhile(loop: Loop) -> None:
     assert first.key in register.notes
 
 
+def test_words_read_again_end_the_question_about_their_ink(loop: Loop) -> None:
+    """The row is read, marked again and left out, and then read as before."""
+    loop.day(DAY, full_day())
+    at = loop.world.now
+    for hour, entries in ((1, [_entry("Done", 3)]), (2, []), (3, [_entry("Done", 3)])):
+        # The second mark stands beside the first; the third time, only another row is marked.
+        loop.mark(DAY, 3 if hour < 3 else 6, page=1, left=250 + 50 * hour)
+        loop.sync(DAY, at + timedelta(hours=hour))
+        loop.look(at + timedelta(hours=hour))
+        more = [_entry("Sent", 6)] if hour == 3 else []
+        loop.read({1: entries + more})
+    notes = [note for data in loop.feedback() for note in read_feedback(data)[1]]
+    assert {"ink_not_read", "erased"} <= {note.reason for note in notes}
+    found = _second_found() | {"answers": _answers([n for n in notes if n.status == "clear"])}
+    register, _, body = loop.day(SECOND, found)
+    assert register.asked == () and "Notes that need your answer" not in body
+    assert {i.id: i.state for i in register.items}["HB-SIGN"] == "owner_reported_done"
+
+
 def test_a_reading_after_the_cutoff_waits_a_day(loop: Loop) -> None:
     loop.day(DAY, full_day())
     loop.mark(DAY, 3, page=1)

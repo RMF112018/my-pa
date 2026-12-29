@@ -157,6 +157,7 @@ class MeetingRecordField(StrEnum):
     MEETING_IDS_COUNT = "meeting_ids_count"
     MEETING_IDS_DUPLICATE = "meeting_ids_duplicate"
     MEETING_IDS_FORMAT = "meeting_ids_format"
+    KNOWN_BEFORE = "known_before"
     WORKSPACE_PATH = "workspace_path"
     SHA256 = "sha256"
     SIZE_BYTES = "size_bytes"
@@ -533,6 +534,7 @@ class RecordReadRequest:
     meeting_ids: tuple[str, ...]
     transcript_offset: int = 0
     transcript_limit: int = DEFAULT_TRANSCRIPT_LIMIT
+    known_before: datetime | None = None
 
     @classmethod
     def build(
@@ -541,6 +543,7 @@ class RecordReadRequest:
         meeting_ids: object,
         transcript_offset: object = 0,
         transcript_limit: object = DEFAULT_TRANSCRIPT_LIMIT,
+        known_before: object = None,
     ) -> RecordReadRequest:
         if not isinstance(meeting_ids, tuple | list):
             raise _invalid(MeetingRecordField.MEETING_IDS)
@@ -561,7 +564,16 @@ class RecordReadRequest:
         )
         if limit < 1:
             raise _invalid(MeetingRecordField.TRANSCRIPT_LIMIT)
-        return cls(meeting_ids=ids, transcript_offset=offset, transcript_limit=limit)
+        if known_before is not None and (
+            not isinstance(known_before, datetime) or known_before.tzinfo is None
+        ):
+            raise _invalid(MeetingRecordField.KNOWN_BEFORE)
+        return cls(
+            meeting_ids=ids,
+            transcript_offset=offset,
+            transcript_limit=limit,
+            known_before=known_before,
+        )
 
 
 def transcript_slice(text_length: int, offset: int, limit: int) -> tuple[int, int, int | None]:

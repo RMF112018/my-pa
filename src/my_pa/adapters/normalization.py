@@ -3039,7 +3039,7 @@ def _communications_shapes(payload: Mapping[str, Any]) -> dict[str, Any]:
     Nothing else converts; the commands check every shape and bound.
     """
     converted = dict(payload)
-    for name in ("from_utc", "to_utc"):
+    for name in ("from_utc", "to_utc", "known_before"):
         if name in converted:
             converted[name] = _meeting_instant(converted[name])
     for name in ("identifiers", "participants", "message_ids", "status"):
@@ -3060,6 +3060,8 @@ def _read_meeting_records(payload: Mapping[str, Any]) -> Command:
     supplied = converted.get("meeting_ids")
     if isinstance(supplied, list):
         converted["meeting_ids"] = tuple(supplied)
+    if "known_before" in converted:
+        converted["known_before"] = _meeting_instant(converted["known_before"])
     return ReadMeetingRecords(**converted)
 
 

@@ -107,6 +107,12 @@ IMPORTERS = {
     # WP3a-I2: the communications consumer of the ingestion lifecycle maps a
     # parsed publication onto the communications tables and reads coverage.
     "application/communications_ingest.py",
+    # SCI-EB research corrections: the port and its adapter answer a batch's
+    # clocks as the slice's own value (`SnapshotClocks`), and the export
+    # comparison puts stored messages beside a parsed publication.
+    "contracts/ports.py",
+    "infrastructure/persistence/ingestion.py",
+    "application/communications_exports.py",
     # WP3a-I2: the composition root injects the WP1 parser into that consumer.
     "bootstrap/communications_ingest.py",
     # WP4-S3: the rederive re-derives stored messages to the current search

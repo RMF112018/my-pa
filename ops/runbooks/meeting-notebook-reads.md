@@ -401,15 +401,20 @@ applied and `report_notebook_deliveries` has delivered days.
   transcription of a read already kept is kept too, also when newer ink made the read stale.
   A question is settled by a lane's answer, or by what the owner writes, and is asked again
   each morning until then:
-  * words not understood: by nearly the same words on the same action ("Done?", then "Done").
-    Any other note there leaves the question open, except that "done" or "no longer needed"
-    written in a notebook made after the question was known ends it;
+  * words not understood: by nearly the same words on the same action ("Done?", then "Done"),
+    but not by their opposite ("not approved", then "approved"). Any other note there leaves the
+    question open, except that "done" or "no longer needed" ends it when it is written in a
+    notebook whose cutoff (2:45 a.m.) came after the question was known;
   * words that a clear note replaced on the row: asked in one report, then no more;
   * a request to somebody unknown: only by asking somebody for the same thing;
-  * a wiped note: only by "done" or "no longer needed";
+  * a wiped note: by "done" or "no longer needed", or when a later reading finds it again;
+  * words on an action that is over: asked in one report more, as it has no row to answer on.
+    Not so what was written or wiped after the note that ended the action: a wiped "Done", or
+    "Done" changed to "not approved", is asked until the action is closed on its own evidence,
+    the words are back, or "done" is written again;
   * unread ink: only when it is read or wiped. Ink beside the rows is read by a note beside
     them, a row's ink by a note on that row. When a page that could not be read is read, each
-    row with ink and no words gets a question of its own.
+    row with ink and no words gets a question of its own. The same words as before count too.
 
   A star settles none of these, except the question about its own ink.
 * **What a note can do.** It is the owner's word and no proof. "Done" on the owner's own

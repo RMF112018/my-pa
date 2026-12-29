@@ -5,7 +5,8 @@ It has no network, no credential and no sender. The producer publishes the repor
 files itself with My PA; this makes the exact bytes, and refuses what the worker would.
 
     python daily_brief_producer.py plan 2027-02-09 --accountability SYNTHESIS.json \
-        --register PRIOR_REGISTER.json [--feedback FILE ...] [--limited] --out DIR
+        --register PRIOR_REGISTER.json [--ledger PRIOR_LEDGER.json] \\
+        [--feedback FILE ...] [--limited] --out DIR
     python daily_brief_producer.py body 2027-02-09 --projection PROJECTION.json \
         --run-id RUN [--limitation TEXT ...] --out DIR
     python daily_brief_producer.py ready 2027-02-09 --facts FACTS.json \
@@ -99,6 +100,9 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         feedback=[path.read_bytes() for path in args.feedback],
         measure=_renderer(args).measure,
         limited=args.limited,
+        earlier=None
+        if args.ledger is None
+        else strict_json(args.ledger.read_bytes(), "ledger_unreadable"),
     )
     said = {
         "numbers": dict(made.numbers),
@@ -220,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     first = commands.add_parser("plan")
     first.add_argument("--accountability", type=Path, required=True)
     first.add_argument("--register", type=Path, required=True, help="the previous one's data")
+    first.add_argument("--ledger", type=Path, help="the previous day's candidate ledger")
     first.add_argument("--feedback", type=Path, action="append", default=[])
     first.add_argument("--limited", action="store_true", help="READY will state limitations")
     first.add_argument("--fonts", type=Path)

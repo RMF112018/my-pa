@@ -76,7 +76,11 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
     `infrastructure/persistence/citations.py` reads an owned, active Capture's
     list-safe display label (never its text) into its citation; it withholds an
     archived root (`capture_lifecycle_states`), calls no publication fence and
-    publishes nothing.
+    publishes nothing. The SCI-EB research corrections make it 76:
+    `application/capture_walk.py` puts a listed root's `capture_id` into the
+    `capture.list` cursor, and `domain/capture/coverage.py` counts read and
+    unread versions by it (both pure; they read no Capture row and call no
+    publication fence).
     """
     import re
 
@@ -89,7 +93,7 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
         for path in (ROOT / "src").rglob("*.py")
         if pattern.search(path.read_text(encoding="utf-8"))
     )
-    assert len(hits) == 74
+    assert len(hits) == 76
     assert "src/my_pa/domain/intelligence/catalog.py" in hits
     assert set(DELTA) <= set(hits)
     assert "src/my_pa/adapters/remote_request.py" in hits

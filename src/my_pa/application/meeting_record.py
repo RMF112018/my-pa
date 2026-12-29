@@ -83,6 +83,11 @@ from my_pa.domain.files.errors import FilesArgumentError, FilesRefusal
 from my_pa.domain.files.paths import WorkspacePath, parse_path
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
+from my_pa.domain.meeting.availability import (
+    MeetingFacts,
+    availability,
+    next_step,
+)
 from my_pa.domain.meeting.model import MeetingActor
 from my_pa.domain.meeting.transcript import (
     MAX_TRANSCRIPT_BYTES,
@@ -381,7 +386,35 @@ def _record_entry(
             "next_offset": next_offset,
             "text": head.transcript_text,
         }
+    if head.facts is not None and request.known_before is not None:
+        entry["availability"] = _availability(head, head.facts, request.known_before)
     return entry
+
+
+def _availability(head: MeetingRecordHead, facts: MeetingFacts, cutoff: datetime) -> dict[str, Any]:
+    state = availability(
+        facts,
+        has_notes=head.notes is not None,
+        has_transcript=head.transcript is not None,
+        cutoff=cutoff,
+    )
+    step = next_step(state)
+    return {
+        "state": state.value,
+        "known_before": cutoff.isoformat(),
+        "schedule": {
+            "status": "cancelled" if facts.cancelled else "scheduled",
+            "start_at": format_rfc3339(ensure_utc(facts.start_at)),
+            "end_at": None if facts.end_at is None else format_rfc3339(ensure_utc(facts.end_at)),
+            "version": facts.version,
+            # Changed since: what the schedule said before the cutoff is not stored.
+            "as_known": facts.updated_at < cutoff,
+        },
+        "later_versions": {"notes": facts.later_notes, "transcripts": facts.later_transcripts},
+        "pending_handwriting": facts.pending_handwriting,
+        "owner": step.owner,
+        "next_probe": step.probe,
+    }
 
 
 # --------------------------------------------------------------- the service
@@ -503,6 +536,7 @@ class MeetingRecordApplication:
             request.meeting_ids,
             transcript_offset=request.transcript_offset,
             transcript_limit=request.transcript_limit,
+            known_before=request.known_before,
         )
         found = {head.meeting_id for head in heads}
         return {

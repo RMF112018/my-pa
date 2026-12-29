@@ -901,6 +901,7 @@ class SafeDetail(StrEnum):
     PARTICIPANT_MODE = "participant_mode"
     FROM_UTC = "from_utc"
     TO_UTC = "to_utc"
+    KNOWN_BEFORE = "known_before"
     FOLDER_ROLE = "folder_role"
     CONVERSATION_ID = "conversation_id"
     COLLAPSE = "collapse"
@@ -955,6 +956,7 @@ class SafeDetail(StrEnum):
     MEETING_IDS_COUNT = "meeting_ids_count"
     MEETING_IDS_DUPLICATE = "meeting_ids_duplicate"
     MEETING_IDS_FORMAT = "meeting_ids_format"
+    #: `KNOWN_BEFORE` is reused.
     LOOKBACK_DAYS_RANGE = "lookback_days_range"
     PER_MEETING_LIMIT_RANGE = "per_meeting_limit_range"
     #: WP-CTXPAGE: a `meetings.context.read` cursor names more than one Meeting.

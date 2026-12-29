@@ -23,7 +23,7 @@ import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
 
@@ -47,6 +47,7 @@ __all__ = [
     "Step",
     "advance",
     "check_inventory",
+    "cutoff_of",
     "due_said",
     "firm",
     "obligation_of",
@@ -57,7 +58,7 @@ __all__ = [
 ]
 
 _ZONE: Final = ZoneInfo("America/New_York")
-#: On a question whose words were replaced before it was asked: one report asks it.
+#: On a question whose words were replaced, or whose action is over: one report asks it.
 _ONCE: Final = "asked_once"
 REGISTER_SCHEMA: Final = "tbr-daily-accountability-register/1.0"
 
@@ -244,6 +245,11 @@ def _day(value: object, where: str) -> date:
         return date.fromisoformat(value) if isinstance(value, str) else _refuse("bad_date", where)
     except ValueError:
         _refuse("bad_date", where)
+
+
+def cutoff_of(day: date) -> datetime:
+    """The moment until which the report of `day` takes evidence in: 2:45 a.m. of that day."""
+    return datetime.combine(day, time(2, 45), tzinfo=_ZONE).astimezone(UTC)
 
 
 def _moment(value: str, where: str) -> datetime:
@@ -713,15 +719,20 @@ def advance(
     earlier = {item.id: item for item in prior.items}
     items, late = _researched(earlier, proposals, rechecks or {}, cutoff)
     outcomes: list[Outcome] = []
+    ended: dict[str, datetime] = {}  # by a note of this report: the action, and when it was read
     done = list(prior.notes)
     read = sorted((note_of(value) for value in notes), key=lambda note: note.order)
+    in_time = [note for note in read if _moment(note.available_at, note.key) < cutoff]
     wiped = {
         note.value.get("key")
-        for note in read
-        if note.reason == "erased" and _moment(note.available_at, note.key) < cutoff
+        for note in in_time
+        if note.reason == "erased" and not _back(note, in_time)
     }
     for note in read:
         if note.key in done:
+            continue
+        if note.reason == "erased" and _back(note, in_time):
+            done.append(note.key)  # it stands there again: nothing to ask
             continue
         if (
             note.reason == "erased"
@@ -778,6 +789,8 @@ def advance(
                 after.state if after.state != before.state else "", change
             )
             after = replace(after, change=change, change_said=said)
+        if before.is_open and not after.is_open:
+            ended[note.item] = _moment(note.available_at, note.key)
         items[note.item] = after
         items |= {one.id: one for one in new if one.id not in items}
         outcomes.append(Outcome(note, new[0].id if new else note.item, result, said))
@@ -794,9 +807,18 @@ def advance(
         stamped,
         tuple(done),
         tuple(outcomes),
-        asked=_asked_still(prior.asked, outcomes, answers),
+        asked=_asked_still(prior.asked, outcomes, answers, in_time, items, ended),
         next_day=tuple(late),
         not_taken_up=tuple(name for name in prior.next_day if name not in {*items, *late}),
+    )
+
+
+def _back(gone: Note, read: Sequence[Note]) -> bool:
+    """Whether a later reading found the wiped words of `gone` on their page again."""
+    since = _moment(gone.available_at, gone.key)
+    return any(
+        note.key == gone.value.get("key") and _moment(note.available_at, note.key) > since
+        for note in read
     )
 
 
@@ -804,25 +826,46 @@ def _asked_still(
     earlier: Sequence[Outcome],
     outcomes: Sequence[Outcome],
     answers: Mapping[str, Mapping[str, Any]],
+    read: Sequence[Note],
+    items: Mapping[str, Obligation],
+    ended: Mapping[str, datetime],
 ) -> tuple[Outcome, ...]:
     """The open questions: until a lane shows the answer, or a later note gives it.
 
     A later note gives it when it names the question, or when it answers it (`_gives`). Where
     that cannot be told the question stays: asked once too often is better than never. One whose
-    words another note replaced is asked in one report, and then no more."""
+    words another note replaced is asked in one report, and then no more. So is one on an action
+    that is over, which has no row to answer on any more. Not so ink that nobody read, which is
+    still on its page to be read or wiped, nor what the owner wrote or wiped after the note
+    that ended the action: that may take the note back, and silence must not decide it.
+
+    `read` is every reading in time. Words read before are no new note, but reading them again
+    can settle a question all the same."""
     settled = {
         key
         for one in outcomes
         if one.result != "next_day"
         for key in (one.note.value.get("key"), *one.note.value.get("settles", ()))
-    }
+    } | {key for note in read for key in note.value.get("settles", ())}
     usable = [one.note for one in outcomes if one.result not in ("clarify", "next_day")]
     replaced = {
         key
         for one in outcomes
         if one.result != "next_day"
         for key in one.note.value.get("replaces", ())
-    }
+    } | {key for note in read for key in note.value.get("replaces", ())}
+
+    def over(question: Note) -> bool:
+        name = question.item or ""
+        if name not in items or items[name].is_open or question.reason in UNREAD:
+            return False
+        if items[name].state == "closed":  # on its own evidence, whatever the notes say
+            return True
+        return name in ended and _moment(question.available_at, question.key) <= ended[name]
+
+    def last(one: Outcome) -> Outcome:
+        return replace(one, note=replace(one.note, value={**one.note.value, _ONCE: True}))
+
     left = []
     for one in earlier:
         answer = answers.get(one.note.key)
@@ -833,9 +876,10 @@ def _asked_still(
             not shown
             and one.note.key not in settled | replaced
             and not one.note.value.get(_ONCE)
+            and not (one.note.reason == "erased" and _back(one.note, read))
             and not any(_gives(note, one.note, shown=True) for note in usable)
         ):
-            left.append(one)
+            left.append(last(one) if over(one.note) else one)
     for one in outcomes:
         after = [note for note in usable if note.available_at > one.note.available_at]
         if (
@@ -843,10 +887,7 @@ def _asked_still(
             and one.note.key not in settled
             and not any(_gives(note, one.note) for note in after)
         ):
-            if one.note.key in replaced:
-                once = {**one.note.value, _ONCE: True}
-                one = replace(one, note=replace(one.note, value=once))
-            left.append(one)
+            left.append(last(one) if one.note.key in replaced or over(one.note) else one)
     return tuple(left)
 
 
@@ -883,9 +924,9 @@ def _same_task(one: Note, other: Note) -> bool:
 
 
 def _asked_before(note: Note, question: Note) -> bool:
-    """Whether the notebook of `note` was made on a day after the question was known."""
-    known = _moment(question.available_at, question.key).astimezone(_ZONE).date()
-    return date.fromisoformat(note.operating_date) > known
+    """Whether the question was known by the cutoff of the notebook that `note` stands in."""
+    known = _moment(question.available_at, question.key)
+    return known < cutoff_of(date.fromisoformat(note.operating_date))
 
 
 def check_inventory(
@@ -893,8 +934,14 @@ def check_inventory(
     threads: Mapping[str, object],
     register: Register,
     lanes: Sequence[str],
+    *,
+    held: bool = False,
 ) -> dict[str, int]:
-    """Every candidate of every lane went somewhere; the count of each lane."""
+    """Every candidate of every lane went somewhere; the count of each lane.
+
+    `held`: some may be named as not settled, because the caller says so in the report.
+    """
+    settled = ("closed", "excluded", "held") if held else ("closed", "excluded")
     known = {item.id for item in register.items} | set(register.next_day)
     seen: set[str] = set()
     counts: Counter[str] = Counter()
@@ -909,7 +956,7 @@ def check_inventory(
         if one["goes_to"] in ("obligation", "duplicate"):
             if one["obligation"] not in known:
                 _refuse("candidate_without_its_obligation", name)
-        elif one["goes_to"] not in ("closed", "excluded") or not str(one["reason"]).strip():
+        elif one["goes_to"] not in settled or not str(one["reason"]).strip():
             _refuse("candidate_not_disposed", name)
     placed = {one["obligation"] for one in inventory if one["goes_to"] == "obligation"}
     for item in register.items:

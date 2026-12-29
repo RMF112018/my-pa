@@ -12,6 +12,8 @@ python apps/cli/communications_ingest.py <assertions> backfill --source isrc_...
     [--file NAME ... | --glob PATTERN] [--dry-run]
 python apps/cli/communications_ingest.py <assertions> coverage --source isrc_... \\
     [--from ISO8601 --to ISO8601]
+python apps/cli/communications_ingest.py <assertions> reconcile --source isrc_... \\
+    --file NAME [--file ...] --from ISO8601 --to ISO8601 --known-before ISO8601
 python apps/cli/communications_ingest.py <assertions> aggregate --source isrc_... [--source ...]
 python apps/cli/communications_ingest.py <assertions> rederive [--source isrc_...] \\
     [--limit N] [--dry-run]
@@ -120,6 +122,13 @@ with `"complete": false` and exits `4` (`EXIT_VERIFY_INCOMPLETE`; a mismatch
 still exits `3`), so a verify never passes on a subset. Both take no lock.
 Counts are the closed `RESTATUS_COUNT_KEYS`; every report carries `complete`.
 
+**Reconcile.** `reconcile` is read-only (every transaction is `READ ONLY`, no
+lock): it puts the messages of `--from` to `--to` as stored beside the named
+original exports, and counts them by what was proven readable before
+`--known-before` (`domain.communications.export_ledger`). `complete` is true only
+when no message is open and the coverage has no hole. A `--file` that cannot be
+read refuses `export_unreadable`.
+
 **The FTS measurement (WP4 ruling D4).** `measure-fts` is read-only:
 per-class counts (`identifier`, `name`) of probe terms over stored messages,
 `english` against `simple`, and whether the `english` misses no index covers
@@ -184,6 +193,7 @@ from my_pa.bootstrap.communications_ingest import (
     communications_rederiver,
     communications_restatus,
     coverage_reader,
+    export_comparison,
     ingest_unit_of_work,
     ingestion_lifecycle,
     meeting_context_measurement,
@@ -427,6 +437,40 @@ def _coverage(engine: Engine, principal_id: str, args: argparse.Namespace) -> in
     return EXIT_OK
 
 
+def _reconcile(
+    engine: Engine, settings: Settings, principal_id: str, args: argparse.Namespace
+) -> int:
+    source = _require_source(engine, principal_id, args.source)
+    start, end = _instant(args.range_from), _instant(args.range_to)
+    if end < start:
+        raise _RefusalError("invalid_range")
+    paths = _backfill_paths(source.path_prefix, args.file)
+    try:
+        ledger = export_comparison(settings, engine).compare(
+            principal_id,
+            [(source.workspace_id, path) for path in paths],
+            start=start,
+            end=end,
+            cutoff=_instant(args.known_before),
+        )
+    except EvidenceUnavailableError:
+        raise _RefusalError("export_unreadable") from None
+    _emit(
+        {
+            "command": "reconcile",
+            "ingest_source_id": args.source,
+            "exports": len(set(paths)),
+            "messages": dict(ledger.messages),
+            "messages_total": len(ledger.lines),
+            "conversations": ledger.conversations,
+            "records_unusable": len(ledger.unusable),
+            "range_covered": ledger.range_covered,
+            "complete": ledger.complete,
+        }
+    )
+    return EXIT_OK
+
+
 def _aggregate(engine: Engine, principal_id: str, args: argparse.Namespace) -> int:
     sources = sorted(set(args.source))
     for source_id in sources:
@@ -605,6 +649,8 @@ def _dispatch(engine: Engine, settings: Settings, args: argparse.Namespace) -> i
     match args.command:
         case "coverage":
             return _coverage(engine, principal_id, args)
+        case "reconcile":
+            return _reconcile(engine, settings, principal_id, args)
         case "aggregate":
             return _aggregate(engine, principal_id, args)
         case "rederive":
@@ -760,6 +806,15 @@ def build_parser() -> argparse.ArgumentParser:
     coverage.add_argument("--source", required=True)
     coverage.add_argument("--from", dest="range_from", metavar="ISO8601")
     coverage.add_argument("--to", dest="range_to", metavar="ISO8601")
+
+    reconcile = commands.add_parser(
+        "reconcile", help="stored messages against original exports, as known before a moment"
+    )
+    reconcile.add_argument("--source", required=True)
+    reconcile.add_argument("--file", required=True, action="append", metavar="NAME")
+    reconcile.add_argument("--from", dest="range_from", required=True, metavar="ISO8601")
+    reconcile.add_argument("--to", dest="range_to", required=True, metavar="ISO8601")
+    reconcile.add_argument("--known-before", required=True, metavar="ISO8601")
 
     aggregate = commands.add_parser("aggregate", help="corpus counts over one or more sources")
     aggregate.add_argument("--source", required=True, action="append")

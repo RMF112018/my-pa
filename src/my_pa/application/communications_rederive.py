@@ -122,6 +122,7 @@ __all__ = [
     "CommunicationsRederiver",
     "RederiveReport",
     "SignalsRederiveReport",
+    "read_whole",
 ]
 
 DEFAULT_REDERIVE_LIMIT: Final = 1_000
@@ -203,6 +204,25 @@ class _UnavailableError(Exception):
 
 class _MismatchError(Exception):
     """The pointer names no record of this message in the verified publication."""
+
+
+def read_whole(store: FileWorkspaceStore, path: str, max_bytes: int) -> bytes | None:
+    """One path's bytes bound to the observed version, or `None` (missing, moved, too big)."""
+    reader = None
+    try:
+        entry = store.stat(path)
+        if entry.kind is not EntryKind.FILE or entry.size is None:
+            return None
+        if entry.size > max_bytes:
+            return None
+        reader = store.open_download(path, expected_version=entry.version)
+        data = b"".join(reader.read_range(0, min(reader.size, max_bytes)))
+    except (FilesDomainError, FileWorkspaceUnavailableError):
+        return None
+    finally:
+        if reader is not None:
+            reader.close()
+    return data if len(data) == entry.size else None
 
 
 class CommunicationsRederiver:
@@ -406,28 +426,10 @@ class CommunicationsRederiver:
         except (LookupError, FileWorkspaceUnavailableError):
             raise _UnavailableError from None
         for path in sorted(paths, key=_current_first):
-            data = self._read(store, path.relative_path)
+            data = read_whole(store, path.relative_path, self._max_bytes)
             if data is not None and hashlib.sha256(data).hexdigest() == snapshot.file_sha256:
                 return data
         raise _UnavailableError
-
-    def _read(self, store: FileWorkspaceStore, path: str) -> bytes | None:
-        """One path's bytes bound to the observed version, or `None` (missing, moved, too big)."""
-        reader = None
-        try:
-            entry = store.stat(path)
-            if entry.kind is not EntryKind.FILE or entry.size is None:
-                return None
-            if entry.size > self._max_bytes:
-                return None
-            reader = store.open_download(path, expected_version=entry.version)
-            data = b"".join(reader.read_range(0, min(reader.size, self._max_bytes)))
-        except (FilesDomainError, FileWorkspaceUnavailableError):
-            return None
-        finally:
-            if reader is not None:
-                reader.close()
-        return data if len(data) == entry.size else None
 
     def _write_group(
         self,

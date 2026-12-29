@@ -261,6 +261,10 @@ class NotebookReadSettings:
     run_budget: timedelta = timedelta(seconds=60)
     #: Where the daily report keeps each day's files; `None`: its notebooks are not read.
     days_root: str | None = None
+    #: What the step pulls: each has its own switch (`MY_PA_NOTEBOOK_READS_ENABLED`,
+    #: `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`). The operator's `pull` asks neither.
+    meetings: bool = True
+    reports: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,13 +367,21 @@ class NotebookReadsPull:
         deadline = started + self._settings.run_budget.total_seconds()
         now = self._clock()
         with self._sessions() as store:
-            due = store.due_notebooks(
-                principal_id,
-                ended_after=now - self._settings.window,
-                ended_before=now - self._settings.after_end,
-                limit=MAX_NOTEBOOKS_PER_RUN,
+            due = (
+                store.due_notebooks(
+                    principal_id,
+                    ended_after=now - self._settings.window,
+                    ended_before=now - self._settings.after_end,
+                    limit=MAX_NOTEBOOKS_PER_RUN,
+                )
+                if self._settings.meetings
+                else ()
             )
-            reports = () if self._settings.days_root is None else store.due_reports(principal_id)
+            reports = (
+                store.due_reports(principal_id)
+                if self._settings.reports and self._settings.days_root is not None
+                else ()
+            )
 
         def longest_ago(notebook: DueNotebook) -> float:
             return self._checked.get(notebook.remote_path, 0.0)

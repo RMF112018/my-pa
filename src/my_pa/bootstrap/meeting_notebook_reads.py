@@ -60,6 +60,8 @@ def notebook_read_settings(settings: Settings) -> NotebookReadSettings:
         timezone=settings.cycle_scheduler_timezone,
         run_budget=timedelta(seconds=settings.notebook_reads_run_budget_s),
         days_root=settings.report_notebooks_days_root,
+        meetings=settings.notebook_reads_enabled,
+        reports=settings.report_notebook_reads_enabled,
     )
 
 

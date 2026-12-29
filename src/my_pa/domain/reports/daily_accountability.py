@@ -25,8 +25,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import date, datetime, timedelta
 from typing import Any, Final, NoReturn
+from zoneinfo import ZoneInfo
 
-from my_pa.domain.reports.daily_feedback import Note, note_of, printable
+from my_pa.domain.reports.daily_feedback import UNREAD, Note, note_of, printable, same_words
 
 __all__ = [
     "ANSWERS",
@@ -55,6 +56,9 @@ __all__ = [
     "working_days_after",
 ]
 
+_ZONE: Final = ZoneInfo("America/New_York")
+#: On a question whose words were replaced before it was asked: one report asks it.
+_ONCE: Final = "asked_once"
 REGISTER_SCHEMA: Final = "tbr-daily-accountability-register/1.0"
 
 PERSONAL: Final = ("personal_action", "personal_reply")
@@ -803,8 +807,9 @@ def _asked_still(
 ) -> tuple[Outcome, ...]:
     """The open questions: until a lane shows the answer, or a later note gives it.
 
-    A later note gives it when it names the question, or when it says something usable about
-    the same action (`_gives`)."""
+    A later note gives it when it names the question, or when it answers it (`_gives`). Where
+    that cannot be told the question stays: asked once too often is better than never. One whose
+    words another note replaced is asked in one report, and then no more."""
     settled = {
         key
         for one in outcomes
@@ -812,6 +817,12 @@ def _asked_still(
         for key in (one.note.value.get("key"), *one.note.value.get("settles", ()))
     }
     usable = [one.note for one in outcomes if one.result not in ("clarify", "next_day")]
+    replaced = {
+        key
+        for one in outcomes
+        if one.result != "next_day"
+        for key in one.note.value.get("replaces", ())
+    }
     left = []
     for one in earlier:
         answer = answers.get(one.note.key)
@@ -820,8 +831,9 @@ def _asked_still(
         shown = answer is not None and answer["finding"] == "confirms" and answer.get("evidence")
         if (
             not shown
-            and one.note.key not in settled
-            and not any(_gives(note, one.note) for note in usable)
+            and one.note.key not in settled | replaced
+            and not one.note.value.get(_ONCE)
+            and not any(_gives(note, one.note, shown=True) for note in usable)
         ):
             left.append(one)
     for one in outcomes:
@@ -831,26 +843,49 @@ def _asked_still(
             and one.note.key not in settled
             and not any(_gives(note, one.note) for note in after)
         ):
+            if one.note.key in replaced:
+                once = {**one.note.value, _ONCE: True}
+                one = replace(one, note=replace(one.note, value=once))
             left.append(one)
     return tuple(left)
 
 
-def _gives(note: Note, question: Note) -> bool:
+def _gives(note: Note, question: Note, *, shown: bool = False) -> bool:
     """Whether a usable note on an action answers an open question about the same action.
 
-    A star says nothing. Whom to ask is answered only by asking somebody, and whether a wiped
-    note still holds only by what ends the action.
+    A star says nothing. Whom to ask is answered only by asking somebody for the same thing, and
+    whether a wiped note still holds only by what ends the action. Words that were not
+    understood are answered by nearly the same words; struck out, also by what ends the action,
+    and so are any once the owner has seen the question (`shown`) and writes in a notebook made
+    after it was asked. Ink that nobody read is answered by no note but its own.
     """
     if note.item is None or note.item != question.item or note.status != "clear":
         return False
     if note.directive == "attention":
         return False
-    if note.directive == question.directive:
-        return True
+    if question.directive == "delegate":
+        same = _same_task(note, question) or (
+            question.reason == "read_otherwise_before" and same_words(note.text, question.text)
+        )
+        return note.directive == "delegate" and same
     ends = note.directive in ("done", "withdraw")
     if question.directive == "unknown" and question.reason != "erased":
-        return True
-    return ends and question.directive != "delegate"
+        if same_words(note.text, question.text):
+            return True
+        seen = shown and question.reason not in UNREAD and _asked_before(note, question)
+        return ends and (seen or question.reason == "struck_out")
+    return ends or note.directive == question.directive
+
+
+def _same_task(one: Note, other: Note) -> bool:
+    said = [" ".join(str(n.value.get("task")).split()).casefold().strip(" .") for n in (one, other)]
+    return said[0] == said[1]
+
+
+def _asked_before(note: Note, question: Note) -> bool:
+    """Whether the notebook of `note` was made on a day after the question was known."""
+    known = _moment(question.available_at, question.key).astimezone(_ZONE).date()
+    return date.fromisoformat(note.operating_date) > known
 
 
 def check_inventory(

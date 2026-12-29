@@ -71,6 +71,9 @@ makes that impossible for our own workers, not for another program on the same a
 | `MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER_ID` | empty | That folder's document ID. Required. |
 | `MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT` | the briefing's `DAYS` folder | Workspace-relative. |
 
+Reading the handwriting on it is another switch, `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`
+(`meeting-notebook-reads.md` section 10), also `false` by default.
+
 It uses the rmapi credential, workspace, fonts, tick budget and call timeout of
 `meeting-notebooks.md`, and `MY_PA_REPORT_CONTENT_ROOT` for a report above the inline limit.
 A bad value refuses the process at startup; missing fonts or a misconfigured workspace
@@ -167,6 +170,7 @@ A hold is looked at again every 2 minutes until 05:30 New York time.
 ## 9. Rollback
 
 Set `MY_PA_REPORT_NOTEBOOKS_ENABLED=false` and recreate the service. Delivered notebooks,
-ledger rows and `DELIVERY.json` files stay. To go back to e-mail, restore the R05 producer
+ledger rows and `DELIVERY.json` files stay. Their handwriting is read until
+`MY_PA_REPORT_NOTEBOOK_READS_ENABLED` is `false` too. To go back to e-mail, restore the R05 producer
 instructions first and the sender second, for the next operating day, never the same one.
 Leave the table in place; the downgrade is only for an empty ledger.

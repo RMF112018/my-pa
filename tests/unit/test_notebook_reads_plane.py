@@ -62,7 +62,11 @@ class _Pull:
         return PullReport(due=1, counts={"pulled": 1})
 
 
-def _run_reads(monkeypatch: pytest.MonkeyPatch, pull: _Pull | Exception) -> tuple[int, list[str]]:
+def _run_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    pull: _Pull | Exception,
+    env: dict[str, str] = _ON,
+) -> tuple[int, list[str]]:
     from apps import worker as worker_app
 
     def compose(*_args: object, **_kwargs: object) -> _Pull:
@@ -71,7 +75,7 @@ def _run_reads(monkeypatch: pytest.MonkeyPatch, pull: _Pull | Exception) -> tupl
         return pull
 
     monkeypatch.setattr(worker_app, "notebook_reads_pull", compose)
-    return _run(monkeypatch, _ON, _Service())
+    return _run(monkeypatch, env, _Service())
 
 
 def test_the_switch_composes_the_pull_step_under_the_notebook_lock(
@@ -89,6 +93,39 @@ def test_the_switch_composes_the_pull_step_under_the_notebook_lock(
         json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")
     ]
     assert {"event": "notebook_reads.run", "due": 1, "counts": {"pulled": 1}} in lines
+
+
+_DAILY = "MY_PA_REPORT_NOTEBOOK_READS_ENABLED"
+_MEETINGS = "MY_PA_NOTEBOOK_READS_ENABLED"
+
+
+@pytest.mark.parametrize("meetings", [False, True])
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("delivery", [False, True])
+def test_the_daily_notebook_is_read_only_by_its_own_switch(
+    monkeypatch: pytest.MonkeyPatch, meetings: bool, daily: bool, delivery: bool
+) -> None:
+    env = {**_ON, _MEETINGS: str(meetings).lower(), _DAILY: str(daily).lower()}
+    if delivery:
+        env |= {
+            "MY_PA_REPORT_NOTEBOOKS_ENABLED": "true",
+            "MY_PA_REPORT_NOTEBOOKS_FIRST_DAY": "2030-01-07",
+            "MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER": "/Synthetic/Daily",
+            "MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER_ID": "synthetic-folder",
+        }
+    read = composition.notebook_read_settings(load_settings(env))
+    assert (read.meetings, read.reports) == (meetings, daily)
+    if not delivery:
+        pull = _Pull()
+        code, seen = _run_reads(monkeypatch, pull, {**env, "MY_PA_CYCLE_SCHEDULER_ENABLED": "true"})
+        assert code == 0
+        assert ("notebook_reads" in seen, len(pull.calls)) == (meetings or daily, meetings or daily)
+
+
+def test_the_daily_switch_is_off_by_default_and_checked_like_the_other() -> None:
+    assert load_settings(_ON).report_notebook_reads_enabled is False
+    with pytest.raises(SettingsError, match="RMAPI_CONFIG"):
+        load_settings({**_DB, _DAILY: "true"})
 
 
 def test_a_raising_pull_is_one_closed_line(

@@ -32,6 +32,7 @@ __all__ = [
     "ANCHORS_NAME",
     "ANCHORS_SCHEMA",
     "FEEDBACK_SCHEMA",
+    "UNREAD",
     "Anchor",
     "Anchors",
     "AnchorsError",
@@ -48,6 +49,7 @@ __all__ = [
     "printable",
     "read_anchors",
     "read_feedback",
+    "same_words",
 ]
 
 #: Where a day keeps them, in its own folder.
@@ -277,6 +279,11 @@ _STAR: Final = re.compile(r"(?:★|☆|⭐|\*|star|starred|circled|highlighted|!
 _WITHDRAWN: Final = re.compile(r"(?:no longer needed|not needed(?: any ?more)?|drop this)")
 #: Words that are no reason to wait.
 _NO_HOLD: Final = re.compile("|".join(one.pattern for one in (_DONE, _STAR, _WITHDRAWN)))
+#: Words that say it is over, unless they stand in what is waited for.
+_OVER: Final = re.compile(rf"\b(?:{_DONE.pattern}|no longer needed|not needed|drop this)(?!\w)")
+_AWAITED: Final = re.compile(
+    r"\b(?:until|till|after|before|when|once|if|for|to|pending|wait\w*|hold|needs?)\b"
+)
 _HOLD: Final = re.compile(r"(?:hold|on hold|wait)(?:,)? ((?:until|for|pending) .+)")
 _CLOSED: Final = re.compile(
     # Only the plain statement: "still has to be approved" says the opposite.
@@ -419,7 +426,7 @@ _QUESTIONS: Final = {
 
 
 #: Questions about ink without words; the words, once read, settle them.
-_UNREAD: Final = ("page_not_read", "ink_not_read")
+UNREAD: Final = ("page_not_read", "ink_not_read")
 #: The ink of such a question is gone: nothing is left to ask.
 _UNREAD_GONE: Final = "unread_ink_gone"
 _UNREAD_TEXT: Final = "Handwriting that was not read"
@@ -445,6 +452,25 @@ def _plain(text: str) -> str:
 
 def _is_free(entry: Mapping[str, Any]) -> bool:
     return entry["section"] in _FREE and not str(entry.get("row") or "").strip()
+
+
+def _no_reason_to_wait(text: str) -> bool:
+    """Whether words marked as a hold say that it is over, or nothing to wait for."""
+    said = _plain(text)
+    if _NO_HOLD.fullmatch(said) or _CLOSED.fullmatch(said):
+        return True
+    over = _OVER.search(said)
+    return over is not None and _AWAITED.search(said[: over.start()]) is None
+
+
+def _nearly_same(one: str, other: str) -> bool:
+    return SequenceMatcher(None, _plain(one), _plain(other)).ratio() >= _NEAR
+
+
+def same_words(one: str, other: str) -> bool:
+    """Whether two notes are the same words and numbers, but for a letter or a mark."""
+    numbers = [re.findall(r"\d+", text) for text in (one, other)]
+    return numbers[0] == numbers[1] and _nearly_same(one, other)
 
 
 def _read_aloud(text: str, printed: str) -> bool:
@@ -476,11 +502,12 @@ def interpret(
 
     `fresh` is the ink since the page was last read, and `before` what it said then. A page is
     read whole each time: a row without fresh ink was read already, and says nothing new.
-    `unread` are the inked pages the client left out or could not read.
+    `unread` are the inked pages the client left out or could not read. After such a reading all
+    ink of the page counts as fresh: nobody knows which of it was there.
     """
     edition = str(anchors.binding["operating_date"])
-    asked = [note for note in before if note.reason in _UNREAD]
-    before = [note for note in before if note.reason not in (*_UNREAD, _UNREAD_GONE)]
+    asked = [note for note in before if note.reason in UNREAD]
+    before = [note for note in before if note.reason not in (*UNREAD, _UNREAD_GONE)]
 
     def ask(page: int, reason: str, label: str | None = None, item: str | None = None) -> None:
         for old in asked:
@@ -513,6 +540,8 @@ def interpret(
         rows = anchors.on(number)
         printed = " ".join(typed.get(number, "").split()).casefold()
         bands = ink.get(number)
+        again_whole = any((q.page, q.reason) == (number, "page_not_read") for q in asked)
+        new_ink = None if again_whole else fresh.get(number)
         loose = bands is None or any(_clear_of_rows(rows, band) for band in bands)
         spoken: set[str | None] = set()
         for entry in page["entries"]:
@@ -524,9 +553,7 @@ def interpret(
             for part in [one.strip() for one in whole.split(";") if one.strip()] or [""]:
                 label, item, reason = _placed(anchors, rows, entry, part, bands)
                 here = [n for n in before if (n.page, n.label, n.free) == (number, label, free)]
-                if item and not (
-                    reason or free or not _read_already(rows, label, fresh.get(number))
-                ):
+                if item and not (reason or free or not _read_already(rows, label, new_ink)):
                     old = here
                     if old:
                         spoken.add(label)
@@ -546,7 +573,7 @@ def interpret(
                         reason = "in_doubt"
                     elif entry.get("done") and _plain(bare) and not _DONE.fullmatch(_plain(bare)):
                         reason = "tick_and_words"
-                    elif entry.get("blocked") and _NO_HOLD.fullmatch(_plain(bare)):
+                    elif entry.get("blocked") and _no_reason_to_wait(bare):
                         reason = "hold_and_words"
                     else:
                         read = _read(bare, entry, days, on_row=item is not None)
@@ -597,17 +624,30 @@ def interpret(
                     value=value,
                     free=free,
                 )
-        for row in _unspoken(rows, bands, fresh.get(number), spoken):
+        for row in _unspoken(rows, bands, new_ink, spoken):
             ask(number, "ink_not_read", *((row.label, row.item) if row else (None, None)))
     for number in sorted(unread):
         ask(number, "page_not_read")
-    old_keys = {note.key for note in before}
+    old_keys = {note.key for note in (*before, *asked)}
+
+    def settle(note: Note, question: Note, how: str = "settles") -> None:
+        now = notes[note.key]
+        notes[note.key] = replace(
+            now, value={**now.value, how: [*now.value.get(how, ()), question.key]}
+        )
+
+    for held in before:
+        new = [note for note in notes.values() if note.key not in old_keys]
+        if (found := _in_its_place(held, new, notes)) is not None:
+            settle(found[0], held, found[1])
     for question in asked:
+        if question.key in notes:
+            continue  # asked again by this same reading
         for note in list(notes.values()):
-            told = note.page == question.page and question.label in (None, note.label)
-            if told and note.reason not in _UNREAD and note.key not in old_keys:
-                settles = [*note.value.get("settles", ()), question.key]
-                notes[note.key] = replace(note, value={**note.value, "settles": settles})
+            if note.key not in old_keys and _reads(
+                note, question, anchors.on(question.page), ink.get(question.page)
+            ):
+                settle(note, question)
                 break
         else:
             if _ink_left(anchors, question, ink.get(question.page)):
@@ -626,6 +666,50 @@ def interpret(
             )
             notes.pop(question.key, None)
     return tuple(notes.values())
+
+
+def _in_its_place(old: Note, new: Sequence[Note], now: Collection[str]) -> tuple[Note, str] | None:
+    """The note now on the row of a held one that this reading does not give, and what it does.
+
+    The same words read a little differently `settles` its question. Any other clear note only
+    `replaces` it: the words may be gone, or only left out, so the owner is asked once. A star
+    does neither, and nothing replaces a request to somebody.
+    """
+    if old.status != "held" or old.reason == "erased" or old.free or old.key in now:
+        return None
+    here = [n for n in new if (n.page, n.label) == (old.page, old.label) and not n.free]
+    here = [n for n in here if n.reason not in UNREAD]
+    for note in here:
+        if same_words(note.text, old.text):
+            return note, "settles"
+    for note in here:
+        other = old.directive != "delegate" and note.directive != "attention"
+        if note.status == "clear" and other:
+            return note, "replaces"
+    return None
+
+
+def _reads(
+    note: Note,
+    question: Note,
+    rows: Sequence[Anchor],
+    bands: Sequence[tuple[float, float]] | None,
+) -> bool:
+    """Whether a new note reads the ink a question is about.
+
+    A row's ink is read by a note on that row, and ink beside the rows by one that stands on
+    none. A page once unread is read by any: its other ink has questions of its own by now.
+    """
+    if note.page != question.page:
+        return False
+    if question.reason == "page_not_read":
+        return True
+    on_a_row = not note.free and any(row.label == note.label for row in rows)
+    if question.label is not None:
+        return on_a_row and note.label == question.label and note.reason not in UNREAD
+    if bands is not None and not any(_clear_of_rows(rows, band) for band in bands):
+        return note.reason not in UNREAD
+    return not on_a_row and note.reason not in UNREAD
 
 
 def _ink_left(
@@ -683,7 +767,7 @@ def _nearly(text: str, old: Sequence[Note]) -> Note | None:
     said = _plain(text)
     if any(_plain(note.text) == said for note in old):
         return None
-    near = [n for n in old if SequenceMatcher(None, _plain(n.text), said).ratio() >= _NEAR]
+    near = [n for n in old if _nearly_same(n.text, text)]
     return near[0] if near else None
 
 
@@ -735,7 +819,7 @@ def carried(
     spoken = {(note.page, note.label) for note in now if not note.free}
     kept = []
     for note in before:
-        if note.key in keys or note.reason in (*_UNREAD, _UNREAD_GONE):
+        if note.key in keys or note.reason in (*UNREAD, _UNREAD_GONE):
             continue
         rows = anchors.on(note.page)
         still = (

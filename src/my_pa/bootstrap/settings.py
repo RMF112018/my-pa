@@ -1150,9 +1150,15 @@ class Settings(StrictModel):
     #: rmapi credential (`MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG`), workspace,
     #: per-call timeout and lock, and writes only the three notebook read tables
     #: and the copies. It withholds no capability: off, nothing new is pending.
+    #: The daily report's notebooks have their own switch, below.
     notebook_reads_enabled: bool = False
+    #: `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`: the same pull for the delivered daily report
+    #: notebooks. Default off, and independent both of the Meetings' switch above and of the
+    #: delivery (`MY_PA_REPORT_NOTEBOOKS_ENABLED`). Off, no daily notebook is pulled; what was
+    #: pulled before stays, and is still exported once transcribed while either pull runs.
+    report_notebook_reads_enabled: bool = False
     #: `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS`: how often the pull runs (design:
-    #: about hourly).
+    #: about hourly), for both switches.
     notebook_reads_interval_seconds: int = Field(default=3_600, ge=300, le=86_400)
     #: `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S`: one pull run's wall-clock budget, so
     #: it never holds the notebook lock long enough to starve the delivery step.
@@ -2079,13 +2085,13 @@ class Settings(StrictModel):
 
     def _check_notebook_reads(self) -> None:
         """WP-RMNT-1: the delivery step's credential and workspace when the pull is on."""
-        if not self.notebook_reads_enabled:
+        if not (self.notebook_reads_enabled or self.report_notebook_reads_enabled):
             return
         config = self.meeting_notebooks_rmapi_config
         if not config or not config.startswith("/") or "\x00" in config:
             raise SettingsError(
-                "MY_PA_NOTEBOOK_READS_ENABLED needs MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG "
-                "as an absolute path"
+                "MY_PA_NOTEBOOK_READS_ENABLED and MY_PA_REPORT_NOTEBOOK_READS_ENABLED need "
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG as an absolute path"
             )
         if self.meeting_notebooks_workspace_id not in {
             workspace.workspace_id for workspace in self.files_workspace_configs()

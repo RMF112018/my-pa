@@ -3,11 +3,13 @@
 # credential, fonts, tmpfs, memory and read-write workspace are that file's.
 # Runbook: ops/runbooks/daily-report-notebook.md. Not a secret.
 # UNEXECUTED / OPERATOR-GATED: nothing here has been run.
-# The step stays OFF until the operator fills in and uncomments all four lines.
+# The step stays OFF until the operator fills in and uncomments all four lines. Reading the
+# handwriting has its own switch, the second line (meeting-notebook-reads.md section 10).
 services:
   my-pa-cycle-scheduler:
     environment:
       MY_PA_REPORT_NOTEBOOKS_ENABLED: "false"
+      MY_PA_REPORT_NOTEBOOK_READS_ENABLED: "false"
 #      MY_PA_REPORT_NOTEBOOKS_ENABLED: "true"
 #      MY_PA_REPORT_NOTEBOOKS_FIRST_DAY: "YYYY-MM-DD"
 #      MY_PA_REPORT_NOTEBOOKS_REMOTE_FOLDER: "/<path>/TBR Daily Notes"

@@ -156,7 +156,8 @@ accept.
     notebook workspace disable this step only, with one
     `meeting_notebooks.disabled` line (reason `fonts_missing` or
     `workspace_misconfigured`), and the rest of the plane runs;
-  - the notebook reads step (`MY_PA_NOTEBOOK_READS_ENABLED`, WP-RMNT-1): every
+  - the notebook reads step (`MY_PA_NOTEBOOK_READS_ENABLED`, WP-RMNT-1, and for the daily
+    report's notebooks `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`): every
     `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS` (default 3600, and at once on
     start), under the notebook lock (`MEETING_NOTEBOOKS_LOCK_KEY`), within
     `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S`, it pulls the delivered notebooks of
@@ -1920,7 +1921,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
-    `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
+    `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`,
+    `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_TRANSCRIPT_RETRY_ENABLED`,
     `MY_PA_ENTITY_LINKS_ENABLED`,
@@ -1946,6 +1948,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.meeting_notebooks_enabled
         or settings.report_notebooks_enabled
         or settings.notebook_reads_enabled
+        or settings.report_notebook_reads_enabled
         or settings.notebook_append_enabled
         or settings.notebook_summary_insert_enabled
         or settings.standup_snapshots_enabled
@@ -2075,9 +2078,9 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 _log_line({"event": "report_notebooks.disabled", "reason": "composition_failed"})
             else:
                 steps.append(report_notebooks_step(daily, local_principal().principal_id))
-        if settings.notebook_reads_enabled:
-            # WP-RMNT-1: after the delivery step, so a due delivery goes first in
-            # a tick; a composition failure disables this step only.
+        if settings.notebook_reads_enabled or settings.report_notebook_reads_enabled:
+            # One pull for both switches. WP-RMNT-1: after the delivery step, so a due
+            # delivery goes first in a tick; a composition failure disables this step only.
             try:
                 pull = notebook_reads_pull(settings, engine, log=_log_line, eager=True)
             except FileWorkspaceRootError:

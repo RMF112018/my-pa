@@ -90,7 +90,8 @@ The daily report's notebook is read by the same step: section 10.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MY_PA_NOTEBOOK_READS_ENABLED` | `false` | The pull step. Needs `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` (absolute) and a configured `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`. |
+| `MY_PA_NOTEBOOK_READS_ENABLED` | `false` | The pull step, for the Meetings' notebooks. Needs `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` (absolute) and a configured `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`. |
+| `MY_PA_REPORT_NOTEBOOK_READS_ENABLED` | `false` | The same step, for the daily report's notebooks (section 10). Needs the same two. |
 | `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS` | `3600` | 300..86400. |
 | `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S` | `60` | 10..600. |
 
@@ -398,10 +399,19 @@ applied and `report_notebook_deliveries` has delivered days.
   morning's `plan` prints the questions, and prints each again until it is settled. Ink wiped
   before it was transcribed makes that read stale: it is never used. A corrected
   transcription of a read already kept is kept too, also when newer ink made the read stale.
-  A question is settled by a lane's answer, or when the owner writes something usable on the
-  same action; a star does not settle it, and whether a wiped note still holds is settled
-  only by "done" or "no longer needed". A question about unread ink ends when the ink is read
-  or wiped; about ink on one row, also as above.
+  A question is settled by a lane's answer, or by what the owner writes, and is asked again
+  each morning until then:
+  * words not understood: by nearly the same words on the same action ("Done?", then "Done").
+    Any other note there leaves the question open, except that "done" or "no longer needed"
+    written in a notebook made after the question was known ends it;
+  * words that a clear note replaced on the row: asked in one report, then no more;
+  * a request to somebody unknown: only by asking somebody for the same thing;
+  * a wiped note: only by "done" or "no longer needed";
+  * unread ink: only when it is read or wiped. Ink beside the rows is read by a note beside
+    them, a row's ink by a note on that row. When a page that could not be read is read, each
+    row with ink and no words gets a question of its own.
+
+  A star settles none of these, except the question about its own ink.
 * **What a note can do.** It is the owner's word and no proof. "Done" on the owner's own
   action takes it off the open list as reported by the owner; on another person's work or on
   an official record (RFI, submittal, permit) it changes no status.
@@ -410,9 +420,11 @@ applied and `report_notebook_deliveries` has delivered days.
 * **Logs.** Counts and closed codes only: `feedback_without_anchors` (the day has no anchors
   file), `feedback_anchors_mismatch` (it is of another PDF), `feedback_files_unavailable` (an
   earlier file could not be read now; tried again), `foreign_document`.
-* **No switch of its own.** Where `MY_PA_NOTEBOOK_READS_ENABLED` is on for Meetings, reading
-  starts with the first delivered daily notebook, and goes on when the delivery is switched
-  off. It shares the Meetings' run budget. Decide on both before the first delivery.
+* **Its own switch.** `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`, default `false`. It needs neither
+  the Meetings' switch nor the delivery to be on, and neither turns it on. Off, no daily
+  notebook is pulled; a read pulled before stays pending, and what is transcribed of it is
+  still exported while the Meetings' pull runs. On, every daily notebook delivered so far is
+  read, also those from before. Both pulls share one step, interval and run budget.
 
 Not shown yet with a real tablet: that `rmapi geta` draws the printed page and the ink where
 the anchors say. Read one real marked page and compare before relying on row binding; until

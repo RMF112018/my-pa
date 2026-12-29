@@ -371,7 +371,9 @@ def test_reconcile_counts_the_exports_of_both_workspaces_once(
     assert mirrored["messages"] == mine["messages"]  # the mirror adds no message
     assert mine["messages_total"] == sum(mine["messages"].values()) > 0
     _, before, _ = reconcile(first, "2000-01-01T00:00:00Z", "20261117-comms.json")
-    assert before["messages"] == {"after_cutoff": mine["messages_total"]}
+    # Imported later, but nothing proves that nobody could read the file before then.
+    assert before["messages"] == {"unproven": mine["messages_total"]}
+    assert before["complete"] is False
     # The new file has no proven moment: its own message is open, never counted as known.
     _, new, raw = reconcile(second, "2100-01-01T00:00:00Z", "mirror-comms.json", "new-comms.json")
     assert new["messages"]["unproven"] == 1

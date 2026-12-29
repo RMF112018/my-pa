@@ -322,6 +322,9 @@ class AsKnown:
     before: datetime
     #: Stored batches by whether they were readable before the cutoff.
     batches: Mapping[str, int]
+    #: The batches of which nobody knows whether they were readable before the cutoff: left
+    #: out, and named, so that a reader can say so. The newest ones when there are many.
+    unproven: tuple[str, ...] = ()
     withheld: tuple[Withheld, ...] = ()
     #: Search, first page only: messages of the range whose earlier text is no longer held.
     text_unavailable: int | None = None
@@ -877,7 +880,12 @@ class _Cutoff:
 
     def as_known(self, **found: object) -> AsKnown:
         batches = _counted(self.of(s).value for s in self.clocks)
-        return replace(AsKnown(self.before, batches), **found)  # type: ignore[arg-type]
+        unproven = sorted(
+            (c for s, c in self.clocks.items() if self.of(s) is Eligibility.UNPROVEN),
+            key=lambda clocks: (clocks.first_seen_at, clocks.snapshot_id),
+        )
+        named = tuple(clocks.snapshot_id for clocks in unproven[-MAX_COVERAGE_ITEMS:])
+        return replace(AsKnown(self.before, batches, named), **found)  # type: ignore[arg-type]
 
 
 def _record_of(
@@ -1848,7 +1856,12 @@ def _as_known(found: AsKnown | None, **parts: object) -> dict[str, object]:
     if found is None:
         return {}
     return {
-        "as_known": {"before": found.before.isoformat(), "batches": dict(found.batches), **parts}
+        "as_known": {
+            "before": found.before.isoformat(),
+            "batches": dict(found.batches),
+            "unproven_batches": list(found.unproven),
+            **parts,
+        }
     }
 
 

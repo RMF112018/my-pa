@@ -290,6 +290,18 @@ def test_a_run_that_never_ended_proves_nothing_until_a_later_one_does(
     assert found == []
     assert answer.as_known is not None
     assert answer.as_known.batches == {"unproven": 1}
+    # It is left out and named, in each of the three answers.
+    (batch,) = answer.as_known.unproven
+    read = mail.reads().read(P, ReadRequest([mail.id_of(1)], known_before=after))
+    asked = CoverageRequest(from_utc=FROM, to_utc=END, known_before=after)
+    for payload in (
+        search_payload(answer),
+        read_payload(read),
+        coverage_payload(mail.reads().coverage(P, asked)),
+    ):
+        block = payload["as_known"]
+        assert isinstance(block, dict)
+        assert block["unproven_batches"] == [batch]
     # The next run finds the batch there: no row twice, and from then on it is proven.
     mail.scene.now = after
     mail.scene.backfill()
@@ -298,7 +310,9 @@ def test_a_run_that_never_ended_proves_nothing_until_a_later_one_does(
         k: v for k, v in stored.items() if k.startswith("comm")
     }
     assert mail.everything(known_before=after)[0] == []
-    assert len(mail.everything(known_before=mail.scene.now)[0]) == 3
+    found, answer = mail.everything(known_before=mail.scene.now)
+    assert answer.as_known is not None
+    assert (len(found), answer.as_known.unproven) == (3, ())
 
 
 def test_a_corrected_body_never_replaces_the_stored_one(mail: Mail) -> None:

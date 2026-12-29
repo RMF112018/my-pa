@@ -40,6 +40,11 @@ bounded, tokens, URLs, addresses and the call's own paths removed;
 WP-RMNT-2b). A notebook never opened on the tablet is `notebook_unopened`:
 quiet like `no_ink`, and not downloaded again until its cloud identity moves.
 
+**The daily report's notebook** goes the same way (`daily_notebook_feedback`): it is
+found in its own delivery ledger, by document id and PDF digest, over its whole
+life; only pages with new ink are put before a client; and its transcription is
+also kept as notes tied to the printed actions. Nothing is written into it.
+
 **The capabilities** (design T2) are the three `*_payload` functions below:
 `pending` lists pending reads; `pages` answers up to 4 ink pages, each with its
 PNG (base64; the MCP transport turns each into an image content block), its
@@ -59,10 +64,17 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Final, Protocol
 from zoneinfo import ZoneInfo
 
+from my_pa.application.daily_notebook_feedback import (
+    RECENT_NOTEBOOKS,
+    changed_pages,
+    feedback_name,
+    feedback_of,
+    located,
+)
 from my_pa.application.errors import (
     ConflictError,
     InvalidRequestError,
@@ -98,6 +110,7 @@ from my_pa.domain.meeting.notebook_reads import (
     transcription_markdown,
     validate_transcription,
 )
+from my_pa.domain.reports.daily_feedback import ANCHORS_NAME, AnchorsError
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
@@ -129,6 +142,8 @@ MAX_EXPORTS_PER_RUN: Final = 10
 _MAX_MEMBER_BYTES: Final = 100_000_000
 _MAX_MEMBERS: Final = 5_000
 _MAX_ARCHIVE_BYTES: Final = 300_000_000
+#: The largest anchors or feedback file it reads back.
+_MAX_JSON_BYTES: Final = 4_000_000
 #: The most transcriptions one read keeps (a replay of the same content is free).
 MAX_TRANSCRIPTIONS_PER_READ: Final = 20
 #: Page-copy outcomes worth retrying on a later run (a full quota or a read-only
@@ -154,6 +169,11 @@ class NotebookReadStore(Protocol):
     def due_notebooks(
         self, principal_id: str, *, ended_after: datetime, ended_before: datetime, limit: int
     ) -> tuple[DueNotebook, ...]: ...
+    def due_reports(self, principal_id: str) -> tuple[DueNotebook, ...]: ...
+    def report_pdf_sha256(self, principal_id: str, day: date) -> str | None: ...
+    def read_before(
+        self, principal_id: str, remote_path: str
+    ) -> tuple[NotebookReadRecord, ...]: ...
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
     def current_read(self, principal_id: str, remote_path: str) -> NotebookReadRecord | None: ...
     def latest_version(self, principal_id: str, remote_path: str) -> int: ...
@@ -221,6 +241,10 @@ class NotebookPageRenderer(Protocol):
     def page_count(self, pdf: bytes) -> int: ...
     def render_pages(self, pdf: bytes, positions: Sequence[int]) -> tuple[PageImage, ...]: ...
     def typed_text(self, pdf: bytes | None, pdf_index: int | None) -> str: ...
+    def page_png(self, pdf: bytes, position: int, long_side: int) -> bytes: ...
+    def compare_pages(
+        self, before: bytes, after: bytes, printed: bool
+    ) -> tuple[tuple[float, float], ...] | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +259,8 @@ class NotebookReadSettings:
     window: timedelta = timedelta(days=7)
     #: One run's wall-clock budget (the delivery step's runs are not starved).
     run_budget: timedelta = timedelta(seconds=60)
+    #: Where the daily report keeps each day's files; `None`: its notebooks are not read.
+    days_root: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +348,8 @@ class NotebookReadsPull:
         #: the least recently checked notebooks go first.
         self._seen: dict[str, RemoteDocument] = {}
         self._checked: dict[str, float] = {}
+        #: What was last logged of each daily notebook: an old one says a thing once.
+        self._told: dict[str, str] = {}
         #: The paths whose last download was a never-opened notebook (WP-RMNT-2b).
         self._unopened: set[str] = set()
 
@@ -341,7 +369,14 @@ class NotebookReadsPull:
                 ended_before=now - self._settings.after_end,
                 limit=MAX_NOTEBOOKS_PER_RUN,
             )
-        ordered = sorted(due, key=lambda notebook: self._checked.get(notebook.remote_path, 0.0))
+            reports = () if self._settings.days_root is None else store.due_reports(principal_id)
+
+        def longest_ago(notebook: DueNotebook) -> float:
+            return self._checked.get(notebook.remote_path, 0.0)
+
+        # An older daily notebook is read as long as it exists, but never before today's.
+        ordered = sorted((*due, *reports[:RECENT_NOTEBOOKS]), key=longest_ago)
+        ordered += sorted(reports[RECENT_NOTEBOOKS:], key=longest_ago)[:RECENT_NOTEBOOKS]
         counts: dict[str, int] = {}
         if ordered and self._pull is None:
             return PullReport(due=len(ordered), counts={"puller_unconfigured": 1})
@@ -372,6 +407,9 @@ class NotebookReadsPull:
             return PullOutcome(remote_path, "puller_unconfigured")
         with self._sessions() as store:
             meeting = store.meeting(principal_id, meeting_id)
+            daily = {one.remote_path for one in store.due_reports(principal_id)}
+        if remote_path in daily:
+            return PullOutcome(remote_path, "not_a_meeting")
         if meeting is None:
             return PullOutcome(remote_path, "not_found")
         notebook = replace(meeting, remote_path=remote_path)
@@ -392,11 +430,22 @@ class NotebookReadsPull:
             outcome = PullOutcome(notebook.remote_path, error.code)
         except Exception as error:
             outcome = PullOutcome(notebook.remote_path, _store_error_code(error))
-        if outcome.code not in _QUIET:
+        again = (
+            notebook.operating_date is not None
+            and outcome.code != "pulled"
+            and self._told.get(notebook.remote_path) == outcome.code
+        )
+        self._told[notebook.remote_path] = outcome.code
+        if outcome.code not in _QUIET and not again:
             self._log(
                 {
                     "event": "notebook_reads.notebook",
                     "meeting_id": notebook.meeting_id,
+                    **(
+                        {"operating_date": notebook.operating_date.isoformat()}
+                        if notebook.operating_date
+                        else {}
+                    ),
                     "outcome": outcome.code,
                     "version": outcome.version,
                     # rmapi's redacted excerpt (WP-RMNT-2b), only on an rmapi failure.
@@ -418,9 +467,14 @@ class NotebookReadsPull:
         first = pull.stat(path)
         if first is None:
             return PullOutcome(path, "missing")
+        daily = notebook.operating_date is not None
+        if daily and first.document_id != notebook.document_id:
+            # A document of that name that is not the one delivered: never read.
+            return PullOutcome(path, "foreign_document")
         with self._sessions() as store:
             current = store.current_read(principal_id, path)
             own_pages = store.own_page_ids(principal_id, path)
+            history = store.read_before(principal_id, path) if daily else ()
         if not force:
             if current is not None and _same_identity(
                 first, current.document_id, current.remote_modified_client
@@ -451,8 +505,13 @@ class NotebookReadsPull:
             self._unopened.add(path)
             return PullOutcome(path, "notebook_unopened")
         self._unopened.discard(path)
-        if not ink.ink_pages:
+        base_pdf = members.get(ink.pdf_member) if ink.pdf_member else None
+        if daily and hashlib.sha256(base_pdf or b"").hexdigest() != notebook.pdf_sha256:
+            return PullOutcome(path, "foreign_document")
+        if not ink.ink_pages and not history:
             self._seen[path] = first
+            if daily and current is not None:
+                self._wiped(principal_id, current)
             return PullOutcome(path, "no_ink")
         if len(ink.ink_pages) > MAX_INK_PAGES:
             return PullOutcome(path, "too_many_ink_pages")
@@ -471,6 +530,24 @@ class NotebookReadsPull:
                     self._clock(),
                 )
             return PullOutcome(path, "unchanged", current.read_id, current.version)
+        wanted = changed_pages(ink, history) if daily else ink.ink_pages
+        if not wanted:
+            # Pages came, went or moved; everything written on them has been read.
+            if daily and current is not None and current.exported_transcription_id is None:
+                self._wiped(principal_id, current)
+                self._seen[path] = first
+            elif current is not None:
+                with self._sessions() as store:
+                    store.touch_remote(
+                        principal_id,
+                        current.read_id,
+                        first.document_id,
+                        first.modified_client,
+                        self._clock(),
+                    )
+            else:
+                self._seen[path] = first
+            return PullOutcome(path, "no_new_ink")
         annotations = pull.annotations(path)
         if self._renderer.page_count(annotations) != len(ink.pages):
             return PullOutcome(path, "page_count_mismatch")
@@ -481,13 +558,12 @@ class NotebookReadsPull:
             and second.version == first.version
         ):
             return PullOutcome(path, "changed_during_pull")
-        base_pdf = members.get(ink.pdf_member) if ink.pdf_member else None
         # The annotations PDF has every page as the tablet shows it; a read's
         # page numbers are the user's (equal unless my-pa inserted pages).
-        tablet = [ink.tablet_position(position) for position in ink.ink_pages]
+        tablet = [ink.tablet_position(position) for position in wanted]
         images = self._renderer.render_pages(annotations, tablet)
         read_pages = []
-        for position, image in zip(ink.ink_pages, images, strict=True):
+        for position, image in zip(wanted, images, strict=True):
             typed = self._renderer.typed_text(base_pdf, ink.at(position).pdf_index)
             read_pages.append(
                 NotebookReadPage(
@@ -499,6 +575,17 @@ class NotebookReadsPull:
                     typed_text=typed,
                     heading=heading_of(typed),
                 )
+            )
+        daily_pages = None
+        if daily and base_pdf is not None:
+            pdf = base_pdf
+            daily_pages = located(
+                ink,
+                images,
+                wanted,
+                printed=lambda number, long_side: self._renderer.page_png(pdf, number, long_side),
+                before=lambda page_id: self._last_image(principal_id, history, page_id),
+                compare=self._renderer.compare_pages,
             )
         now = self._clock()
         name = path.rpartition("/")[2]
@@ -513,7 +600,7 @@ class NotebookReadsPull:
                 status=NotebookReadStatus.PENDING,
                 reason_code=None,
                 ink_set_sha256=ink.sha256,
-                ink_pages=ink.ink_pages,
+                ink_pages=wanted,
                 page_count=len(ink.pages),
                 document_id=first.document_id,
                 remote_modified_client=first.modified_client,
@@ -522,6 +609,8 @@ class NotebookReadsPull:
                 exported_transcription_id=None,
                 created_at=now,
                 updated_at=now,
+                operating_date=notebook.operating_date,
+                daily_pages=daily_pages,
             )
             store.insert_read(principal_id, record, read_pages)
         folder = self._folder(notebook.start_at, notebook.timezone_name, name, version)
@@ -530,6 +619,29 @@ class NotebookReadsPull:
             with self._sessions() as store:
                 store.set_nas_folder(principal_id, record.read_id, folder, self._clock())
         return PullOutcome(path, "pulled", record.read_id, version)
+
+    def _wiped(self, principal_id: str, read: NotebookReadRecord) -> None:
+        """What this read holds was taken off the page before anybody used it: never use it."""
+        with self._sessions() as store:
+            store.set_status(
+                principal_id,
+                read.read_id,
+                NotebookReadStatus.STALE,
+                self._clock(),
+                expected=(NotebookReadStatus.PENDING, NotebookReadStatus.TRANSCRIBED),
+            )
+
+    def _last_image(
+        self, principal_id: str, history: Sequence[NotebookReadRecord], page_id: str
+    ) -> bytes | None:
+        """The image of a page as it was last read."""
+        for read in history:
+            for page in read.daily_pages or ():
+                if page["page_id"] == page_id:
+                    with self._sessions() as store:
+                        stored = store.pages(principal_id, read.read_id, (page["page"],))
+                    return stored[0].png if stored else None
+        return None
 
     # ---- the NAS copy ---------------------------------------------------------------
 
@@ -591,6 +703,9 @@ class NotebookReadsPull:
                 )
 
     def _export_folder(self, read: NotebookReadRecord) -> str:
+        if read.operating_date is not None:
+            day = f"{ANNOTATED_FOLDER}/{read.operating_date.isoformat()}"
+            return read.nas_folder or f"{day}/{read.notebook_name}/v{read.version}"
         return read.nas_folder or self._folder(
             read.meeting_start_at or read.created_at, None, read.notebook_name, read.version
         )
@@ -632,9 +747,71 @@ class NotebookReadsPull:
             code = self._write_once(principal_id, path, data)
             if code not in ("nas_written", "nas_unchanged"):
                 return code
+        if read.operating_date is not None:
+            code = self._export_feedback(principal_id, read, read.operating_date, latest)
+            if code not in ("nas_written", "nas_unchanged"):
+                return code
         with self._sessions() as store:
             store.mark_exported(principal_id, read.read_id, latest.transcription_id, self._clock())
         return "exported"
+
+    def _export_feedback(
+        self,
+        principal_id: str,
+        read: NotebookReadRecord,
+        day: date,
+        transcription: NotebookTranscriptionRecord,
+    ) -> str:
+        """The daily notebook's notes, tied to the printed actions (`daily_notebook_feedback`)."""
+        with self._sessions() as store:
+            stored = store.pages(principal_id, read.read_id, read.ink_pages)
+            history = store.read_before(principal_id, read.remote_path)
+            delivered = store.report_pdf_sha256(principal_id, day)
+        name = f"{self._settings.days_root}/{day.isoformat()}/{ANCHORS_NAME}"
+        try:
+            anchors = self._read_file(name)
+            earlier = [
+                data
+                for before in history
+                if before.exported_transcription_id is not None
+                and before.version <= read.version
+                and (
+                    data := self._read_file(
+                        f"{self._export_folder(before)}/"
+                        f"{feedback_name(before.exported_transcription_id)}"
+                    )
+                )
+                is not None
+            ]
+        except FilesRefusal:
+            return "feedback_files_unavailable"  # written once: not without what stood there
+        if anchors is None or delivered is None:
+            return "feedback_without_anchors"
+        try:
+            said = feedback_of(
+                read, transcription, stored, anchors=anchors, pdf_sha256=delivered, earlier=earlier
+            )
+        except AnchorsError:
+            return "feedback_anchors_mismatch"
+        path = f"{self._export_folder(read)}/{feedback_name(transcription.transcription_id)}"
+        return self._write_once(principal_id, path, said)
+
+    def _read_file(self, path: str) -> bytes | None:
+        """One workspace file whole, or `None` when it is not there."""
+        store = self._stores(self._settings.workspace_id)
+        try:
+            entry = store.stat(path)
+            if entry.size is None or entry.size > _MAX_JSON_BYTES:
+                return None
+            reader = store.open_download(path, expected_version=entry.version)
+        except FilesRefusal as refusal:
+            if refusal.reason is FilesReason.NOT_FOUND:
+                return None
+            raise
+        try:
+            return b"".join(reader.read_range(0, entry.size))
+        finally:
+            reader.close()
 
     def _write_once(self, principal_id: str, path: str, data: bytes) -> str:
         """Create `path` with `data`; an existing equal file is fine; never overwrite."""
@@ -694,6 +871,11 @@ def _read_summary(read: NotebookReadRecord) -> dict[str, object]:
         "page_count": read.page_count,
         "status": read.status.value,
         "pulled_at": read.created_at.isoformat(),
+        **(
+            {}
+            if read.operating_date is None
+            else {"daily_report": {"operating_date": read.operating_date.isoformat()}}
+        ),
     }
 
 

@@ -7,6 +7,8 @@ pdfium only, confined to this subtree like the rest of the notebook renderer:
   1600 px, falling back to 1280 and 1024 when a page would exceed the
   per-page byte cap. The PNG encoding is this module's own (stdlib `zlib`,
   deterministic), so Pillow is not imported.
+* `compare_pages` says where two images of one page differ (`page_png` makes the image of
+  the page as printed): the daily report's notebook ties ink to the row it stands on.
 * `typed_text` extracts the text of one page of the document's own PDF (the
   typed notebook my-pa built), the context a client reads the handwriting
   against. A page without a PDF page (inserted on the tablet) has none.
@@ -22,18 +24,22 @@ from typing import Any, Final
 
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT
 from my_pa.domain.meeting.notebook_reads import (
     MAX_PAGE_PNG_BYTES,
     MAX_TYPED_TEXT,
     PAGE_LONG_SIDES,
     PageImage,
 )
+from my_pa.domain.reports.daily_feedback import ink_bands
 
 __all__ = [
     "PageImageError",
     "PdfiumNotebookPages",
+    "compare_pages",
     "grayscale_png",
     "page_count",
+    "page_png",
     "render_pages",
     "typed_text",
 ]
@@ -150,6 +156,52 @@ def render_pages(pdf: bytes, positions: Sequence[int]) -> tuple[PageImage, ...]:
     return tuple(images)
 
 
+def page_png(pdf: bytes, position: int, long_side: int) -> bytes:
+    """One page at exactly this size, to compare with another image of it."""
+    with _document(pdf) as document:
+        if not 1 <= position <= len(document):
+            raise PageImageError("page_missing")
+        page = document[position - 1]
+        try:
+            return _render(page, long_side)[0]
+        finally:
+            page.close()
+
+
+def _pixels(png: bytes) -> tuple[bytes, int, int]:
+    """The pixels of a PNG that `grayscale_png` made."""
+    width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    size = int.from_bytes(png[33:37], "big")
+    raw = zlib.decompress(png[41 : 41 + size])
+    if len(raw) != (width + 1) * height:
+        raise PageImageError("raster_invalid")
+    lines = (raw[row * (width + 1) + 1 : (row + 1) * (width + 1)] for row in range(height))
+    return b"".join(lines), width, height
+
+
+#: The share of a page, from its top and its bottom, that holds the running header and the
+#: footer. Handwriting changes one of them; an image that is not in register changes both.
+_HEADER: Final = 0.075
+_FOOTER: Final = 0.035
+
+
+def compare_pages(
+    before: bytes, after: bytes, printed: bool
+) -> tuple[tuple[float, float], ...] | None:
+    """Where `after` has other marks than `before`, in points; `None`: it cannot be told."""
+    first, width, height = _pixels(before)
+    second, other_width, other_height = _pixels(after)
+    if (width, height) != (other_width, other_height):
+        return None
+    bands = ink_bands(first, second, width=width, height=height, page_height=PAGE_HEIGHT)
+    if printed:
+        header = any(top > PAGE_HEIGHT * (1 - _HEADER) for top, _ in bands)
+        footer = any(bottom < PAGE_HEIGHT * _FOOTER for _, bottom in bands)
+        if header and footer:
+            return None
+    return bands
+
+
 def typed_text(pdf: bytes | None, pdf_index: int | None) -> str:
     """The typed text of page `pdf_index` (0-based) of `pdf`, bounded; empty when none."""
     if pdf is None or pdf_index is None:
@@ -175,13 +227,21 @@ def typed_text(pdf: bytes | None, pdf_index: int | None) -> str:
 
 
 class PdfiumNotebookPages:
-    """The three functions above as the application's page renderer port."""
+    """The functions above as the application's page renderer port."""
 
     def page_count(self, pdf: bytes) -> int:
         return page_count(pdf)
 
     def render_pages(self, pdf: bytes, positions: Sequence[int]) -> tuple[PageImage, ...]:
         return render_pages(pdf, positions)
+
+    def page_png(self, pdf: bytes, position: int, long_side: int) -> bytes:
+        return page_png(pdf, position, long_side)
+
+    def compare_pages(
+        self, before: bytes, after: bytes, printed: bool
+    ) -> tuple[tuple[float, float], ...] | None:
+        return compare_pages(before, after, printed)
 
     def typed_text(self, pdf: bytes | None, pdf_index: int | None) -> str:
         return typed_text(pdf, pdf_index)

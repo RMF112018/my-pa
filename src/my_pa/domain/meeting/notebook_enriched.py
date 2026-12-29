@@ -588,6 +588,9 @@ class _Pages:
     def begin(self, block: Block) -> None:
         """Called before each block is laid."""
 
+    def laid_row(self, index: int, top: float) -> None:
+        """Called after each row of a table, or each part of a long one, is drawn."""
+
     def values_below(self, block: Block) -> bool:
         """Whether a drawn chart is followed by its table."""
         return True
@@ -773,7 +776,9 @@ class _Pages:
                     name = nb.truncate(self.section, Font.BOLD, 9.5, room, self.measure)
                     self.write(f"{name} (continued)", size=9.5, bold=True)
                     self.row(header, widths, sides, 0.89)
+                top = self.y
                 self.row(part, widths, sides, 0.96 if index % 2 else None)
+                self.laid_row(index, top)
         self.y -= 8
 
     # ---- metrics and charts

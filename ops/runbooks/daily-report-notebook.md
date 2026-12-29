@@ -11,8 +11,8 @@ path can send mail.
 
 | Who | What |
 | --- | --- |
-| Synthesis (scheduled task) | writes the day's structured projection (`tbr-daily-projection/1.0`) |
-| Producer (scheduled task) | runs the kit (section 4) on it, publishes one native report, then the manifest, then `READY.json` |
+| Synthesis (scheduled task) | writes the day's accountability document (`tbr-daily-accountability/1.0`): obligations, candidate inventory, threads, answers to notes, 13 Pulse measures, detail sections |
+| Producer (scheduled task) | runs the kit (section 4): `plan` makes the next action register and the projection, `body` the report, `ready` the manifest and `READY.json` |
 | `cycles` plane, step `report_notebooks` | admits, draws, uploads, reads back, writes `DELIVERY.json` |
 
 The step admits a day only when every one of these holds; anything else is a **hold** with a
@@ -29,6 +29,25 @@ closed reason, and nothing is sent:
 * The cloud folder exists once, with the configured document ID.
 
 There is no fallback: no plain layout, no dropped chart, no other folder, no e-mail.
+
+### The opening
+
+The notebook opens with one or two pages: **My day** (what the owner must do, and whom the
+owner owes a response) and **Team and issues requiring intervention** (what each named
+person owes, issues, waiting and what to verify). There is no cover and no index before them.
+Page 1 is always the owner's own; a quiet day needs only that page.
+
+| Tier | Meaning | Place |
+| --- | --- | --- |
+| P0 | needs a decision or a check now, with the evidence for "now" | opening, never grouped |
+| P1 | overdue, due today, or "Act today (recommended)" with its reason | opening; past two pages, grouped with exact counts and numbers |
+| P2 | due within 3 working days | detail and register |
+| P3 | everything else | register |
+
+Each action has one printed number for the whole edition and one home. What is grouped
+stands row by row in **Today's additional actions**, directly after the opening. If even
+the P0 rows do not fit, `plan` refuses with `opening_does_not_fit`; text is never made
+smaller and nothing is left out.
 
 ## 2. What it never does
 
@@ -72,6 +91,21 @@ Zero or more than one folder of that name: stop, and settle it on the tablet fir
 python scripts/build_daily_brief_kit.py --out kit.zip --fonts FONT_DIR --revision COMMIT
 ```
 
+Each morning, in this order:
+
+```text
+python daily_brief_producer.py plan DAY --accountability SYNTHESIS.json --register PRIOR_REGISTER.json --feedback FILE --out DIR
+python daily_brief_producer.py body DAY --projection DIR/PROJECTION.json --run-id RUN --out DIR
+python daily_brief_producer.py ready DAY --facts FACTS.json --preflight DIR/PREFLIGHT.json --root DAYS/DAY --out DIR
+```
+
+`--register` is the data of the action register's **current** version; `REGISTER.json` is
+saved with My PA's own update from exactly that version, so a register changed in between is
+a conflict and not overwritten. Give `--feedback` once for **every** `feedback-*.json` under
+`My PA/Notebooks/Annotated/*/TBR Daily Executive Briefing*/`, of all days: a note already used is known
+by its key and does nothing twice. The accountability document must answer each new note
+(`confirms`, `contradicts` or `no_evidence`); an unanswered one refuses the day.
+
 The zip is reproducible and holds only the composer, gate, layout, renderer, two fonts and
 `daily_brief_producer.py`. **Build it from the commit that is deployed**: another composer or
 layout is held as `another_renderer` or `not_the_preflight`. The producer's sandbox needs
@@ -81,6 +115,9 @@ Python 3.12, `reportlab` and `pypdfium2`; that must be shown on a trial before a
 
 `5f0c8d2b7a61` (down `8b3d5f1e9c27`) creates `knowledge.report_notebook_deliveries`, one row
 per operating day. Its downgrade refuses while a row exists.
+
+`c7e2a94d1f36` lets a notebook read belong to a delivered day (`meeting-notebook-reads.md`
+section 10). Its parent and identifier are provisional until integration.
 
 ## 6. Operator CLI
 

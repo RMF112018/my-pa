@@ -4,10 +4,17 @@
 It has no network, no credential and no sender. The producer publishes the report and the
 files itself with My PA; this makes the exact bytes, and refuses what the worker would.
 
+    python daily_brief_producer.py plan 2027-02-09 --accountability SYNTHESIS.json \
+        --register PRIOR_REGISTER.json [--feedback FILE ...] [--limited] --out DIR
     python daily_brief_producer.py body 2027-02-09 --projection PROJECTION.json \
         --run-id RUN [--limitation TEXT ...] --out DIR
     python daily_brief_producer.py ready 2027-02-09 --facts FACTS.json \
         --preflight PREFLIGHT.json --root DAYS/2027-02-09 --out DIR
+
+`plan` puts what the synthesis found and what the owner wrote in earlier notebooks on the
+previous action register. It writes REGISTER.json (the next register's data, for My PA's own
+version-checked update), PROJECTION.json, and PLAN.json (each action's number, tier and home,
+and what each note led to).
 
 `body` writes BODY.md and DATA.json (the `mixed` report's two parts), NOTEBOOK.pdf (for the
 producer's own look; it is not published) and PREFLIGHT.json. `ready` takes the published
@@ -32,6 +39,10 @@ sys.path.insert(0, str(HERE))
 
 from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH  # noqa: E402
 from my_pa.domain.meeting.notebook_enriched import ContentHoldError  # noqa: E402
+from my_pa.domain.reports.daily_accountability import (  # noqa: E402
+    AccountabilityError,
+    register_document,
+)
 from my_pa.domain.reports.daily_brief import (  # noqa: E402
     DailyBriefHold,
     FileRef,
@@ -43,6 +54,7 @@ from my_pa.domain.reports.daily_brief import (  # noqa: E402
     check_placed,
     client_intent_id,
     manifest_document,
+    next_day,
     notebook_of,
     ready_document,
     report_data,
@@ -55,6 +67,7 @@ from my_pa.domain.reports.daily_brief_notebook import (  # noqa: E402
     layout_sha256,
     missing_words,
 )
+from my_pa.domain.reports.daily_feedback import AnchorsError  # noqa: E402
 from my_pa.infrastructure.meeting_notebooks.render import (  # noqa: E402
     NotebookPdf,
     locate_fonts,
@@ -71,13 +84,42 @@ def _write(folder: Path, name: str, data: bytes) -> None:
         out.write(data)
 
 
-def body(args: argparse.Namespace) -> dict[str, Any]:
-    raw = args.projection.read_bytes()
-    composed = compose(strict_json(raw, "projection_unreadable"), day=args.day)
+def _renderer(args: argparse.Namespace) -> NotebookPdf:
     fonts = locate_fonts(str(args.fonts or HERE / "fonts"))
     if fonts is None:
         raise DailyBriefHold("fonts_missing")
-    renderer = NotebookPdf(fonts)
+    return NotebookPdf(fonts)
+
+
+def plan(args: argparse.Namespace) -> dict[str, Any]:
+    register, made = next_day(
+        args.day,
+        strict_json(args.accountability.read_bytes(), "accountability_unreadable"),
+        prior=strict_json(args.register.read_bytes(), "register_unreadable"),
+        feedback=[path.read_bytes() for path in args.feedback],
+        measure=_renderer(args).measure,
+        limited=args.limited,
+    )
+    said = {
+        "numbers": dict(made.numbers),
+        "tiers": dict(made.tiers),
+        "homes": {name: list(home) for name, home in made.homes.items()},
+        "notes": [asdict(outcome) for outcome in register.outcomes],
+        "asked": [asdict(outcome) for outcome in register.asked],
+        "next_day": list(register.next_day),
+        "not_taken_up": list(register.not_taken_up),
+    }
+    _write(args.out, "REGISTER.json", canonical(register_document(register)))
+    _write(args.out, "PROJECTION.json", canonical(made.projection))
+    _write(args.out, "PLAN.json", canonical(said))
+    today = sum(tier <= 1 for tier in made.tiers.values())
+    return {"obligations": len(register.items), "today": today, "notes": len(register.outcomes)}
+
+
+def body(args: argparse.Namespace) -> dict[str, Any]:
+    raw = args.projection.read_bytes()
+    composed = compose(strict_json(raw, "projection_unreadable"), day=args.day)
+    renderer = _renderer(args)
     drawn = notebook_of(args.day, composed.body, renderer.measure, limited=bool(args.limitation))
     placed = len(composed.placements)
     check_placed(composed, drawn, limitations=args.limitation, placed=placed)
@@ -91,7 +133,7 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
         args.day,
         run_id=args.run_id,
         projection_sha256=_sha256(raw),
-        placements=[asdict(placement) for placement in composed.placements],
+        composed=composed,
     )
     said = composed.body.encode()
     preflight = {
@@ -175,6 +217,12 @@ def ready(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    first = commands.add_parser("plan")
+    first.add_argument("--accountability", type=Path, required=True)
+    first.add_argument("--register", type=Path, required=True, help="the previous one's data")
+    first.add_argument("--feedback", type=Path, action="append", default=[])
+    first.add_argument("--limited", action="store_true", help="READY will state limitations")
+    first.add_argument("--fonts", type=Path)
     one = commands.add_parser("body")
     one.add_argument("--projection", type=Path, required=True)
     one.add_argument("--run-id", required=True)
@@ -190,14 +238,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     two.add_argument("--preflight", type=Path, required=True, help="what `body` wrote")
     two.add_argument("--root", required=True, help="the day's folder, workspace-relative")
     two.add_argument("--now", type=datetime.fromisoformat, help=argparse.SUPPRESS)
-    for command in (one, two):
+    for command in (first, one, two):
         command.add_argument("day", type=date.fromisoformat)
         command.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        print(json.dumps((body if args.command == "body" else ready)(args), sort_keys=True))
-    except ProjectionError as refused:
+        run = {"plan": plan, "body": body, "ready": ready}[args.command]
+        print(json.dumps(run(args), sort_keys=True))
+    except (ProjectionError, AccountabilityError) as refused:
         print(json.dumps({"refused": refused.code, "where": refused.where}))
+        return 1
+    except AnchorsError:
+        print(json.dumps({"refused": "feedback_unreadable"}))
         return 1
     except (DailyBriefHold, ContentHoldError) as refused:
         print(json.dumps({"refused": refused.code}))

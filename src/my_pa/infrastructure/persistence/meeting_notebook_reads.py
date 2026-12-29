@@ -1,7 +1,8 @@
 """The notebook reads, their pages and transcriptions (WP-RMNT-1), on one connection.
 
 Reads `meeting_notebook_deliveries` and `meetings` (the delivered notebooks of
-Meetings that ended inside the pull window) and reads and writes
+Meetings that ended inside the pull window) and `report_notebook_deliveries` (the
+daily report's), and reads and writes
 `meeting_notebook_reads`, `meeting_notebook_read_pages` and
 `meeting_notebook_transcriptions`, the three tables this plane owns. It never
 commits: the caller's `engine.begin()` is the transaction.
@@ -15,10 +16,10 @@ every INSERT `_bound` over `principal_bound_values`, and each join
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 
-from sqlalchemy import ColumnElement, Table, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, Table, and_, func, null, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from my_pa.domain.meeting.notebook_reads import (
@@ -44,6 +45,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_notebook_writes,
     meeting_transcripts,
     meetings,
+    report_notebook_deliveries,
 )
 
 __all__ = ["SqlNotebookReadStore"]
@@ -53,6 +55,7 @@ writes = meeting_notebook_writes
 pages = meeting_notebook_read_pages
 transcriptions = meeting_notebook_transcriptions
 deliveries = meeting_notebook_deliveries
+reports = report_notebook_deliveries
 
 
 def _mine(table: Table, principal_id: str) -> ColumnElement[bool]:
@@ -90,6 +93,8 @@ def _read(row: RowMapping) -> NotebookReadRecord:
         appended_transcription_id=row["appended_transcription_id"],
         appended_first_page=row["appended_first_page"],
         appended_page_count=row["appended_page_count"],
+        operating_date=row["operating_date"],
+        daily_pages=row["daily_pages"],
     )
 
 
@@ -175,6 +180,55 @@ class SqlNotebookReadStore:
             )
             for row in rows
         )
+
+    def due_reports(self, principal_id: str) -> tuple[DueNotebook, ...]:
+        """Every delivered notebook of the daily report, newest day first."""
+        rows = self._connection.execute(
+            select(reports)
+            .where(_mine(reports, principal_id), reports.c.status == "delivered")
+            .order_by(reports.c.operating_date.desc())
+        ).mappings()
+        found = []
+        for row in rows:
+            noon = datetime.combine(row["operating_date"], time(17), UTC)
+            found.append(
+                DueNotebook(
+                    meeting_id=None,
+                    remote_path=row["remote_path"],
+                    title=row["remote_path"].rpartition("/")[2],
+                    start_at=noon,
+                    end_at=noon,
+                    timezone_name=None,
+                    operating_date=row["operating_date"],
+                    document_id=row["remote_id"],
+                    pdf_sha256=row["pdf_sha256"],
+                )
+            )
+        return tuple(found)
+
+    def report_pdf_sha256(self, principal_id: str, day: date) -> str | None:
+        """The digest of the PDF that was delivered for `day`."""
+        found = self._connection.execute(
+            select(reports.c.pdf_sha256).where(
+                _mine(reports, principal_id),
+                reports.c.operating_date == day,
+                reports.c.status == "delivered",
+            )
+        ).scalar_one_or_none()
+        return None if found is None else str(found)
+
+    def read_before(self, principal_id: str, remote_path: str) -> tuple[NotebookReadRecord, ...]:
+        """The reads of a notebook whose transcription was kept, newest first."""
+        rows = self._connection.execute(
+            select(reads)
+            .where(
+                _mine(reads, principal_id),
+                reads.c.remote_path == remote_path,
+                reads.c.exported_transcription_id.is_not(None),
+            )
+            .order_by(reads.c.version.desc())
+        ).mappings()
+        return tuple(_read(row) for row in rows)
 
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None:
         """One Meeting of the Principal as a notebook to pull (no path yet)."""
@@ -266,6 +320,9 @@ class SqlNotebookReadStore:
             "annotations_sha256": record.annotations_sha256,
             "nas_folder": record.nas_folder,
             "exported_transcription_id": None,
+            "source_kind": "meeting" if record.operating_date is None else "daily_report",
+            "operating_date": record.operating_date,
+            "daily_pages": null() if record.daily_pages is None else list(record.daily_pages),
             "created_at": record.created_at,
             "updated_at": record.updated_at,
         }
@@ -373,7 +430,8 @@ class SqlNotebookReadStore:
         """Non-stale reads whose page copy or newest transcription is not on the NAS yet.
 
         A read whose page copy was refused for good (`nas_refusal`) is due only
-        for a transcription. Least recently tried first, so a read that keeps
+        for a transcription. A stale read of a daily notebook is due for one thing: a
+        correction of what was already kept of it. Least recently tried first, so a read that keeps
         failing rotates behind the others instead of holding the head.
         """
         newest = (
@@ -390,7 +448,12 @@ class SqlNotebookReadStore:
             self._reads_with_meeting()
             .where(
                 _mine(reads, principal_id),
-                reads.c.status != NotebookReadStatus.STALE.value,
+                (reads.c.status != NotebookReadStatus.STALE.value)
+                | (
+                    (reads.c.source_kind == "daily_report")
+                    & reads.c.exported_transcription_id.is_not(None)
+                    & (reads.c.exported_transcription_id != newest)
+                ),
                 (reads.c.nas_folder.is_(None) & reads.c.nas_refusal.is_(None))
                 | (
                     newest.is_not(None)
@@ -499,12 +562,13 @@ class SqlNotebookReadStore:
         )
 
     def transcribed_reads(self, principal_id: str, *, limit: int) -> tuple[NotebookReadRecord, ...]:
-        """Reads waiting for the append step, oldest first."""
+        """Reads waiting for the append step, oldest first; never a daily report's."""
         rows = self._connection.execute(
             self._reads_with_meeting()
             .where(
                 _mine(reads, principal_id),
                 reads.c.status == NotebookReadStatus.TRANSCRIBED.value,
+                reads.c.source_kind == "meeting",
             )
             .order_by(reads.c.updated_at, reads.c.read_id)
             .limit(limit)
@@ -636,7 +700,7 @@ class SqlNotebookReadStore:
             meetings.c.start_at.label("meeting_start_at"),
             meetings.c.timezone_name.label("meeting_timezone"),
         ).select_from(
-            reads.join(
+            reads.outerjoin(
                 meetings,
                 and_(
                     matching_partition_criterion(meetings, reads),

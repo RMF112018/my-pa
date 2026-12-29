@@ -24,6 +24,7 @@ from typing import Final
 ROOT: Final = Path(__file__).resolve().parents[1]
 SOURCE: Final = ROOT / "src"
 KIT_MODULES: Final = (
+    "my_pa.domain.reports.daily_accountability",
     "my_pa.domain.reports.daily_brief",
     "my_pa.domain.reports.daily_brief_markdown",
     "my_pa.domain.reports.daily_brief_notebook",

@@ -4,10 +4,14 @@ Pure: no I/O. The body is the enriched Markdown of one exact report version, in 
 codes a Meeting's prep brief uses (`domain.meeting.notebook_enriched`: the grammar, the
 tables, the charts and the page breaking are that module's). What differs is a report's:
 
-* **Page 1**: the same note lines and to-do rows as a Meeting's page 1, and up to ten topics
-  (a Meeting has nine), each with its page. There is no page 2 of notes and no blank page.
-* **Links**: a topic, and every section in the list after the first section, opens its page;
-  the PDF outline names every section.
+* **The opening**: pages 1 and 2 at most say who owes what today (`OPENING`), drawn as the
+  body's own tables. The four topics are a strip across the top of page 1. There is no
+  cover, no dashboard and no list of contents before them. Ruled lines for notes fill what
+  the opening leaves free.
+* **Page references**: a table's last column named `Detail` holds a heading's title in the
+  report, and is drawn as that heading's page, a link. The PDF outline names every section.
+* **Rows**: where every block and every table row lies is kept (`bounds`), so that
+  handwriting can be tied to what it stands on.
 * **Cards and charts**: cards stand three to a row; a chart that prints every one of its
   values is not repeated as a table under it (the report itself keeps the table).
 * **No second-best layout**: whatever a Meeting's notebook would show another way (a chart
@@ -30,10 +34,14 @@ from my_pa.domain.meeting.notebook import Font, Line, Link, Measure, Operation, 
 from my_pa.domain.meeting.notebook_enriched import Block, Brief, ContentHoldError, Topic
 
 __all__ = [
-    "MOST_TOPICS",
+    "DETAIL",
+    "MY_DAY_TOO_LONG",
+    "OPENING",
     "PROFILE",
     "REPORT_TITLE",
+    "TOPICS",
     "Banner",
+    "Bounds",
     "ReportNotebook",
     "build_report_notebook",
     "layout_sha256",
@@ -43,16 +51,30 @@ __all__ = [
 
 REPORT_TITLE: Final = "TBR Daily Executive Briefing"
 #: Names these pages in a READY and a receipt: raise it when this module changes them.
-PROFILE: Final = f"tbr-daily-notebook/1+{coded.CODES_VERSION}"
-MOST_TOPICS: Final = 10
+PROFILE: Final = f"tbr-daily-notebook/2+{coded.CODES_VERSION}"
+OPENING: Final = ("My day", "Team and issues requiring intervention")
+#: The strip of page 1: each question, and the section that answers it.
+TOPICS: Final[Mapping[str, str]] = {
+    "My actions": OPENING[0],
+    "Replies I owe": OPENING[0],
+    "Team": OPENING[1],
+    "Issues": OPENING[1],
+}
+#: The hold when page 1 has no room for all of "My day".
+MY_DAY_TOO_LONG: Final = "my_day_over_one_page"
+#: The name of a table's last column that is drawn as page numbers.
+DETAIL: Final = "Detail"
 
 _X0: Final = nb.LEFT
 _WIDTH: Final = nb.RIGHT - nb.LEFT
 _GAP: Final = 8.0
-#: Page 1's type, largest first: topic, summary, the space under a topic.
-_RAIL_SIZES: Final = ((9.5, 8.5, 9.0), (9.0, 8.25, 7.0), (8.5, 8.0, 5.5))
-_RAIL_LOWEST: Final = 36.0
 _SMALL: Final = 8.0
+#: Page 1's strip: its top, its type, and what stands under it.
+_STRIP_TOP: Final = 617.0
+_STRIP_HEAD, _STRIP_SAID = 9.0, 8.3
+#: Lines for notes: their distance, and the fewest worth drawing.
+_RULE: Final = 17.0
+_LEAST_RULES: Final = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,11 +86,27 @@ class Banner:
 
 
 @dataclass(frozen=True, slots=True)
+class Bounds:
+    """Where one block, or one row of its table, is drawn: a piece for each page it is on."""
+
+    block: int
+    row: int | None
+    page: int
+    top: float
+    bottom: float
+
+
+@dataclass(frozen=True, slots=True)
 class ReportNotebook:
     layout: nb.NotebookLayout
     #: The first and the last page of every block of the body, in the body's order.
     block_pages: tuple[tuple[int, int], ...]
     brief: Brief
+    bounds: tuple[Bounds, ...]
+    #: `(page, top, bottom)` of the ruled lines.
+    notes: tuple[tuple[int, float, float], ...]
+    #: How many pages the opening takes: one or two.
+    opening: int
 
 
 def _hold(code: str) -> NoReturn:
@@ -94,34 +132,96 @@ def _displayed(raw: str, unit: str) -> str:
 
 
 class _ReportPages(coded._Pages):
-    def __init__(self, measure: Measure, sections: Sequence[str], pages: Mapping[str, int]) -> None:
+    def __init__(
+        self, measure: Measure, sections: Sequence[str], pages: Mapping[str, int], *, top: float
+    ) -> None:
         super().__init__(measure)
         self.sections = tuple(sections)
         self.known = pages
+        self.y = top
         self.links: dict[int, list[Link]] = {}
         self.block_pages: list[tuple[int, int]] = []
+        self.bounds: list[Bounds] = []
+        #: The page of every heading, by its title.
+        self.found: dict[str, int] = {}
+        #: How far down each page is filled.
+        self.filled: list[float] = []
         self.last_cards = ""
-        self.begun: tuple[int, int] | None = None
+        self.begun: tuple[int, int, float, Block] | None = None
+        self.detail: Sequence[str] | None = None
 
     # ---- blocks
 
+    def turn(self) -> None:
+        if self.ops:
+            self.filled.append(self.y)
+        elif len(self.pages) == 1:
+            return  # page 1 begins under its strip
+        super().turn()
+
     def begin(self, block: Block) -> None:
+        before = self.begun
         self.end()
-        second = self.sections[1:2]
-        if block.kind == "heading" and block.level == 2 and (block.text,) == second:
-            self.contents(self.sections[1:])
+        if before is not None and before[3].level == 2 and before[3].text == self.sections[2]:
+            self.contents(self.sections[3:])
         if block.kind != "metrics":
             self.last_cards = ""
-        self.begun = (len(self.pages), len(self.ops))
+        self.begun = (len(self.pages), len(self.ops), self.y, block)
 
     def end(self) -> None:
-        """Notes the pages of the block just laid; page 1 of the notebook is the notes."""
+        """Notes where the block just laid is."""
         if self.begun is None:
             return
-        page, before = self.begun
+        page, before, top, block = self.begun
         here = len(self.pages[page - 1]) > before
-        self.block_pages.append((page + (1 if here else 2), len(self.pages) + 1))
+        first, last = page if here else page + 1, len(self.pages)
+        at = len(self.block_pages)
+        self.block_pages.append((first, last))
+        for number in range(first, last + 1):
+            self.bounds.append(
+                Bounds(
+                    at,
+                    None,
+                    number,
+                    top if number == page else coded._TOP,
+                    self.y if number == last else coded._BOTTOM,
+                )
+            )
+        if block.kind == "heading":
+            self.found[block.text] = first
         self.begun = None
+
+    # ---- tables
+
+    def shown(self, rows: Sequence[Sequence[str]]) -> Sequence[Sequence[str]]:
+        """The rows as drawn: a detail's title is its page."""
+        if rows[0][-1] != DETAIL:
+            return rows
+        drawn = [rows[0]]
+        for row in rows[1:]:
+            page = self.known.get(nb.plain_text(row[-1]), 0)
+            drawn.append((*row[:-1], f"p. {page}" if row[-1] else ""))
+        return drawn
+
+    def widths(self, rows: Sequence[Sequence[str]]) -> list[float]:
+        if rows[0][-1] == DETAIL:
+            # As wide whatever the page is, so that the second drawing is like the first.
+            rows = [rows[0], *((*row[:-1], "p. 000") for row in rows[1:])]
+        return super().widths(rows)
+
+    def table(self, rows: Sequence[Sequence[str]], align: Mapping[str, str]) -> None:
+        drawn = self.shown(rows)
+        self.detail = [row[-1] for row in drawn[1:]] if rows[0][-1] == DETAIL else None
+        self.wide = self.widths(drawn)[-1]
+        super().table(drawn, align)
+
+    def laid_row(self, index: int, top: float) -> None:
+        page = len(self.pages)
+        self.bounds.append(Bounds(len(self.block_pages), index, page, top, self.y))
+        if self.detail is not None and self.detail[index]:
+            target = int(self.detail[index].removeprefix("p. "))
+            link = Link(nb.RIGHT - self.wide, self.y, self.wide, top - self.y, target)
+            self.links.setdefault(page, []).append(link)
 
     def body(self, block: Block, *, x: float = _X0, bar: bool = False) -> None:
         if block.kind == "text" and block.text.startswith("Source: "):
@@ -131,7 +231,8 @@ class _ReportPages(coded._Pages):
 
     def contents(self, sections: Sequence[str]) -> None:
         """The other sections and their pages, two to a line, each a link."""
-        self.y -= 4
+        if not sections:
+            return
         rows = (len(sections) + 1) // 2
         self.reserve(min(20 + 13.0 * rows, coded._ROOM))
         self.write("In this briefing", size=9.5, bold=True, gap=3)
@@ -243,6 +344,8 @@ class _ReportPages(coded._Pages):
             rows = [tiles[at : at + across] for at in range(0, len(tiles), across)]
             title = 0 if block.props["title"] == self.last_cards else 22
             return title + sum(max(map(self.tile_height, row)) + _GAP for row in rows)
+        if block.kind == "table":  # as drawn: a page number, not the title it stands for
+            block = replace(block, rows=tuple(tuple(row) for row in self.shown(block.rows)))
         return super().start_height(block)
 
     def metrics(self, block: Block) -> None:
@@ -358,94 +461,63 @@ def _head(day: date, as_of: str, banner: Banner | None, measure: Measure) -> lis
     ]
 
 
-def _rail(
+def _strip(
     topics: Sequence[tuple[Topic, int]], measure: Measure
-) -> tuple[list[Operation], list[Link]]:
-    """The topics in the largest type they all fit in, each a link; none is ever cut."""
-    for title_size, size, gap in _RAIL_SIZES:
-        ops: list[Operation] = []
-        links: list[Link] = []
-        y = 598.0
-        for topic, page in topics:
-            top = y
-            see = f"p. {page}"
-            ops.append(Line(nb.RAIL_X, y, nb.RIGHT, y, 0.45, nb.GRAY))
-            y -= 2
-            title = nb.wrap(
-                ((nb.plain_text(topic.title), Font.BOLD),),
-                title_size,
-                nb.RAIL_WIDTH - measure(see, Font.BOLD, title_size) - 8,
-                measure,
-            )
-            for index, line in enumerate(title):
-                y -= title_size + 2.2
-                ops.extend(nb._draw_line(line, nb.RAIL_X, y, title_size, nb.INK, measure))
-                if index == 0:
-                    x = nb.RIGHT - measure(see, Font.BOLD, title_size)
-                    ops.append(Text(x, y, see, Font.BOLD, title_size, nb.INK))
-            said = ((nb.plain_text(topic.summary), Font.REGULAR),)
-            for line in nb.wrap(said, size, nb.RAIL_WIDTH, measure):
-                y -= size + 2.3
-                ops.extend(nb._draw_line(line, nb.RAIL_X, y, size, nb.INK, measure))
-            links.append(Link(nb.RAIL_X, y - 3, nb.RAIL_WIDTH, top - y + 3, page))
-            y -= gap
-        if y + gap >= _RAIL_LOWEST:
-            return ops, links
-    _hold("topics_do_not_fit")
+) -> tuple[list[Operation], list[Link], float]:
+    """The four questions side by side, each a link to its answer; and where they end."""
+    width = (_WIDTH - _GAP * (len(topics) - 1)) / len(topics)
+    cells = []
+    for topic, page in topics:
+        head = nb.wrap(((nb.plain_text(topic.title), Font.BOLD),), _STRIP_HEAD, width - 10, measure)
+        runs = ((nb.plain_text(topic.summary), Font.REGULAR),)
+        cells.append((head, nb.wrap(runs, _STRIP_SAID, width - 10, measure), page))
+    height = 9 + max(11.5 * len(head) + 10.6 * len(said) for head, said, _ in cells)
+    ops: list[Operation] = []
+    links: list[Link] = []
+    for index, (head, said, page) in enumerate(cells):
+        x, y = _X0 + index * (width + _GAP), _STRIP_TOP - 2
+        ops.append(Rect(x, _STRIP_TOP - height, width, height, 0.93))
+        for lines, size, lead in ((head, _STRIP_HEAD, 11.5), (said, _STRIP_SAID, 10.6)):
+            for line in lines:
+                y -= lead
+                ops.extend(nb._draw_line(line, x + 5, y, size, nb.INK, measure))
+        links.append(Link(x, _STRIP_TOP - height, width, height, page))
+    return ops, links, _STRIP_TOP - height - 4
 
 
-def _first_page(
-    day: date,
-    as_of: str,
-    banner: Banner | None,
-    topics: Sequence[tuple[Topic, int]],
-    total: int,
-    measure: Measure,
-) -> Page:
+def _first_head(day: date, as_of: str, banner: Banner | None, measure: Measure) -> list[Operation]:
     ops: list[Operation] = [
         Text(nb.LEFT, 652.127, REPORT_TITLE, Font.BOLD, 17, nb.INK),
         Text(nb.LEFT, 639.127, f"{_day(day)}  |  {as_of}", Font.REGULAR, 8.4, nb.INK),
     ]
     if banner is None:
-        ops.append(Line(nb.LEFT, 627.127, nb.RIGHT, 627.127, 0.67, nb.DARK))
-    else:
-        ops += [
-            Rect(nb.LEFT, 622.627, nb.RIGHT - nb.LEFT, 12, 0.16),
-            Text(nb.LEFT + 6, 625.827, banner.left, Font.BOLD, 7.6, 1.0),
-            Text(
-                nb.RIGHT - 6 - measure(banner.right, Font.REGULAR, 7.6),
-                625.827,
-                banner.right,
-                Font.REGULAR,
-                7.6,
-                1.0,
-            ),
-        ]
-    # The writing space is a Meeting's page 1, line for line.
-    ops += [
-        Text(nb.LEFT, 608.127, "Notes", Font.BOLD, 11, nb.INK),
-        Text(nb.RAIL_X, 608.127, "Key topics", Font.BOLD, 11, nb.INK),
-        Line(278, 619.127, 278, 34.127, 0.45, nb.DARK),
-        Line(nb.LEFT, 222.127, 268, 222.127, 0.65, nb.DARK),
-        Text(nb.LEFT, 208.127, "My To-Do & Action Items", Font.BOLD, 9.5, nb.INK),
+        return [*ops, Line(nb.LEFT, 627.127, nb.RIGHT, 627.127, 0.67, nb.DARK)]
+    right = nb.RIGHT - 6 - measure(banner.right, Font.REGULAR, 7.6)
+    return [
+        *ops,
+        Rect(nb.LEFT, 622.627, nb.RIGHT - nb.LEFT, 12, 0.16),
+        Text(nb.LEFT + 6, 625.827, banner.left, Font.BOLD, 7.6, 1.0),
+        Text(right, 625.827, banner.right, Font.REGULAR, 7.6, 1.0),
     ]
-    for k in range(22):
-        ops.append(Line(nb.LEFT, 593.127 - 17 * k, 268, 593.127 - 17 * k, 0.38, nb.LIGHT))
-    for k in range(10):
-        y = 187.127 - 17 * k
-        ops.append(Rect(nb.LEFT, y + 2, 6, 6, nb.DARK, stroke_width=0.5))
-        ops.append(Line(35, y, 268, y, 0.38, nb.LIGHT))
-    rail, links = _rail(topics, measure)
-    ops += rail
-    ops += nb._footer("NOTES + KEY TOPICS", 1, total, measure)
-    return Page(kind="topics", operations=tuple(ops), links=tuple(links))
+
+
+def _ruled(filled: float) -> tuple[list[Operation], tuple[float, float] | None]:
+    """Lines for notes on what an opening page leaves free, if that is worth it."""
+    top = filled - 20
+    count = int((top - 8 - coded._BOTTOM) // _RULE)
+    if count < _LEAST_RULES:
+        return [], None
+    ops: list[Operation] = [Text(nb.LEFT, top, "Notes", Font.BOLD, 9.5, nb.INK)]
+    ends = [top - 8 - _RULE * (n + 1) for n in range(count)]
+    ops += [Line(nb.LEFT, y, nb.RIGHT, y, 0.38, nb.LIGHT) for y in ends]
+    return ops, (top + 10, ends[-1])
 
 
 def build_report_notebook(
     day: date, body: str, measure: Measure, *, as_of: str, banner: Banner | None = None
 ) -> ReportNotebook:
     """The notebook of a report's body, or a `ContentHoldError`: there is no third answer."""
-    brief = coded.parse_brief(body, most_topics=MOST_TOPICS)
+    brief = coded.parse_brief(body, most_topics=len(TOPICS))
     if brief.title != REPORT_TITLE:
         _hold("title_is_not_the_report")
     if brief.blocks[0].kind != "heading" or brief.blocks[0].level != 2:
@@ -453,45 +525,83 @@ def build_report_notebook(
     sections = [
         block.text for block in brief.blocks if block.kind == "heading" and block.level == 2
     ]
-    # Laid twice: the list of sections takes the same room whatever the page numbers are.
+    if tuple(sections[:2]) != OPENING or len(sections) < 3:
+        _hold("not_the_opening")
+    if {topic.title: topic.target for topic in brief.topics} != dict(TOPICS):
+        _hold("not_the_opening")
+    # Laid twice: a page reference takes the same room whatever the page is.
     known: dict[str, int] = {}
     for _ in range(2):
-        laid = _ReportPages(measure, sections, known)
+        topics = [(topic, known.get(topic.target, 1)) for topic in brief.topics]
+        strip, strip_links, top = _strip(topics, measure)
+        laid = _ReportPages(measure, sections, known, top=top)
         laid.lay(brief.blocks)
         laid.end()
-        before, known = known, {name: at + 2 for name, at in laid.starts.items()}
+        before, known = known, laid.found
     if before != known or laid.warnings:
         _hold("layout_did_not_settle")
+    # Every page reference names a page: a title that no heading has would be page 0.
+    if any(link.page < 1 for links in laid.links.values() for link in links):
+        _hold("detail_without_its_page")
     details = laid.pages if laid.ops else laid.pages[:-1]
     if not all(details):
         _hold("empty_page")
-    total = 1 + len(details)
+    opening = known[sections[2]] - 1
+    if _pages_of(brief, laid, 0) != {1}:
+        _hold(MY_DAY_TOO_LONG)
+    if opening > 2:
+        _hold("opening_over_two_pages")
+    total = len(details)
     if total > coded._MAX_PAGES:
         _hold("too_long")
-    pages = [
-        Page(
-            kind="detail",
-            operations=(
-                *_head(day, as_of, banner, measure),
-                *ops,
-                *nb._footer("MY PA  /  DAILY EXECUTIVE BRIEFING", number, total, measure),
-            ),
-            links=tuple(laid.links.get(number - 1, ())),
+    laid.links.setdefault(1, []).extend(strip_links)
+    filled = [*laid.filled, laid.y]
+    pages: list[Page] = []
+    notes: list[tuple[int, float, float]] = []
+    for number, ops in enumerate(details, start=1):
+        first = number == 1
+        rules, area = _ruled(filled[number - 1]) if number <= opening else ([], None)
+        if area is not None:
+            notes.append((number, *area))
+        head = _first_head(day, as_of, banner, measure) + strip if first else None
+        foot = "MY DAY" if first else "MY PA  /  DAILY EXECUTIVE BRIEFING"
+        pages.append(
+            Page(
+                kind="opening" if number <= opening else "detail",
+                operations=(
+                    *(head or _head(day, as_of, banner, measure)),
+                    *ops,
+                    *rules,
+                    *nb._footer(foot, number, total, measure),
+                ),
+                links=tuple(laid.links.get(number, ())),
+            )
         )
-        for number, ops in enumerate(details, start=2)
-    ]
-    topics = [(topic, known[topic.target]) for topic in brief.topics]
+    starts = tuple((name, known[name]) for name in sections)
     layout = nb.NotebookLayout(
         name=report_file_name(day),
         title=f"{REPORT_TITLE} - {_day(day)}",
         author=nb.AUTHOR,
         subject=f"Daily report notebook {day.isoformat()}",
-        pages=(_first_page(day, as_of, banner, topics, total, measure), *pages),
-        detail_pages=len(pages),
-        section_pages=tuple(known.items()),
-        outline=(("Notes and key topics", 1), *known.items()),
+        pages=tuple(pages),
+        detail_pages=total - opening,
+        section_pages=starts,
+        outline=starts,
     )
-    return ReportNotebook(layout, tuple(laid.block_pages), brief)
+    return ReportNotebook(
+        layout, tuple(laid.block_pages), brief, tuple(laid.bounds), tuple(notes), opening
+    )
+
+
+def _pages_of(brief: Brief, laid: _ReportPages, section: int) -> set[int]:
+    """The pages that the `section`th section is on."""
+    at = -1
+    pages: set[int] = set()
+    for block, (first, last) in zip(brief.blocks, laid.block_pages, strict=True):
+        at += block.kind == "heading" and block.level == 2
+        if at == section:
+            pages |= {first, last}
+    return pages
 
 
 def layout_sha256(layout: nb.NotebookLayout) -> str:
@@ -555,6 +665,8 @@ def missing_words(brief: Brief, texts: Sequence[str]) -> tuple[str, ...]:
     def said(block: Block) -> list[str]:
         chart = block.kind == "chart"
         cells = [] if chart else [cell for row in block.rows for cell in row]
+        if block.kind == "table" and block.rows[0][-1] == DETAIL:  # drawn as pages
+            cells = [cell for row in block.rows for cell in (*row[:-1], "")] + [DETAIL]
         if block.kind == "metrics":
             cells = [cell for row in block.rows[1:] for cell in row]
         if chart:

@@ -302,6 +302,7 @@ def test_one_live_read_per_path(reads: Reads) -> None:
     with pytest.raises(IntegrityError) as refusal, reads.world.engine.begin() as connection:
         row = dict(connection.execute(select(meeting_notebook_reads)).mappings().one())
         row.update(read_id="nbrd_Synthetic0002", version=2)
+        del row["daily_pages"]
         connection.execute(meeting_notebook_reads.insert().values(**row))
     assert "one_live_notebook_read_per_path" in str(refusal.value)
 

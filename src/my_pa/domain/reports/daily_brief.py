@@ -25,12 +25,22 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from functools import cache
 from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
 
-from my_pa.domain.meeting.notebook import Measure
-from my_pa.domain.reports.daily_brief_markdown import COMPOSER, Composed
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT, Measure
+from my_pa.domain.meeting.notebook_enriched import ContentHoldError
+from my_pa.domain.reports.daily_accountability import (
+    Register,
+    advance,
+    check_inventory,
+    read_register,
+)
+from my_pa.domain.reports.daily_brief_markdown import COMPOSER, Composed, compose
 from my_pa.domain.reports.daily_brief_notebook import (
+    MY_DAY_TOO_LONG,
+    OPENING,
     PROFILE,
     REPORT_TITLE,
     Banner,
@@ -38,12 +48,23 @@ from my_pa.domain.reports.daily_brief_notebook import (
     build_report_notebook,
     changed_texts,
 )
+from my_pa.domain.reports.daily_feedback import (
+    Anchor,
+    Anchors,
+    Note,
+    NotesArea,
+    anchors_document,
+    read_feedback,
+)
+from my_pa.domain.reports.daily_opening import Coverage, Plan, plan
 
 __all__ = [
+    "ACCOUNTABILITY_SCHEMA",
     "CONTRACT_REVISION",
     "DATA_SCHEMA",
     "LANES",
     "MANIFEST_SCHEMA",
+    "NEAR_DAYS",
     "READY_SCHEMA_VERSION",
     "REPORT_TYPE",
     "ZONE",
@@ -55,12 +76,14 @@ __all__ = [
     "RegisterRef",
     "ReportRef",
     "admit",
+    "anchors_of",
     "canonical",
     "check_placed",
     "client_intent_id",
     "day_times",
     "is_operating_day",
     "manifest_document",
+    "next_day",
     "notebook_of",
     "ready_document",
     "ready_manifest",
@@ -73,7 +96,11 @@ ZONE: Final = ZoneInfo("America/New_York")
 CONTRACT_REVISION: Final = "R06"
 READY_SCHEMA_VERSION: Final = "1.5"
 MANIFEST_SCHEMA: Final = "tbr-daily-manifest/1.0"
-DATA_SCHEMA: Final = "tbr-daily-brief-data/1.0"
+DATA_SCHEMA: Final = "tbr-daily-brief-data/2.0"
+#: What the synthesis writes about one day (`next_day`).
+ACCOUNTABILITY_SCHEMA: Final = "tbr-daily-accountability/1.0"
+#: How many working days ahead count as near.
+NEAR_DAYS: Final = 3
 REPORT_TYPE: Final = "tbr_daily_executive_briefing"
 LANES: Final = (
     "DOCUMENTS",
@@ -225,16 +252,20 @@ def canonical(document: Mapping[str, Any]) -> bytes:
 
 
 def report_data(
-    day: date, *, run_id: str, projection_sha256: str, placements: Sequence[Mapping[str, object]]
+    day: date, *, run_id: str, projection_sha256: str, composed: Composed
 ) -> dict[str, Any]:
-    """The structured half of the native `mixed` report, bound to the same version as the body."""
+    """The structured half of the native `mixed` report, bound to the same version as the body.
+
+    `placements` is the one home of each item, `items` every place that shows an action.
+    """
     return {
         "schema": DATA_SCHEMA,
         "operating_date": day.isoformat(),
         "run_id": run_id,
         "composer": COMPOSER,
         "projection_sha256": projection_sha256,
-        "placements": [dict(placement) for placement in placements],
+        "placements": [asdict(placement) for placement in composed.placements],
+        "items": [asdict(item) for item in composed.items],
     }
 
 
@@ -548,3 +579,109 @@ def notebook_of(day: date, body: str, measure: Measure, *, limited: bool) -> Rep
     return build_report_notebook(
         day, body, measure, as_of="Information before 2:45 a.m. ET", banner=banner
     )
+
+
+def anchors_of(composed: Composed, drawn: ReportNotebook, binding: Mapping[str, Any]) -> Anchors:
+    """Where the drawn notebook shows each action, under the number printed for it."""
+    blocks = drawn.brief.blocks
+    labels = {
+        shown.item: blocks[shown.block].rows[shown.row + 1][0]
+        for shown in composed.items
+        if shown.row is not None and blocks[shown.block].rows[0][0] == "No."
+    }
+    places: dict[tuple[int, int | None], list[Any]] = {}
+    for bound in drawn.bounds:
+        places.setdefault((bound.block, bound.row), []).append(bound)
+    rows = [
+        Anchor(labels[shown.item], shown.item, at.page, round(at.top, 2), round(at.bottom, 2))
+        for shown in composed.items
+        if shown.item in labels
+        for at in places.get((shown.block, shown.row), ())
+    ]
+    if {shown.item for shown in composed.items} - {row.item for row in rows}:
+        _hold("action_without_its_number")
+    made = Anchors(
+        binding=dict(binding),
+        page_height=PAGE_HEIGHT,
+        pages=len(drawn.layout.pages),
+        rows=tuple(rows),
+        notes=tuple(NotesArea(*area) for area in drawn.notes),
+    )
+    anchors_document(made)
+    return made
+
+
+_DAY_FIELDS: Final = frozenset(
+    [
+        "schema",
+        "operating_date",
+        "owner",
+        "roster",
+        "proposals",
+        "answers",
+        "rechecks",
+        "inventory",
+        "threads",
+        "coverage",
+        "pulse",
+        "sections",
+    ]
+)
+
+
+def next_day(
+    day: date,
+    said: object,
+    *,
+    prior: object,
+    feedback: Sequence[bytes],
+    measure: Measure,
+    limited: bool,
+) -> tuple[Register, Plan]:
+    """The day's register and projection, from what the synthesis said and the owner wrote.
+
+    `prior` is the previous register's own document, `feedback` the files of every notebook
+    that the worker has read. The refusals are `AccountabilityError`'s and `ProjectionError`'s.
+    """
+    if not isinstance(said, dict) or said.get("schema") != ACCOUNTABILITY_SCHEMA:
+        _hold("accountability_fields")
+    if set(said) != _DAY_FIELDS or said["operating_date"] != day.isoformat():
+        _hold("accountability_fields")
+    notes: list[Note] = [note for data in feedback for note in read_feedback(data)[1]]
+    register = advance(
+        read_register(prior),
+        day=day,
+        cutoff=day_times(day).cutoff,
+        owner=said["owner"],
+        proposals=said["proposals"],
+        notes=notes,
+        answers=said["answers"],
+        rechecks=said["rechecks"],
+        roster=said["roster"],
+    )
+    measure = cache(measure)  # the opening is drawn until it fits, with the same words
+    lanes = check_inventory(said["inventory"], said["threads"], register, LANES)
+
+    def fits(projection: dict[str, Any]) -> int | str:
+        try:
+            body = compose(projection, day=day).body
+            return notebook_of(day, body, measure, limited=limited).opening
+        except ContentHoldError as hold:
+            if hold.code == MY_DAY_TOO_LONG:
+                return OPENING[0]
+            if hold.code == "opening_over_two_pages":
+                return OPENING[1]
+            raise
+
+    made = plan(
+        register,
+        coverage=Coverage(**{**said["coverage"], "gaps": tuple(said["coverage"]["gaps"])}),
+        threads=said["threads"],
+        lanes=lanes,
+        pulse=said["pulse"],
+        sections=said["sections"],
+        near_days=NEAR_DAYS,
+        works=is_operating_day,
+        fits=fits,
+    )
+    return register, made

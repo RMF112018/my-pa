@@ -365,7 +365,7 @@ def _layout_failures(
     for page, texts in zip(layout.pages, pages, strict=False):
         if any(t.left < _BOX[0] or t.right > _BOX[1] for t in texts if t.text.strip()):
             failures.append("text_outside_box")
-        if page.kind == "detail" and any(
+        if page.kind in ("detail", "opening") and any(
             t.y < DETAIL_BOTTOM - 0.01 and abs(t.y - FOOTER_BASELINE) > 0.01 for t in texts
         ):
             failures.append("text_below_page")
@@ -384,6 +384,8 @@ def _layout_failures(
                 for _, number in layout.section_pages
             ):
                 failures.append("pointer_missing")
+        if any(not 1 <= link.page <= len(layout.pages) for link in page.links):
+            failures.append("pointer_missing")
         if page.kind == "rail":
             pointer = [t for t in texts if t.text.startswith("Full prep on page")]
             rail = [t for t in texts if t.x >= 289.99 and 240 < t.y < 600]

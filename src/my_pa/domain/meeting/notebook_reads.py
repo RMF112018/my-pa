@@ -60,9 +60,9 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
-from typing import Final
+from typing import Any, Final
 
 __all__ = [
     "CONFIDENCES",
@@ -651,14 +651,21 @@ def transcription_markdown(
 
 @dataclass(frozen=True, slots=True)
 class DueNotebook:
-    """A delivered notebook whose Meeting ended inside the pull window."""
+    """A delivered notebook to read: a Meeting's inside the pull window, or a daily report's.
 
-    meeting_id: str
+    A daily report's (`operating_date`) has no Meeting; it is the one cloud document, with
+    the one PDF, that its delivery recorded, and is read as long as it exists.
+    """
+
+    meeting_id: str | None
     remote_path: str
     title: str
     start_at: datetime
     end_at: datetime
     timezone_name: str | None
+    operating_date: date | None = None
+    document_id: str | None = None
+    pdf_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,7 +673,7 @@ class NotebookReadRecord:
     """One stored read (`meeting_notebook_reads`), without its page images."""
 
     read_id: str
-    meeting_id: str
+    meeting_id: str | None
     remote_path: str
     notebook_name: str
     version: int
@@ -694,6 +701,10 @@ class NotebookReadRecord:
     appended_transcription_id: str | None = None
     appended_first_page: int | None = None
     appended_page_count: int | None = None
+    #: A daily report's notebook instead of a Meeting's: its day, and for each page to read
+    #: its printed page and where its ink lies (`application.daily_notebook_feedback`).
+    operating_date: date | None = None
+    daily_pages: Sequence[Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

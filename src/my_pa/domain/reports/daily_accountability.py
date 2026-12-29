@@ -735,6 +735,10 @@ def advance(
             outcomes.append(Outcome(note, note.item, "next_day", "Read after today's cutoff."))
             continue
         done.append(note.key)
+        if note.reason == "unread_ink_gone":
+            said = "Removed before it could be read; nothing was changed."
+            outcomes.append(Outcome(note, note.item, "noted", said))
+            continue
         if note.status == "held":
             outcomes.append(Outcome(note, note.item, "clarify", note.question))
             continue
@@ -799,14 +803,15 @@ def _asked_still(
 ) -> tuple[Outcome, ...]:
     """The open questions: until a lane shows the answer, or a later note gives it.
 
-    A later note gives it when it names the question, or says the same kind of thing about
-    the same action in a way that could be used. Any other note on the action does not."""
-    settled = {one.note.value.get("key") for one in outcomes if one.result != "next_day"}
-    about = {
-        (one.note.item, one.note.directive)
+    A later note gives it when it names the question, or when it says something usable about
+    the same action (`_gives`)."""
+    settled = {
+        key
         for one in outcomes
-        if one.note.item and one.result not in ("clarify", "next_day")
+        if one.result != "next_day"
+        for key in (one.note.value.get("key"), *one.note.value.get("settles", ()))
     }
+    usable = [one.note for one in outcomes if one.result not in ("clarify", "next_day")]
     left = []
     for one in earlier:
         answer = answers.get(one.note.key)
@@ -816,10 +821,36 @@ def _asked_still(
         if (
             not shown
             and one.note.key not in settled
-            and ((one.note.item, one.note.directive) not in about)
+            and not any(_gives(note, one.note) for note in usable)
         ):
             left.append(one)
-    return (*left, *(one for one in outcomes if one.result == "clarify"))
+    for one in outcomes:
+        after = [note for note in usable if note.available_at > one.note.available_at]
+        if (
+            one.result == "clarify"
+            and one.note.key not in settled
+            and not any(_gives(note, one.note) for note in after)
+        ):
+            left.append(one)
+    return tuple(left)
+
+
+def _gives(note: Note, question: Note) -> bool:
+    """Whether a usable note on an action answers an open question about the same action.
+
+    A star says nothing. Whom to ask is answered only by asking somebody, and whether a wiped
+    note still holds only by what ends the action.
+    """
+    if note.item is None or note.item != question.item or note.status != "clear":
+        return False
+    if note.directive == "attention":
+        return False
+    if note.directive == question.directive:
+        return True
+    ends = note.directive in ("done", "withdraw")
+    if question.directive == "unknown" and question.reason != "erased":
+        return True
+    return ends and question.directive != "delegate"
 
 
 def check_inventory(

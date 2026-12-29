@@ -10,11 +10,13 @@ import copy
 import json
 import re
 from dataclasses import asdict, replace
-from datetime import date, timedelta
-from typing import Any
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, Final
 
 import pytest
 
+from my_pa.application.daily_notebook_feedback import feedback_of
 from my_pa.domain.meeting.notebook import PAGE_HEIGHT
 from my_pa.domain.reports.daily_accountability import (
     AccountabilityError,
@@ -627,6 +629,132 @@ def test_a_question_is_asked_until_it_is_settled() -> None:
     assert _on(first, 1, notes=[clear], answers={clear.key: none}).asked == ()
 
 
+def _settled(question: Note, later: Note, *, together: bool) -> bool:
+    """Whether the later note ends the question, read on another day or on the same one."""
+    later = replace(later, available_at="2027-02-10T01:00:00+00:00")
+    clear = [note for note in (question, later) if note.status == "clear"]
+    more: dict[str, Any] = {"answers": {note.key: {"finding": "no_evidence"} for note in clear}}
+    known = [] if together else [question]
+    first = _on(read_register(empty_register()), 0, _MINE, notes=known, **more)
+    assert together or [one.note.key for one in first.asked] == [question.key]
+    return question.key not in [
+        one.note.key for one in _on(first, 1, notes=[question, later], **more).asked
+    ]
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_the_owner_answers_a_question_by_writing(together: bool) -> None:
+    (doubt,) = _notes(_entry("Done?", "1"))
+    (done,) = _notes(_entry("Done", "1"), fresh=((495, 480),), before=(doubt,))
+    (star,) = _notes(_entry("★", "1"))
+    (date_,) = _notes(_entry("2/12", "1"))
+    assert _settled(doubt, done, together=together)
+    assert _settled(doubt, date_, together=together)
+    assert not _settled(doubt, star, together=together)
+    # Who is meant is told by asking somebody; a wiped note by what ends the action.
+    who = _note("HB-A", "delegate", value={"person": "Nobody", "task": "call"}, key="ntf_who")
+    assert not _settled(who, done, together=together)
+
+
+def test_a_wiped_note_is_settled_only_by_what_ends_the_action() -> None:
+    (old,) = _notes(_entry("★", "1"))
+    (gone,) = erased(_ANCHORS, (old,), (), fresh={1: ((495, 480),)}, pages=[1], available_at=BEFORE)
+    (date_,), (done,) = _notes(_entry("2/12", "1")), _notes(_entry("Done", "1"))
+    none = {note.key: {"finding": "no_evidence"} for note in (old, date_, done)}
+    first = _on(read_register(empty_register()), 0, _MINE, notes=[old], answers=none)
+    asked = _on(first, 1, notes=[gone], answers=none)
+    assert [one.note.key for one in asked.asked] == [gone.key]
+    assert len(_on(asked, 2, notes=[date_], answers=none).asked) == 1
+    assert _on(asked, 2, notes=[done], answers=none).asked == ()
+
+
+def _fed(
+    version: int,
+    pages: dict[int, tuple[list[list[float]], list[list[float]] | None]],
+    said_: dict[int, list[dict[str, Any]]],
+    *,
+    unreadable: tuple[int, ...] = (),
+    earlier: tuple[bytes, ...] = (),
+) -> tuple[bytes, tuple[Note, ...]]:
+    """One read through `feedback_of`, its bands as the table keeps them: lists."""
+    at = datetime(2027, 2, 9, 12 + version, tzinfo=UTC)
+    read: Any = SimpleNamespace(
+        operating_date=DAY,
+        daily_pages=[
+            {"page": n, "page_id": f"p{n}", "printed": n, "ink": "i" if b else "", "bands": b}
+            | {"fresh": fresh}
+            for n, (b, fresh) in pages.items()
+        ],
+        created_at=at,
+        version=version,
+        read_id="r",
+        ink_set_sha256="d" * 64,
+        document_id="doc",
+    )
+    transcription: Any = SimpleNamespace(
+        document={
+            "pages": [{"page": n, "entries": entries} for n, entries in said_.items()],
+            "unreadable": [{"page": n, "note": None} for n in unreadable],
+        },
+        created_at=at,
+        transcription_id=f"t{version}",
+        document_sha256="e" * 64,
+    )
+    data = feedback_of(
+        read,
+        transcription,
+        (),
+        anchors=json.dumps(anchors_document(_ANCHORS)).encode(),
+        pdf_sha256="c" * 64,
+        earlier=earlier,
+    )
+    return data, read_feedback(data)[1]
+
+
+_ROW: Final = [[495.0, 480.0]]
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_wiped_page_is_no_unreadable_one(listed: bool) -> None:
+    both = {1: (_ROW, None), 2: (_ROW, None)}
+    first, notes = _fed(1, both, {1: [_entry("Done", "1")], 2: [_entry("Done", "3")]})
+    wiped = {1: (_ROW, []), 2: ([], _ROW)}
+    entries = {1: [_entry("Done", "1")]} | ({2: []} if listed else {})
+    _, after = _fed(2, wiped, entries, earlier=(first,))
+    assert [(n.label, n.reason) for n in after] == [("1", ""), ("3", "erased")]
+    assert after[1].value["key"] == notes[1].key
+
+
+def test_a_page_is_asked_about_once_and_no_more_when_read_or_wiped() -> None:
+    first, (question,) = _fed(1, {2: (_ROW, None)}, {}, unreadable=(2,))
+    second, again = _fed(2, {2: (_ROW, _ROW)}, {}, earlier=(first,))
+    assert question.reason == "page_not_read" and again == (question,)
+    _, (read,) = _fed(3, {2: (_ROW, _ROW)}, {2: [_entry("Done", "3")]}, earlier=(second, first))
+    assert (read.directive, read.value) == ("done", {"settles": [question.key]})
+    third, (gone,) = _fed(3, {2: ([], _ROW)}, {}, earlier=(second, first))
+    assert (gone.reason, gone.value) == ("unread_ink_gone", {"settles": [question.key]})
+    # The register asks until then, and not after.
+    asked = _on(read_register(empty_register()), 0, item("HB-C"), notes=[question])
+    assert len(asked.asked) == 1
+    late = replace(gone, available_at="2027-02-10T01:00:00+00:00")
+    assert _on(asked, 1, notes=[question, late]).asked == ()
+    # Marked again after that: only the new ink counts.
+    _, (new,) = _fed(4, {2: (_ROW, _ROW)}, {2: [_entry("Done", "3")]}, earlier=(third,))
+    assert (new.directive, new.value) == ("done", {})
+
+
+def test_a_note_can_settle_two_questions() -> None:
+    (row,) = _all_notes(bands=((495, 480),))
+    page = replace(row, key="ntf_page", label=None, item=None, reason="page_not_read", free=True)
+    (read,) = _all_notes(_entry("Done", "1"), bands=((495, 480),), before=(row, page))
+    assert read.value["settles"] == [row.key, "ntf_page"]
+    first = _on(read_register(empty_register()), 0, _MINE, notes=[row, page])
+    assert len(first.asked) == 2
+    later = replace(read, available_at="2027-02-10T01:00:00+00:00")
+    answers = {read.key: {"finding": "no_evidence"}}
+    assert _on(first, 1, notes=[later], answers=answers).asked == ()
+
+
 def test_a_free_note_without_an_action_is_asked_about() -> None:
     note = replace(_note("HB-A", "block", value={"until": "until May"}), item=None, label=None)
     made = _on(read_register(empty_register()), 0, _MINE, notes=[note])
@@ -744,6 +872,11 @@ def _all_notes(
         (_entry("Friday", "1", done=True), "unknown", "tick_and_words"),
         (_entry("★", "1", done=True), "unknown", "tick_and_words"),
         (_entry("not needed", "1", done=True), "unknown", "tick_and_words"),
+        (_entry("Done", "1", blocked=True), "unknown", "hold_and_words"),
+        (_entry("Sent", "1", blocked=True), "unknown", "hold_and_words"),
+        (_entry("★", "1", blocked=True), "unknown", "hold_and_words"),
+        (_entry("not needed", "1", blocked=True), "unknown", "hold_and_words"),
+        (_entry("Lee's answer", "1", blocked=True), "block", ""),
         (_entry("Done", "1", confidence="low"), "unknown", "low_confidence"),
         (_entry("(line)", "1", cancel=True), "unknown", "struck_out"),
         (_entry("blue", "1"), "unknown", "not_understood"),
@@ -804,6 +937,13 @@ def test_ink_nobody_speaks_of_is_asked_about() -> None:
         ("HB-B", "ink_not_read")
     ]
     assert asked(bands=None) == [(None, "ink_not_read")]
+    # Words in the margin answer for ink beside the rows or across them, not for one row's.
+    margin = _entry("call Lee", section="prep_margin")
+    assert asked(margin, bands=two)[1:] == [("HB-A", "ink_not_read"), ("HB-B", "ink_not_read")]
+    assert len(asked(margin, bands=((150, 100),))) == 1
+    assert len(asked(margin, bands=((490, 450),))) == 1
+    # One mark across two rows is one question.
+    assert asked(_entry("Done", "1-2"), bands=two) == [(None, "several_actions")]
 
 
 def test_words_read_later_answer_the_question_about_their_ink() -> None:
@@ -811,8 +951,8 @@ def test_words_read_later_answer_the_question_about_their_ink() -> None:
     assert (question.label, question.reason) == ("1", "ink_not_read")
     more = {"bands": ((495, 480), (465, 445)), "fresh": ((465, 445),), "before": (question,)}
     read, other = _all_notes(_entry("Done", "1"), _entry("Done", "2"), **more)
-    assert (read.directive, read.value["key"]) == ("done", question.key)
-    assert "key" not in other.value
+    assert (read.directive, read.value["settles"]) == ("done", [question.key])
+    assert "settles" not in other.value
     # Left out again: the question is kept, and asked no second time.
     assert question in _all_notes(_entry("Done", "2"), **more)
     first = _on(read_register(empty_register()), 0, _MINE, notes=[question])

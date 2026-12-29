@@ -36,6 +36,7 @@ from my_pa.domain.reports.daily_feedback import (
     erased,
     feedback_document,
     interpret,
+    no_ink,
     read_anchors,
     read_feedback,
 )
@@ -120,7 +121,7 @@ def feedback_name(transcription_id: str) -> str:
 
 
 def _pairs(bands: Any) -> Bands:  # noqa: ANN401 - as stored
-    return None if bands is None else [(top, bottom) for top, bottom in bands]
+    return None if bands is None else tuple((top, bottom) for top, bottom in bands)
 
 
 def feedback_of(
@@ -155,7 +156,7 @@ def feedback_of(
     told = {page["page"] for page in document["pages"]}
     told -= {page["page"] for page in document.get("unreadable") or ()}
     # A page wiped clean has nothing to read: only what stood there is asked about.
-    unread = {n for at, n in number.items() if at not in told and ink.get(n) != ()}
+    unread = {n for at, n in number.items() if at not in told and not no_ink(ink.get(n))}
     said = {"pages": [{**page, "page": number[page["page"]]} for page in document["pages"]]}
     at = transcription.created_at.isoformat()
     notes = interpret(

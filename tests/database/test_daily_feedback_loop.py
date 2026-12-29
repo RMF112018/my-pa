@@ -32,6 +32,8 @@ from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.bootstrap.gateway import notebook_read_sessions
 from my_pa.contracts.ports import ReportStaleVersionError
 from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.reports.content import content_of
 from my_pa.domain.reports.daily_accountability import register_document
 from my_pa.domain.reports.daily_brief import (
@@ -616,14 +618,98 @@ def test_a_page_nobody_read_is_asked_about(loop: Loop, how: str) -> None:
         (1, "3", "clear", ""),
         (2, None, "held", "page_not_read"),
     ]
-    # Marked again and read now: the words are there, and the question is answered.
+    if how == "left_out":
+        _, _, body = loop.day(SECOND, _second_found() | {"answers": _answers(notes)})
+        assert "could not be read" in body
+        return
+    # Marked again and read before the report: the question is answered, and not asked.
     loop.mark(DAY, 7, page=2, left=200)
     loop.sync(DAY, at + timedelta(hours=1))
     assert loop.look(at + timedelta(hours=1)) == {"pulled": 1}
     (read,) = loop.read({2: [_entry("Done", 7)]})
-    assert (read.directive, read.value["key"]) == ("done", notes[1].key)
-    _, _, body = loop.day(SECOND, _second_found() | {"answers": _answers([*notes, read])})
-    assert "could not be read" in body
+    assert (read.directive, read.value["settles"]) == ("done", [notes[1].key])
+    register, _, body = loop.day(SECOND, _second_found() | {"answers": _answers([*notes, read])})
+    assert register.asked == () and "could not be read" not in body
+
+
+def test_a_wiped_page_the_client_leaves_out_is_asked_about(loop: Loop) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    loop.mark(DAY, 7, page=2)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    _, second = loop.read({1: [_entry("Done", 3)], 2: [_entry("Done", 7)]})
+    loop.tablets[DAY].wipe(2)
+    loop.mark(DAY, 2, page=1)
+    loop.sync(DAY, at + timedelta(hours=1))
+    loop.look(at + timedelta(hours=1))
+    notes = loop.read({1: [_entry("Move to Friday", 2), _entry("Done", 3)]}, left_out=(2,))
+    assert [(n.label, n.reason) for n in notes] == [("2", ""), ("3", ""), ("7", "erased")]
+    assert notes[2].value["key"] == second.key
+
+
+def test_an_earlier_file_that_cannot_be_read_now_is_tried_again(
+    loop: Loop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    loop.read({1: [_entry("Done", 3)]})
+    loop.mark(DAY, 2, page=1)
+    loop.sync(DAY, at + timedelta(hours=1))
+    loop.look(at + timedelta(hours=1))
+    (read,) = loop.pending()
+    loop.send(read, {1: [_entry("Move to Friday", 2)]})
+    stat = FilesystemFileWorkspaceStore.stat
+
+    def busy(self: Any, path: str, **more: Any) -> Any:  # noqa: ANN401
+        if "/v1/feedback-" in path:
+            raise FilesRefusal("path", FilesReason.EXTERNAL_CHANGE_DETECTED)
+        return stat(self, path, **more)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FilesystemFileWorkspaceStore, "stat", busy)
+        assert loop.service().export(loop.world.mine) == {"feedback_files_unavailable": 1}
+        assert len(loop.feedback()) == 1
+    assert loop.service().export(loop.world.mine) == {"exported": 1}
+    notes = read_feedback(loop.feedback()[1])[1]
+    assert [(n.label, n.directive) for n in notes] == [("2", "redate"), ("3", "done")]
+
+
+def test_a_correction_does_not_see_the_reading_after_it(
+    loop: Loop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop.day(DAY, full_day())
+    loop.mark(DAY, 3, page=1)
+    at = loop.world.now + timedelta(hours=1)
+    loop.sync(DAY, at)
+    loop.look(at)
+    (read,) = loop.pending()
+    loop.read({1: [_entry("Done", 3)]})
+    loop.world.now += timedelta(minutes=5)
+    loop.send(read, {1: [_entry("Move to 2/20", 3)]})
+    unexported = SqlNotebookReadStore.unexported
+
+    def newer(self: Any, principal_id: str, *, limit: int) -> Any:  # noqa: ANN401
+        return tuple(r for r in unexported(self, principal_id, limit=limit) if r.version == 2)
+
+    with monkeypatch.context() as patch:  # the newer reading is kept first
+        patch.setattr(SqlNotebookReadStore, "unexported", newer)
+        loop.mark(DAY, 3, page=1, left=200)
+        loop.sync(DAY, at + timedelta(hours=1))
+        loop.look(at + timedelta(hours=1))
+        loop.read({1: [_entry("Move to 2/25", 3)]})
+    before = set(loop.feedback())
+    assert loop.service().export(loop.world.mine) == {"exported": 1}
+    (late,) = set(loop.feedback()) - before
+    # Of the first reading it says what is gone; of the second, which came after, nothing.
+    assert [(n.text, n.reason) for n in read_feedback(late)[1]] == [
+        ("Move to 2/20", ""),
+        ("Done", "erased"),
+    ]
 
 
 def test_a_page_left_out_later_keeps_its_notes(loop: Loop) -> None:

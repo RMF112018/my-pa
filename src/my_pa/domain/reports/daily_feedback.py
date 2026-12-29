@@ -43,6 +43,7 @@ __all__ = [
     "feedback_document",
     "ink_bands",
     "interpret",
+    "no_ink",
     "note_of",
     "printable",
     "read_anchors",
@@ -197,6 +198,11 @@ def _touched(top: float, bottom: float, bands: Sequence[tuple[float, float]]) ->
     return False
 
 
+def no_ink(bands: Sequence[tuple[float, float]] | None) -> bool:
+    """Known to have none; `None` says only that it could not be located."""
+    return bands is not None and not bands
+
+
 def _clear_of_rows(rows: Sequence[Anchor], band: tuple[float, float]) -> bool:
     return not any(_touched(row.top, row.bottom, (band,)) for row in rows)
 
@@ -269,6 +275,8 @@ _WHEN: Final = (
 _DONE: Final = re.compile(r"(?:done|sent|complete|completed|finished|handled|✓|✔|checked)")
 _STAR: Final = re.compile(r"(?:★|☆|⭐|\*|star|starred|circled|highlighted|!+)")
 _WITHDRAWN: Final = re.compile(r"(?:no longer needed|not needed(?: any ?more)?|drop this)")
+#: Words that are no reason to wait.
+_NO_HOLD: Final = re.compile("|".join(one.pattern for one in (_DONE, _STAR, _WITHDRAWN)))
 _HOLD: Final = re.compile(r"(?:hold|on hold|wait)(?:,)? ((?:until|for|pending) .+)")
 _CLOSED: Final = re.compile(
     # Only the plain statement: "still has to be approved" says the opposite.
@@ -405,12 +413,15 @@ _QUESTIONS: Final = {
     "tick_and_words": "This is ticked and has words too. Is it done, or what should change?",
     "as_printed": "These words are printed on this page too. Did you write them, and what for?",
     "page_not_read": "The handwriting on this page could not be read. What does it say?",
+    "hold_and_words": "This is marked on hold and says something else too. Which is it?",
     "ink_not_read": "There is new handwriting here that was not read. What does it say?",
 }
 
 
 #: Questions about ink without words; the words, once read, settle them.
 _UNREAD: Final = ("page_not_read", "ink_not_read")
+#: The ink of such a question is gone: nothing is left to ask.
+_UNREAD_GONE: Final = "unread_ink_gone"
 _UNREAD_TEXT: Final = "Handwriting that was not read"
 #: A mark lower than this, this near a row that was read, is a dot or a stroke of it.
 _STRAY: Final = 6.0
@@ -469,9 +480,13 @@ def interpret(
     """
     edition = str(anchors.binding["operating_date"])
     asked = [note for note in before if note.reason in _UNREAD]
-    before = [note for note in before if note.reason not in _UNREAD]
+    before = [note for note in before if note.reason not in (*_UNREAD, _UNREAD_GONE)]
 
     def ask(page: int, reason: str, label: str | None = None, item: str | None = None) -> None:
+        for old in asked:
+            if (old.page, old.reason, old.label) == (page, reason, label):
+                notes[old.key] = old  # asked already: once is enough
+                return
         key = _key(edition, page, label, reason, read_version)
         notes[key] = Note(
             key=key,
@@ -500,8 +515,10 @@ def interpret(
         bands = ink.get(number)
         loose = bands is None or any(_clear_of_rows(rows, band) for band in bands)
         spoken: set[str | None] = set()
-        margin = False
         for entry in page["entries"]:
+            if not _is_free(entry):
+                named_rows = set(re.findall(r"\d{1,3}", str(entry.get("row") or "")))
+                spoken |= named_rows & {row.label for row in rows}
             whole = " ".join(str(entry.get("text") or "").split())
             free = _is_free(entry)
             for part in [one.strip() for one in whole.split(";") if one.strip()] or [""]:
@@ -529,6 +546,8 @@ def interpret(
                         reason = "in_doubt"
                     elif entry.get("done") and _plain(bare) and not _DONE.fullmatch(_plain(bare)):
                         reason = "tick_and_words"
+                    elif entry.get("blocked") and _NO_HOLD.fullmatch(_plain(bare)):
+                        reason = "hold_and_words"
                     else:
                         read = _read(bare, entry, days, on_row=item is not None)
                         reason = "" if read else "not_understood"
@@ -543,7 +562,6 @@ def interpret(
                     if reason in ("", "not_understood"):
                         reason = "as_printed"
                 spoken.add(label if any(row.label == label for row in rows) and not free else None)
-                margin = margin or entry["section"] == "prep_margin"
                 other = None
                 if label is None or (read and read[0] == "delegate"):
                     # Read twice in two ways, it would be asked of somebody twice.
@@ -579,7 +597,7 @@ def interpret(
                     value=value,
                     free=free,
                 )
-        for row in _unspoken(rows, bands, fresh.get(number), spoken, margin=margin):
+        for row in _unspoken(rows, bands, fresh.get(number), spoken):
             ask(number, "ink_not_read", *((row.label, row.item) if row else (None, None)))
     for number in sorted(unread):
         ask(number, "page_not_read")
@@ -588,12 +606,38 @@ def interpret(
         for note in list(notes.values()):
             told = note.page == question.page and question.label in (None, note.label)
             if told and note.reason not in _UNREAD and note.key not in old_keys:
-                notes[note.key] = replace(note, value={"key": question.key, **note.value})
+                settles = [*note.value.get("settles", ()), question.key]
+                notes[note.key] = replace(note, value={**note.value, "settles": settles})
                 break
         else:
-            if ink.get(question.page) != ():
+            if _ink_left(anchors, question, ink.get(question.page)):
                 notes[question.key] = question
+                continue
+            key = _key(question.key, "gone")
+            notes[key] = replace(
+                question,
+                key=key,
+                reason=_UNREAD_GONE,
+                question="",
+                observed_at=observed_at,
+                available_at=available_at,
+                read_version=read_version,
+                value={"settles": [question.key]},
+            )
+            notes.pop(question.key, None)
     return tuple(notes.values())
+
+
+def _ink_left(
+    anchors: Anchors, question: Note, bands: Sequence[tuple[float, float]] | None
+) -> bool:
+    """Whether the ink a question is about may still be there."""
+    if bands is None or question.reason == "page_not_read":
+        return not no_ink(bands)
+    rows = anchors.on(question.page)
+    if question.label is None:
+        return any(_clear_of_rows(rows, band) for band in bands)
+    return any(_touched(r.top, r.bottom, bands) for r in rows if r.label == question.label)
 
 
 def _unspoken(
@@ -601,21 +645,20 @@ def _unspoken(
     bands: Sequence[tuple[float, float]] | None,
     fresh: Sequence[tuple[float, float]] | None,
     spoken: Collection[str | None],
-    *,
-    margin: bool,
 ) -> list[Anchor | None]:
     """The rows with new ink that no entry speaks of; `None` for ink beside the rows.
 
-    How many notes stand beside the rows cannot be told from the ink: one entry answers for all.
+    How many notes stand beside the rows cannot be told from the ink: one entry answers for all,
+    and for ink across several rows, which is no mark of one of them.
     """
     if bands is None:  # where it lies is not known: only that there is some
-        return [] if spoken or fresh == () else [None]
+        return [] if spoken or no_ink(fresh) else [None]
     found: dict[str | None, Anchor | None] = {}
     for top, bottom in bands if fresh is None else fresh:
         if not any(min(top, high) > max(bottom, low) for high, low in bands):
             continue  # wiped, not written
         on = [row for row in rows if _touched(row.top, row.bottom, ((top, bottom),))]
-        if margin or {row.label for row in on} & set(spoken) or (not on and None in spoken):
+        if {row.label for row in on} & set(spoken) or (len(on) != 1 and None in spoken):
             continue
         if top - bottom < _STRAY and any(
             row.label in spoken and row.bottom - top < _STRAY and bottom - row.top < _STRAY
@@ -692,7 +735,7 @@ def carried(
     spoken = {(note.page, note.label) for note in now if not note.free}
     kept = []
     for note in before:
-        if note.key in keys or note.reason in _UNREAD:
+        if note.key in keys or note.reason in (*_UNREAD, _UNREAD_GONE):
             continue
         rows = anchors.on(note.page)
         still = (

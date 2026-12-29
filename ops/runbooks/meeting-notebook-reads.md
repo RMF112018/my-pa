@@ -398,8 +398,10 @@ applied and `report_notebook_deliveries` has delivered days.
   morning's `plan` prints the questions, and prints each again until it is settled. Ink wiped
   before it was transcribed makes that read stale: it is never used. A corrected
   transcription of a read already kept is kept too, also when newer ink made the read stale.
-  A question is settled by a lane's answer or by a note that answers it, not by another mark
-  on the same action.
+  A question is settled by a lane's answer, or when the owner writes something usable on the
+  same action; a star does not settle it, and whether a wiped note still holds is settled
+  only by "done" or "no longer needed". A question about unread ink ends when the ink is read
+  or wiped; about ink on one row, also as above.
 * **What a note can do.** It is the owner's word and no proof. "Done" on the owner's own
   action takes it off the open list as reported by the owner; on another person's work or on
   an official record (RFI, submittal, permit) it changes no status.

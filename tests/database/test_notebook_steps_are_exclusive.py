@@ -75,7 +75,7 @@ def test_after_an_edition_was_sent_the_older_step_and_command_leave_the_meeting_
 
 def test_an_edition_that_was_only_planned_does_not_stop_the_older_step(world: World) -> None:
     meeting = world.meeting()
-    editions(world, Provider(Clock(NOW), proven=False)).run()
+    editions(world, Provider(Clock(NOW), admitted=False)).run()
     (row,) = SqlEditionStore(world.engine, world.mine).editions([meeting])
     assert not row.state.possibly_sent
     assert dict(world.service().run_due(world.mine).counts) == {"delivered": 1}

@@ -139,6 +139,17 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
             found.append(
                 alert(AlertKind.DELIVERY_UNCERTAIN, edition.edition_id, phase=edition.phase.value)
             )
+        if edition.remote_twins:
+            # Told once for each time that a look found more of them.
+            at = edition.remote_twins_at
+            found.append(
+                alert(
+                    AlertKind.DUPLICATE_NOTEBOOK,
+                    f"{edition.edition_id}:{'' if at is None else at.isoformat()}",
+                    phase=edition.phase.value,
+                    others=edition.remote_twins,
+                )
+            )
     return found + missing + missed
 
 

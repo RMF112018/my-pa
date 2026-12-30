@@ -20,7 +20,7 @@ from typing import Final
 
 from sqlalchemy import Engine
 
-from my_pa.application.meeting_notebook_editions import is_wanted
+from my_pa.application.meeting_notebook_editions import UPLOAD_RULE_NOT_SET, is_wanted
 from my_pa.application.notebook_notices import NotebookNotices, NoticeSink
 from my_pa.application.prep_enrollment import ComingMeeting, EnrollmentFacts, judge_enrollment
 from my_pa.application.prep_handover import is_basis_of
@@ -221,17 +221,22 @@ def check_enrollment(
     engine: Engine,
     principal_id: str,
     *,
-    provider_proven: bool = False,
+    provider_admitted: bool | None = None,
     clock: Callable[[], datetime] = utc_now,
     policy: PrepDispatchPolicy | None = None,
     series_ids: Collection[str] | None = None,
     only_passed: bool = False,
 ) -> Mapping[str, EnrollmentCheck]:
-    """Check each series that the setting names, and store the answer. `provider_proven` is no
-    setting: the product's adapter is not admitted (`bootstrap.prep_notebooks._provider`)."""
+    """Check each series that the setting names, and store the answer. `provider_admitted`:
+    `None` is what the product has, the upload rule of its settings."""
     if not (settings.prep_dispatch_enabled and settings.notebook_editions_enabled):
         raise SettingsError("MY_PA_NOTEBOOK_EDITIONS_ENABLED is off")
     now, reading = clock(), _Reading(engine, principal_id)
+    admitted = (
+        bool(settings.notebook_editions_upload_rule)
+        if provider_admitted is None
+        else provider_admitted
+    )
     enrollments = SqlEnrollments(engine, principal_id)
     beats = SqlHeartbeats(engine, principal_id)
     found = {}
@@ -258,7 +263,7 @@ def check_enrollment(
             rules=settings.prep_dispatch_excluded(),
             policy=policy or PrepDispatchPolicy(),
             meetings=coming,
-            provider_fault=None if provider_proven else "create_only_not_proven",
+            provider_fault=None if admitted else UPLOAD_RULE_NOT_SET,
             volume_fault=volume_fault(settings),
             beats=beats.last((*_parts(settings, worker=True), WATCHDOG)),
             longest_pause=_longest_pause(settings),
@@ -278,7 +283,7 @@ def renew_checks(
     engine: Engine,
     principal_id: str,
     *,
-    provider_proven: bool = False,
+    provider_admitted: bool | None = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> Mapping[str, EnrollmentCheck]:
     """Make each check again that passed under these settings and is due. A series that never
@@ -298,7 +303,7 @@ def renew_checks(
     if not due:
         return {}
     return check_enrollment(
-        settings, engine, principal_id, provider_proven=provider_proven, clock=clock,
+        settings, engine, principal_id, provider_admitted=provider_admitted, clock=clock,
         series_ids=due, only_passed=True,
     )  # fmt: skip
 

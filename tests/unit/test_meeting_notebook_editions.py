@@ -269,8 +269,10 @@ class Provider:
     """A mock cloud. `calls` is every call that could have an effect."""
 
     clock: Clock
-    proven: bool = True
+    admitted: bool = True
     docs: dict[str, Document] = field(default_factory=dict)
+    #: Other documents by path. They have the name, and are not ours.
+    others: dict[str, list[Document]] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
     seconds: list[float] = field(default_factory=list)
     create_error: Exception | None = None
@@ -299,6 +301,9 @@ class Provider:
             raise NotebookDeliveryError(self.find_error)
         doc = self.docs.get(path)
         return None if doc is None else RemoteDocument(doc.document_id, 0, str(doc.modified))
+
+    def twins(self, path: str) -> int:
+        return len(self.others.get(path, ()))
 
     def content_sha256(self, path: str) -> str:
         if self.read_error is not None:
@@ -434,14 +439,14 @@ def test_n03_a_cancelled_meeting_gets_none_and_its_plan_is_dropped(
     assert world.tick() == {}
     # Planned first (the provider is not proven), cancelled then.
     other = World()
-    other.cloud.proven = False
+    other.cloud.admitted = False
     other.store.put(occurrence())
     assert other.tick() == {"held": 1}
     other.store.put(occurrence(version=2, **change))  # type: ignore[arg-type]
     assert (other.tick(), other.tick()) == ({"obsolete": 1}, {})
     assert (other.edition().state, other.cloud.calls) == (EditionState.OBSOLETE, [])
     # And wanted again.
-    other.cloud.proven = True
+    other.cloud.admitted = True
     other.store.put(occurrence(version=3))
     assert other.tick() == {"confirmed": 1}
 
@@ -703,20 +708,20 @@ def test_n06_a_name_taken_in_the_last_moment_is_refused_by_the_provider() -> Non
     assert (world.cloud.docs, world.edition().possible_effect_at) == ({path: other}, None)
 
 
-@pytest.mark.parametrize("provider", ["unproven", "none"])
-def test_n06_without_a_proven_provider_nothing_is_called(provider: str) -> None:
+@pytest.mark.parametrize("provider", ["not_admitted", "none"])
+def test_n06_without_an_admitted_provider_nothing_is_called(provider: str) -> None:
     world = World()
     cloud = world.cloud
     if provider == "none":
         world.provider = None
         world.restart()
     else:
-        cloud.proven = False
+        cloud.admitted = False
     world.store.put(occurrence())
     assert (world.tick(), world.tick(20 * MINUTE)) == ({"held": 1}, {})
     assert (cloud.calls, world.edition().possible_effect_at) == ([], None)
     assert "held" in world.status()["alerts"]  # type: ignore[operator]
-    cloud.proven, world.provider = True, cloud
+    cloud.admitted, world.provider = True, cloud
     world.restart()
     assert world.tick() == {"confirmed": 1}
 
@@ -725,7 +730,78 @@ def test_n06_the_provider_interface_can_only_create_and_look() -> None:
     from my_pa.application.meeting_notebook_editions import CreateOnlyProvider
 
     calls = {name for name in vars(CreateOnlyProvider) if not name.startswith("_")}
-    assert calls == {"proven", "create", "find", "content_sha256"}
+    assert calls == {"admitted", "create", "find", "twins", "content_sha256"}
+
+
+def test_a_duplicate_is_found_and_reported_and_nothing_is_replaced() -> None:
+    """The owner's upload rule: ours is confirmed by its id, the other one is left alone."""
+    world = World()
+    path = "/Synthetic/Notebooks/20270111-0900-Synthetic scope review"
+    twin = Document("not-ours", b"notes", ink=True)
+    world.cloud.before_create = lambda: world.cloud.others.update({path: [twin]})
+    edition = world.delivered()
+    assert (edition.remote_path, edition.remote_twins) == (path, 1)
+    assert world.status()["alerts"] == ["duplicate_notebook"]
+    (stages,) = world.status()["editions"]  # type: ignore[misc]
+    assert stages["remote"]["duplicates"] == 1
+    assert ("duplicate_notebook", mtg(1)) in world.service.run().alerts
+    # A new prep still gets its update, and neither document is touched.
+    ours = replace(world.cloud.docs[path])
+    world.store.put(occurrence(prep=NEWER, prep_version=2))
+    assert world.tick(5 * MINUTE) == {"confirmed": 1}
+    assert (world.cloud.docs[path], world.cloud.others[path]) == (ours, [twin])
+    assert world.cloud.calls.count(path) == 1
+
+
+def test_a_duplicate_that_comes_later_is_reported_until_somebody_removes_it() -> None:
+    world = World()
+    path = world.delivered().remote_path
+    assert world.status()["alerts"] == []
+    world.cloud.others[path] = [Document("a", b""), Document("b", b"")]
+    world.tick(16 * MINUTE)
+    assert (world.edition().remote_twins, world.edition().state) == (2, EditionState.CONFIRMED)
+    world.cloud.find_error = "rmapi_error"  # a look that finds nothing out changes nothing
+    world.tick(16 * MINUTE)
+    assert world.status()["alerts"] == ["duplicate_notebook"]
+    world.cloud.find_error = None
+    world.cloud.others.clear()
+    world.tick(16 * MINUTE)
+    assert (world.edition().remote_twins, world.status()["alerts"]) == (0, [])
+    assert world.cloud.calls == [path]
+
+
+@pytest.mark.parametrize("update", ["held", "uncertain"])
+def test_a_duplicate_is_looked_for_while_an_update_waits(update: str) -> None:
+    world = World()
+    path = world.delivered().remote_path
+    if update == "held":
+        world.pdf.failures = ("synthetic",)
+    else:
+        world.cloud.create_error = NotebookDeliveryError("timeout")
+    world.store.put(occurrence(prep=NEWER, prep_version=2))
+    assert world.tick(MINUTE) == {update: 1}
+    world.cloud.others[path] = [Document("a", b"")]
+    calls = list(world.cloud.calls)
+    world.tick(16 * MINUTE)
+    primary = next(e for e in world.store.editions([mtg(1)]) if e.remote_path == path)
+    assert (primary.remote_twins, primary.state) == (1, EditionState.CONFIRMED)
+    assert "duplicate_notebook" in world.status()["alerts"]  # type: ignore[operator]
+    assert world.cloud.calls == calls
+
+
+def test_several_documents_of_which_none_is_known_as_ours_settle_nothing() -> None:
+    world = World()
+    world.store.put(occurrence())
+    world.cloud.create_error, world.cloud.lands = NotebookDeliveryError("rmapi_error"), True
+    world.cloud.read_error = "ambiguous_name"
+    path = "/Synthetic/Notebooks/20270111-0900-Synthetic scope review"
+    world.cloud.before_create = lambda: world.cloud.others.update({path: [Document("a", b"")]})
+    world.tick()
+    world.tick(16 * MINUTE)
+    edition = world.edition()
+    assert (edition.state, edition.remote_state) == (EditionState.UNCERTAIN, RemoteState.OTHER)
+    assert {"delivery_uncertain", "duplicate_notebook"} <= set(world.status()["alerts"])  # type: ignore[call-overload]
+    assert world.cloud.calls == [path]
 
 
 # ------------------------------------------------------------------ N07: the update
@@ -1015,7 +1091,7 @@ def test_n08_a_refusal_that_sent_nothing_is_tried_again_with_growing_waits() -> 
 
 def test_n08_a_deadline_is_announced_before_and_after_it_passes() -> None:
     world = World()
-    world.cloud.proven = False
+    world.cloud.admitted = False
     world.store.put(occurrence())
     seen = {}
     for left in (141, 140, 120, 1, 0):
@@ -1112,14 +1188,14 @@ def test_a_failed_check_is_held_and_not_built_again() -> None:
 def test_an_update_dropped_before_it_was_sent_can_be_wanted_again() -> None:
     world = World()
     world.delivered()
-    world.cloud.proven = False
+    world.cloud.admitted = False
     third = NEWER.replace("01/15/27", "01/22/27")
     for number, prep in enumerate((NEWER, third, NEWER), start=2):
         world.store.put(occurrence(prep=prep, prep_version=number))
         assert world.tick(MINUTE) == {"held": 1}
     states = sorted(r.state.value for r in world.store.rows.values())
     assert states == ["confirmed", "held", "obsolete"]
-    world.cloud.proven = True
+    world.cloud.admitted = True
     assert world.tick(MINUTE) == {"confirmed": 1}
     assert len(world.cloud.calls) == 2
 
@@ -1371,7 +1447,7 @@ def test_n3_a_tick_and_the_status_say_the_same() -> None:
         assert "update_target_passed" in alerts
         assert world.status(2)["alerts"] == []
     # A Meeting that never got one: said once more after its start.
-    world.cloud.proven = False
+    world.cloud.admitted = False
     world.store.put(occurrence(3, world.clock.now + MINUTE))
     world.tick()
     world.clock.now += 2 * MINUTE
@@ -1417,7 +1493,7 @@ def test_n7_the_late_copy_is_made_after_a_new_prep_too() -> None:
 def test_a_held_update_is_dropped_when_the_prep_goes_back() -> None:
     world = World()
     world.delivered()
-    world.cloud.proven = False
+    world.cloud.admitted = False
     world.store.put(occurrence(prep=NEWER, prep_version=2))
     assert world.tick(MINUTE) == {"held": 1}
     world.store.put(occurrence(prep=PREP, prep_version=3))
@@ -1518,13 +1594,13 @@ def test_an_older_row_between_two_reads_of_one_tick_stops_the_send() -> None:
 
 def test_a_plan_older_than_a_week_is_read_back_after_it_was_sent() -> None:
     world = World(START - 60 * MINUTE)
-    world.cloud.proven = False
+    world.cloud.admitted = False
     world.store.put(occurrence())
     world.tick()
     start = START + timedelta(days=9)
     world.store.put(occurrence(start=start, version=2))
     world.clock.now = start - 60 * MINUTE
-    world.cloud.proven = True
+    world.cloud.admitted = True
     world.cloud.create_error, world.cloud.lands = NotebookDeliveryError("rmapi_error"), True
     world.cloud.read_error = "rmapi_error"
     world.tick()
@@ -1591,7 +1667,7 @@ def test_failing_and_missed_are_said_no_longer_than_they_are_true() -> None:
     world.clock.now = START + timedelta(days=3)
     assert world.service.run().alerts == ()
     held = World(START - 60 * MINUTE)
-    held.cloud.proven = False
+    held.cloud.admitted = False
     held.store.put(occurrence())
     held.tick()
     held.store.put(occurrence(version=2, status=MeetingStatus.CANCELLED))

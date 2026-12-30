@@ -1,4 +1,6 @@
-"""NOT COMPOSED BY ANYTHING: the installed rmapi adapter as an edition's create-only provider.
+"""The installed rmapi adapter as an edition's create-only provider.
+
+`bootstrap.prep_notebooks` composes it behind `MY_PA_NOTEBOOK_EDITIONS_ENABLED`, off by default.
 
 `EditionRmapi` adds three calls to the worker's `RmapiDelivery` (its process handling,
 timeouts and closed codes are used as they are): upload without `--force`, look, and read
@@ -8,8 +10,10 @@ What it can and cannot show:
 
 * The client refuses a taken name from its own copy of the tree. **The server is not asked**,
   so another writer in the same moment can leave two documents of one name. That is found
-  afterwards, never prevented: more than one document of the name is never confirmed.
-* `find` lists the folder and counts. It never takes the first match, as `stat` does.
+  afterwards, never prevented (the owner's upload rule of 2026-12-30: never replace, find and
+  report a duplicate). Ours is confirmed by its id beside the other one; `twins` counts the rest.
+* `find` lists the folder and counts. It never takes the first match, as `stat` does. Several of
+  which none is known to be ours are never confirmed.
 * The content is read by document id. The client keeps, for every document, the digest of its
   whole content (`tree.cache`). The digest must be the same before and after the read, so the
   bytes belong to one version of one document. The cloud's own `Version` stays 0 and is no use.
@@ -37,7 +41,8 @@ What it can and cannot show:
   compared later, because handwriting changes it. Without the OK (a
   lost answer, a crash) the edition is `identity_unproven`, although its id may be there: that is
   the coordinator's rule of 2026-12-27, which costs that Meeting its updates.
-* `admitted` is False unless the composition says otherwise. Then nothing is ever called.
+* `admitted` is False unless the upload rule is set (`MY_PA_NOTEBOOK_EDITIONS_UPLOAD_RULE`).
+  Then `create` refuses before anything is recorded or sent. Looks are still made: they only read.
 """
 
 from __future__ import annotations
@@ -138,6 +143,7 @@ class EditionRmapi(RmapiDelivery):
         self._folder, self._folder_id = _checked_folder(folder), folder_id
         self._owner, self._admitted, self._mirror = owner, admitted, mirror
         self._seen: dict[str, Entry] = {}
+        self._twins: dict[str, int] = {}
         self._attempts = attempts.resolve()
         if not attempts.is_absolute() or self._attempts.is_relative_to(self._cache.resolve()):
             raise ValueError("the attempt records need a lasting folder outside the cache")
@@ -148,10 +154,12 @@ class EditionRmapi(RmapiDelivery):
         self._store_id = store_id
 
     @property
-    def proven(self) -> bool:
+    def admitted(self) -> bool:
         return self._admitted
 
     def create(self, folder: str, name: str, pdf: bytes, *, seconds: float) -> None:
+        if not self._admitted:  # the service asks too; this holds for any other caller
+            raise NotCreatedError("upload_rule_not_set")
         if folder != self._folder:
             raise NotCreatedError("folder_not_reserved")
         try:
@@ -204,13 +212,22 @@ class EditionRmapi(RmapiDelivery):
 
     def find(self, path: str) -> RemoteDocument | None:
         self._seen.pop(path, None)
+        self._twins.pop(path, None)
         found = self._named(path)
         if not found:
             return None
-        if len(found) > 1 or found[0].kind != "DocumentType":
+        ours = self._attempt(path)
+        # Of documents of which none is known by its id, one may be ours.
+        others = [e for e in found if ours is not None and e.document_id != ours.document_id]
+        self._twins[path] = len(found) - 1 if ours is None else len(others)
+        one = self._ours_or_only(path, found)
+        if one is None:
             return RemoteDocument("ambiguous", 0, None)  # taken; `content_sha256` refuses it
-        self._seen[path] = found[0]
-        return RemoteDocument(found[0].document_id, found[0].version, found[0].modified)
+        self._seen[path] = one
+        return RemoteDocument(one.document_id, one.version, one.modified)
+
+    def twins(self, path: str) -> int:
+        return self._twins.get(path, 0)
 
     def content_sha256(self, path: str) -> str:
         before = self._the_one(path)
@@ -329,9 +346,22 @@ class EditionRmapi(RmapiDelivery):
 
     def _the_one(self, path: str) -> Entry:
         found = self._named(path)
-        if len(found) != 1 or found[0].kind != "DocumentType":
+        one = self._ours_or_only(path, found)
+        if one is None:
+            if found and attempt_store_fault(self._attempts, self._store_id) is not None:
+                # The volume is away, so nothing says which is ours: not that it is another.
+                raise NotebookDeliveryError("identity_unproven")
             raise NotebookDeliveryError("ambiguous_name" if found else "not_there")
-        return found[0]
+        return one
+
+    def _ours_or_only(self, path: str, found: list[Entry]) -> Entry | None:
+        """Of several documents with the name the one that our acknowledged attempt made."""
+        if len(found) > 1:
+            ours = self._attempt(path)
+            if ours is None or not ours.acknowledged:
+                return None
+            found = [entry for entry in found if entry.document_id == ours.document_id]
+        return found[0] if len(found) == 1 and found[0].kind == "DocumentType" else None
 
     def _named(self, path: str) -> list[Entry]:
         folder, _, name = _checked_folder(path).rpartition("/")

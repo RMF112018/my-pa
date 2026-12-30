@@ -1327,6 +1327,12 @@ class Settings(StrictModel):
     notebook_editions_attempts_store_id: str = Field(
         default="", pattern=r"^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$"
     )
+    #: `MY_PA_NOTEBOOK_EDITIONS_UPLOAD_RULE`: the rule under which editions may be uploaded.
+    #: Empty: none is, and each stays held. The one rule there is: never replace a notebook, and
+    #: find and report a duplicate (owner, 2026-12-30).
+    notebook_editions_upload_rule: str = Field(
+        default="", pattern=r"^(?:never_replace_report_duplicates)?$"
+    )
     #: `MY_PA_NOTEBOOK_EDITIONS_TEMPLATE_SHA256` and `..._RENDERER_SHA256`: the page template
     #: and renderer that briefs with layout codes were accepted with. Empty, or another one
     #: installed: such a brief gets no notebook.

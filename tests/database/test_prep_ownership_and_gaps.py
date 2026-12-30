@@ -269,21 +269,21 @@ def test_a_check_is_made_again_when_it_is_due_and_only_if_it_had_passed(
 ) -> None:
     stage = native(cloned_database_url, tmp_path)
 
-    def renew(proven: bool = True) -> list[bool]:
+    def renew(admitted: bool = True) -> list[bool]:
         found = prep_watch.renew_checks(
-            stage.settings, stage.comp.engine, PRINCIPAL, provider_proven=proven,
+            stage.settings, stage.comp.engine, PRINCIPAL, provider_admitted=admitted,
             clock=stage.comp.clock,
         )  # fmt: skip
         return [one.passed for one in found.values()]
 
     every_part_runs(stage)
-    assert check(stage, provider_proven=True) == ()
+    assert check(stage, provider_admitted=True) == ()
     assert renew() == []  # not due
     sql(stage, "UPDATE knowledge.prep_enrollment_checks SET checked_at = checked_at"
                " - interval '13 hours'")  # fmt: skip
     many = rows(stage, "prep_enrollment_checks")
     # One that does not pass now is no new answer; the old one ends by itself.
-    assert renew(proven=False) == [False] and rows(stage, "prep_enrollment_checks") == many
+    assert renew(admitted=False) == [False] and rows(stage, "prep_enrollment_checks") == many
     assert owner(stage) == {stage.series}
     assert renew() == [True] and rows(stage, "prep_enrollment_checks") == many + 1
     assert check(stage) != () and owner(stage) == frozenset()

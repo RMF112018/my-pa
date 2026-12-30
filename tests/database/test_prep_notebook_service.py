@@ -267,7 +267,7 @@ def test_t02_with_the_ports_that_the_product_has_today_nothing_can_be_written(
     stage.comp.clock.now = stage.first.entry().start_at - 130 * MINUTE
     stage.plane()
     (edition,) = stage.comp.store.editions([stage.first.meeting_id])
-    assert (edition.state, edition.reason) == (EditionState.HELD, "create_only_not_proven")
+    assert (edition.state, edition.reason) == (EditionState.HELD, "upload_rule_not_set")
     assert stage.parts.notices is not None
     assert isinstance(stage.parts.notices.sink, SqlNoticeInbox)  # inside My PA, and no further
     # The older step leaves the Meeting alone although this edition is held.

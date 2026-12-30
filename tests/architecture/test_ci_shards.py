@@ -2,8 +2,9 @@
 
 Operator authority 2026-10-20, "Shard FAST + migration-edge": `validate`,
 `dependency-floor` and `migration-edge` run as matrix shards (`tests/ci_shard.py`)
-with **no coverage reduction**. This module is what makes "no coverage
-reduction" a checked claim rather than a description:
+(and since 2026-12-30 `database-current-head`) with **no coverage reduction**.
+This module is what makes "no coverage reduction" a checked claim rather than a
+description:
 
 - the selector partitions every input it is given (pure function, any count);
 - the plugin partitions a real `pytest --collect-only` collection, checked by
@@ -16,7 +17,8 @@ reduction" a checked claim rather than a description:
   expression is the original unsharded one, and the verify step proves that
   same `(lane, N, expression)`;
 - every aggregator with a stable required-check name (`validate`,
-  `dependency-floor`, `migration-edge`, `database-tier`) runs `always()`, reads
+  `dependency-floor`, `migration-edge`, `database-current-head`,
+  `database-tier`) runs `always()`, reads
   the result of every job it needs, and -- on every run that is not a
   docs-only PR -- exits non-zero unless every one is exactly `success`,
   executed here against `failure`, `cancelled`, `skipped` and empty results
@@ -64,12 +66,17 @@ FAST: Final = (
     "and not e2e and not recovery"
 )
 MIGRATION: Final = "migration_edge or migration"
+CURRENT_HEAD: Final = (
+    "(database_clone or database_transactional) and not recovery and not e2e "
+    "and not migration_edge and not migration_empty_to_head and not migration"
+)
 
 #: Sharded job -> (lane, the unsharded `-m` expression it must keep).
 SHARDED: Final = {
     "validate-fast": ("fast", FAST),
     "dependency-floor-fast": ("fast", FAST),
     "migration-edge-shard": ("migration", MIGRATION),
+    "database-current-head-shard": ("current-head", CURRENT_HEAD),
 }
 
 #: Stable required-check aggregator -> exactly the jobs it must gate.
@@ -77,6 +84,7 @@ AGGREGATORS: Final = {
     "validate": frozenset({"validate-static", "validate-fast", "validate-docs"}),
     "dependency-floor": frozenset({"dependency-floor-fast"}),
     "migration-edge": frozenset({"migration-edge-shard"}),
+    "database-current-head": frozenset({"database-current-head-shard"}),
     "database-tier": frozenset(
         {
             "database-current-head",
@@ -166,7 +174,7 @@ def test_the_selector_places_every_file_in_exactly_one_shard_for_every_count() -
             assert {_hashed_shard(path, count) for path in unweighted} == set(range(count))
 
 
-def test_the_weight_tables_cover_both_lanes_and_balance_the_committed_counts() -> None:
+def test_the_weight_tables_cover_every_lane_and_balance_the_committed_counts() -> None:
     """A table is regenerable; an empty one would silently fall back to hashing."""
     assert set(lane_weights()) == {lane for lane, _ in SHARDED.values()}
     for job, (lane, _expression) in SHARDED.items():
@@ -361,7 +369,7 @@ SKIPPABLE: Final = frozenset(
         "validate-fast",
         "web-security",
         "dependency-floor-fast",
-        "database-current-head",
+        "database-current-head-shard",
         "database-recovery",
         "migration-empty-to-head",
         "migration-edge-shard",
@@ -381,8 +389,9 @@ ROLES: Final = {
     "validate": {"validate-static": "always", "validate-fast": "full", "validate-docs": "docs"},
     "dependency-floor": {"dependency-floor-fast": "full"},
     "migration-edge": {"migration-edge-shard": "full"},
+    "database-current-head": {"database-current-head-shard": "full"},
     "database-tier": {
-        "database-current-head": "full",
+        "database-current-head": "always",
         "database-recovery": "full",
         "migration-empty-to-head": "full",
         "migration-edge": "always",

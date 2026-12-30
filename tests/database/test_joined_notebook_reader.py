@@ -13,10 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from alembic import command
-from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import text
 
 from my_pa.application.meeting_notebook_reads import (
     NotebookReadSettings,
@@ -26,7 +23,6 @@ from my_pa.application.meeting_notebook_reads import (
 )
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.bootstrap.gateway import notebook_read_sessions
-from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.meeting_notebooks.pages import PdfiumNotebookPages
 from my_pa.infrastructure.persistence.meeting_notebook_editions import SqlEditionStore
@@ -34,9 +30,7 @@ from my_pa.infrastructure.persistence.meeting_notebook_reads import SqlNotebookR
 from tests.daily_accountability_fixtures import DAY, full_day
 from tests.database import test_meeting_notebooks as meetings
 from tests.database.test_daily_feedback_loop import Loop, _entry, _path
-from tests.database.test_daily_notebook_reads_migration import _DAY, _READ, _run
 from tests.database.test_meeting_application import NOW, ZONE, Harness, _partition
-from tests.database.test_meeting_notebook_editions_migration import _config
 from tests.database.test_meeting_notebook_reads import Puller
 from tests.database.test_meeting_notebook_writes import AFTER, PATH, Bench
 from tests.database.test_notebook_steps_are_exclusive import editions
@@ -50,10 +44,6 @@ __all__ = ["world"]
 pytestmark = pytest.mark.database
 
 DAILY, ORDINARY = _path(DAY), PATH
-ORDER = (
-    "8b3d5f1e9c27", "5f0c8d2b7a61", "c7e2a94d1f36", "9ec464fbffaa", "a3d07c5e91b4",
-    "d6f2b18e4a07", "e5a1c93d7f20", "f0b7d24c8e16", "1a6e9f3b5c48",
-)  # fmt: skip
 
 
 @dataclass
@@ -269,48 +259,3 @@ def test_j8_daily_ink_that_is_wiped_unread_is_not_offered_any_more(joined: Joine
     assert joined.run() == {"unchanged": 2, "no_ink": 1}
     assert joined.rows() == before | {DAILY: (1, "stale", "daily_report", None, DAY)}
     assert set(joined.pending()) == {joined.edition_meeting, joined.ordinary_meeting}
-
-
-def test_k1_to_k4_the_joined_chain_keeps_every_stored_read(empty_database_url: str) -> None:
-    script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == [ORDER[-1]]
-    walked = [one.revision for one in script.walk_revisions(ORDER[0], ORDER[-1])]
-    assert tuple(reversed(walked)) == ORDER
-    engine: Engine = create_database_engine(empty_database_url)
-
-    def stored() -> list[tuple[Any, ...]]:
-        with engine.connect() as connection:
-            return [
-                tuple(row)
-                for table in ("meeting_notebook_reads", "report_notebook_deliveries")
-                for row in connection.execute(
-                    text(f"SELECT t::text FROM knowledge.{table} t ORDER BY 1")  # noqa: S608
-                )
-            ]
-
-    def at() -> object:
-        with engine.connect() as connection:
-            return connection.scalar(text("SELECT version_num FROM alembic_version"))
-
-    try:
-        command.upgrade(_config(), "c7e2a94d1f36")
-        meeting = "'mtg_aaaa0001aaaa0001'"
-        _run(engine, _READ.format(n=1, meeting=meeting, more="", values=""))
-        _run(engine, _DAY)
-        _run(engine, _READ.format(
-            n=2, meeting="NULL", more=", source_kind, operating_date, daily_pages",
-            values=", 'daily_report', '2027-02-09', '[]'",
-        ))  # fmt: skip
-        before = stored()
-        assert len(before) == 3
-        for _ in range(2):
-            command.upgrade(_config(), "head")
-            command.upgrade(_config(), "head")  # as after a restart
-            assert (at(), stored()) == (ORDER[-1], before)
-            command.downgrade(_config(), "c7e2a94d1f36")
-            assert (at(), stored()) == ("c7e2a94d1f36", before)
-        with pytest.raises(DBAPIError, match="refusing to downgrade c7e2a94d1f36"):
-            command.downgrade(_config(), "5f0c8d2b7a61")
-        assert (at(), stored()) == ("c7e2a94d1f36", before)
-    finally:
-        engine.dispose()

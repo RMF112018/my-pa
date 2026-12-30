@@ -102,7 +102,7 @@ from my_pa.domain.meeting.held_refresh import (
     Milestone,
     notice_of,
 )
-from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, NotebookLayout
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, NotebookLayout, is_weekend
 from my_pa.domain.meeting.notebook_binding import (
     LAYOUT_PREFIX,
     NO_LAYOUT_IDENTITY,
@@ -575,6 +575,8 @@ class MeetingNotebookEditions:
         for key, (_, not_before) in self._failed.items():
             alerts.append(("failing", key[1]))
             needs = [n for n in needs if (n.kind, n.meeting_id) != key or not_before <= now]
+        if is_weekend(now):  # what was sent before is still looked after
+            needs = [need for need in needs if need.kind != "send"]
         needs.sort(key=_order)
         self._timed("read", started)
         outcomes: dict[str, int] = {}

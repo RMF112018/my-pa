@@ -348,6 +348,9 @@ def test_only_explicitly_admitted_settings_may_be_credential_bearing() -> None:
         # WP-PDI-22: the path of the owner's document-password file (a 0600
         # file the extraction child reads itself), never a password.
         "pdi_extraction_password_file",
+        # MPI-DDEP D2: the path of the wake mail account's password file (0600, read
+        # by the sender for each message), never a password; hidden from repr.
+        "prep_wake_password_file",
         "oauth_operator_secret",
         "gsqs_remote_eval_oauth_operator_secret",
         "webauthn_bff_secret",

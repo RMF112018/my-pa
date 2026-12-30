@@ -58,6 +58,7 @@ __all__ = [
     "LAYOUT_VERSION",
     "LIGHT",
     "NO_PREP_MARKDOWN",
+    "OWNER_ZONE",
     "PAGE_HEIGHT",
     "PAGE_WIDTH",
     "TAG_CLOSE",
@@ -78,6 +79,7 @@ __all__ = [
     "build_regular_notebook",
     "build_standup_prep",
     "date_label",
+    "is_weekend",
     "marked_source_tags",
     "notebook_file_name",
     "parse_prep",
@@ -103,6 +105,8 @@ LIGHT: Final = 0.7020
 BAR: Final = 0.9529
 
 AUTHOR: Final = "my-pa for RMF"
+#: The zone whose Saturday and Sunday are without notebooks, wherever a Meeting is.
+OWNER_ZONE: Final = "America/New_York"
 #: The builder-and-renderer version, part of every notebook's input digest (review
 #: round 1, finding 2): bump it whenever a change to this module or to the renderer
 #: changes the bytes built from the same inputs, so existing notebooks are rebuilt.
@@ -229,6 +233,11 @@ class NotebookMeeting:
 # --- section 3: naming and metadata --------------------------------------------------
 
 _NAME_FORBIDDEN: Final = re.compile(r'[/\\:*?"<>|]')
+
+
+def is_weekend(moment: datetime) -> bool:
+    """A Saturday or Sunday where the owner is: no notebook is sent then (owner, 2026-12-30)."""
+    return _local(moment, OWNER_ZONE).weekday() >= 5
 
 
 def _local(moment: datetime, zone: str) -> datetime:

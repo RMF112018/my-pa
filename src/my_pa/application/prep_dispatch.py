@@ -59,6 +59,8 @@ from my_pa.application.prep_planning import (
     taken_away,
 )
 from my_pa.domain.meeting.prep_dispatch import (
+    RELEASED,
+    WAKE_NOT_SENT,
     DependencyCheck,
     JobEvent,
     JobState,
@@ -110,7 +112,10 @@ __all__ = [
     "SubmitUncertainError",
     "TickReport",
     "WakeEmitter",
+    "wake_again",
 ]
+
+_WAKE_PAGE: Final = 50
 
 
 class SubmitUncertainError(Exception):
@@ -174,6 +179,25 @@ class CommitLock(Protocol):
         ...
 
     def holder(self) -> str | None: ...
+
+
+def wake_again(ledger: ClaimLedger, authority: str) -> int:
+    """Start the count of every open offer again, and say of how many. Nothing else changes.
+
+    For after a repair, when the wakes that were sent had woken nobody. A job that changes at
+    that moment is left out: asking again takes it.
+    """
+    done, after, now = 0, None, ledger.now()
+    while page := ledger.open_page(after, _WAKE_PAGE):
+        after = (page[-1].native_deadline, page[-1].job_id)
+        for job in page:
+            if job.state in (JobState.PLANNED, JobState.OFFERED) and job.wakes:
+                event = JobEvent(now, job.state, f"{RELEASED}{authority}:wake-again", job.attempt)
+                again = replace(
+                    job, row_version=job.row_version + 1, wakes=0, events=(*job.events, event)
+                )
+                done += ledger.replace(again, job.row_version)
+    return done
 
 
 class WakeEmitter(Protocol):
@@ -316,6 +340,9 @@ class PrepDispatch(RosterPlanner):
     policy: PrepDispatchPolicy = field(default_factory=PrepDispatchPolicy)
     #: `None` while no wake route is accepted: offers then wait for a scheduled worker.
     wake: WakeEmitter | None = None
+    #: The words of wakes that certainly did not go out since the last call, and why: a route
+    #: that sends beside the plane knows it only later. They are taken off the count.
+    unsent: Callable[[], Mapping[str, str]] = dict
     #: Write only through `HeadCheckedPrep`. The product's composition always says yes: a
     #: submit without an expected version can bury another writer's prep, which is seen only
     #: afterwards. My PA's own submit has none today, so there every write is refused.
@@ -332,6 +359,7 @@ class PrepDispatch(RosterPlanner):
         receipt = self._read_roster(now)
         if receipt is None or not receipt.complete:
             alerts.append(Alert(AlertCode.ROSTER_INCOMPLETE))
+        self._take_back(now)  # first: an offer that lapses now loses its word
         self._settle_elapsed(now, alerts)
         found, notes = self._reconcile_roster(receipt, calendar, now)
         self._free_dead_lock()
@@ -376,6 +404,21 @@ class PrepDispatch(RosterPlanner):
                 # Not somebody else's change: the row does not take its own version.
                 raise RuntimeError("the ledger does not agree with its own row version")
             job = latest
+
+    def _take_back(self, now: datetime) -> None:
+        offered = {job.nonce: job for job in self._open() if job.state is JobState.OFFERED}
+        for nonce, reason in self.unsent().items():
+            if nonce in offered:
+                self._uncount(offered[nonce], reason, now)
+
+    def _uncount(self, job: PrepJob, reason: str, now: datetime) -> None:
+        """This wake did not go out: an outage of the mail uses up no job's limit."""
+        event = JobEvent(now, job.state, WAKE_NOT_SENT + reason, job.attempt)
+        self._note(job, wakes=max(0, job.wakes - 1), events=(*job.events, event))
+
+    def _spent(self, job: PrepJob) -> bool:
+        """Woken as often as is allowed, and nobody came."""
+        return self.wake is not None and job.wakes >= self.policy.max_wakes
 
     def _settle_elapsed(self, now: datetime, alerts: list[Alert]) -> None:
         for job in list(self._open()):
@@ -472,28 +515,36 @@ class PrepDispatch(RosterPlanner):
                 and self._initial_done(job)
                 and not _at_work(job, now)  # its last worker has not stopped yet
             ),
-            key=lambda job: urgency(job, self.policy, now),
+            # A job that nobody answers keeps no slot from one that can still be woken.
+            key=lambda job: (self._spent(job), urgency(job, self.policy, now)),
         )
         offered: list[str] = []
         for job in ready[: max(0, self.policy.research_slots - busy)]:
             nonce = self.token()
-            if self._move(
+            woken = self.wake is not None and not self._spent(job)
+            # Counted before it is sent: a crash in between costs one wake and repeats none.
+            moved = self._move(
                 job,
                 JobState.OFFERED,
                 "offered",
                 now,
                 nonce=nonce,
                 offered_at=now,
-                wakes=job.wakes + 1,
-            ):
+                wakes=job.wakes + woken,
+            )
+            if moved is not None:
                 offered.append(job.job_id)
-                if self.wake is not None and job.wakes >= self.policy.max_wakes:
+                if self.wake is None:
+                    continue
+                if not woken:
                     alerts.append(Alert(AlertCode.WAKE_FAILED, job.job_id, "wake_limit"))
-                elif self.wake is not None:
+                else:
                     try:
                         self.wake.emit(nonce)
                     except WakeNotSentError as error:
                         alerts.append(Alert(AlertCode.WAKE_FAILED, job.job_id, error.reason))
+                        if not error.maybe_sent:
+                            self._uncount(moved, error.reason, now)
                     except Exception:
                         # The offer stands: any worker that asks still finds it.
                         alerts.append(Alert(AlertCode.WAKE_FAILED, job.job_id))
@@ -579,6 +630,7 @@ class PrepDispatch(RosterPlanner):
                 now,
                 nonce=None,
                 attempt=job.attempt + 1,
+                wakes=0,  # answered
                 claim_token=claim_token or self.token(),
                 stopping=None,
                 claimed_at=now,
@@ -984,7 +1036,7 @@ class PrepDispatch(RosterPlanner):
         now = self.clock()
         if job is None:
             return False
-        reason = f"released:{evidence.authority}:{evidence.reference}"
+        reason = f"{RELEASED}{evidence.authority}:{evidence.reference}"
         if job.state in (JobState.COMMITTING, JobState.UNCERTAIN):
             try:
                 history = self.prep.history(job.meeting_id)

@@ -578,7 +578,7 @@
       "tests/architecture/test_schedule_scenarios_persistence_scope.py": 0.8,
       "tests/architecture/test_scope_and_hygiene.py": 40.8,
       "tests/architecture/test_search_reads_leave_through_the_redaction_path.py": 0.1,
-      "tests/architecture/test_spelled_counts_match_the_sets_they_name.py": 540.0,
+      "tests/architecture/test_spelled_counts_match_the_sets_they_name.py": 305.0,
       "tests/architecture/test_tbr_import_has_no_cutover_path.py": 0.1,
       "tests/architecture/test_transport_adds_no_behaviour.py": 0.5,
       "tests/architecture/test_user_owned_tables_are_partitioned.py": 0.6,

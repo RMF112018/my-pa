@@ -39,6 +39,8 @@ from my_pa.domain.meeting.prep_roster import RosterEntry, fit_backward, fit_forw
 from my_pa.domain.meeting.refresh_result import Delta
 
 __all__ = [
+    "RELEASED",
+    "WAKE_NOT_SENT",
     "Cohort",
     "DependencyCheck",
     "InvalidTransitionError",
@@ -119,8 +121,9 @@ class PrepDispatchPolicy:
     renew_wait: timedelta = timedelta(minutes=5)
     renew_wait_most: timedelta = timedelta(minutes=20)
     max_attempts: int = 3
-    #: Wakes tried for one job, failed ones too. After that its offer waits for a worker
-    #: that asks. A named release starts the count again.
+    #: Wakes sent for one job, or perhaps sent, that nobody answered. After that its offer waits
+    #: for a worker that asks, and jobs that can still be woken are offered before it. A claim,
+    #: a named release and the operator's `wake-again` start the count again.
     max_wakes: int = 6
     horizon: timedelta = timedelta(days=14)
 
@@ -256,12 +259,19 @@ class InvalidTransitionError(ValueError):
     """A state change the contract does not allow."""
 
 
+#: How the event of a wake that did not go out begins; its fixed word follows.
+WAKE_NOT_SENT: Final = "wake_not_sent:"
+#: How the event of a release begins.
+RELEASED: Final = "released:"
+
+
 class WakeNotSentError(RuntimeError):
     """A wake that was not, or perhaps not, sent. `reason` is a fixed word, never a detail."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, maybe_sent: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.maybe_sent = maybe_sent
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,7 +335,8 @@ class PrepJob:
     renewals: int = 0
     renewed_at: datetime | None = None
     unread_renewals: int = 0
-    #: Offers since the job was new or last released by name.
+    #: Wakes sent, or perhaps sent, since the job was new, claimed or last released. An offer
+    #: without a wake, and a wake that certainly did not go out, are not counted.
     wakes: int = 0
     #: A commit call of this claim is running, or ended without saying how.
     commit_open: bool = False

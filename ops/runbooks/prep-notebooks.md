@@ -16,6 +16,9 @@ The worker (`apps/worker.py`, `prep_notebook_steps`) gets up to four more steps:
 
 The watchdog is a process of its own (section 6).
 
+No prep work is offered and no notebook is sent on a Saturday or Sunday (New York time). An
+upload that began before is still looked for in the cloud.
+
 ## 2. Switches
 
 All are off or empty by default. Then no step exists, and nothing is read or opened.
@@ -24,6 +27,7 @@ All are off or empty by default. Then no step exists, and nothing is read or ope
 | --- | --- |
 | `MY_PA_PREP_DISPATCH_ENABLED` | the first step; needs the exclusions of `prep-dispatch-report.md` and an enrolled series |
 | `MY_PA_PREP_ENROLLED_SERIES_IDS` | the series that are wished for; the standup's is refused |
+| `MY_PA_PREP_WAKE_ENABLED` | an email for each offered job (section 7a); needs `MY_PA_PREP_WAKE_HOST`, `_SENDER`, `_RECIPIENT`, `_PASSWORD_FILE`; `_PORT` is 587 and `_USERNAME` the sender unless they are set |
 | `MY_PA_NOTEBOOK_EDITIONS_ENABLED` | the notebook steps |
 | `MY_PA_NOTEBOOK_EDITIONS_FOLDER`, `_FOLDER_ID` | a cloud folder that no other notebook step uses |
 | `MY_PA_NOTEBOOK_EDITIONS_ATTEMPTS_DIR`, `_STORE_ID` | a lasting folder for upload attempts; without it, or with another one in its place, nothing is sent |
@@ -98,8 +102,8 @@ settings and the attempts folder mounted. It finds: `service_not_started`, `no_j
 `foreign_writer`, `attempts_volume_missing`, `delivery_uncertain`, `duplicate_notebook`
 (section 7), `missing_notebook` (15 minutes
 before a notebook has to be there, and up to three days after the start if it was down itself),
-`refresh_due`, `enrollment_held` and `no_owner`. Each fact is
-stored once, then told. It also tells what the worker stored and could not tell any more.
+`refresh_due`, `wake_unanswered` and `wake_not_sent` (section 7a), `enrollment_held` and
+`no_owner`. Each fact is stored once, then told. It also tells what the worker stored and could not tell any more.
 
 **Told means received in My PA** (`prep_notice_inbox`), and nothing more. No email or push is
 sent. A person sees it only by `inbox`; `acknowledge` says so.
@@ -136,7 +140,69 @@ No upload was ever made to the real cloud under this rule; tests use a simulated
 It cannot yet:
 
 - research: the logins of section 4 do not exist, and the product does not call `stored_research`;
-- wake anybody, or reach a person outside My PA.
+- reach a person outside My PA.
+
+## 7a. The wake email
+
+One message for each offered job: the subject `MYPA-PREP-WAKE` and a random word. No Meeting,
+person, time or count is in it, and the word grants nothing. A worker that it starts asks My PA
+for the next job. It is sent beside the plane, so a slow mail server holds up no step. A lost one
+is harmless: the offer lapses after ten minutes and is made and woken again.
+
+**What counts.** A job gets six wakes that were sent, or may have been. A wake that certainly did
+not go out is not counted, and neither is an offer made while the switch was off. A claim starts
+the count again. After six the job is still offered, but after the jobs that can still be woken.
+
+**Before the switch**, in this order:
+
+1. The worker's network reaches the mail server on **TCP port 587**; otherwise every try is
+   `server_unreachable`. On 12/30/2026 the NAS admitted it: its own firewall lets the whole
+   egress network out, and the worker's container opened verified TLS there without a login.
+   The rules of `ops/nas/synology-cloudflare-egress-firewall.sh` alone would not admit it, so
+   look again after a change of the firewall. A new rule is the owner's decision.
+2. The password file is mounted read-only into the worker, at the path of
+   `MY_PA_PREP_WAKE_PASSWORD_FILE`. It belongs to the user the worker runs as
+   (`MY_PA_REMOTE_UID`), with mode 0600. Best is an app password that can be withdrawn. It is read
+   for each message and never logged. An app password of a mail account can usually read that
+   account's mail too; an account used for nothing else is safer.
+3. The sender and the recipient are different mailboxes: a message that a mailbox sent to itself
+   started nothing. The recipient needs a filter that keeps the subject out of spam. A setting
+   that is missing or malformed stops the start and is named. An empty `MY_PA_PREP_WAKE_PORT=`
+   stops it as well: leave the line out.
+4. One real message without a job, as the worker's own user, in a process of its own that alone
+   has the switch on:
+
+       python -m my_pa.bootstrap.prep_notebooks wake-test
+
+   Go on only after `"sent": true` and after the message with the printed word has arrived.
+   `"sent": null` says that it may have gone out. **It has never been run against a real account.**
+5. Now the switch for the worker, and a restart. With the dispatcher still off the worker logs
+   `prep_wake.idle` once and sends nothing. Which of the two is switched on first makes no
+   difference to the wakes a job gets.
+   Jobs are offered, and so woken, only for a series whose stored check passed. That needs
+   `MY_PA_NOTEBOOK_EDITIONS_ENABLED` and the upload rule; until then only `wake-test` sends.
+
+**While it runs**
+
+- `prep_wake.sent` counts what became of the wakes, one turn later, failures too: `sent`,
+  `login_refused`, `login_paused`, `no_verified_tls`, `server_unreachable`,
+  `password_file_not_private`, `password_file_of_another_user` and other closed words.
+- `not_woken` in `prep_dispatch.tick` counts offers of that turn that woke nobody; `wake_limit`
+  is a job that had its six.
+- After `login_refused` nothing is tried with that password again (`login_paused`), so that the
+  mailbox is not locked. Writing the file anew ends the pause, and so does a restart: do not
+  restart in a loop with a wrong password.
+- Alert `wake_not_sent`: three wakes of a job did not go out. Its `reason` is the last word. After
+  the repair nothing more is needed.
+- Alert `wake_unanswered`: three wakes of a job were sent and nobody asked for it. Look at the
+  spam folder and at the task that waits for the message. After the repair:
+
+      python -m my_pa.bootstrap.prep_notebooks wake-again
+
+  starts the count of every open offer again and prints of how many. It sends nothing itself: each
+  job is woken with its next offer, within about ten minutes.
+
+What works without a wake is a worker that asks by a schedule.
 
 ## 8. Switch off
 

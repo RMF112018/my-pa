@@ -19,9 +19,12 @@ from typing import Final, Protocol
 
 from my_pa.application.notebook_notices import NotebookNotices
 from my_pa.domain.meeting.model import MeetingStatus
+from my_pa.domain.meeting.notebook import is_weekend
 from my_pa.domain.meeting.notebook_edition import Edition, EditionPhase, EditionState
 from my_pa.domain.meeting.prep_alert import AlertKind, ServiceAlert
 from my_pa.domain.meeting.prep_dispatch import (
+    RELEASED,
+    WAKE_NOT_SENT,
     JobState,
     Phase,
     PhaseBudget,
@@ -35,6 +38,8 @@ __all__ = ["AlertStore", "ServiceSeen", "Watchdog", "WatchedMeeting", "judge", "
 
 #: So long before a notebook has to be there its absence is told, while somebody can still act.
 LEAD: Final = timedelta(minutes=15)
+#: So many wakes that nobody answered, or that did not go out, are told.
+_WAKES: Final = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +68,8 @@ class WatchedMeeting:
     basis: bool = True
     #: The new step has it only because it was begun; the check of its series holds no more.
     lapsed: bool = False
+    #: Workers are woken by email.
+    wakes: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +101,8 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
     late = now >= due - LEAD
     missing = (
         []
-        if there or not seen.wanted or not late
+        # None is sent on a weekend, so a Meeting on one misses nothing.
+        if there or not seen.wanted or not late or is_weekend(entry.start_at)
         else [alert(AlertKind.MISSING_NOTEBOOK, due_at=due.isoformat())]
     )
     jobs = [job for job in seen.jobs if job.start_at == entry.start_at]
@@ -121,6 +129,17 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
         for job in jobs
         if job.state is JobState.HELD
     ]  # fmt: skip
+    for job in jobs if seen.wakes else ():
+        if job.state not in (JobState.PLANNED, JobState.OFFERED):
+            continue
+        # Each attempt and each release begins a silence of its own.
+        released = sum(event.reason.startswith(RELEASED) for event in job.events)
+        key, phase = f"{job.job_id}:{job.attempt}:{released}", job.phase.value
+        if job.wakes >= _WAKES:
+            found.append(alert(AlertKind.WAKE_UNANSWERED, key, phase=phase))
+        unsent = _unsent(job)
+        if len(unsent) >= _WAKES:
+            found.append(alert(AlertKind.WAKE_NOT_SENT, key, phase=phase, reason=unsent[-1]))
     done = {job.phase for job in jobs if job.state.done}
     if Phase.INITIAL in done and Phase.REFRESH not in done and not seen.basis:
         found.append(alert(AlertKind.NO_BASIS))
@@ -151,6 +170,17 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
                 )
             )
     return found + missing + missed
+
+
+def _unsent(job: PrepJob) -> list[str]:
+    """Why the wakes since the last claim or release did not go out."""
+    words: list[str] = []
+    for event in job.events:
+        if event.state is JobState.CLAIMED or event.reason.startswith(RELEASED):
+            words = []
+        elif event.reason.startswith(WAKE_NOT_SENT):
+            words.append(event.reason.removeprefix(WAKE_NOT_SENT))
+    return words
 
 
 def _missed(

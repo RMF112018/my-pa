@@ -44,6 +44,7 @@ from my_pa.domain.meeting.notebook import (
     build_ordinary_notebook,
     build_regular_notebook,
     date_label,
+    is_weekend,
     marked_source_tags,
     notebook_file_name,
     parse_prep,
@@ -995,8 +996,10 @@ def occurrence_status(
     """The read-only answer for one Meeting: ids, times and closed words, no name or text.
 
     `changes` compares the last sent edition's prep with the current one. `wanted`: the
-    Meeting is one that gets a notebook, so a missing one is worth an alert.
+    Meeting is one that gets a notebook, so a missing one is worth an alert. None is sent on
+    a weekend, so a Meeting on one misses nothing.
     """
+    wanted = wanted and not is_weekend(seen.start_at)
     sent = [edition for edition in editions if edition.state.possibly_sent]
     primary = next((e for e in editions if e.phase is EditionPhase.PRIMARY), None)
     last = sent[-1] if sent else None

@@ -222,7 +222,9 @@ accept.
     `MY_PA_NOTEBOOK_EDITIONS_ENABLED`, MPI-DDEP; both off by default): up to three steps
     every `MY_PA_PREP_DISPATCH_INTERVAL_SECONDS`, for the series that
     `MY_PA_PREP_ENROLLED_SERIES_IDS` names and for no other. With the first switch off
-    nothing of it is composed. No model, wake or mail; see `bootstrap.prep_notebooks`.
+    nothing of it is composed. No model. With `MY_PA_PREP_WAKE_ENABLED` (off by default)
+    each offered job sends one wake email from a thread beside the plane; see
+    `bootstrap.prep_notebooks`.
   - the Project Document Intelligence admission step
     (`MY_PA_PDI_ADMISSION_ENABLED`, WP-PDI-1; no model): every
     `MY_PA_PDI_ADMISSION_POLL_SECONDS` (default 900, and at once on start),
@@ -1149,6 +1151,9 @@ def _run_prep_dispatch(parts: PrepNotebooks) -> bool:
         parts.beat("prep_dispatch")
     except Exception:
         _log_line({"event": "prep_dispatch.tick", "outcome": "run_failed"})
+    if parts.desk is not None and (sent := parts.desk.outcomes()):
+        # Of the wakes laid by earlier turns: they are sent beside the plane.
+        _log_line({"event": "prep_wake.sent", "outcomes": dict(sent)})
     return True
 
 
@@ -1204,6 +1209,9 @@ def prep_notebook_steps(
     leaves these steps out, with one closed line, and the rest of the plane runs.
     """
     if not settings.prep_dispatch_enabled:
+        if settings.prep_wake_enabled:
+            # Allowed, for `wake-test` before the dispatcher is on; said, because it looks alive.
+            _log_line({"event": "prep_wake.idle", "reason": "dispatcher_off"})
         return []
     try:
         parts = compose_prep_notebooks(settings, engine, principal_id, ports=ports, log=_log_line)

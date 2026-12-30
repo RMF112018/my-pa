@@ -885,3 +885,21 @@ def test_a_slow_cloud_keeps_the_tick_within_budget_plus_one_call(
     assert "circuit_open" not in report.counts  # a capped call is not a cloud timeout
     assert report.counts.get("budget_exhausted", 0) >= 2
     assert service._circuit_open_until is None
+
+
+@pytest.mark.parametrize(
+    ("now", "sent"),
+    [
+        (datetime(2026, 12, 5, 4, 50, tzinfo=UTC), True),  # Friday, 11:50 p.m. in New York
+        (datetime(2026, 12, 5, 5, 0, tzinfo=UTC), False),  # Saturday, midnight
+        (datetime(2026, 12, 6, 14, 0, tzinfo=UTC), False),  # Sunday
+        (datetime(2026, 12, 7, 4, 59, tzinfo=UTC), False),  # Sunday there, Monday in UTC
+        (datetime(2026, 12, 7, 5, 0, tzinfo=UTC), True),  # Monday, midnight
+    ],
+)
+def test_nothing_is_sent_on_a_weekend(tmp_path: Path, now: datetime, sent: bool) -> None:
+    world = World(tmp_path, now=now)
+    meeting = world.add(_meeting(start=now + timedelta(minutes=45)))
+    assert world.run() == ({"delivered": 1} if sent else {})
+    if not sent:  # a person may still send one
+        assert world.service().deliver_now(PRINCIPAL, meeting.meeting_id).code == "delivered"

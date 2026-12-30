@@ -109,6 +109,13 @@ _CLASSIFICATION: Final = {
     "EVENT_NAME": "${{ github.event_name }}",
 }
 
+#: The only conditions a sharded pytest step may carry: none, or "there is a project".
+_APPLICABLE: Final = (
+    None,
+    "steps.fast.outputs.applicable == 'true'",
+    "steps.floor.outputs.applicable == 'true'",
+)
+
 _VERIFY: Final = re.compile(
     r'^python -m tests\.ci_shard verify --lane (\S+) --shards (\d+) -m "([^"]+)"$'
 )
@@ -224,11 +231,30 @@ def test_each_sharded_job_runs_its_unsharded_selection_over_a_matrix_of_its_coun
         flat = " ".join(str(runs[0]["run"]).split())
         found = _SHARD_RUN.findall(flat)
         assert found == [(expression, lane)], f"{job}: {found}"
+        # Nothing may drop tests or hide a failure beside the selection itself.
+        assert "|| true" not in flat, job
+        for option in ("--ignore", "--deselect", "--exitfirst", "--maxfail", " -k ", " -x "):
+            assert option not in flat, f"{job}: {option.strip()} narrows a required selection"
+        assert runs[0].get("if") in _APPLICABLE, job
+        assert "continue-on-error" not in runs[0], job
+        assert "continue-on-error" not in _jobs()[job], job
         expected_triples.add((lane, count, expression))
     assert _verify_triples() == expected_triples
     for job in set(_jobs()) - set(SHARDED):
         for step in _steps(job):
             assert "--ci-shard " not in str(step.get("run", "")), f"{job} shards without a matrix"
+
+
+def test_the_mcp_profile_witness_runs_once_on_a_shard_that_exists() -> None:
+    """It is outside the sharded selection, so one leg runs it, and that leg must exist."""
+    job = "database-current-head-shard"
+    found = [s for s in _steps(job) if str(s.get("name", "")).startswith("Verify MCP profiles")]
+    assert len(found) == 1
+    assert found[0].get("if") == "matrix.shard == 1"
+    assert "continue-on-error" not in found[0]
+    shards = _matrix_shards(job)
+    assert shards is not None
+    assert 1 in shards
 
 
 def test_the_partition_proof_step_runs_unless_classify_cleared_it_on_a_pr() -> None:

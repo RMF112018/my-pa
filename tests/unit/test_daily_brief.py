@@ -6,6 +6,7 @@ Every name and number is fictional. The renderer is the real one (skipped withou
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -13,7 +14,8 @@ import re
 import subprocess
 import sys
 import zipfile
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ import pytest
 
 from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Text
 from my_pa.domain.meeting.notebook_enriched import ContentHoldError, build_coded_notebook
+from my_pa.domain.reports.content import content_of
 from my_pa.domain.reports.daily_brief import (
     DailyBriefHold,
     Preflight,
@@ -49,9 +52,17 @@ from my_pa.domain.reports.daily_brief_notebook import (
     layout_sha256,
     missing_words,
 )
+from my_pa.domain.reports.daily_qualification import (
+    AMENDMENT_SHA256,
+    OVERLAY_SHA256,
+    RECORD_NAME,
+    check_record,
+)
+from my_pa.domain.reports.vocabulary import ContentFormat
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
-from tests.daily_accountability_fixtures import EXPECTED, empty_register, full_day
-from tests.daily_brief_fixtures import DAY, RUN, day_files, projection
+from tests.daily_accountability_fixtures import EXPECTED, full_day
+from tests.daily_brief_fixtures import DAY, day_files, file_ref, projection
+from tests.daily_qualification_fixtures import AMENDMENT, OVERLAY, notebook_day
 from tests.meeting_notebook_fixtures import MEETING, notebook_fonts, notebook_pdf
 
 ROOT = "DAYS/2027-02-09"
@@ -453,6 +464,23 @@ def _again(manifest: dict[str, Any], **ready_changes: Any) -> tuple[bytes, bytes
     return canonical(ready | ready_changes), data
 
 
+def test_only_a_limited_day_has_a_private_file_and_an_absent_lane() -> None:
+    absent = {"status": "ABSENT", "receipt": None}
+    _, _, manifest = _files()
+    manifest["lanes"]["MEETINGS"] = absent
+    admitted = admit(*_again(manifest), day=DAY, root=ROOT, now=NOW)
+    assert admitted.lanes["MEETINGS"] == "ABSENT"
+    assert admitted.qualification is not None
+    manifest["qualification"] = None
+    with pytest.raises(DailyBriefHold, match="qualification"):
+        admit(*_again(manifest), day=DAY, root=ROOT, now=NOW)
+    _, _, whole = _files(limitations=())
+    assert admit(*_again(whole), day=DAY, root=ROOT, now=NOW).qualification is None
+    whole["lanes"]["MEETINGS"] = absent
+    with pytest.raises(DailyBriefHold, match="limitation_not_said"):
+        admit(*_again(whole), day=DAY, root=ROOT, now=NOW)
+
+
 def test_a_whole_day_is_admitted_and_a_late_one_says_so() -> None:
     ready, manifest, _ = _files()
     admitted = admit(ready, manifest, day=DAY, root=ROOT, now=NOW)
@@ -489,6 +517,9 @@ def _change(path: str, value: Any) -> Any:  # noqa: ANN401
         ("correspondence", {"status": "QUALIFIED", "limitation": None}, "correspondence"),
         ("correspondence.status", "MISSING", "correspondence"),
         ("limitations", [], "limitation_not_said"),
+        ("qualification", None, "manifest_fields"),
+        ("qualification.path", "DAYS/2027-02-08/x.json", "qualification"),
+        ("lanes.MEETINGS", {"status": "ABSENT", "receipt": {}}, "research_lanes"),
         ("qa.status", "FAIL", "qa"),
         ("composer", "another/1", "another_renderer"),
         ("preflight.profile", "another/1", "another_renderer"),
@@ -545,7 +576,36 @@ def test_a_ready_of_another_kind_day_or_moment_is_held() -> None:
 # --- the producer's kit --------------------------------------------------------------------
 
 
-def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
+def _say(text: str) -> Callable[[dict[str, Any]], None]:
+    def change(projection: dict[str, Any]) -> None:
+        projection["sections"][-1]["blocks"].append({"type": "text", "text": text})
+
+    return change
+
+
+def _measure_said(value: str) -> Callable[[dict[str, Any]], None]:
+    def change(projection: dict[str, Any]) -> None:
+        for section in projection["sections"]:
+            for block in section["blocks"]:
+                if "pulse:TBRG.labor_hours" in block.get("placements", ()):
+                    row = block["placements"].index("pulse:TBRG.labor_hours")
+                    block["rows"][row][1] = value
+
+    return change
+
+
+def _quiet(projection: dict[str, Any]) -> None:
+    """The first page and the coverage page forget what is missing."""
+    for section in projection["sections"]:
+        for block in section["blocks"]:
+            if "Documents gave no result" in block.get("text", ""):
+                block["text"] = "All six lanes were read."
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_the_kit_alone_makes_the_one_notebook_of_the_day(
+    tmp_path: Path, limited: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = Path(__file__).resolve().parents[2] / "scripts" / "build_daily_brief_kit.py"
     spec = importlib.util.spec_from_file_location("kit", script)
     assert spec is not None and spec.loader is not None
@@ -560,8 +620,6 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
     assert not [n for n in names if "rmapi" in n or "settings" in n or "persistence" in n]
     out = tmp_path / "out"
     out.mkdir()
-    raw = canonical(projection())
-    (tmp_path / "projection.json").write_bytes(raw)
     tool = str(tmp_path / "kit" / "daily_brief_producer.py")
 
     def run(*arguments: str) -> tuple[int, dict[str, Any]]:
@@ -571,33 +629,101 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
         assert not done.stderr, done.stderr
         return done.returncode, json.loads(done.stdout)
 
-    day = DAY.isoformat()
+    # The two controlling documents are private: the fictional day has stand-ins for them.
+    module = tmp_path / "kit" / "my_pa" / "domain" / "reports" / "daily_qualification.py"
+    source = module.read_text()
+    for real, stand_in in ((OVERLAY_SHA256, OVERLAY), (AMENDMENT_SHA256, AMENDMENT)):
+        source = source.replace(real, hashlib.sha256(stand_in).hexdigest())
+    module.write_text(source)
+    # The synthesis's own gap comes after what the decision says.
+    gaps = ("Two attachments were not opened.",) if limited else ()
+    day, found = DAY.isoformat(), full_day(gaps=gaps)
+    whole = notebook_day(found, limited=limited)
+    # One that the synthesis left out itself: counted at the end, and no gap.
+    aside = {"id": "HB-ASIDE", "title": "An old note", "use": "exclude", "reason": "Old."}
+    whole.items.append(whole.items[0] | aside)
+    case, files = whole.build()
+    (tmp_path / "case.json").write_text(json.dumps(case))
+    (tmp_path / "files").mkdir()
+    for name, data in files.held.items():
+        (tmp_path / "files" / name).write_bytes(data)
+    judged = ["--case", "case.json", "--files", "files"]
+    code, said = run("qualify", day, *judged)
+    assert (code, said["refused"]) == (0, [])
+    decision = json.loads((out / "DECISION.json").read_bytes())
+    limits = decision["limitations"]
+    assert (len(limits), (out / RECORD_NAME).exists()) == ((1, True) if limited else (0, False))
+
     # The day's plan: the synthesis's findings on yesterday's register.
-    (tmp_path / "found.json").write_text(json.dumps(full_day()))
-    (tmp_path / "register.json").write_text(json.dumps(empty_register()))
-    asked = ["plan", day, "--accountability", "found.json", "--register", "register.json"]
+    (tmp_path / "found.json").write_text(json.dumps(found))
+    (tmp_path / "register.json").write_bytes(canonical(whole.register()))
+    asked = ["plan", day, "--accountability", "found.json", "--register", "register.json", *judged]
     today = sum(tier <= 1 for tier, _ in EXPECTED.values())
     code, said = run(*asked)
     assert (code, said) == (0, {"obligations": len(EXPECTED), "today": today, "notes": 0})
-    planned = json.loads((out / "PROJECTION.json").read_bytes())
+    raw = (out / "PROJECTION.json").read_bytes()
+    register_bytes = (out / "REGISTER.json").read_bytes()
+    planned = json.loads(raw)
     here = next_day(
         DAY,
-        full_day(),
-        prior=empty_register(),
+        found,
+        prior=whole.register(),
         feedback=[],
         measure=notebook_pdf().measure,
-        limited=False,
+        limitations=limits,
+        absent=["DOCUMENTS"] if limited else [],
+        set_aside=1,
     )
-    assert canonical(planned) == canonical(here[1].projection)
+    assert b"The synthesis itself left out 1 finding" in raw
+    assert raw == canonical(here[1].projection)
     assert len(json.loads((out / "PLAN.json").read_bytes())["numbers"]) == len(EXPECTED)
+    first = planned["sections"][0]["blocks"][0]["text"]
+    assert first == (
+        f"Not complete: {limits[0]} 1 more in Coverage and qualifications."
+        if limited
+        else "Checked: all six research lanes, complete."
+    )
     (tmp_path / "bad.json").write_text("{}")
     assert run(*asked, "--feedback", "bad.json") == (1, {"refused": "feedback_unreadable"})
-    made = ["body", day, "--projection", "projection.json", "--run-id", RUN]
-    made += ["--limitation", "The mail review is not complete."]
-    code, said = run(*made)
-    drawn = _draw(projection(), limited=True).layout
+    assert run(*asked, "--feedback", "none.json") == (1, {"refused": "file_or_folder"})
+    # Nothing is written over, and a step that stops leaves none of its files.
+    assert run(*asked) == (1, {"refused": "output_exists"})
+    (out / "DECISION.json").unlink()
+    assert run("qualify", day, *judged)[0] == (1 if limited else 0)
+    assert (out / "DECISION.json").exists() is not limited
+    # The register and the actions are those of the decision.
+    (tmp_path / "other.json").write_text(json.dumps(whole.register()))
+    other = ["other.json" if name == "register.json" else name for name in asked]
+    assert run(*other) == (1, {"refused": "another_earlier_register"})
+
+    # What the decision left out, a value it does not give and a page without its limits.
+    for change, refused in (
+        (_say("The crane base drawing is void"), "left_out_item_shown:HB-GONE"),
+        (_say("Nothing owed."), "all_clear"),
+        (_measure_said("77"), "measure_not_shown:TBRG.labor_hours"),
+        (_quiet, "limitation_not_said"),
+    ):
+        if not limited and refused != "measure_not_shown:TBRG.labor_hours":
+            continue
+        wrong = json.loads(raw)
+        change(wrong)
+        (tmp_path / "wrong.json").write_bytes(canonical(wrong))
+        # Words put in after `plan` are refused as such; the page's own check stands behind it.
+        planned_ = ["--plan", "out/PLAN.json"]
+        code, said = run("body", day, "--projection", "wrong.json", *planned_, *judged)
+        assert (code, said) == (1, {"refused": "another_projection"})
+        plan_ = json.loads((out / "PLAN.json").read_bytes())
+        plan_["projection_sha256"] = hashlib.sha256(canonical(wrong)).hexdigest()
+        (tmp_path / "plan.json").write_text(json.dumps(plan_))
+        planned_ = ["--plan", "plan.json"]
+        code, said = run("body", day, "--projection", "wrong.json", *planned_, *judged)
+        assert (code, said) == (1, {"refused": refused})
+
+    asked = ["body", day, "--projection", "out/PROJECTION.json", "--plan", "out/PLAN.json"]
+    code, said = run(*asked, *judged)
+    drawn = _draw(planned, limited=limited).layout
     assert (code, said["pages"]) == (0, len(drawn.pages))
-    assert (out / "BODY.md").read_text() == compose(projection(), day=DAY).body
+    assert (out / "BODY.md").read_text() == compose(planned, day=DAY).body
     preflight = json.loads((out / "PREFLIGHT.json").read_bytes())
     assert preflight["preflight"]["layout_sha256"] == layout_sha256(drawn)
     assert len(preflight["source_to_page"]) == preflight["placed"]
@@ -607,38 +733,104 @@ def test_the_kit_alone_draws_the_very_same_notebook(tmp_path: Path) -> None:
         projection_bytes=raw,
         placed=preflight["placed"],
         report=ReportRef("grpt_Fictional01", "grver_Fictional01", 1, "a" * 64, **body),
+        limitations=tuple(limits),
     )
-    shared = "run_id lanes correspondence report action_register pulse_register preflight"
+    shared = "lanes correspondence report action_register pulse_register preflight"
     facts = {name: manifest[name] for name in f"{shared} limitations times".split()} | {
-        "synthesis": manifest["synthesis"]["receipt"],
+        "run_id": case["run_id"],
+        "synthesis": {
+            name: case["synthesis"]["receipt"][name] for name in ("path", "bytes", "sha256")
+        },
         "projection": manifest["synthesis"]["projection"],
         "qa": manifest["qa"]["receipt"],
         "placed": manifest["coverage"]["placed"],
         "expected": manifest["coverage"]["expected"],
+        "qualification": None,
     }
-    (tmp_path / "facts.json").write_text(json.dumps(facts))
-    asked = [
-        "ready",
-        day,
-        "--facts",
-        "facts.json",
-        "--preflight",
-        "out/PREFLIGHT.json",
-        "--root",
-        ROOT,
-        "--now",
-        NOW.isoformat(),
-    ]
-    assert run(*asked) == (
-        0,
-        {
-            "status": "READY_WITH_LIMITATIONS",
-            "late": False,
-            "manifest_path": f"{ROOT}/RUNS/{RUN}/MANIFEST.json",
-        },
-    )
+    notebook = (out / "NOTEBOOK.pdf").read_bytes()
+    assert preflight["notebook"] == {
+        "bytes": len(notebook),
+        "sha256": hashlib.sha256(notebook).hexdigest(),
+    }
+    look = {
+        "status": "PASS",
+        "operating_date": day,
+        "run_id": case["run_id"],
+        "notebook_sha256": preflight["notebook"]["sha256"],
+        "pages_looked_at": list(range(1, preflight["preflight"]["pages"] + 1)),
+    }
+    # What My PA answers for exactly the planned register, saved as JSON.
+    saved = content_of(ContentFormat.JSON, body=None, data=json.loads(register_bytes))
+    kept = facts["action_register"]["content_sha256"]
+    facts["action_register"] = facts["action_register"] | {"content_sha256": saved.decoded_sha256}
+    looked = canonical(look)
+    (tmp_path / "qa.json").write_bytes(looked)
+    facts["qa"] = asdict(file_ref(ROOT, "QA.json", looked))
+    heads = preflight["heads"]
+    registers = ("action_register", "pulse_register")
+    facts["commits"] = {
+        name: {
+            "before": {
+                "version_id": heads[name],
+                "version_number": facts[name]["version_number"] - 1,
+            },
+            "answer": {k: v for k, v in facts[name].items() if k != "content_sha256"}
+            | {
+                "outcome": "applied",
+                "receipt": {"expected_version": facts[name]["version_number"] - 1},
+            },
+        }
+        for name in registers
+    }
+    asked = ["ready", day, "--facts", "facts.json", "--preflight", "out/PREFLIGHT.json"]
+    asked += ["--qa", "qa.json"]
+    asked += ["--root", ROOT, "--now", NOW.isoformat()]
+
+    def made_ready(**changes: Any) -> tuple[int, dict[str, Any]]:  # noqa: ANN401
+        (tmp_path / "facts.json").write_text(json.dumps(facts | changes))
+        return run(*asked)
+
+    if limited:
+        # A lane that gave nothing is not called complete, and the private file is named.
+        assert made_ready() == (1, {"refused": "another_lanes"})
+        facts["lanes"]["DOCUMENTS"] = {"status": "ABSENT", "receipt": None}
+        assert made_ready() == (1, {"refused": "another_qualification"})
+        record = (out / RECORD_NAME).read_bytes()
+        facts["qualification"] = asdict(file_ref(ROOT, RECORD_NAME, record))
+    status = "READY_WITH_LIMITATIONS" if limited else "READY"
+    path = f"{ROOT}/RUNS/{case['run_id']}/MANIFEST.json"
+    assert made_ready(run_id="ANOTHER-2027-02-09") == (1, {"refused": "another_run_id"})
+    assert made_ready(placed=1) == (1, {"refused": "another_placed"})
+    other = manifest["synthesis"]["receipt"]
+    assert made_ready(synthesis=other) == (1, {"refused": "another_synthesis"})
+    # A register somebody else changed since, and a look that did not pass, are no notebook.
+    moved = facts["commits"] | {"pulse_register": facts["commits"]["action_register"]}
+    assert made_ready(commits=moved) == (1, {"refused": "register_moved:pulse_register"})
+    assert made_ready(commits=None) == (1, {"refused": "facts_fields"})
+    other_ = facts["action_register"] | {"content_sha256": kept}
+    assert made_ready(action_register=other_) == (1, {"refused": "register_not_saved"})
+    (tmp_path / "qa.json").write_bytes(b'{"status": "FAIL"}')
+    assert made_ready() == (1, {"refused": "another_qa"})
+    failed = asdict(file_ref(ROOT, "QA.json", b'{"status": "FAIL"}'))
+    assert made_ready(qa=failed) == (1, {"refused": "qa_not_passed"})
+    short = canonical(look | {"pages_looked_at": [1]})
+    (tmp_path / "qa.json").write_bytes(short)
+    part = asdict(file_ref(ROOT, "QA.json", short))
+    assert made_ready(qa=part) == (1, {"refused": "qa_of_another_notebook"})
+    (tmp_path / "qa.json").write_bytes(looked)
+    assert made_ready() == (0, {"status": status, "late": False, "manifest_path": path})
     ready, data = (out / "READY.json").read_bytes(), (out / "MANIFEST.json").read_bytes()
-    assert admit(ready, data, day=DAY, root=ROOT, now=NOW).status == "READY_WITH_LIMITATIONS"
-    facts["placed"] = 1
-    (tmp_path / "facts.json").write_text(json.dumps(facts))
-    assert run(*asked) == (1, {"refused": "another_placed"})
+    admitted = admit(ready, data, day=DAY, root=ROOT, now=NOW)
+    assert admitted.status == status
+    if limited:
+        for name, stand_in in (("OVERLAY_SHA256", OVERLAY), ("AMENDMENT_SHA256", AMENDMENT)):
+            digest = hashlib.sha256(stand_in).hexdigest()
+            monkeypatch.setattr(f"my_pa.domain.reports.daily_qualification.{name}", digest)
+        check_record(
+            record,
+            day=DAY,
+            run_id=admitted.run_id,
+            limitations=admitted.limitations,
+            lanes=admitted.lanes,
+            synthesis_sha256=admitted.synthesis.sha256,
+        )

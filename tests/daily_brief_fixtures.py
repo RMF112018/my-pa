@@ -20,10 +20,19 @@ from my_pa.domain.reports.daily_brief import (
 )
 from my_pa.domain.reports.daily_brief_markdown import PROJECTION_SCHEMA
 from my_pa.domain.reports.daily_brief_notebook import TOPICS
+from my_pa.domain.reports.daily_qualification import (
+    AMENDMENT_SHA256,
+    HEADS,
+    OVERLAY_SHA256,
+    RECORD_NAME,
+    RECORD_SCHEMA,
+    ordinary,
+)
 
-__all__ = ["DAY", "RUN", "day_files", "file_ref", "projection"]
+__all__ = ["DAY", "LIMITS", "RUN", "day_files", "file_ref", "limited_record", "projection"]
 
 RUN: Final = "20270209-R06-FICTIONAL"
+LIMITS: Final = ("The mail review is not complete.",)
 
 #: A Tuesday with nothing closed.
 DAY: Final = date(2027, 2, 9)
@@ -255,6 +264,46 @@ def research(root: str) -> dict[str, dict[str, Any]]:
     }
 
 
+#: Stand-in for the synthesis's own receipt.
+SYNTHESIS: Final = b"synthesis"
+
+
+def limited_record(
+    limitations: tuple[str, ...],
+    day: date = DAY,
+    **change: Any,  # noqa: ANN401
+) -> bytes:
+    """The private file that a limited day needs, as far as the worker reads it."""
+    lane = {"complete": True, "usable": True}
+    return canonical(
+        {
+            "schema": RECORD_SCHEMA,
+            "use": "The same day's executive briefing producer, and nobody else.",
+            "disposition": "QUALIFIED_WITH_LIMITATIONS",
+            "ordinary": ordinary({}, synthesis_eligible=False),
+            "policy": {"overlay_sha256": OVERLAY_SHA256, "amendment_sha256": AMENDMENT_SHA256},
+            "operating_date": day.isoformat(),
+            "run_id": RUN,
+            "limitations": list(limitations),
+            "lanes": dict.fromkeys(LANES, lane),
+            "cutoff_at": day_times(day).cutoff.isoformat(),
+            "decided_at": day_times(day).cutoff.isoformat(),
+            "synthesis": {"receipt": {"sha256": hashlib.sha256(SYNTHESIS).hexdigest()}},
+            "heads": [{"name": name} for name in HEADS],
+            "included": [{"id": "HB-001"}],
+            "useful_because": "It names today's actions.",
+            "shared_flag_refused": False,
+            "case_sha256": "0" * 64,
+        }
+        | {
+            name: []
+            for name in ("control", "sources", "meetings", "carried", "metrics", "arrival_unknown")
+        }
+        | {name: {} for name in ("prior", "recordings", "excluded")}
+        | change
+    )
+
+
 def day_files(
     root: str,
     *,
@@ -266,14 +315,14 @@ def day_files(
     placed: int,
     day: date = DAY,
     ready_at: datetime | None = None,
-    limitations: tuple[str, ...] = ("The mail review is not complete.",),
+    limitations: tuple[str, ...] = LIMITS,
 ) -> tuple[bytes, bytes, dict[str, Any]]:
     """READY, the manifest, and the manifest as a document."""
     manifest = manifest_document(
         day,
         run_id=RUN,
         lanes=research(root),
-        synthesis=file_ref(root, f"RUNS/{RUN}/SYNTHESIS.json", b"synthesis"),
+        synthesis=file_ref(root, f"RUNS/{RUN}/SYNTHESIS.json", SYNTHESIS),
         projection=file_ref(root, f"RUNS/{RUN}/PROJECTION.json", projection_bytes),
         placed=placed,
         expected=placed,
@@ -286,6 +335,9 @@ def day_files(
         preflight=preflight,
         qa=file_ref(root, f"RUNS/{RUN}/QA.json", b"qa"),
         limitations=limitations,
+        qualification=file_ref(root, f"RUNS/{RUN}/{RECORD_NAME}", limited_record(limitations, day))
+        if limitations
+        else None,
         times={"synthesis_done": "2027-02-09T08:30:00+00:00"},
     )
     data = canonical(manifest)

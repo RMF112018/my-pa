@@ -77,7 +77,7 @@ BEFORE = (CUTOFF - timedelta(hours=8)).isoformat()
 
 
 def _planned(found: dict[str, Any], day: date = DAY, **more: Any) -> tuple[Register, Any]:  # noqa: ANN401
-    arguments: dict[str, Any] = {"prior": empty_register(), "feedback": [], "limited": False} | more
+    arguments: dict[str, Any] = {"prior": empty_register(), "feedback": []} | more
     return next_day(day, found, measure=notebook_pdf().measure, **arguments)
 
 

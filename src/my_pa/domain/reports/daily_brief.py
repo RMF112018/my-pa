@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
@@ -246,11 +246,17 @@ class Admitted:
     #: Published after 04:15 New York time: delivered all the same, and said so.
     late: bool
     limitations: tuple[str, ...]
+    #: The private file that lets a day with something missing be delivered; none on a whole one.
+    qualification: FileRef | None
+    #: Each lane's state, as the manifest gives it.
+    lanes: Mapping[str, str]
     #: How many items the producer says it placed.
     placed: int
     report: ReportRef
     action_register: RegisterRef
     pulse_register: RegisterRef
+    #: The synthesis's own receipt, and the projection that the report was composed from.
+    synthesis: FileRef
     projection: FileRef
     preflight: Preflight
     ready_sha256: str
@@ -296,9 +302,11 @@ def manifest_document(
     preflight: Preflight,
     qa: FileRef,
     limitations: Sequence[str],
+    qualification: FileRef | None,
     times: Mapping[str, str],
 ) -> dict[str, Any]:
-    """`lanes`: name to `{"status": "COMPLETE"|"QUALIFIED", "receipt": FileRef fields}`."""
+    """`lanes`: name to `{"status": "COMPLETE"|"QUALIFIED", "receipt": FileRef fields}`, or
+    `{"status": "ABSENT", "receipt": None}` for one that gave no result that can be used."""
     return {
         "schema": MANIFEST_SCHEMA,
         "delivery_contract_revision": CONTRACT_REVISION,
@@ -316,6 +324,7 @@ def manifest_document(
         "preflight": asdict(preflight),
         "qa": {"status": "PASS", "receipt": asdict(qa)},
         "limitations": list(limitations),
+        "qualification": None if qualification is None else asdict(qualification),
         "times": dict(times),
     }
 
@@ -449,6 +458,7 @@ _MANIFEST_FIELDS: Final = frozenset(
         "preflight",
         "qa",
         "limitations",
+        "qualification",
         "times",
     ]
 )
@@ -502,6 +512,12 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
     if (said["status"] == "READY_WITH_LIMITATIONS") != bool(limitations):
         _hold("limitations")
     _research(held, root, bool(limitations))
+    qualification = held["qualification"]
+    # The daily exception is one file: without it a limited day is no day, and a whole one has none.
+    if (qualification is not None) != bool(limitations):
+        _hold("qualification")
+    if qualification is not None:
+        qualification = _file(qualification, root, "qualification")
 
     preflight = said["preflight"]
     if (
@@ -520,10 +536,13 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
         ready_at=ready_at,
         late=ready_at > times.publish_by,
         limitations=tuple(limitations),
+        qualification=qualification,
+        lanes={name: lane["status"] for name, lane in held["lanes"].items()},
         placed=held["coverage"]["placed"],
         report=_version(ReportRef, said["report"], "report_reference"),
         action_register=_version(RegisterRef, said["action_register"], "register_reference"),
         pulse_register=_version(RegisterRef, said["pulse_register"], "register_reference"),
+        synthesis=_file(held["synthesis"]["receipt"], root, "synthesis"),
         projection=_file(held["synthesis"]["projection"], root, "synthesis"),
         preflight=Preflight(**preflight),
         ready_sha256=hashlib.sha256(ready).hexdigest(),
@@ -532,7 +551,7 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
 
 
 def _research(held: Mapping[str, Any], root: str, limited: bool) -> None:
-    """Six finished lanes, a synthesis, every placement and a passed QA; else a hold."""
+    """Six lanes accounted for, a synthesis, every placement and a passed QA; else a hold."""
     lanes = held["lanes"]
     if not isinstance(lanes, dict) or set(lanes) != set(LANES):
         _hold("research_lanes")
@@ -540,9 +559,13 @@ def _research(held: Mapping[str, Any], root: str, limited: bool) -> None:
     for lane in lanes.values():
         if not isinstance(lane, dict) or set(lane) != {"status", "receipt"}:
             _hold("research_lanes")
-        if lane["status"] not in ("COMPLETE", "QUALIFIED"):
+        if lane["status"] not in ("COMPLETE", "QUALIFIED", "ABSENT"):
             _hold("research_not_finished")
-        qualified = qualified or lane["status"] == "QUALIFIED"
+        qualified = qualified or lane["status"] != "COMPLETE"
+        if lane["status"] == "ABSENT":
+            if lane["receipt"] is not None:
+                _hold("research_lanes")
+            continue
         _file(lane["receipt"], root, "research_lanes")
     synthesis = held["synthesis"]
     if not isinstance(synthesis, dict) or set(synthesis) != {"receipt", "projection"}:
@@ -586,7 +609,7 @@ def check_placed(
 
 def notebook_of(day: date, body: str, measure: Measure, *, limited: bool) -> ReportNotebook:
     """The day's notebook, as the producer's preflight and the worker both draw it."""
-    banner = Banner("QUALIFIED COVERAGE", "Limits are stated in this briefing") if limited else None
+    banner = Banner("BRIEFING WITH LIMITATIONS", "Verified items only") if limited else None
     return build_report_notebook(
         day, body, measure, as_of="Information before 2:45 a.m. ET", banner=banner
     )
@@ -641,7 +664,12 @@ _DAY_FIELDS: Final = frozenset(
 
 
 def _covered(
-    said: Mapping[str, Any], ledger: Ledger | None, earlier: Ledger | None, *, first: bool
+    said: Mapping[str, Any],
+    ledger: Ledger | None,
+    earlier: Ledger | None,
+    *,
+    first: bool,
+    limitations: Sequence[str] = (),
 ) -> Coverage:
     """What the day says it covered. A candidate that is not settled makes it incomplete,
     whatever the day says: it may be anything, the owner's own action too. So does a lane that
@@ -651,6 +679,10 @@ def _covered(
     holds nothing may be the first or that of an empty day: then the day says that its ledger
     begins with it."""
     covered = Coverage(**{**said, "gaps": tuple(said["gaps"])})
+    if limitations:
+        # The day's own decision comes first, and no answer above it is called complete.
+        rest = [gap for gap in covered.gaps if gap not in limitations]
+        covered = Coverage(actions=False, replies=False, others=False, gaps=(*limitations, *rest))
     if ledger is None:
         return covered
 
@@ -688,6 +720,32 @@ def _lane(name: str) -> str:
     return name.replace("_", " ").lower()
 
 
+def _unknown_arrival(
+    proposals: object, undated: Mapping[str, str], cutoff: datetime
+) -> list[object]:
+    """The proposals as the register keeps them: what the decision calls of unknown arrival has
+    no time there either, whatever the synthesis says, so that a later day still marks it. A
+    time after the cutoff stays: such a finding waits for the next day."""
+    if not isinstance(proposals, list):
+        _hold("accountability_fields")
+    made: list[object] = []
+    for one in proposals:
+        if isinstance(one, dict) and one.get("id") in undated:
+            evidence = one.get("evidence")
+            rows = evidence if isinstance(evidence, list) else []
+            times = [row.get("available_at") for row in rows if isinstance(row, dict)]
+            if all(when is None or _moment(when, "bad_date") < cutoff for when in times):
+                kept = [
+                    row | {"available_at": None}
+                    if isinstance(row, dict) and not str(row.get("basis")).startswith("owner_")
+                    else row
+                    for row in rows
+                ]
+                one = one | ({"evidence": kept} if rows else {})
+        made.append(one)
+    return made
+
+
 def next_day(
     day: date,
     said: object,
@@ -695,13 +753,18 @@ def next_day(
     prior: object,
     feedback: Sequence[bytes],
     measure: Measure,
-    limited: bool,
+    limitations: Sequence[str] = (),
+    absent: Collection[str] = (),
+    undated: Mapping[str, str] | None = None,
+    set_aside: int = 0,
     earlier: object = None,
 ) -> tuple[Register, Plan]:
     """The day's register and projection, from what the synthesis said and the owner wrote.
 
     `prior` is the previous register's own document, `feedback` the files of every notebook
-    that the worker has read, `earlier` the candidate ledger of an earlier day. The refusals are
+    that the worker has read, `earlier` the candidate ledger of an earlier day, `limitations`
+    those of the day's own decision, `absent` its lanes that gave nothing, `undated` what it
+    uses of unknown arrival and `set_aside` how many the synthesis left out. The refusals are
     `AccountabilityError`'s and `ProjectionError`'s.
     """
     if not isinstance(said, dict) or said.get("schema") != ACCOUNTABILITY_SCHEMA:
@@ -715,7 +778,7 @@ def next_day(
         day=day,
         cutoff=day_times(day).cutoff,
         owner=said["owner"],
-        proposals=said["proposals"],
+        proposals=_unknown_arrival(said["proposals"], undated or {}, day_times(day).cutoff),
         notes=notes,
         answers=said["answers"],
         rechecks=said["rechecks"],
@@ -744,7 +807,7 @@ def next_day(
     def fits(projection: dict[str, Any]) -> int | str:
         try:
             body = compose(projection, day=day).body
-            return notebook_of(day, body, measure, limited=limited).opening
+            return notebook_of(day, body, measure, limited=bool(limitations)).opening
         except ContentHoldError as hold:
             if hold.code == MY_DAY_TOO_LONG:
                 return OPENING[0]
@@ -754,13 +817,21 @@ def next_day(
 
     made = plan(
         register,
-        coverage=_covered(said["coverage"], ledger, before, first=known == Register(known.day, ())),
+        coverage=_covered(
+            said["coverage"],
+            ledger,
+            before,
+            first=known == Register(known.day, ()),
+            limitations=limitations,
+        ),
         threads=said["threads"],
-        lanes=lanes,
+        lanes={name: None if name in absent else count for name, count in lanes.items()},
         pulse=said["pulse"],
         sections=said["sections"],
         near_days=NEAR_DAYS,
         works=is_operating_day,
         fits=fits,
+        undated=undated,
+        set_aside=set_aside,
     )
     return register, made

@@ -74,6 +74,7 @@ from my_pa.domain.reports.daily_brief import (
 from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
 from my_pa.domain.reports.daily_feedback import ANCHORS_NAME, anchors_document
+from my_pa.domain.reports.daily_qualification import check_record
 from my_pa.domain.reports.errors import ReportValidationError
 from my_pa.domain.reports.records import StoredReportVersion
 from my_pa.domain.reports.vocabulary import ContentFormat, LifecycleState
@@ -267,6 +268,21 @@ class ReportNotebookDelivery:
         if manifest is None:
             raise DailyBriefHold("manifest_missing")
         admitted = admit(ready, manifest, day=day, root=root, now=now)
+        if (ref := admitted.qualification) is not None:
+            record = self._read(ref.path)
+            if record is None or (len(record), hashlib.sha256(record).hexdigest()) != (
+                ref.bytes,
+                ref.sha256,
+            ):
+                raise DailyBriefHold("qualification_mismatch")
+            check_record(
+                record,
+                day=day,
+                run_id=admitted.run_id,
+                limitations=admitted.limitations,
+                lanes=admitted.lanes,
+                synthesis_sha256=admitted.synthesis.sha256,
+            )
         content = self._report(principal_id, admitted)
         body = content.body or ""
         projection = self._read(admitted.projection.path)

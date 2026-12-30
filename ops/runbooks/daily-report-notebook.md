@@ -20,8 +20,11 @@ closed reason, and nothing is sent:
 
 * `READY.json` is `schema_version` `1.5`, `delivery_contract_revision` `R06`, of that day, and
   published between 02:45 and 05:30 New York time. Contract R05 is refused.
-* The manifest has the exact digest READY names, all six research lanes, complete
-  coverage, and a stated limitation where correspondence is only qualified.
+* The manifest has the exact digest READY names, accounts for all six research lanes, places
+  every item, and states a limitation where a lane or the correspondence is not complete.
+* A day with a limitation names its private file, `DAILY_LIMITED_QUALIFICATION.json`
+  (`daily-briefing-qualification.md`), and that file says the same day, run, lanes and
+  limitations. Only then may a lane be `ABSENT`: a missing lane no longer stops the notebook.
 * The report is read by its **report ID and version ID**, never "the latest". Title, type,
   date and digests match, and no newer version exists.
 * The body, composed again from the projection, is the published body letter for letter.
@@ -102,10 +105,22 @@ python scripts/build_daily_brief_kit.py --out kit.zip --fonts FONT_DIR --revisio
 Each morning, in this order:
 
 ```text
-python daily_brief_producer.py plan DAY --accountability SYNTHESIS.json --register PRIOR_REGISTER.json --ledger PRIOR_LEDGER.json --feedback FILE --out DIR
-python daily_brief_producer.py body DAY --projection DIR/PROJECTION.json --run-id RUN --out DIR
-python daily_brief_producer.py ready DAY --facts FACTS.json --preflight DIR/PREFLIGHT.json --root DAYS/DAY --out DIR
+python daily_brief_producer.py qualify DAY --case CASE.json --files FILES --out DIR
+python daily_brief_producer.py plan DAY --accountability SYNTHESIS.json --register PRIOR_REGISTER.json --ledger PRIOR_LEDGER.json --feedback FILE --case CASE.json --files FILES --out DIR
+python daily_brief_producer.py body DAY --projection DIR/PROJECTION.json --plan DIR/PLAN.json --case CASE.json --files FILES --out DIR
+python daily_brief_producer.py ready DAY --facts FACTS.json --preflight DIR/PREFLIGHT.json --qa QA.json --root DAYS/DAY --out DIR
 ```
+
+`qualify` decides whether the day is whole, limited or blocked; on exit 1 there is no
+notebook. `plan` puts its limitations first on page 1 and in full under "Coverage and
+qualifications". `plan` and `body` each decide again from the same files. `plan` refuses an action
+or finding of the synthesis that the decision does not hold, or holds otherwise (title, lane,
+owner, what is owed, date, kind, closed or open), and an earlier register that is not the case's.
+`body` refuses a projection that is not the one `plan` wrote, and a page that shows an item without a decision, a measure with another value or day, "Not
+complete" on a day decided as whole, or that lacks a limitation. In `FACTS.json`
+a lane that gave nothing usable is `{"status": "ABSENT", "receipt": null}`, and `qualification`
+is the published private file (`path`, `bytes`, `sha256`), or `null` on a whole day. `commits`
+and `--qa` are in `daily-briefing-qualification.md`, section 2.
 
 `--register` is the data of the action register's **current** version; `REGISTER.json` is
 saved with My PA's own update from exactly that version, so a register changed in between is
@@ -114,13 +129,36 @@ a conflict and not overwritten. Give `--feedback` once for **every** `feedback-*
 by its key and does nothing twice. The accountability document must answer each new note
 (`confirms`, `contradicts` or `no_evidence`); an unanswered one refuses the day.
 
+**The first day's previous register.** The action list of the pipeline before R06 has another
+form, and the day would be refused with `prior_register_not_verified`. Once, before the first day:
+
+```
+python daily_brief_producer.py carry-over DAY --earlier LIST.json --projects PROJECTS.json --owner NAME --out DIR
+```
+
+`LIST.json` is the data of the list's **current** version, `PROJECTS.json` the name of each project id
+in it, `NAME` the owner as the list writes it. It stops at the first action that it cannot carry
+over, and names it. `REGISTER.json` is then the first day's `--register` and the file that the case
+pins under `prior`; `CARRY_OVER.json` says what each action lacked, and from which number new ids go
+on. The case's `heads` still name the list's own version, and the first `reports.update` replaces
+exactly that one. My PA keeps the list as an earlier version: going back to the old tasks also means
+saving that version again. Do it again if the list changes before the first day.
+
+Nothing is guessed: an action whose owner the list does not call exactly `verified` stands under "To verify"; no
+date counts as promised, so nothing is overdue by it, and page 1 counts the owner's own ones with a past or
+unreadable date as "date not confirmed"; and one that is closed without a proof (or with words that say there is none), or superseded without
+naming its replacement in the same list outright (`by`, `superseded_by`, `replaced_by`, or the words "replaced by" and its id), is open again as unclear. `not_stated` in `CARRY_OVER.json` also
+names whatever was shortened or had no words, and `not_carried` the fields that only the old list keeps. The day's research replaces each entry as it checks it.
+
 `--ledger` is the candidate ledger of the day before. Leave it out only on the first day.
 `plan` compares the two, so that no candidate goes missing unseen; a day made on an earlier
 ledger that `plan` was not given, or was given another one, is delivered as "Not complete".
 So is a day whose ledger was begun afresh although the register already holds something. With
 an empty register nobody can tell the first day from a later one: the page then says "Not
 complete" and that the list of items begins with this day. Expect that on the first day; on a
-later one `--ledger` was left out, or the day before had no candidate at all.
+later one `--ledger` was left out, or the day before had no candidate at all. The case must
+state every such gap too, as a part of a lane that is not complete; otherwise `body` answers
+`gap_not_in_the_case`.
 So is a day with a lane not read to its end, with candidates not settled, or with a candidate
 used although nobody knows when it arrived; each is named on the page. The page also names
 the candidates read again because nobody knows which of their two versions is the newer.
@@ -169,6 +207,7 @@ Each step is the operator's, after the owner has seen a real notebook PDF.
 | Reason | What to do |
 | --- | --- |
 | `another_delivery_contract` | The producer published R05. Correct the producer. |
+| `qualification`, `qualification_mismatch`, `another_qualification` | The private file of a limited day is not named, not there, changed, or says something else than READY. The producer publishes the one that `qualify` wrote, then a new manifest and READY. |
 | `folder_missing`, `folder_ambiguous`, `folder_identity` | Compare the folder with section 3. |
 | `document_already_there`, `another_document` | Look at the document on the tablet. Never delete it to make room without the owner. |
 | `day_has_a_delivery` | `DELIVERY.json` exists from another sender. The day is done. |

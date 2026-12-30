@@ -29,6 +29,7 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.reports.content import INLINE_CONTENT_MAX_BYTES, content_of
 from my_pa.domain.reports.creator import CreatorKind, ReportCreator, derive_creator
 from my_pa.domain.reports.daily_brief import (
+    LANES,
     REPORT_TYPE,
     Preflight,
     RegisterRef,
@@ -42,6 +43,7 @@ from my_pa.domain.reports.daily_brief import (
 )
 from my_pa.domain.reports.daily_brief_markdown import compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256
+from my_pa.domain.reports.daily_qualification import RECORD_NAME
 from my_pa.domain.reports.publication import PublicationRequest, PublicationResult
 from my_pa.domain.reports.revision import ReportPatch, UpdateRequest
 from my_pa.domain.reports.vocabulary import ContentFormat
@@ -53,7 +55,7 @@ from my_pa.infrastructure.persistence.tables import (
     report_notebook_deliveries,
 )
 from my_pa.infrastructure.report_content_stores.filesystem import FilesystemReportContentStore
-from tests.daily_brief_fixtures import DAY, RUN, day_files, projection
+from tests.daily_brief_fixtures import DAY, LIMITS, RUN, day_files, limited_record, projection
 from tests.database.test_meeting_application import _partition
 from tests.meeting_notebook_fake_rmapi import FakeRmapi
 from tests.meeting_notebook_fixtures import notebook_pdf
@@ -197,6 +199,7 @@ class World:
         ready_bytes, manifest, _ = day_files(f"{DAYS}/{DAY.isoformat()}", **values)
         self.write(f"RUNS/{RUN}/PROJECTION.json", raw)
         self.write(f"RUNS/{RUN}/MANIFEST.json", manifest)
+        self.write(f"RUNS/{RUN}/{RECORD_NAME}", limited_record(LIMITS))
         if ready:
             self.write("READY.json", ready_bytes)
 
@@ -364,6 +367,47 @@ def test_a_changed_or_missing_file_is_held(world: World, name: str) -> None:
     path = world.file(f"RUNS/{RUN}/{name}.json")
     path.write_bytes(path.read_bytes() + b" ")
     _held(world, f"{name.lower()}_mismatch")
+
+
+def test_a_limited_day_needs_its_private_file(world: World) -> None:
+    """The very file that the manifest names, of this day, and saying what READY says."""
+    world.day()
+    path = world.file(f"RUNS/{RUN}/{RECORD_NAME}")
+    good = path.read_bytes()
+    path.write_bytes(good + b" ")
+    _held(world, "qualification_mismatch")
+    path.unlink()
+    world.now += timedelta(minutes=2)
+    assert world.run().reason == "qualification_mismatch"
+    path.write_bytes(good)
+    world.now += timedelta(minutes=2)
+    assert world.run().outcome == "delivered"
+
+
+_GONE: Final = {lane: {"complete": True, "usable": True} for lane in LANES} | {
+    "MEETINGS": {"complete": False, "usable": False}
+}
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        limited_record(("Another limitation.",)),
+        # Its limitations are right: its lanes, its synthesis or its cutoff are another's.
+        limited_record(LIMITS, lanes=_GONE),
+        limited_record(LIMITS, synthesis={"receipt": {"sha256": "0" * 64}}),
+        limited_record(LIMITS, cutoff_at="2027-02-09T09:00:00Z"),
+        limited_record(LIMITS, included=[]),
+    ],
+)
+def test_a_private_file_that_says_something_else_is_held(
+    world: World, monkeypatch: pytest.MonkeyPatch, other: bytes
+) -> None:
+    """Its digest is right, and it is not what the page and the manifest say."""
+    monkeypatch.setattr("tests.daily_brief_fixtures.limited_record", lambda *_: other)
+    world.day()
+    world.write(f"RUNS/{RUN}/{RECORD_NAME}", other)
+    _held(world, "another_qualification")
 
 
 def test_a_report_revised_after_ready_is_held(world: World) -> None:

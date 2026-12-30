@@ -20,6 +20,7 @@ report (`AccountabilityError`).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
@@ -27,6 +28,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Final
 
 from my_pa.domain.reports.daily_accountability import (
+    EARLIER_LIST,
     AccountabilityError,
     Evidence,
     Obligation,
@@ -35,6 +37,7 @@ from my_pa.domain.reports.daily_accountability import (
     due_said,
     firm,
     governing,
+    last_day,
     latest_evidence,
     tier,
     working_days_after,
@@ -43,15 +46,39 @@ from my_pa.domain.reports.daily_brief_markdown import PROJECTION_SCHEMA
 from my_pa.domain.reports.daily_brief_notebook import OPENING, TOPICS
 from my_pa.domain.reports.daily_feedback import printable
 
-__all__ = ["ADDITIONAL", "PULSE_KEYS", "Coverage", "Plan", "plan"]
+__all__ = [
+    "ACTION_SECTIONS",
+    "ADDITIONAL",
+    "NOTHING_NEW",
+    "OWN_SECTIONS",
+    "PULSE_KEYS",
+    "UNDATED",
+    "Coverage",
+    "Plan",
+    "is_undated_count",
+    "plan",
+]
 
 ADDITIONAL: Final = "Today's additional actions"
+#: Beside each finding and measure of which nobody knows when it arrived.
+UNDATED: Final = "arrival time unknown"
+#: The first limitation of a day whose research left no finding to show.
+NOTHING_NEW: Final = "No new finding that needs attention could be verified today."
 _DOSSIERS: Final = "Details of today's actions and issues"
 _REGISTER: Final = "Accountability register"
 _OWED: Final = "Correspondence follow-up"
 _NOTES: Final = "Notebook feedback and changes"
 _PULSE: Final = "Project Pulse"
 _COVERAGE: Final = "Coverage and qualifications"
+
+#: The sections whose rows and blocks belong to one action each, by the tool itself.
+ACTION_SECTIONS: Final = frozenset((*OPENING, ADDITIONAL, _DOSSIERS, _REGISTER, _OWED, _NOTES))
+#: Every name that a section of the synthesis cannot have.
+OWN_SECTIONS: Final = ACTION_SECTIONS | {_PULSE, _COVERAGE}
+_COUNT: Final = re.compile(
+    rf"{UNDATED.capitalize()} for \d+ (?:findings?(?: and \d+ measures?)?|measures?);"
+    r" (?:each|it) is marked\."
+)
 
 #: The 13 measures of every day, by their stable keys, in the report's order.
 PULSE_KEYS: Final = (
@@ -69,6 +96,7 @@ PULSE_KEYS: Final = (
     "TBRG.labor_hours",
     "TBRG.worker_entries",
 )
+_PLAIN_NUMBER: Final = re.compile(r"-?[0-9]{1,15}(?:\.[0-9]{1,10})?")
 _PROJECTS: Final = {"TBRR": "Residences", "TBRG": "Golf Maintenance"}
 
 #: The groups of the opening, in the order they are read; the first three are page 1's.
@@ -76,6 +104,8 @@ _MOST_ROWS: Final = 16
 _OVER: Final = ("closed", "withdrawn")
 #: The most lines for rows further on: the largest groups by name, the others in one.
 _MOST_GROUPS: Final = 4
+#: A first gap of more characters than this leaves page 1 no room for the actions.
+_LONGEST_GAP: Final = 1100
 _GROUPS: Final = ("now", "actions", "replies", "team", "issues", "waiting")
 
 
@@ -106,6 +136,12 @@ class Plan:
 
 
 type Fits = Callable[[dict[str, Any]], int | str]
+
+
+def is_undated_count(text: str) -> bool:
+    """Whether a limitation is the count of what is of unknown arrival; a finding's own title
+    may begin with the same words."""
+    return _COUNT.fullmatch(text) is not None
 
 
 def _group(item: Obligation, level: int) -> str:
@@ -154,6 +190,15 @@ def _when(item: Obligation, day: date) -> str:
         step = "Verify today" if reason.verify else "Act today (recommended)"
         return f"{step}; {said}"
     return said[:1].upper() + said[1:]
+
+
+def _unsure(item: Obligation, day: date) -> bool:
+    """Whether its date is past and nobody is known to have promised it, or the earlier action
+    list alone speaks of it and gives none."""
+    # A firm date that is past is due today, so it is never asked for here.
+    if item.due is not None:
+        return last_day(item.due) < day
+    return all(one.basis == EARLIER_LIST for one in item.evidence)
 
 
 def _why(item: Obligation) -> str:
@@ -236,14 +281,23 @@ class _Day:
         *,
         near_days: int,
         works: Callable[[date], bool],
+        undated: Mapping[str, str],
+        set_aside: int,
     ) -> None:
+        self.undated, self.set_aside = undated, set_aside
         self.day = day = date.fromisoformat(register.day)
         self.first = all(item.change == "new" for item in register.items)
         if self.first:  # nothing is new when everything is
             items = [replace(item, change="unchanged", change_said="") for item in register.items]
             register = replace(register, items=tuple(items))
+        if undated:  # as it is printed; the register that is saved keeps the plain title
+            items = [
+                replace(item, title=f"{item.title} ({UNDATED})") if item.id in undated else item
+                for item in register.items
+            ]
+            register = replace(register, items=tuple(items))
         self.register, self.coverage = register, coverage
-        self.pulse, self.sections = pulse, sections
+        self.pulse, self.sections = pulse, [_marked(one, undated) for one in sections]
         horizon = working_days_after(day, near_days, works)
         self.tiers = {
             item.id: level
@@ -320,32 +374,66 @@ class _Day:
             what = f"other {what}"  # one is listed above, under what cannot wait
         if known.get(group, self.coverage.others):
             return f"No {what}, in all that was checked."
-        return f"No {what} was found, but the check is not complete: this is no all-clear."
+        said = f"No {what}, as far as was checked."
+        return f"{said} The check is not complete: this is no all-clear."
 
-    def later(self, group: str) -> str | None:
-        """The owner's own open items that are not for today: counted, never hidden."""
+    def later(self, group: str) -> list[str]:
+        """The owner's own open items that are not for today: counted, never hidden. One whose
+        date is past or unknown, and not confirmed, is not called "not for today"."""
         kind = {"actions": "personal_action", "replies": "personal_reply"}.get(group)
-        numbers = [
-            self.numbers[item.id]
-            for item in self.items
-            if item.kind == kind and self.tiers.get(item.id, 0) >= 2
-        ]
-        if kind is None or not numbers:
-            return None
+        items = [i for i in self.items if i.kind == kind and self.tiers.get(i.id, 0) >= 2]
         noun = "action" if group == "actions" else "response"
-        several = f"{len(numbers)} more open {noun}{'s' if len(numbers) > 1 else ''}"
-        label = "No." if len(numbers) == 1 else "Nos."
-        return f"{several}, not for today: {label} {_numbers_said(numbers)}, in {_OWED}."
+        made = []
+        for unsure, said in ((False, "not for today"), (True, "date not confirmed")):
+            numbers = [self.numbers[i.id] for i in items if _unsure(i, self.day) is unsure]
+            if kind is None or not numbers:
+                continue
+            several = f"{len(numbers)} more open {noun}{'s' if len(numbers) > 1 else ''}"
+            label = "No." if len(numbers) == 1 else "Nos."
+            made.append(f"{several}, {said}: {label} {_numbers_said(numbers)}, in {_OWED}.")
+        return made
 
     def opening(self, room: Mapping[str, int], *, one_page: bool) -> list[dict[str, Any]]:
         coverage = "Checked: all six research lanes, complete."
         if self.coverage.gaps:
-            more = len(self.coverage.gaps) - 1
-            coverage = f"Not complete: {self.coverage.gaps[0]}"
+            main, *others = self.coverage.gaps
+            if main == NOTHING_NEW and others:
+                return self.bare_opening(others, room, one_page=one_page)
+            if len(main) > _LONGEST_GAP:
+                main = f"the reason is too long for this page and stands first in {_COVERAGE}."
+            coverage = f"Not complete: {main}"
+            # How much is of unknown arrival is said on this page, whatever else is missing.
+            count = [gap for gap in others if is_undated_count(gap)]
+            coverage += "".join(f" {gap}" for gap in count)
+            more = len(others) - len(count)
             coverage += f" {more} more in {_COVERAGE}." if more else ""
         elif not self.coverage.complete:
             raise AccountabilityError("gap_not_said")
-        first: list[dict[str, Any]] = [{"type": "text", "text": coverage}]
+        return self.groups([{"type": "text", "text": coverage}], room, one_page=one_page)
+
+    def bare_opening(
+        self, missing: Sequence[str], room: Mapping[str, int], *, one_page: bool
+    ) -> list[dict[str, Any]]:
+        """Page 1 of a day without a finding: what is missing, each on its own line."""
+        # How much is of unknown arrival is said on this page in any case.
+        count = [gap for gap in missing if is_undated_count(gap)]
+        shown: list[str] = []
+        for gap in missing:
+            if gap not in count and len(" ".join((*shown, gap))) <= _LONGEST_GAP:
+                shown.append(gap)
+        first: list[dict[str, Any]] = [{"type": "text", "text": f"Not complete: {NOTHING_NEW}"}]
+        if shown:
+            first.append({"type": "heading", "level": 3, "text": "What is missing"})
+            first.append({"type": "list", "items": shown})
+        first += [{"type": "text", "text": gap} for gap in count]
+        if more := len(missing) - len(shown) - len(count):
+            first.append({"type": "text", "text": f"{more} more in {_COVERAGE}."})
+        return self.groups(first, room, one_page=one_page)
+
+    def groups(
+        self, first: list[dict[str, Any]], room: Mapping[str, int], *, one_page: bool
+    ) -> list[dict[str, Any]]:
+        """The two opening sections: `first` and then each group of today's actions."""
         second: list[dict[str, Any]] = []
         for group in _GROUPS:
             items, out = self.today[group], first if group in _GROUPS[:3] else second
@@ -358,9 +446,7 @@ class _Day:
                 out += [self.more(group, rest)] if rest else []
             else:
                 out.append({"type": "text", "text": self.none(group)})
-            later = self.later(group)
-            if later is not None:
-                out.append({"type": "text", "text": later})
+            out += [{"type": "text", "text": said} for said in self.later(group)]
         return [
             {"title": OPENING[0], "blocks": first},
             {"title": OPENING[1], "blocks": second} | ({"continues": True} if one_page else {}),
@@ -440,7 +526,10 @@ class _Day:
                 ]
                 blocks.append({"type": "list", "items": said, "item": item.id})
         if not blocks:
-            blocks = [{"type": "text", "text": "Nothing is due or needed today."}]
+            nothing = "Nothing is due or needed today."
+            if not self.coverage.complete:
+                nothing = "No action for today was found, but the check is not complete."
+            blocks = [{"type": "text", "text": nothing}]
         return [{"title": _DOSSIERS, "blocks": blocks}]
 
     def register_section(self) -> dict[str, Any]:
@@ -452,11 +541,12 @@ class _Day:
             "external_wait": "Waiting on others",
             "verification": "To verify",
         }
-        blocks: list[dict[str, Any]] = [
-            {"type": "text", "text": "Every obligation known, with the numbers used above."}
-        ]
         # Closed on an earlier day: kept in the register, counted here, and not printed again.
         shown = [i for i in self.items if i.state not in _OVER or i.change != "unchanged"]
+        said = "Every obligation known, with the numbers used above."
+        if not shown:
+            said = "The register holds no obligation to show today."
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": said}]
         over = len(self.items) - len(shown)
         if over:
             said = f"{over} more, closed or dropped on an earlier day, stay in My PA's register."
@@ -593,6 +683,11 @@ class _Day:
         blocks: list[dict[str, Any]] = []
         for code, name in _PROJECTS.items():
             rows = [_measure(one) for one in self.pulse if str(one["key"]).startswith(f"{code}.")]
+            for row, one in zip(
+                rows, (o for o in self.pulse if o["key"].startswith(f"{code}.")), strict=True
+            ):
+                if f"pulse:{one['key']}" in self.undated:
+                    row[-1] = f"{row[-1]} ({UNDATED})"
             keys = [
                 f"pulse:{one['key']}" for one in self.pulse if one["key"].startswith(f"{code}.")
             ]
@@ -608,11 +703,15 @@ class _Day:
             )
         return {"title": _PULSE, "blocks": blocks}
 
-    def coverage_section(self, threads: Mapping[str, int], lanes: Mapping[str, int]) -> Any:  # noqa: ANN401
+    def coverage_section(self, threads: Mapping[str, int], lanes: Mapping[str, int | None]) -> Any:  # noqa: ANN401
         gaps = self.coverage.gaps
         blocks: list[dict[str, Any]] = [{"type": "text", "text": gap} for gap in gaps]
         if not gaps:
             blocks.append({"type": "text", "text": "No gap that changes an answer above."})
+        if many := self.set_aside:
+            noun = "finding" if many == 1 else "findings"
+            said = f"The synthesis itself left out {many} {noun}, each with its reason on file."
+            blocks.append({"type": "text", "text": said})
         blocks.append({"type": "heading", "level": 3, "text": "Mail threads by class"})
         rows = [[name[:1].upper() + name[1:], str(count)] for name, count in threads.items()]
         blocks.append(
@@ -624,7 +723,11 @@ class _Day:
             }
         )
         blocks.append({"type": "heading", "level": 3, "text": "Items found by lane"})
-        rows = [[_lane(name), str(count)] for name, count in lanes.items()]
+        # A lane that gave nothing has no count: 0 would say that it looked and found none.
+        rows = [
+            [_lane(name), "Not available" if count is None else str(count)]
+            for name, count in lanes.items()
+        ]
         blocks.append(
             {
                 "type": "table",
@@ -664,6 +767,7 @@ _BASIS: Final = {
     "owner_reported": "reported by you",
     "owner_directed": "your instruction",
     "suggested": "suggested, not confirmed",
+    "earlier_list": "not checked since",
 }
 
 
@@ -689,14 +793,34 @@ def _amount(value: Decimal, unit: str) -> str:
     return f"{sign}${said}" if unit == "USD" else f"{sign}{said}"
 
 
+def _marked(section: Mapping[str, Any], undated: Mapping[str, str]) -> dict[str, Any]:
+    """A section of free findings, with the mark at each whose arrival nobody knows."""
+    blocks: list[dict[str, Any]] = []
+    for block in section["blocks"]:
+        placed = [undated[name] for name in block.get("placements", ()) if name in undated]
+        if block["type"] == "entry" and placed == [block["title"]]:
+            blocks.append(dict(block) | {"title": f"{block['title']} ({UNDATED})"})
+            continue
+        blocks.append(dict(block))
+        text = "".join(f"{UNDATED.capitalize()}: {title.rstrip('.')}. " for title in placed)
+        blocks += [{"type": "text", "text": text.strip()}] if placed else []
+    return dict(section) | {"blocks": blocks}
+
+
+def _number(value: object) -> Decimal:
+    """Plain digits only: "NaN" is no measure, and "1e999999999" no page can hold."""
+    said = str(value)
+    return Decimal(said if _PLAIN_NUMBER.fullmatch(said) else "refused")
+
+
 def _measure(one: Mapping[str, Any]) -> list[str]:
     """One of the 13, with its own digits; a change only between comparable values."""
     if set(one) != {"key", "label", "unit", "value", "as_of", "prior", "basis"}:
         raise AccountabilityError("wrong_fields", str(one.get("key")))
     unit, prior = str(one["unit"]), one["prior"]
     try:
-        value = None if one["value"] is None else Decimal(one["value"])
-        before = None if prior is None else Decimal(prior["value"])
+        value = None if one["value"] is None else _number(one["value"])
+        before = None if prior is None else _number(prior["value"])
     except (InvalidOperation, KeyError, TypeError):
         raise AccountabilityError("bad_number", str(one["key"])) from None
     if (value is None) != (one["as_of"] is None):
@@ -719,18 +843,32 @@ def plan(
     *,
     coverage: Coverage,
     threads: Mapping[str, int],
-    lanes: Mapping[str, int],
+    lanes: Mapping[str, int | None],
     pulse: Sequence[Mapping[str, Any]],
     sections: Sequence[Mapping[str, Any]],
     near_days: int,
     works: Callable[[date], bool],
     fits: Fits,
+    undated: Mapping[str, str] | None = None,
+    set_aside: int = 0,
 ) -> Plan:
     """The projection of `register`; `sections` are the lanes' other findings, in order.
 
+    `undated` names what is used though nobody knows when it arrived, each with its title, and
+    `set_aside` counts what the synthesis itself left out.
+
     `fits` draws a projection: the pages of its opening, or the section that is too long.
     """
-    made = _Day(register, coverage, pulse, sections, near_days=near_days, works=works)
+    made = _Day(
+        register,
+        coverage,
+        pulse,
+        sections,
+        near_days=near_days,
+        works=works,
+        undated=undated or {},
+        set_aside=set_aside,
+    )
     topics = made.topics()
 
     def projection(opening: list[dict[str, Any]], rest: list[dict[str, Any]]) -> dict[str, Any]:
@@ -785,7 +923,7 @@ def plan(
         made.register_section(),
         made.owed(),
         made.pulse_section(),
-        *(dict(section) for section in sections),
+        *made.sections,
         made.notes(),
         made.coverage_section(threads, lanes),
     ]

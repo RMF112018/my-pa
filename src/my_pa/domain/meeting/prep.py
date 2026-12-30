@@ -87,6 +87,8 @@ __all__ = [
 #: `prep_render_v3` (WP-CITE): the same, with every evidence record shown as its
 #: citation and no my-pa id shown bare.
 PREP_RENDER_RULE: Final = "prep_render_v3"
+#: How the last line of a prep with a brief begins. It is about the run, not the Meeting.
+RUN_FOOTER_START: Final = "_Prep run: "
 #: The longest `brief_markdown`, in code points.
 MAX_BRIEF_CHARACTERS: Final = 300_000
 #: The item and evidence validation rule; stored on every run.
@@ -599,7 +601,10 @@ def _evidence_line(ref: EvidenceRef, citations: Mapping[str, str]) -> str:
 
 
 def render_prep_markdown(
-    request: PrepRunRequest, *, citations: Mapping[str, str] | None = None
+    request: PrepRunRequest,
+    *,
+    citations: Mapping[str, str] | None = None,
+    expected_known: bool = True,
 ) -> str:
     """The prep text of a run (`prep_render_v3`): the same input, the same bytes.
 
@@ -611,13 +616,20 @@ def render_prep_markdown(
     bare -- each evidence record is its citation from `citations` (record id to
     ``[id | human]``) and the run and plan are not named by id. The caller
     checks the result against the 400,000 code point prep limit.
+
+    A number that nobody established is not 0: without items the footer says that the items
+    were not counted, and with `expected_known=False` that it is not known how many of them
+    will be discussed.
     """
     cited: Mapping[str, str] = citations or {}
     if request.brief_markdown is not None:
-        footer = (
-            f"_Prep run: {len(request.items)} items, {request.expected_count} "
-            f"expected to be discussed ({PREP_RENDER_RULE})._"
-        )
+        if not request.items:
+            said = "items not counted"
+        elif expected_known:
+            said = f"{len(request.items)} items, {request.expected_count} expected to be discussed"
+        else:
+            said = f"{len(request.items)} items, number expected to be discussed not known"
+        footer = f"{RUN_FOOTER_START}{said} ({PREP_RENDER_RULE})._"
         return f"{request.brief_markdown}\n\n{footer}"
     lines = ["# Meeting prep", ""]
     if request.plan_id is not None:

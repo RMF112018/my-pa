@@ -306,6 +306,17 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "page image in the extraction scratch (0600, O_EXCL, O_NOFOLLOW), size-checked "
         "before it is read and deleted after. No workspace, managed or source bytes."
     ),
+    "src/my_pa/application/meeting_notebook_editions.py": (
+        "MPI-DDEP D3 R02B: the matched call is the `FileWorkspaceStore` port's own `mkdir` in "
+        "`WorkspaceCopies`, on the store its caller passes. This module opens, writes and "
+        "renames nothing itself; that store enforces containment."
+    ),
+    "src/my_pa/infrastructure/meeting_notebooks/edition_rmapi.py": (
+        "MPI-DDEP D3 edition adapter: writes the archive to upload and the one it reads back "
+        "inside a private TemporaryDirectory (0600), and one small record per upload attempt in "
+        "its own lasting folder (0700, owner and store id proven at each use, O_NOFOLLOW, "
+        "O_EXCL, relative to the open folder). No workspace, managed or source bytes."
+    ),
     "src/my_pa/infrastructure/meeting_notebooks/rmapi.py": (
         "WP-RMNB rmapi adapter: writes the PDF to upload (0600) and lets rmapi download "
         "a notebook to check it for ink or to read it (WP-RMNT-1 `get` and `geta`), all "

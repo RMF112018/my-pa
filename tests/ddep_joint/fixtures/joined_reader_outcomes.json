@@ -1,0 +1,25 @@
+{
+ "of": "MPI-DDEP 07 final integration, section 4. Written after the merge and before any joined test ran.",
+ "setting": "One Principal, one worker step, one simulated cloud: an older Meeting notebook, a confirmed immutable edition and the daily report's notebook. All names and marks are fictional.",
+ "reader": {
+  "J1": {"case": "All three have new ink", "expected": "One run reads each once. The queue names the Meeting of two and the day of the third."},
+  "J2": {"case": "The same step in a new process, and a second run", "expected": "Nothing new is read and nothing is stored twice."},
+  "J3": {"case": "All three are transcribed, and the append step runs", "expected": "Only the older Meeting notebook is offered to it. The edition says immutable_edition, the daily one not_a_meeting. The cloud is not called for either."},
+  "J4": {"case": "The three transcriptions are kept", "expected": "Only the daily one also gives notes tied to its printed actions. Nothing of it reaches a Meeting."},
+  "J5": {"case": "The documents of the edition and of the daily notebook stand at each other's path", "expected": "Neither is read: another_document and foreign_document."},
+  "J6": {"case": "An edition and the daily ledger have the same path", "expected": "Held for both: path_in_both_ledgers. Nothing is read."},
+  "J7": {"case": "The cloud shows no document at any of the three paths, after ink was read", "expected": "All three say missing. No read changes, so ink that was not seen is not ink that was wiped."},
+  "J8": {"case": "The daily ink is wiped before anybody read it", "expected": "That read is stale and no longer offered. The two Meeting reads stay as they are."},
+  "J9": {"case": "Another Principal runs the step", "expected": "Nothing is due."}
+ },
+ "migration": {
+  "K1": {"case": "Order", "expected": "8b3d5f1e9c27, 5f0c8d2b7a61, c7e2a94d1f36, 9ec464fbffaa, a3d07c5e91b4, d6f2b18e4a07, e5a1c93d7f20, f0b7d24c8e16, 1a6e9f3b5c48; one head."},
+  "K2": {"case": "Upgrade from c7e2a94d1f36 with a stored daily read, a Meeting read and a daily delivery", "expected": "Every stored row is the same afterwards, and an upgrade that runs again changes nothing."},
+  "K3": {"case": "Way back to c7e2a94d1f36 with no row of the prep service", "expected": "It works, the stored reads are the same, and the way up works again."},
+  "K4": {"case": "Way back below c7e2a94d1f36 while a daily read exists", "expected": "Refused at c7e2a94d1f36. The daily read is still there."}
+ },
+ "layout": {
+  "L1": {"case": "Pages of a Meeting and of the daily report, on Linux", "expected": "The layout checks pass on Linux with the image's own fonts. rail_overrun, pointer_missing and header_overlap still refuse a bad page."},
+  "L2": {"case": "Test floors", "expected": "None is lower than in either parent."}
+ }
+}

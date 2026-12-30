@@ -1,0 +1,34 @@
+{
+ "schema": "joined-r02-expected-outcomes-v1",
+ "written": "before any code of this round; base 31189f0f2 (9828d325a with main 77d2eb673)",
+ "source": "R1 to R3 of FINAL_SERVICE_SHARED_READER_ACCEPTANCE_R01 (claude-497d02)",
+ "refused_means": "no native prep, no receipt of a write, no notebook with a prep",
+ "R1": {
+  "own_subject": {"says": "The contractor finished its inspection on Monday.", "expect": "verified"},
+  "own_subject_after_a_lead": {"says": "On Monday, the subcontractors moved their crane.", "expect": "verified"},
+  "pronoun": {"says": "Evan Bode has it.", "expect": "refused: subject_not_named"},
+  "its_of_something_else": {"says": "Evan Bode has its key.", "expect": "refused: subject_not_named"},
+  "key_to_its_gate": {"says": "The key to its gate is lost.", "expect": "refused: subject_not_named"},
+  "next_sentence": {"says": "The contractor left. Its key is lost.", "expect": "refused: subject_not_named"},
+  "its_and_it": {"says": "The contractor finished its inspection and has it.", "expect": "refused: subject_not_named"},
+  "name_with_brackets": {"title": "Lift key note (revised)", "expect": "verified; page 1 has the whole name"},
+  "name_with_underscore": {"title": "gate_schedule", "expect": "verified; page 1 has the whole name"},
+  "name_with_a_date": {"title": "minutes_20261204", "expect": "verified; page 1 has the whole name"},
+  "id": {"title": "doc_0123456789abcdef", "expect": "refused: source_without_a_name"},
+  "id_of_mixed_letters": {"title": "doc_7fQ2kLm9Xa", "expect": "refused: source_without_a_name"},
+  "id_after_a_word": {"title": "Note doc_0123456789abcdef", "expect": "refused: source_without_a_name"},
+  "square_brackets": {"title": "Lift key note [2]", "expect": "refused: source_without_a_name"},
+  "conflict_with_brackets": {"case": "in the details, another record that is cited by the name Lift key note (revised)", "expect": "verified"}
+ },
+ "R2": {
+  "each_kind": {"case": "after the last look the reader takes back its judgement of one claim, question, title or proposal of the brief", "expect": "refused by the write itself"},
+  "reader_of_one_text_gone": {"case": "after the last look the reader who judged one text is no reader any more, another reader read the whole brief", "expect": "refused by the write itself"},
+  "not_of_this_brief": {"case": "a judgement of a text that the brief does not have is taken back", "expect": "verified"},
+  "nothing_named": {"case": "an order that names no judgement of a text reaches the write", "expect": "refused by the write itself"},
+  "fewer_named": {"case": "an order that leaves one of its judgements out reaches the write", "expect": "refused by the write itself"}
+ },
+ "R3": {
+  "schema": {"case": "the login of the worker owns the schema of the records, or can take the role that does", "expect": "the research side is not composed: login_owns_the_schema"},
+  "control": {"case": "it does not", "expect": "composed"}
+ }
+}

@@ -1,0 +1,21 @@
+Fictional coordination minutes, rev 2. Invented for tests; no real project.
+item 1: FICT-021. Bring the revised lift plan to the crew. Owner: Harlow Steel. Status: Open. Due: 2027-03-23.
+item 2: FICT-022. Walk the deck openings before the pour. Owner: Noor Haddad. Status: Waiting for answer. Due: no date is given.
+item 3: FICT-023. Send the concrete test results for the last pour. Owner: Ruth Sandoval. Status: Open. Due: 2027-03-23.
+item 4: FICT-024. Order the missing form ties. Owner: nobody is named. Status: Open. Due: 2027-03-16.
+item 5: FICT-025. Move the material hoist inspection forward. Owner: Quill Architects. Status: Blocked. Due: 2027-03-23.
+item 6: FICT-026. Close the punch list for the site office. Owner: Pike Electric. Status: In review. Due: no date is given.
+item 7: FICT-027. Agree on the laydown area for the curtain wall. Owner: Alice Crane. Status: Open. Due: 2027-03-23.
+item 8: FICT-028. Bring back the borrowed survey targets. Owner: Vance Mechanical. Status: Open. Due: 2027-03-16.
+item 9: FICT-029. Post the new gate hours at the entrance. Owner: Harlow Steel. Status: Waiting for answer. Due: 2027-03-23.
+item 10: FICT-030. Confirm the night crew for the crane jump. Owner: Noor Haddad. Status: Open. Due: no date is given.
+item 11: FICT-031. Replace the damaged edge protection on level 3. Owner: nobody is named. Status: Open. Due: 2027-03-23.
+item 12: FICT-032. Name a person for the hot work permits. Owner: Evan Bode. Status: Blocked. Due: 2027-03-16.
+item 13: FICT-033. Collect the late daily reports. Owner: Quill Architects. Status: In review. Due: 2027-03-23.
+item 14: FICT-034. Agree on who cleans the shared stair. Owner: Pike Electric. Status: Open. Due: no date is given.
+item 15: FICT-035. Mark the underground lines at the west gate. Owner: Alice Crane. Status: Open. Due: 2027-03-23.
+item 16: FICT-036. Bring the updated steel delivery list. Owner: Vance Mechanical. Status: Waiting for answer. Due: 2027-03-16.
+item 17: FICT-037. Check the temporary power load for the hoist. Owner: Harlow Steel. Status: Open. Due: 2027-03-23.
+item 18: FICT-038. Confirm the fence change with the neighbor. Owner: nobody is named. Status: Open. Due: no date is given.
+item 19: FICT-039. Close the open finding of the safety walk. Owner: Ruth Sandoval. Status: Blocked. Due: 2027-03-23.
+item 20: FICT-040. Agree on the start of the masonry mockup. Owner: Evan Bode. Status: In review. Due: 2027-03-16.

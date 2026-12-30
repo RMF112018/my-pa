@@ -1,0 +1,845 @@
+{
+ "schema": "open-items-v1",
+ "items": [
+  {
+   "item_id": "FICT-001",
+   "asks": "Confirm the anchor bolt pattern at grid C4",
+   "owner": "Vance Mechanical",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 1",
+    "passage_sha256": "a1adfe3e2c091bcdb77cf7d71faea5ee008ad1d3a6136d086b079be618799d2d"
+   }
+  },
+  {
+   "item_id": "FICT-002",
+   "asks": "Answer the question on the slab edge at the loading dock",
+   "owner": "Harlow Steel",
+   "status": "Blocked",
+   "due": null,
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 2",
+    "passage_sha256": "29b8dc444c8d18eae567efa78e4cd20053f01456d8d223a3ad6b633134af29df"
+   }
+  },
+  {
+   "item_id": "FICT-003",
+   "asks": "Give the lintel size over door 114",
+   "owner": null,
+   "status": "In review",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 3",
+    "passage_sha256": "66a01f3b65ada7b0a39490031ad7beb89a258b4416d04c07a71456aa397af8e9"
+   }
+  },
+  {
+   "item_id": "FICT-004",
+   "asks": "Confirm the fire rating of the shaft wall on level 2",
+   "owner": "Ruth Sandoval",
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 4",
+    "passage_sha256": "409118ee32f51d9c8dcf7bca5f2ab74fdb84d752592a290a3781a358a6788445"
+   }
+  },
+  {
+   "item_id": "FICT-005",
+   "asks": "Clear the beam and duct conflict at grid E7",
+   "owner": "Evan Bode",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 5",
+    "passage_sha256": "4fa345f9ca297756e72655adb61a45d05db91e9ad9f1604fce06cfc0747348b2"
+   }
+  },
+  {
+   "item_id": "FICT-006",
+   "asks": "Say which waterproofing detail governs at the pit",
+   "owner": "Quill Architects",
+   "status": "Waiting for answer",
+   "due": null,
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 6",
+    "passage_sha256": "0cb558cbf4fce8a15dc8055e193e0e207f12d8c489b0a370fa9cdda6a66ac4d1"
+   }
+  },
+  {
+   "item_id": "FICT-007",
+   "asks": "Confirm the embed plate elevation at the north stair",
+   "owner": "Pike Electric",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 7",
+    "passage_sha256": "235b96a0868d3b88405fae4bceb6164c6430394fe8574389a10302bc7e1767f3"
+   }
+  },
+  {
+   "item_id": "FICT-008",
+   "asks": "Give the paint system for the exposed steel",
+   "owner": "Alice Crane",
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 8",
+    "passage_sha256": "23e0da28c7881bb586ddfadc5b35420fa0ae446af353ac17f54095d1030d809f"
+   }
+  },
+  {
+   "item_id": "FICT-009",
+   "asks": "Confirm the depth of the trench at the west gate",
+   "owner": "Vance Mechanical",
+   "status": "Blocked",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 9",
+    "passage_sha256": "46d0ecd53ace0d0979ac3fcf36347d083af13bb9b9c8af4791e2d66f4eb4687b"
+   }
+  },
+  {
+   "item_id": "FICT-010",
+   "asks": "Say whether the canopy needs a second drain",
+   "owner": null,
+   "status": "In review",
+   "due": null,
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 10",
+    "passage_sha256": "cf9d3318166ef6e6aa7a11b2552fc65d54c998edd251a56437d59654d9369c28"
+   }
+  },
+  {
+   "item_id": "FICT-011",
+   "asks": "Confirm the glass type at the lobby entrance",
+   "owner": "Noor Haddad",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 11",
+    "passage_sha256": "661f038147e7a7a7d8ece593df0cfcc9ac9e82b9897f024443f89662b1ca5896"
+   }
+  },
+  {
+   "item_id": "FICT-012",
+   "asks": "Give the slope of the roof drain line at grid B2",
+   "owner": "Ruth Sandoval",
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 12",
+    "passage_sha256": "ecad1f9ebdcd31ba31e7f6aeedf9d828eefebe39846a89cdf092d4004b90daf9"
+   }
+  },
+  {
+   "item_id": "FICT-013",
+   "asks": "Answer the question on the handrail return",
+   "owner": "Evan Bode",
+   "status": "Waiting for answer",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 13",
+    "passage_sha256": "445810544a184302f877d42d24780ca0ac9cbab24c3be33fb4bb1befc035dee9"
+   }
+  },
+  {
+   "item_id": "FICT-014",
+   "asks": "Confirm the curb height at the mechanical yard",
+   "owner": "Quill Architects",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 14",
+    "passage_sha256": "a6a36d71a1fa54ff6dec6b8000cc5020d01b8225d1ea5bae4f404871222caba2"
+   }
+  },
+  {
+   "item_id": "FICT-015",
+   "asks": "Say which door hardware set applies to room 210",
+   "owner": "Pike Electric",
+   "status": "Open",
+   "due": "2027-03-23T14:30:00-04:00",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 15",
+    "passage_sha256": "87feaf48706597daf07e18bbf1138436639a3a3d7dc8501d78e237f63b5d73ae"
+   }
+  },
+  {
+   "item_id": "FICT-016",
+   "asks": "Confirm the load on the hanging ceiling grid",
+   "owner": "Alice Crane",
+   "status": "Blocked",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 16",
+    "passage_sha256": "3df3bc1ee3e51377d9129434b7ec41b54789457c5140c97899d1617a17544d1c"
+   }
+  },
+  {
+   "item_id": "FICT-017",
+   "asks": "Give the size of the sleeve through the footing",
+   "owner": null,
+   "status": "In review",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 17",
+    "passage_sha256": "5c5495e1f5845b3898132d310e1b2029bd8bd0e2165583d47372fe47ddacc987"
+   }
+  },
+  {
+   "item_id": "FICT-018",
+   "asks": "Confirm the tile layout in the west restroom",
+   "owner": "Harlow Steel",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 18",
+    "passage_sha256": "67a4f028923eaac1a1d706098b8bbd5cf1b57c539fcd2d84906d07ddd484de4e"
+   }
+  },
+  {
+   "item_id": "FICT-019",
+   "asks": "Say whether the elevator pit needs a sump",
+   "owner": "Noor Haddad",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 19",
+    "passage_sha256": "65d643ff63898a338cb55312b4d83dc54e1f4cbbc889b1a279abda6fe59de299"
+   }
+  },
+  {
+   "item_id": "FICT-020",
+   "asks": "Confirm the conduit route under the ramp",
+   "owner": "Ruth Sandoval",
+   "status": "Waiting for answer",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-RFI",
+    "version": "rev 4",
+    "title": "Fictional RFI log",
+    "locator": "row 20",
+    "passage_sha256": "d2fe24f820df62b33f885d1c6185513d6ecabb5d07133466c5e4667fa0137174"
+   }
+  },
+  {
+   "item_id": "FICT-021",
+   "asks": "Bring the revised lift plan to the crew",
+   "owner": "Harlow Steel",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 1",
+    "passage_sha256": "b8fe12399d5452a49a7d3f201ff410ee0903f28d5c7ab30cab7c3848b86b1a52"
+   }
+  },
+  {
+   "item_id": "FICT-022",
+   "asks": "Walk the deck openings before the pour",
+   "owner": "Noor Haddad",
+   "status": "Waiting for answer",
+   "due": null,
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 2",
+    "passage_sha256": "7d40052565d8612783bd5ed094327ed0160e8843f021e1a9fa10dbf53fe21dd5"
+   }
+  },
+  {
+   "item_id": "FICT-023",
+   "asks": "Send the concrete test results for the last pour",
+   "owner": "Ruth Sandoval",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 3",
+    "passage_sha256": "eb10a4f1e1c2040061868a79fd6a535c2294563150222396f6a8dc96a783620e"
+   }
+  },
+  {
+   "item_id": "FICT-024",
+   "asks": "Order the missing form ties",
+   "owner": null,
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 4",
+    "passage_sha256": "f3ff8e3a30066a071b6bf87d764864f54fea58b01c97d2e2802e5b63da2a0cf8"
+   }
+  },
+  {
+   "item_id": "FICT-025",
+   "asks": "Move the material hoist inspection forward",
+   "owner": "Quill Architects",
+   "status": "Blocked",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 5",
+    "passage_sha256": "e9b23dc0c2fa0ff810891475c85b574e5db53aa6ba13336a546c4664be8e03e0"
+   }
+  },
+  {
+   "item_id": "FICT-026",
+   "asks": "Close the punch list for the site office",
+   "owner": "Pike Electric",
+   "status": "In review",
+   "due": null,
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 6",
+    "passage_sha256": "e658fcabd0291ae603228969d872d70ab37d8a0238b184f46515b0abe77569c9"
+   }
+  },
+  {
+   "item_id": "FICT-027",
+   "asks": "Agree on the laydown area for the curtain wall",
+   "owner": "Alice Crane",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 7",
+    "passage_sha256": "60e895a54542ca52dc9f3666585b24e9dba7fbc21a1f30efb8638262e5a6eb41"
+   }
+  },
+  {
+   "item_id": "FICT-028",
+   "asks": "Bring back the borrowed survey targets",
+   "owner": "Vance Mechanical",
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 8",
+    "passage_sha256": "bcbf47855575cce3f0e0068dbf7f2d3b88eaa3a10986d1fbbcdf1edbbea8a43a"
+   }
+  },
+  {
+   "item_id": "FICT-029",
+   "asks": "Post the new gate hours at the entrance",
+   "owner": "Harlow Steel",
+   "status": "Waiting for answer",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 9",
+    "passage_sha256": "91ce501a5bee7e5a9accd138ede40b26c9bc29f1fec88b91a632d033e2e949ed"
+   }
+  },
+  {
+   "item_id": "FICT-030",
+   "asks": "Confirm the night crew for the crane jump",
+   "owner": "Noor Haddad",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 10",
+    "passage_sha256": "dfa0bf2935511633f7d7ca9295fd404a3f48644b9a6ea2168b982cf7d34a7b82"
+   }
+  },
+  {
+   "item_id": "FICT-031",
+   "asks": "Replace the damaged edge protection on level 3",
+   "owner": null,
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 11",
+    "passage_sha256": "99d8a1e8898492b6519f5a131d335445a9e225096b4e5cf890ec998931788abe"
+   }
+  },
+  {
+   "item_id": "FICT-032",
+   "asks": "Name a person for the hot work permits",
+   "owner": "Evan Bode",
+   "status": "Blocked",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 12",
+    "passage_sha256": "3c4121d4854b452d31187425f38b80e6555e4c1929747ca138573ee777f48405"
+   }
+  },
+  {
+   "item_id": "FICT-033",
+   "asks": "Collect the late daily reports",
+   "owner": "Quill Architects",
+   "status": "In review",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 13",
+    "passage_sha256": "8d193277ea39755119b0be601d71efc45b5d2049c48c09614a7d7ade794a61bc"
+   }
+  },
+  {
+   "item_id": "FICT-034",
+   "asks": "Agree on who cleans the shared stair",
+   "owner": "Pike Electric",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 14",
+    "passage_sha256": "813dcd611218e3908a9a357482e876a2c83b26ef628ec30285e748c5c86328f8"
+   }
+  },
+  {
+   "item_id": "FICT-035",
+   "asks": "Mark the underground lines at the west gate",
+   "owner": "Alice Crane",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 15",
+    "passage_sha256": "733577cb2f12017ecc422aaee30f1a4951a0efee7ee2513ab215de067e07752b"
+   }
+  },
+  {
+   "item_id": "FICT-036",
+   "asks": "Bring the updated steel delivery list",
+   "owner": "Vance Mechanical",
+   "status": "Waiting for answer",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 16",
+    "passage_sha256": "9ced00451e18162171cb3e12b0764847db1dbcaae7e224e6337f6e4d036d92b3"
+   }
+  },
+  {
+   "item_id": "FICT-037",
+   "asks": "Check the temporary power load for the hoist",
+   "owner": "Harlow Steel",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 17",
+    "passage_sha256": "0d13c849ce3cdd3783b46d60cde6d5aa0e1ade4051e12f39462c0bff8555cb0e"
+   }
+  },
+  {
+   "item_id": "FICT-038",
+   "asks": "Confirm the fence change with the neighbor",
+   "owner": null,
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 18",
+    "passage_sha256": "e23b1e079e6d6e737e62889b8dae80b2cdc3fff59f900d5812c4503db395f7f3"
+   }
+  },
+  {
+   "item_id": "FICT-039",
+   "asks": "Close the open finding of the safety walk",
+   "owner": "Ruth Sandoval",
+   "status": "Blocked",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 19",
+    "passage_sha256": "8470c992a4830314eb76d2740329c63834e912ad917dea810e1e900913838dfa"
+   }
+  },
+  {
+   "item_id": "FICT-040",
+   "asks": "Agree on the start of the masonry mockup",
+   "owner": "Evan Bode",
+   "status": "In review",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-MIN",
+    "version": "rev 2",
+    "title": "Fictional coordination minutes",
+    "locator": "item 20",
+    "passage_sha256": "e4c876e97e244d3ff663075d4962900ba7f401c421683e6f0e8b4edf2dd46e4e"
+   }
+  },
+  {
+   "item_id": "FICT-041",
+   "asks": "File the crane permit renewal",
+   "owner": "Noor Haddad",
+   "status": "Blocked",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 1",
+    "passage_sha256": "c0f07b39007ecef7a8b26e9848bd5f0db73694344cca5efcffff93c9bee6a1a8"
+   }
+  },
+  {
+   "item_id": "FICT-042",
+   "asks": "Answer the plan review comment on egress",
+   "owner": "Ruth Sandoval",
+   "status": "In review",
+   "due": null,
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 2",
+    "passage_sha256": "3ecfc2c42e031509f7697359ad9b185f40ad4903e8cef62e22c4d8649509f2be"
+   }
+  },
+  {
+   "item_id": "FICT-043",
+   "asks": "Get the street closure approval for the pour",
+   "owner": "Evan Bode",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 3",
+    "passage_sha256": "95835a7b8c08c2ebc11bf6c56823f4e046f5a905fc0987bf9e59d6d8d95bac67"
+   }
+  },
+  {
+   "item_id": "FICT-044",
+   "asks": "Send the fire alarm shop drawings to the reviewer",
+   "owner": "Quill Architects",
+   "status": "Open",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 4",
+    "passage_sha256": "f62099dfe6efcbec6cc499f0b304064c6fa52b8ea1bbd469c13647bd5fa88948"
+   }
+  },
+  {
+   "item_id": "FICT-045",
+   "asks": "Schedule the footing inspection",
+   "owner": null,
+   "status": "Waiting for answer",
+   "due": "2027-03-17T14:30:00-04:00",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 5",
+    "passage_sha256": "a84061f40a12eb153e85ea4a0d40c122cf7a2f02a7f7a0bff1414d2bf9f007fc"
+   }
+  },
+  {
+   "item_id": "FICT-046",
+   "asks": "Pay the fee for the sidewalk permit",
+   "owner": "Alice Crane",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 6",
+    "passage_sha256": "225a8e03b76776e58b31bf63480c9e4fdcbec43d54d14da27c0af5195fd5f85e"
+   }
+  },
+  {
+   "item_id": "FICT-047",
+   "asks": "Resubmit the sprinkler calculation",
+   "owner": "Vance Mechanical",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 7",
+    "passage_sha256": "172f11d69d993418017dfd4a0e9c6f4f0d4091ea17cb7d92520cb9d5fe97836a"
+   }
+  },
+  {
+   "item_id": "FICT-048",
+   "asks": "Get the signed noise variance",
+   "owner": "Harlow Steel",
+   "status": "Blocked",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 8",
+    "passage_sha256": "c736cb2b4bbcd2c842a2d6a36df4f93c1a66337bdade889069661360dc9b8af6"
+   }
+  },
+  {
+   "item_id": "FICT-049",
+   "asks": "Send the as-built sketch of the storm line",
+   "owner": "Noor Haddad",
+   "status": "In review",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 9",
+    "passage_sha256": "5322064372a18cbe3f747dd962e6186dc67fd036bf374deb289513f9bb433dcc"
+   }
+  },
+  {
+   "item_id": "FICT-050",
+   "asks": "Schedule the rough plumbing inspection",
+   "owner": "Ruth Sandoval",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 10",
+    "passage_sha256": "ed26e8c65e98a6eb0e08cab90a6fa54c1ac8e2e20ee5cc98c167cd4599f9b410"
+   }
+  },
+  {
+   "item_id": "FICT-051",
+   "asks": "Give the reviewer the soil report addendum",
+   "owner": "Evan Bode",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 11",
+    "passage_sha256": "95c6a4f78cbe05dbba610150f57003d7a437f60f1dec3f23b0e7315c38b69738"
+   }
+  },
+  {
+   "item_id": "FICT-052",
+   "asks": "Renew the dewatering permit",
+   "owner": null,
+   "status": "Waiting for answer",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 12",
+    "passage_sha256": "6d40bf4901fc2c6b4e5bf35d72704d6c66b9865e1aa804f19e67313ab9608435"
+   }
+  },
+  {
+   "item_id": "FICT-053",
+   "asks": "Get the letter from the utility for the new service",
+   "owner": "Pike Electric",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 13",
+    "passage_sha256": "e785aa28df14fb4d8b279adce462ca98d5b9b7fb71754460e5d93c3f91c7520f"
+   }
+  },
+  {
+   "item_id": "FICT-054",
+   "asks": "Send the elevator permit application",
+   "owner": "Alice Crane",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 14",
+    "passage_sha256": "18ff902fb3f6851b47602b39514ea699006e2f2a23db0f8c47a5d0ec8a8b02fa"
+   }
+  },
+  {
+   "item_id": "FICT-055",
+   "asks": "Schedule the shear wall inspection",
+   "owner": "Vance Mechanical",
+   "status": "Blocked",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 15",
+    "passage_sha256": "deda6988b2eb2cdcfb1954f6a8a481114a73e2c28b8c721f8878941a1fb0b685"
+   }
+  },
+  {
+   "item_id": "FICT-056",
+   "asks": "Answer the health department question on the kitchen",
+   "owner": "Harlow Steel",
+   "status": "In review",
+   "due": "2027-03-16",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 16",
+    "passage_sha256": "c554c41045219f770d75ffec4288eb0730903325104c9c671d741647eeffb06e"
+   }
+  },
+  {
+   "item_id": "FICT-057",
+   "asks": "Get the approval for the temporary heat",
+   "owner": "Noor Haddad",
+   "status": "Open",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 17",
+    "passage_sha256": "48789c0ad5821d7f6081f4ed03708b07682c0ba13b4d87b81e24b1c19c476611"
+   }
+  },
+  {
+   "item_id": "FICT-058",
+   "asks": "Send the revised site logistics plan",
+   "owner": "Ruth Sandoval",
+   "status": "Open",
+   "due": null,
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 18",
+    "passage_sha256": "012cd9145c65b13e3d3be32285a71ea0a69efc570d8b5186314bf5246700abca"
+   }
+  },
+  {
+   "item_id": "FICT-059",
+   "asks": "Schedule the roof deck inspection",
+   "owner": null,
+   "status": "Waiting for answer",
+   "due": "2027-03-23",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 19",
+    "passage_sha256": "7da62f8d27c8e193581f1ad5a682a243c11f8d2984bf4d6258ff4aa1dae1f065"
+   }
+  },
+  {
+   "item_id": "FICT-060",
+   "asks": "Close the expired trailer permit",
+   "owner": "Quill Architects",
+   "status": "Open",
+   "due": "2027-03-23T14:30:00-04:00",
+   "source": {
+    "source_id": "SRC-PER",
+    "version": "rev 7",
+    "title": "Fictional permit tracker",
+    "locator": "line 20",
+    "passage_sha256": "0f6575c17bc6d9cbb7dc5a66e4995e60597ae0befe52d1a54b9c9aa96b52b03c"
+   }
+  }
+ ]
+}

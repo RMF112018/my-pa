@@ -258,7 +258,9 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/gateway.py": (("local_principal", "principal_id"), ("session", "principal_id")),
     # WP-RMNB's operator CLI acts as the fixed local operator: it reads the id
     # off `local_principal()`, the server-derived binding, never off input.
-    "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),),
+    # MPI-DDEP 07: its composition reads the same id once more, to ask which series the immutable
+    # step owns.
+    "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),) * 2,
     # WP-RMNT-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/meeting_notebook_reads.py": (("local_principal", "principal_id"),),
     # WP-RMNT-2's operator CLI (append, summary, unblock), in the same shape.
@@ -290,6 +292,12 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/project_document_benchmark.py": (("local_principal", "principal_id"),),
     # WP-PDI-14's association operator CLI, in the same shape.
     "bootstrap/project_document_associations.py": (("local_principal", "principal_id"),),
+    # MPI-DDEP D2's report-only operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/prep_dispatch_report.py": (("local_principal", "principal_id"),),
+    # MPI-DDEP 07's read-only `status` command, in the same shape: the fixed local operator.
+    "bootstrap/prep_notebooks.py": (("local_principal", "principal_id"),),
+    # MPI-DDEP 07's watchdog, check and inbox commands, in the same shape.
+    "bootstrap/prep_watch.py": (("local_principal", "principal_id"),),
     # WP-ELR-3a's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/entity_proposals.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.

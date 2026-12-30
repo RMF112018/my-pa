@@ -481,6 +481,7 @@ class PrepRuns:
         correlation_id: str | None = None,
         cite: CitationResolver | None = None,
         documents: DocumentCheck | None = None,
+        expected_known: bool = True,
     ) -> dict[str, object]:
         """Store the run, render it and write it as the Meeting's prep (module doc).
 
@@ -513,6 +514,7 @@ class PrepRuns:
         markdown = render_prep_markdown(
             request,
             citations={**_evidence_citations(request, cite), **document_citations},
+            expected_known=expected_known,
         )
         if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
             # The brief plus its footer, or the item list, over the prep limit.

@@ -833,6 +833,35 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "c7e4a1d9b263": frozenset(
         {"pdi_enrichment_jobs", "pdi_enrichment_chunks", "pdi_enrichment_facts"}
     ),
+    # MPI-DDEP D2: the prep job ledger.
+    "9ec464fbffaa": frozenset({"prep_dispatch_jobs"}),
+    # MPI-DDEP D3 R02B: the notebook edition ledger.
+    "a3d07c5e91b4": frozenset({"meeting_notebook_editions"}),
+    # MPI-DDEP 07: what is held of an older notebook, and the outbox of the notices.
+    "d6f2b18e4a07": frozenset({"meeting_notebook_holds", "meeting_notebook_notices"}),
+    # MPI-DDEP 07: what one attempt may write as a prep, what it wrote, and the commit lock.
+    "e5a1c93d7f20": frozenset({"prep_write_orders", "prep_write_receipts", "prep_commit_locks"}),
+    # MPI-DDEP 07: the prep worker's stages and the stores of the research roles.
+    "f0b7d24c8e16": frozenset(
+        {
+            "prep_worker_runs",
+            "prep_research_attempts",
+            "prep_research_returns",
+            "prep_research_earlier",
+            "research_role_members",
+            "research_records",
+        }
+    ),
+    # MPI-DDEP 07: what watches the prep service.
+    "1a6e9f3b5c48": frozenset(
+        {
+            "prep_service_heartbeats",
+            "prep_service_alerts",
+            "prep_notice_inbox",
+            "prep_enrollment_checks",
+            "notebook_upload_attempts",
+        }
+    ),
     # WP-NIX-5: the MasterFormat CSI reference catalog (global, operator-loaded).
     "ec898bdc44f6": frozenset({"masterformat_editions", "masterformat_codes"}),
 }

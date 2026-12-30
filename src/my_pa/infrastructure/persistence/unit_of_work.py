@@ -95,6 +95,7 @@ from my_pa.contracts.ports import (
     OperationQueue,
     PrepLessonRepository,
     PrepReviewRepository,
+    PrepWriteRepository,
     ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
@@ -250,6 +251,7 @@ from my_pa.infrastructure.persistence.meeting_sync import SqlMeetingSyncReposito
 from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepository
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
+from my_pa.infrastructure.persistence.prep_writes import SqlPrepWriteRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
 from my_pa.infrastructure.persistence.project_document_classification import (
     SqlProjectDocumentClassificationReads,
@@ -1589,6 +1591,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def meeting_prep(self) -> MeetingPrepRepository:
         """The prep plans, runs, items and extraction ledger (PREPLOOP WP2/WP3)."""
         return SqlMeetingPrepRepository(self._open)
+
+    @property
+    def prep_writes(self) -> PrepWriteRepository:
+        """What the dispatcher's prep write checks and stores (MPI-DDEP 07)."""
+        return SqlPrepWriteRepository(self._open)
 
     @property
     def prep_reviews(self) -> PrepReviewRepository:

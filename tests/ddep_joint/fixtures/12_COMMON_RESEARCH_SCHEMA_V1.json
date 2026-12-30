@@ -1,0 +1,2219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shared Research Contract v1 record shapes (candidate specification)",
+  "description": "Local schema validation is necessary but not sufficient. Referential, temporal, authority and lineage invariants in COMMON_RESEARCH_REQUEST_CONTRACT_V1.md are mandatory. No deployed API.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/extension"
+    },
+    {
+      "$ref": "#/$defs/probe"
+    },
+    {
+      "$ref": "#/$defs/lane_report"
+    },
+    {
+      "$ref": "#/$defs/synthesis"
+    }
+  ],
+  "$defs": {
+    "pin": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "workspace_id",
+        "path",
+        "version",
+        "sha256",
+        "bytes"
+      ],
+      "additionalProperties": false
+    },
+    "record_pin": {
+      "type": "object",
+      "properties": {
+        "system": {
+          "type": "string",
+          "minLength": 1
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "system",
+        "record_id",
+        "version",
+        "sha256",
+        "locator"
+      ],
+      "additionalProperties": false
+    },
+    "origin": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "standing",
+            "carry_forward",
+            "explicit",
+            "series",
+            "presumed",
+            "discovered"
+          ]
+        },
+        "basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/pin"
+              },
+              {
+                "$ref": "#/$defs/record_pin"
+              }
+            ]
+          },
+          "minItems": 0
+        },
+        "confidence": {
+          "enum": [
+            "authoritative",
+            "supported",
+            "inferred",
+            "uncertain"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "basis",
+        "refs",
+        "confidence"
+      ],
+      "additionalProperties": false
+    },
+    "assignment": {
+      "type": "object",
+      "properties": {
+        "lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "requirement": {
+          "enum": [
+            "required",
+            "optional"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_scope_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "closure_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "search_window_start": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history_rule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required_source_designations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "lane",
+        "requirement",
+        "reason",
+        "source_scope_ids",
+        "questions",
+        "closure_criteria",
+        "search_window_start",
+        "history_rule",
+        "required_source_designations"
+      ],
+      "additionalProperties": false
+    },
+    "topic": {
+      "type": "object",
+      "properties": {
+        "topic_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "topic_key": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin": {
+          "$ref": "#/$defs/origin"
+        },
+        "scope_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "decision_question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "priority": {
+          "enum": [
+            "critical",
+            "high",
+            "normal",
+            "low"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "lead_lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assignment"
+          },
+          "minItems": 1
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "exclusions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "output_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "topic_id",
+        "topic_key",
+        "title",
+        "origin",
+        "scope_keys",
+        "decision_question",
+        "priority",
+        "required",
+        "lead_lane",
+        "assignments",
+        "dependencies",
+        "exclusions",
+        "output_requirements"
+      ],
+      "additionalProperties": false
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "scope_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "project",
+            "non_project",
+            "shared_dependency"
+          ]
+        },
+        "subject_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "relationship": {
+          "type": "string",
+          "minLength": 1
+        },
+        "access_policy_ref": {
+          "$ref": "#/$defs/pin"
+        },
+        "allowed_source_families": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "DOCUMENTS",
+              "CORRESPONDENCE",
+              "MEETINGS",
+              "PROJECT_CONTROLS",
+              "KNOWLEDGE_CAPTURE",
+              "ENTITY_RELATIONSHIP"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "exclusions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "scope_id",
+        "kind",
+        "subject_id",
+        "relationship",
+        "access_policy_ref",
+        "allowed_source_families",
+        "exclusions"
+      ],
+      "additionalProperties": false
+    },
+    "prior": {
+      "type": "object",
+      "properties": {
+        "occurrence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prep_run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prep_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "body_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source_cutoff_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "receipt_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "primary_edition_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "synthesis_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "receipt_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "occurrence_id",
+        "prep_run_id",
+        "prep_version",
+        "body_sha256",
+        "source_cutoff_at",
+        "receipt_sha256",
+        "primary_edition_id",
+        "synthesis_pin",
+        "receipt_id"
+      ],
+      "additionalProperties": false
+    },
+    "daily": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "daily_briefing"
+        },
+        "operating_date": {
+          "type": "string",
+          "format": "date"
+        },
+        "timezone": {
+          "const": "America/New_York"
+        },
+        "previous_ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/pin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "heads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/record_pin"
+          },
+          "minItems": 0
+        },
+        "control_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 1
+        },
+        "baseline_metric_keys": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "TBRR.rfi_outstanding",
+              "TBRR.coord_open",
+              "TBRR.coord_unknown",
+              "TBRR.observation_records",
+              "TBRG.ce_open_pending_lines",
+              "TBRG.ce_open_pending_cost",
+              "TBRG.ce_open_pending_revenue",
+              "TBRG.prime_approved",
+              "TBRG.prime_pending",
+              "TBRG.commitment_approved",
+              "TBRG.commitment_pending",
+              "TBRG.labor_hours",
+              "TBRG.worker_entries"
+            ]
+          },
+          "minItems": 13,
+          "maxItems": 13,
+          "uniqueItems": true
+        },
+        "bootstrap_gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "operating_date",
+        "timezone",
+        "previous_ready",
+        "heads",
+        "control_pins",
+        "baseline_metric_keys",
+        "bootstrap_gap"
+      ],
+      "additionalProperties": false
+    },
+    "meeting": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "meeting_prep"
+        },
+        "occurrence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurrence_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schedule_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "series_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "end_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "zone": {
+          "const": "America/New_York"
+        },
+        "roster_receipt": {
+          "$ref": "#/$defs/pin"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "phase": {
+          "enum": [
+            "initial",
+            "refresh"
+          ]
+        },
+        "eligibility": {
+          "enum": [
+            "eligible",
+            "ineligible",
+            "ambiguous"
+          ]
+        },
+        "eligibility_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prior_prep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/prior"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_deadline_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "device_target_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "roster_receipt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "roster_observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "exclusions_checked": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "capacity_plan_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "budget_basis": {
+          "enum": [
+            "provisional",
+            "measured",
+            "mixed",
+            "unverified"
+          ]
+        },
+        "native_commit_reserve_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "downstream_reserve_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "occurrence_id",
+        "occurrence_version",
+        "schedule_revision",
+        "series_id",
+        "project_id",
+        "start_at",
+        "end_at",
+        "zone",
+        "roster_receipt",
+        "job_id",
+        "phase",
+        "eligibility",
+        "eligibility_reason",
+        "prior_prep",
+        "native_deadline_at",
+        "device_target_at",
+        "roster_receipt_id",
+        "roster_observed_at",
+        "exclusions_checked",
+        "capacity_plan_pin",
+        "budget_basis",
+        "native_commit_reserve_seconds",
+        "downstream_reserve_seconds"
+      ],
+      "additionalProperties": false
+    },
+    "generic": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "other"
+        },
+        "context_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "kind",
+        "context_id",
+        "context_version",
+        "context_pins"
+      ],
+      "additionalProperties": false
+    },
+    "timestamps": {
+      "type": "object",
+      "properties": {
+        "release_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "cutoff_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "initial_receipt_target_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "followup_request_target_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "lane_final_due_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "synthesis_due_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "producer_due_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "hard_stop_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "required": [
+        "release_at",
+        "cutoff_at",
+        "initial_receipt_target_at",
+        "followup_request_target_at",
+        "lane_final_due_at",
+        "synthesis_due_at",
+        "producer_due_at",
+        "hard_stop_at"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "shared-research-v1"
+        },
+        "kind": {
+          "const": "request"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pipeline_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pipeline_run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "supersedes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/pin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "requester": {
+          "type": "string",
+          "minLength": 1
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "priority": {
+          "enum": [
+            "critical",
+            "high",
+            "normal",
+            "low"
+          ]
+        },
+        "binding": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/daily"
+            },
+            {
+              "$ref": "#/$defs/meeting"
+            },
+            {
+              "$ref": "#/$defs/generic"
+            }
+          ]
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scope"
+          },
+          "minItems": 1
+        },
+        "authority_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 1
+        },
+        "source_boundary": {
+          "const": "my_pa_authorized_only"
+        },
+        "deadlines": {
+          "$ref": "#/$defs/timestamps"
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/topic"
+          },
+          "minItems": 1
+        },
+        "producer_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "return_route_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "synthetic",
+        "request_id",
+        "pipeline_id",
+        "pipeline_run_id",
+        "revision",
+        "supersedes",
+        "created_at",
+        "requester",
+        "purpose",
+        "priority",
+        "binding",
+        "scope",
+        "authority_pins",
+        "source_boundary",
+        "deadlines",
+        "topics",
+        "producer_id",
+        "return_route_id"
+      ],
+      "additionalProperties": false
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pipeline_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pipeline_run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "plan_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "parent_attempt_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "pipeline_id",
+        "pipeline_run_id",
+        "request_revision",
+        "request_pin",
+        "plan_pin",
+        "parent_attempt_id"
+      ],
+      "additionalProperties": false
+    },
+    "gap": {
+      "type": "object",
+      "properties": {
+        "gap_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cause": {
+          "enum": [
+            "missing",
+            "stale",
+            "unavailable",
+            "denied",
+            "not_enrolled",
+            "unconfigured",
+            "partial",
+            "ambiguous",
+            "unsupported",
+            "late",
+            "conflict"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "material": {
+          "type": "boolean"
+        },
+        "next_probe": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owner_lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        }
+      },
+      "required": [
+        "gap_id",
+        "cause",
+        "description",
+        "material",
+        "next_probe",
+        "owner_lane"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "source_ref_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "family": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "citation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin_relation": {
+          "enum": [
+            "original",
+            "derivative",
+            "forward",
+            "summary",
+            "unknown"
+          ]
+        },
+        "effective_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "available_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "verification_class": {
+          "enum": [
+            "original_read",
+            "exact_passage",
+            "metadata_only",
+            "reported",
+            "derived"
+          ]
+        },
+        "authority_basis": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "source_ref_id",
+        "scope_id",
+        "family",
+        "record_id",
+        "version",
+        "content_sha256",
+        "locator",
+        "citation",
+        "origin_id",
+        "origin_relation",
+        "effective_at",
+        "available_at",
+        "observed_at",
+        "verification_class",
+        "authority_basis"
+      ],
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "topic_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "query_or_read_descriptor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "coverage_start_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coverage_end_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "checked_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "terminal_complete": {
+          "type": "boolean"
+        },
+        "controlling_source_currentness": {
+          "enum": [
+            "verified",
+            "unknown",
+            "stale",
+            "not_applicable"
+          ]
+        },
+        "candidate_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "read_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_ref_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gap"
+          },
+          "minItems": 0
+        },
+        "disposition": {
+          "enum": [
+            "complete",
+            "partial",
+            "held",
+            "not_applicable"
+          ]
+        },
+        "not_applicable_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "topic_id",
+        "scope_id",
+        "query_or_read_descriptor",
+        "coverage_start_at",
+        "coverage_end_at",
+        "checked_at",
+        "terminal_complete",
+        "controlling_source_currentness",
+        "candidate_count",
+        "read_count",
+        "source_ref_ids",
+        "gaps",
+        "disposition",
+        "not_applicable_reason"
+      ],
+      "additionalProperties": false
+    },
+    "claim": {
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "topic_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assertion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "classification": {
+          "enum": [
+            "confirmed_primary",
+            "reported",
+            "derived",
+            "assumption",
+            "unresolved",
+            "recommendation"
+          ]
+        },
+        "source_ref_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "contrary_source_ref_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "authority_basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "chronology": {
+          "type": "string",
+          "minLength": 1
+        },
+        "as_of": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owner_basis": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "due_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "date_class": {
+          "enum": [
+            "actual",
+            "reported_actual",
+            "forecast",
+            "target",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "numeric_basis": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "material": {
+          "type": "boolean"
+        },
+        "implication": {
+          "type": "string",
+          "minLength": 1
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "next_question": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "claim_id",
+        "topic_id",
+        "assertion",
+        "classification",
+        "source_ref_ids",
+        "contrary_source_ref_ids",
+        "authority_basis",
+        "chronology",
+        "as_of",
+        "owner",
+        "owner_basis",
+        "due_at",
+        "date_class",
+        "numeric_basis",
+        "material",
+        "implication",
+        "limitations",
+        "next_question"
+      ],
+      "additionalProperties": false
+    },
+    "discovery": {
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "related_topic_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposed_topic_key": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision_question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_ref_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "suggested_lanes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "DOCUMENTS",
+              "CORRESPONDENCE",
+              "MEETINGS",
+              "PROJECT_CONTROLS",
+              "KNOWLEDGE_CAPTURE",
+              "ENTITY_RELATIONSHIP"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "material": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "related_topic_id",
+        "proposed_topic_key",
+        "title",
+        "decision_question",
+        "source_ref_ids",
+        "reason",
+        "scope_keys",
+        "suggested_lanes",
+        "material"
+      ],
+      "additionalProperties": false
+    },
+    "extension": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "shared-research-v1"
+        },
+        "kind": {
+          "const": "extension"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "link": {
+          "$ref": "#/$defs/link"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous_plan_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "approved_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "added_topics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/topic"
+          },
+          "minItems": 1
+        },
+        "proposal_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "synthetic",
+        "link",
+        "sequence",
+        "previous_plan_pin",
+        "created_at",
+        "approved_by",
+        "added_topics",
+        "proposal_pins",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "shared-research-v1"
+        },
+        "kind": {
+          "const": "probe"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "link": {
+          "$ref": "#/$defs/link"
+        },
+        "probe_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "topic_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_proof": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_locator": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "cutoff_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "due_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "synthetic",
+        "link",
+        "probe_id",
+        "topic_id",
+        "lane",
+        "question",
+        "expected_proof",
+        "source_locator",
+        "reason",
+        "issued_at",
+        "cutoff_at",
+        "due_at"
+      ],
+      "additionalProperties": false
+    },
+    "lane_report": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "shared-research-v1"
+        },
+        "kind": {
+          "const": "lane_report"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "link": {
+          "$ref": "#/$defs/link"
+        },
+        "lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "attempt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "phase": {
+          "enum": [
+            "initial",
+            "final",
+            "response"
+          ]
+        },
+        "probe_pin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/pin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cutoff_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "finished_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "cutoff_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disposition": {
+          "enum": [
+            "complete",
+            "partial",
+            "held",
+            "late",
+            "cancelled",
+            "superseded",
+            "uncertain"
+          ]
+        },
+        "coverage": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coverage"
+          },
+          "minItems": 1
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source"
+          },
+          "minItems": 0
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/claim"
+          },
+          "minItems": 0
+        },
+        "discoveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery"
+          },
+          "minItems": 0
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "method_version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "synthetic",
+        "link",
+        "lane",
+        "attempt_id",
+        "phase",
+        "probe_pin",
+        "cutoff_at",
+        "started_at",
+        "finished_at",
+        "cutoff_confirmed_at",
+        "disposition",
+        "coverage",
+        "sources",
+        "claims",
+        "discoveries",
+        "limitations",
+        "method_version"
+      ],
+      "additionalProperties": false
+    },
+    "topic_result": {
+      "type": "object",
+      "properties": {
+        "topic_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disposition": {
+          "enum": [
+            "complete",
+            "partial",
+            "held",
+            "not_applicable"
+          ]
+        },
+        "claim_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "decision_context": {
+          "type": "string",
+          "minLength": 1
+        },
+        "chronology": {
+          "type": "string",
+          "minLength": 1
+        },
+        "changes": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "ownership_and_dates": {
+          "type": "string",
+          "minLength": 1
+        },
+        "implications": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gap"
+          },
+          "minItems": 0
+        },
+        "citation_crosswalk": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "claim_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source_ref_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 0,
+                "uniqueItems": true
+              },
+              "readable_citations": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 0
+              }
+            },
+            "required": [
+              "claim_id",
+              "source_ref_ids",
+              "readable_citations"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "topic_id",
+        "disposition",
+        "claim_ids",
+        "decision_context",
+        "chronology",
+        "changes",
+        "conflicts",
+        "options",
+        "questions",
+        "ownership_and_dates",
+        "implications",
+        "gaps",
+        "citation_crosswalk"
+      ],
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "lane": {
+          "enum": [
+            "DOCUMENTS",
+            "CORRESPONDENCE",
+            "MEETINGS",
+            "PROJECT_CONTROLS",
+            "KNOWLEDGE_CAPTURE",
+            "ENTITY_RELATIONSHIP"
+          ]
+        },
+        "report_pin": {
+          "$ref": "#/$defs/pin"
+        },
+        "disposition": {
+          "enum": [
+            "complete",
+            "partial",
+            "held",
+            "late",
+            "cancelled",
+            "superseded",
+            "uncertain"
+          ]
+        },
+        "covered_topic_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "cutoff_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "lane",
+        "report_pin",
+        "disposition",
+        "covered_topic_ids",
+        "cutoff_confirmed_at"
+      ],
+      "additionalProperties": false
+    },
+    "synthesis": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "shared-research-v1"
+        },
+        "kind": {
+          "const": "synthesis"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "link": {
+          "$ref": "#/$defs/link"
+        },
+        "synthesis_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cutoff_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "cutoff_confirmed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "disposition": {
+          "enum": [
+            "qualified",
+            "partial",
+            "held",
+            "late",
+            "cancelled",
+            "superseded",
+            "uncertain"
+          ]
+        },
+        "result_kind": {
+          "enum": [
+            "daily",
+            "initial",
+            "material_delta",
+            "verified_no_change",
+            "other",
+            "none"
+          ]
+        },
+        "final_lane_receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/receipt"
+          },
+          "minItems": 0
+        },
+        "probe_and_response_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 0
+        },
+        "topic_results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/topic_result"
+          },
+          "minItems": 1
+        },
+        "source_and_claim_manifest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/pin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_topic_dispositions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "proposal_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "disposition": {
+                "enum": [
+                  "promoted",
+                  "merged",
+                  "deferred",
+                  "rejected"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              },
+              "topic_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "proposal_id",
+              "disposition",
+              "reason",
+              "topic_id"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        },
+        "material_change_basis": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/prior"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0
+        },
+        "producer_eligible": {
+          "type": "boolean"
+        },
+        "method_version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "synthetic",
+        "link",
+        "synthesis_revision",
+        "cutoff_at",
+        "cutoff_confirmed_at",
+        "finished_at",
+        "disposition",
+        "result_kind",
+        "final_lane_receipts",
+        "probe_and_response_pins",
+        "topic_results",
+        "source_and_claim_manifest",
+        "new_topic_dispositions",
+        "material_change_basis",
+        "prior_binding",
+        "limitations",
+        "producer_eligible",
+        "method_version"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

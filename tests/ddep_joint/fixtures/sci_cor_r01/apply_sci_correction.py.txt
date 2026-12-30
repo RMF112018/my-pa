@@ -1,0 +1,109 @@
+"""One isolated derivative from the frozen producer projection and source-role records.
+Does not call research, synthesis, or simulated/native register writer.
+Usage: python apply_sci_correction.py <frozen-input-dir> <new-output-dir>
+"""
+from pathlib import Path
+import sys,json,hashlib,copy,re
+from sci_cor_contract import bind_obligation,reconcile,verify_forward,verify_projection,digest,need
+from sci_html_renderer import render
+PINS={
+ 'projection.json':'f247d53061fe9c0854cd09be1d298f1d28c19975271eab4ee0f66910fbf4b3db',
+ 'correspondence_source.json':'ffeb19a54eeef8491c3e732abd1af65a864d1f71e645bb8e741e9cfb76cf533e',
+ 'prior_action.json':'803239daf9839df1f502533812d271bef8ace950fbec3c4f09113ff16a52b32f',
+ 'action_register.json':'be8c7111dc121e1fa96a5abc56f31aa55b54b57f87273e0a7cfc41bc0023c014',
+ 'cor_final.json':'47ce4562b232c89379c040a53dacbfa2207d674212a680bc626dc8ed328106a2',
+ 'meetings_source.json':'2ca909aba8c92d3e89a4dd59981e192eec9420a38cbd02298f749c30f1665c83',
+ 'original_html.html':'ea3d216571fc08d959db1691700826b61339ef14fa15661ac9fc6884c90cdaed',
+ 'original_pulse.pdf':'471c214a685a6a9aae90f7d01b0274acf89a4f18c7eae6a18fe0740eca84fe10',
+ 'original_correspondence.pdf':'26863cbb1dbce7860672e44437939f232120462e59b9b8ffd770da32a236c8dc',
+ 'producer_dated.json':'ba3eeca5d82873c904097d8643431e4496e027f0cea91f489e7c97861d983509'}
+def input_bytes(root,n):
+    b=(root/n).read_bytes()
+    need(hashlib.sha256(b).hexdigest()==PINS[n],'input mismatch: '+n)
+    return b
+def obj(root,n):return json.loads(input_bytes(root,n))
+def output(root,n,v): (root/n).write_text(json.dumps(v,indent=2,ensure_ascii=False)+'\n')
+def bind_projection(projection,source,prior,claims):
+    """Source-backed fixture adapter; atomic source-span bindings must be supplied
+    by reviewer/author at origin for future cases, not inferred from display order."""
+    records={r['source_id']:r for r in source['records']}
+    # Source-owned proposition selectors and the already-admitted claim lineage.
+    # Exact phrases must resolve once in immutable origin message; ordered position
+    # is in original message, independently of the producer's display order.
+    selectors=[
+      ('C01','approve or reject the revised hardware allowance','action owed by me','CORRESPONDENCE-12','SYNTHESIS-3',None),
+      ('C01','email me the time you can join the design review','reply owed by me','CORRESPONDENCE-13','SYNTHESIS-3',None),
+      ('C02','reply with whether the sample can be picked up at the field office or mailed','reply owed by me','CORRESPONDENCE-14','SYNTHESIS-39',None),
+      ('C04','send the temporary access record to me','action owed by me','CORRESPONDENCE-27','SYNTHESIS-4','C04-m1'),
+      ('C06','revise the gate scope matrix','action owed by me','CORRESPONDENCE-28','SYNTHESIS-5','C06-m2')]
+    prior_by_src={r['source']:r for r in prior['body']['findings']}
+    need(digest(prior['body'])==prior['body_sha256'],'prior head digest')
+    claim_map={c['claim_id']:c for c in claims['claims']}
+    threads={t['thread']:t for t in projection['threads']}
+    candidates=[]
+    for t,phrase,kind,lane,synth,legacy_src in selectors:
+        r=records[t];m=r['payload']['messages'][0];body=m['body']
+        need(body.lower().count(phrase.lower())==1,'ambiguous source proposition')
+        st=body.lower().index(phrase.lower());span=[st,st+len(phrase)]
+        need(lane in claim_map and any(ref.startswith(t+'@') for ref in claim_map[lane]['source_ref_ids']),'lane source mismatch')
+        need(synth in claim_map and any(ref.startswith(t+'@') for ref in claim_map[synth]['source_ref_ids']),'synthesis source mismatch')
+        candidates.append((t,kind,lane,synth,legacy_src,span,m))
+    binds=[]; aliases={}; previous={}; lineage={}
+    for t,kind,lane,synth,legacy_src,span,m in candidates:
+        ordinal=1+sum(1 for x in candidates if x[0]==t and x[5][0]<span[0])
+        b=bind_obligation(m,'fictional-sci-correspondence',span,m['body'][span[0]:span[1]],ordinal,t,threads[t]['scope'])
+        k=b['key'];binds.append(b);aliases[k]=f'FIC-OBL-{t}-{ordinal}'
+        if legacy_src:
+            need(legacy_src in prior_by_src,'missing prior action binding')
+            previous[k]={'action_id':prior_by_src[legacy_src]['action_id'],'obligation_id':aliases[k]}
+        lineage[k]=(t,kind,lane,synth)
+    resolved=reconcile(binds,previous,aliases)
+    for m in records['C01']['payload']['messages'][1:]:
+        if m['origin_message_id']==records['C01']['payload']['messages'][0]['message_id']:
+            verify_forward(m,records['C01']['payload']['messages'][0])
+    corrected=copy.deepcopy(projection); crosswalk=[]
+    for t in corrected['threads']:
+        for ob in t['obligations']:
+            match=[(k,l) for k,l in lineage.items() if l[:2]==(t['thread'],ob['kind'])]
+            need(len(match)==1,'ambiguous projection binding')
+            k,l=match[0];b=resolved[k];old=ob['id']
+            ob.update({'id':b['obligation_id'],'action_id':b['action_id']})
+            ob['identity']={**b,'lane_claim_id':l[2],'synthesis_claim_id':l[3]}
+            verify_projection({'key':k,'obligation_id':ob['id'],'action_id':ob['action_id'],'origin_message_id':b['origin_message_id'],'scope':t['scope']},b)
+            crosswalk.append({'thread':t['thread'],'old_projection_obligation_id':old,'corrected_obligation_id':ob['id'],'action_id':ob['action_id'],'status':ob['status'],'due':ob['due'],'owner':ob['owner'],'kind':ob['kind'],'identity':ob['identity']})
+    projected=[(t,o) for t in corrected['threads'] for o in t['obligations']]
+    need(len(projected)==len(resolved)==5,'obligation count')
+    return corrected,crosswalk
+
+def correct_identity(projection,source,prior,original,claims):
+    corrected,crosswalk=bind_projection(projection,source,prior,claims)
+    projected=[(t,o) for t in corrected['threads'] for o in t['obligations']]
+    register=copy.deepcopy(original)
+    for finding in register['findings']:
+        matches=[(t,o) for t,o in projected if finding.get('obligation_id')==next(x['old_projection_obligation_id'] for x in crosswalk if x['corrected_obligation_id']==o['id'])]
+        need(len(matches)==1,'register mapping ambiguous')
+        t,o=matches[0]
+        finding.update(obligation_id=o['id'],action_id=o['action_id'],identity=o['identity'])
+    register['thread_ledger']=corrected['threads']
+    register['correction_derivative']={'original_bytes_sha256':PINS['action_register.json'],'not_a_writer_receipt':True,'native_effect':False,'prior_head_unchanged':True}
+    return corrected,register,crosswalk
+def run(root,out):
+    for n in PINS:input_bytes(root,n)
+    need(not out.exists(),'output must be new')
+    out.mkdir()
+    projection,register,cross=correct_identity(obj(root,'projection.json'),obj(root,'correspondence_source.json'),obj(root,'prior_action.json'),obj(root,'action_register.json'),obj(root,'cor_final.json'))
+    # Existing admitted meeting source contains dated prior occurrences only.
+    meetings=obj(root,'meetings_source.json')
+    need(not any((r['payload'].get('actual_date') or r['payload'].get('scheduled','')).startswith('2026-12-28') for r in meetings['records']),'today occurrence requires actual layout binding')
+    layout={'date_label':'Monday, December 28, 2026','cutoff_label':'Information cutoff 2:45 AM ET',
+      'items':{'urgent':{'category':'Action','urgent':True},'gate':{'category':'Decision'},'isolation':{'category':'Risk / Constraint'},'rfi':{'category':'Update'},'pulse':{'category':'Monitor'},'closure':{'category':'Update'}},
+      'groups':[{'title':"Today's Priorities",'items':['urgent','gate','isolation']},
+                {'title':'Project Pulse','items':['rfi','pulse']},
+                {'title':"Today's Meetings",'items':[],'meetings':[{'text':'No December 28 occurrence is verified in the admitted meeting evidence. Design-review availability remains due at 9:00 AM ET; the separate internal allowance recommendation is due at 10:00 AM ET. The December 24 alternate review was cancelled; pricing was discussed, but purchasing was not authorized.','cite':'North Quay procurement review and alternate purchase review, Dec 24; Nola Reed, gate hardware review and review time, Dec 24 and 26.'}]},
+                {'title':'Updates / Monitor','items':['closure']}]}
+    h=render(projection,layout,(root/'color.png').read_bytes(),(root/'white.png').read_bytes())
+    (out/'TBR_Executive_Briefing_20261228_COR_R01.html').write_text(h)
+    output(out,'CORRECTED_PROJECTION.json',projection);output(out,'CORRECTED_ACTION_REGISTER_DERIVATIVE.json',register)
+    output(out,'IDENTITY_CROSSWALK.json',cross);output(out,'LAYOUT_INPUT.json',layout)
+    output(out,'PDF_ROLE_BINDINGS.json',{'distinct_roles':[{'role':'project_pulse','sha256':PINS['original_pulse.pdf'],'name':'TBR_Project_Pulse_Drilldown_20261228.pdf'},{'role':'correspondence_followup','sha256':PINS['original_correspondence.pdf'],'name':'TBR_Correspondence_Followup_20261228.pdf'}],'original_manifest_sha256':PINS['producer_dated.json'],'unchanged':True,'new_ready':False,'reason':'No reader-facing PDF change; stable IDs are private and readable obligation/metric text is unchanged.'})
+if __name__=='__main__':run(Path(sys.argv[1]),Path(sys.argv[2]))

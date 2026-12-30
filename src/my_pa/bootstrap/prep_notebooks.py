@@ -1,0 +1,525 @@
+"""MPI-DDEP SI-02: the prep dispatcher, the immutable notebooks and their notices, composed.
+
+`compose_prep_notebooks` is the only place in the product that puts these parts together, and
+only the `cycles` plane calls it (`prep_notebook_steps` in `apps/worker.py`). With both switches
+off it is not called at all. `python -m my_pa.bootstrap.prep_notebooks status` lists, for an
+operator, what is held and who has not been told.
+
+**What the product supplies today** (`PrepPorts()`, which is what the worker passes):
+
+| Part | In the product | Effect |
+|---|---|---|
+| Meetings, jobs, editions, notices | PostgreSQL | read and written |
+| Native prep | the protected write (`prep_write`) | only what a hand-over laid; there is none |
+| Commit lock | one row in PostgreSQL | held from before a write until it is settled |
+| Notebook cloud | `EditionRmapi`, not admitted | an edition stays held: `create_only_not_proven` |
+| Series | those that passed their check (`prep_ownership`) | the older step keeps the others |
+| Notice sink | the inbox in PostgreSQL (`prep_watch`) | received there; nothing leaves My PA |
+| Wake | none | nobody is woken |
+| Research (controller, reader, book, queue) | none | there is no worker and no hand-over |
+
+`stored_research` makes the research ports from the stores of migration `f0b7d24c8e16`. The
+worker of the product does not call it: that takes a separate decision, logins of their own for
+the owner, the controllers and the readers, and a login of this process that cannot write what
+they store. `status` names what of this is missing.
+
+**No real research goes through, with or without these ports.** Every request, report, receipt and
+hand-off has to be marked as synthetic, or it is refused (`joint_research`, `prep_handoff`). What
+real authority looks like is an open decision, and no setting stands in for it.
+
+Each of those is a decision of its own. A test gives other ports through the same function,
+so that what is tested is this composition and not a copy of it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import secrets
+import time
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Final
+
+from sqlalchemy import Engine
+
+from my_pa.application.meeting_notebook_delivery import NotebookPdfPort
+from my_pa.application.meeting_notebook_editions import (
+    CreateOnlyProvider,
+    EditionSettings,
+    EditionStore,
+    EditionTick,
+    MeetingNotebookEditions,
+    NasCopies,
+    WorkspaceCopies,
+    read_status,
+)
+from my_pa.application.notebook_notices import NotebookNotices, NoticeSink
+from my_pa.application.prep_dispatch import (
+    CommitLock,
+    NativePrep,
+    PrepDispatch,
+    TickReport,
+    WakeEmitter,
+)
+from my_pa.application.prep_handover import (
+    BriefDesk,
+    IndependentReader,
+    OpenItemRegister,
+    PrepHandover,
+    ResearchBook,
+)
+from my_pa.application.prep_notebook_link import (
+    binding_of,
+    delta_of,
+    prep_admission,
+    record_edition,
+    refresh_check,
+)
+from my_pa.application.prep_service import PrepWorker, ResearchQueue, WorkerRuns
+from my_pa.application.prep_write import prep_writer
+from my_pa.application.research_admission import Authority
+from my_pa.application.research_stores import StoredBook, StoredReader
+from my_pa.bootstrap.communications_ingest import ingest_unit_of_work, ingest_workspace_stores
+from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.meeting_notebooks import notebook_pdf
+from my_pa.bootstrap.prep_ownership import ownership
+from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
+from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.notebook_binding import LayoutIdentity
+from my_pa.domain.meeting.notebook_edition import EditionPolicy, Occurrence
+from my_pa.domain.meeting.prep_dispatch import PrepDispatchPolicy, PrepJob
+from my_pa.domain.meeting.prep_roster import Ownership
+from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
+from my_pa.infrastructure.meeting_notebooks.edition_rmapi import EditionRmapi
+from my_pa.infrastructure.meeting_notebooks.render import layout_identity, locate_fonts
+from my_pa.infrastructure.persistence.meeting_notebook_editions import (
+    SqlEditionStore,
+    SqlNoticeStore,
+)
+from my_pa.infrastructure.persistence.prep_dispatch import (
+    Provenance,
+    SqlPrepJobLedger,
+    SqlPrepRoster,
+)
+from my_pa.infrastructure.persistence.prep_service import (
+    SqlResearchBook,
+    SqlResearchRecords,
+    SqlWorkerRuns,
+    role_faults,
+)
+from my_pa.infrastructure.persistence.prep_sources import SqlNativePrep, SqlOpenItemRegister
+from my_pa.infrastructure.persistence.prep_watch import (
+    SqlEnrollments,
+    SqlHeartbeats,
+    SqlNoticeInbox,
+    SqlUploadAttempts,
+)
+from my_pa.infrastructure.persistence.prep_writes import SqlPrepCommitLock, SqlPrepReceipts
+
+__all__ = [
+    "NOTEBOOK_NOTICES_LOCK_KEY",
+    "PREP_DISPATCH_LOCK_KEY",
+    "PREP_WORKER_LOCK_KEY",
+    "PrepNotebooks",
+    "PrepPorts",
+    "ResearchNotSeparateError",
+    "ResearchPorts",
+    "compose_prep_notebooks",
+    "dispatch_counts",
+    "edition_counts",
+    "main",
+    "stored_research",
+]
+
+#: The dispatcher's own tick lock. Not the report's, not a notebook's, not the commit lock.
+PREP_DISPATCH_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-dispatch")
+#: Of the prep workers' step. Their claims exclude each other without it, too.
+PREP_WORKER_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-worker")
+#: Of the step that tells what is held. It uses no credential of the cloud.
+NOTEBOOK_NOTICES_LOCK_KEY: Final = advisory_lock_key(b"my-pa-notebook-notices")
+_AHEAD: Final = timedelta(hours=16)
+_BEHIND: Final = timedelta(minutes=15)
+_PAGE: Final = 200
+
+type Log = Callable[[Mapping[str, object]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchPorts:
+    """The research side's stores and people. All of them, or there is no hand-over."""
+
+    authority: Authority
+    reader: IndependentReader
+    book: ResearchBook
+    roster_receipts: Callable[[PrepJob], Collection[str]]
+    #: `None`: the protected write of My PA itself.
+    desk: BriefDesk | None = None
+    #: `None`: the register of My PA itself.
+    register: OpenItemRegister | None = None
+    run_id: Callable[[PrepJob], str] | None = None
+    #: What the prep worker works through. Without both there is a hand-over, and no worker.
+    runs: WorkerRuns | None = None
+    queue: ResearchQueue | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrepPorts:
+    """What reaches outside. `None` is what the product has today (module docstring)."""
+
+    native: NativePrep | None = None
+    commit_lock: CommitLock | None = None
+    wake: WakeEmitter | None = None
+    provider: CreateOnlyProvider | None = None
+    sink: NoticeSink | None = None
+    research: ResearchPorts | None = None
+    nas: NasCopies | None = None
+    pdf: NotebookPdfPort | None = None
+    store: EditionStore | None = None
+    installed: LayoutIdentity | None = None
+    clock: Callable[[], datetime] = utc_now
+    monotonic: Callable[[], float] = time.monotonic
+    token: Callable[[], str] = lambda: secrets.token_urlsafe(32)
+    policy: PrepDispatchPolicy | None = None
+    #: The name of the prep workers of this process. A second process takes another.
+    worker: str = "cycles"
+
+
+@dataclass(frozen=True, slots=True)
+class PrepNotebooks:
+    dispatch: PrepDispatch
+    ledger: SqlPrepJobLedger
+    #: `None` while `MY_PA_NOTEBOOK_EDITIONS_ENABLED` is off.
+    editions: MeetingNotebookEditions | None
+    store: EditionStore
+    notices: NotebookNotices | None
+    handover: PrepHandover | None
+    clock: Callable[[], datetime]
+    #: Called with the name of a step that ended its turn without an error.
+    beat: Callable[[str], None]
+    #: What this step has now (`prep_ownership`).
+    owned: Callable[[], Ownership]
+    #: One for each piece of research that may run at a time. None without the research side.
+    workers: tuple[PrepWorker, ...] = ()
+
+    def look_again(self) -> None:
+        """Before each turn: a check can end, and be made again, while the process runs."""
+        mine = self.owned()
+        self.dispatch.rules = replace(
+            self.dispatch.rules, enrolled_series_ids=mine.series, begun_meeting_ids=mine.begun
+        )
+
+    def run_editions(self) -> EditionTick | None:
+        """One tick, then what is known of each notebook is told to its job. The caller has
+        the notebook lock, as every step that uses the cloud's credential does."""
+        if self.editions is None:
+            return None
+        tick = self.editions.run()
+        for near in self._near():
+            for edition in self.store.editions([seen.meeting_id for seen in near]):
+                record_edition(self.dispatch, edition)
+        return tick
+
+    def _near(self) -> Iterator[Sequence[Occurrence]]:
+        now, cursor = self.clock(), None
+        while True:
+            page = self.store.occurrences(now - _BEHIND, now + _AHEAD, cursor, _PAGE)
+            if page:
+                yield page
+            if len(page) < _PAGE:
+                return
+            cursor = (page[-1].start_at, page[-1].meeting_id)
+
+
+def compose_prep_notebooks(
+    settings: Settings,
+    engine: Engine,
+    principal_id: str,
+    *,
+    ports: PrepPorts | None = None,
+    log: Log = lambda fields: None,
+) -> PrepNotebooks:
+    """Only for a process whose settings say so: it refuses when the dispatcher is off."""
+    if not settings.prep_dispatch_enabled:
+        raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED is off")
+    ports = ports or PrepPorts()
+
+    def owned() -> Ownership:
+        return ownership(settings, engine, principal_id, ports.clock())
+
+    enrolled = owned()
+    receipts = SqlPrepReceipts(engine, principal_id)
+    units = ingest_unit_of_work(engine)
+    writer = prep_writer(units, principal_id, SqlNativePrep(engine, principal_id))
+    native = ports.native or writer
+    ledger = SqlPrepJobLedger(engine, principal_id, Provenance.DISPATCH)
+    roster = SqlPrepRoster(engine, principal_id)
+    dispatch = PrepDispatch(
+        source=roster,
+        ledger=ledger,
+        prep=native,
+        lock=ports.commit_lock or SqlPrepCommitLock(engine, principal_id),
+        token=ports.token,
+        rules=replace(
+            settings.prep_dispatch_excluded(),
+            enrolled_series_ids=enrolled.series,
+            begun_meeting_ids=enrolled.begun,
+        ),
+        policy=ports.policy or PrepDispatchPolicy(),
+        wake=ports.wake,
+        head_must_be_checked=True,
+    )
+    store = ports.store or SqlEditionStore(engine, principal_id, owned)
+    pinned = _pinned(settings)
+    installed, pdf = ports.installed, ports.pdf
+    editions, notices, handover = None, None, None
+    if settings.notebook_editions_enabled or ports.research is not None:
+        pdf = pdf or notebook_pdf(settings)
+        if installed is None:
+            fonts = locate_fonts(settings.meeting_notebooks_font_dir or None)
+            installed = None if fonts is None else layout_identity(fonts)
+    if settings.notebook_editions_enabled:
+        assert pdf is not None  # noqa: S101 - for the type checker
+        editions = MeetingNotebookEditions(
+            store=store,
+            nas=ports.nas or _nas(settings, engine),
+            pdf=pdf,
+            provider=ports.provider or _provider(settings, store, engine, principal_id),
+            settings=EditionSettings(
+                folder=settings.notebook_editions_folder,
+                tick_budget=timedelta(seconds=settings.meeting_notebooks_tick_budget_s),
+                create_seconds=float(settings.meeting_notebooks_rmapi_timeout_s),
+                layout=pinned,
+            ),
+            clock=ports.clock,
+            monotonic=ports.monotonic,
+            log=log,
+            admit=lambda seen: prep_admission(ledger, seen) or _unproven(receipts, seen),
+            delta=lambda seen, parent: delta_of(ledger, seen, parent),
+            expect=lambda seen, layout: binding_of(ledger, seen, layout),
+            installed=lambda: installed,
+        )
+        sink = ports.sink or SqlNoticeInbox(engine, principal_id)
+        notices = NotebookNotices(SqlNoticeStore(engine, principal_id), sink, ports.clock, log)
+    if ports.research is not None:
+        assert pdf is not None  # noqa: S101 - for the type checker
+        side = ports.research
+        handover = PrepHandover(
+            jobs=ledger,
+            meetings=roster,
+            native=native,
+            notebooks=store,
+            authority=side.authority,
+            reader=side.reader,
+            book=side.book,
+            desk=side.desk or writer,
+            pdf=pdf,
+            clock=ports.clock,
+            roster_receipts=side.roster_receipts,
+            register=side.register or SqlOpenItemRegister(engine, principal_id),
+            pinned=pinned,
+            installed=installed,
+            **({} if side.run_id is None else {"run_id": side.run_id}),
+        )
+    workers: tuple[PrepWorker, ...] = ()
+    if ports.research is not None and handover is not None:
+        side = ports.research
+        if side.runs is not None and side.queue is not None:
+            slots = (ports.policy or PrepDispatchPolicy()).research_slots
+            workers = tuple(
+                PrepWorker(
+                    name=f"{ports.worker}-{n}",
+                    dispatch=dispatch,
+                    jobs=ledger,
+                    meetings=roster,
+                    handover=handover,
+                    runs=side.runs,
+                    queue=side.queue,
+                    clock=ports.clock,
+                    monotonic=ports.monotonic,
+                    token=ports.token,
+                )
+                for n in range(1, slots + 1)
+            )
+    beat = SqlHeartbeats(engine, principal_id).beat
+    return PrepNotebooks(
+        dispatch, ledger, editions, store, notices, handover, ports.clock, beat, owned, workers
+    )
+
+
+def _unproven(receipts: SqlPrepReceipts, seen: Occurrence) -> str | None:
+    """A job can say that it wrote this prep. The write's own receipt has to say it as well."""
+    receipt = receipts.receipt_of(seen.meeting_id, seen.prep_version)
+    text = "" if seen.prep_markdown is None else seen.prep_markdown
+    same = (
+        receipt is not None and receipt.stored_sha256 == hashlib.sha256(text.encode()).hexdigest()
+    )
+    return None if same else "prep_without_its_receipt"
+
+
+class ResearchNotSeparateError(Exception):
+    """The research side cannot be composed for this login. `reasons` are closed words."""
+
+    def __init__(self, reasons: Sequence[str]) -> None:
+        self.reasons = tuple(reasons)
+        super().__init__(", ".join(self.reasons))
+
+
+def stored_research(engine: Engine, principal_id: str) -> ResearchPorts:
+    """The research side over its stored records, for a login that is a worker and no more."""
+    if reasons := role_faults(engine, principal_id):
+        raise ResearchNotSeparateError(reasons)
+    records, runs = SqlResearchRecords(engine, principal_id), SqlWorkerRuns(engine, principal_id)
+    return ResearchPorts(
+        authority=records,
+        reader=StoredReader(records),
+        book=StoredBook(SqlResearchBook(engine, principal_id)),
+        roster_receipts=lambda job: runs.roster_receipts(job.job_id, job.attempt),
+        runs=runs,
+        queue=records,
+    )
+
+
+def _pinned(settings: Settings) -> LayoutIdentity | None:
+    template = settings.notebook_editions_template_sha256
+    renderer = settings.notebook_editions_renderer_sha256
+    return LayoutIdentity(template, renderer) if template and renderer else None
+
+
+def _nas(settings: Settings, engine: Engine) -> WorkspaceCopies:
+    workspace = settings.meeting_notebooks_workspace_id
+    files = ingest_workspace_stores(settings, engine, eager=True)(workspace)
+    unit_of_work = ingest_unit_of_work(engine)
+
+    def locked(write: Callable[[], str]) -> str:
+        with unit_of_work() as unit:
+            unit.file_workspace.lock_workspace(workspace)
+            return write()
+
+    return WorkspaceCopies(files, locked)
+
+
+def _provider(
+    settings: Settings, store: EditionStore, engine: Engine, principal_id: str
+) -> EditionRmapi:
+    """The reMarkable client, not admitted: nobody has proven that its create never replaces.
+
+    `admitted` is no setting. It takes a change of this line, with that proof.
+    """
+    return EditionRmapi(
+        folder=settings.notebook_editions_folder,
+        folder_id=settings.notebook_editions_folder_id,
+        owner=store.path_owner,
+        attempts=Path(settings.notebook_editions_attempts_dir),
+        store_id=settings.notebook_editions_attempts_store_id,
+        admitted=False,
+        mirror=SqlUploadAttempts(engine, principal_id),
+        config_path=Path(settings.meeting_notebooks_rmapi_config),
+        timeout_seconds=float(settings.meeting_notebooks_rmapi_timeout_s),
+    )
+
+
+# ------------------------------------------------------------------- the log lines
+
+
+def dispatch_counts(report: TickReport) -> dict[str, object]:
+    """Counts and closed codes: no Meeting, title or person."""
+    alerts: dict[str, int] = {}
+    for alert in report.alerts:
+        alerts[alert.code.value] = alerts.get(alert.code.value, 0) + 1
+    return {
+        "roster_read": report.roster is not None,
+        "dispositions": {k.value: n for k, n in sorted(report.dispositions.items()) if n},
+        "open": report.open_jobs,
+        "waiting": report.waiting,
+        "offered": len(report.offered),
+        "alerts": alerts,
+    }
+
+
+def edition_counts(tick: EditionTick) -> dict[str, object]:
+    alerts: dict[str, int] = {}
+    for word, _ in tick.alerts:
+        alerts[word] = alerts.get(word, 0) + 1
+    return {
+        "read": tick.read,
+        "complete": tick.complete,
+        "queue": tick.queue,
+        "left": tick.left,
+        "outcomes": dict(sorted(tick.outcomes.items())),
+        "alerts": dict(sorted(alerts.items())),
+        "held_new": len(tick.notices),
+    }
+
+
+# --------------------------------------------------------------------- the command
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="prep_notebooks", description=(__doc__ or "").split("\n")[0]
+    )
+    parser.add_argument("command", choices=("status",))
+    parser.parse_args(argv)
+    try:
+        settings = load_settings()
+    except SettingsError:
+        print(json.dumps({"refused": "settings"}), flush=True)
+        return 1
+    principal, now = local_principal().principal_id, utc_now()
+    engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
+    try:
+        # Read whatever the switches say: what is held stays visible after a switch-off.
+        store = SqlEditionStore(engine, principal)
+        ledger = SqlPrepJobLedger(engine, principal, Provenance.DISPATCH)
+        counts = SqlNoticeStore(engine, principal).counts()
+        research = role_faults(engine, principal)
+        checks = SqlEnrollments(engine, principal).last()
+        unseen = len(SqlNoticeInbox(engine, principal).unseen())
+        meetings: list[Mapping[str, object]] = []
+        cursor: tuple[datetime, str] | None = None
+        while True:
+            page = store.occurrences(now - _BEHIND, now + _AHEAD, cursor, _PAGE)
+            for seen in page:
+                check = refresh_check(ledger, seen.meeting_id)
+                answer = read_status(store, EditionPolicy(), seen.meeting_id, now, check)
+                if answer is not None:
+                    meetings.append(answer)
+            if len(page) < _PAGE:
+                break
+            cursor = (page[-1].start_at, page[-1].meeting_id)
+    except Exception:
+        # Never a traceback: a driver error can quote a row.
+        print(json.dumps({"refused": "run_failed"}), flush=True)
+        return 1
+    finally:
+        engine.dispose()
+    document = {
+        "dispatch_enabled": settings.prep_dispatch_enabled,
+        "editions_enabled": settings.notebook_editions_enabled,
+        "enrolled_series": len(settings.prep_enrolled_series()),
+        # Why this login could not be the worker's. The product composes no research side at all.
+        "research": {"composed": False, "missing": research},
+        "enrollment": {
+            key: {"passed": one.passed, "reasons": one.reasons, "checked_at": one.checked_at}
+            for key, one in checks.items()
+        },
+        "notices": {
+            "pending": counts.pending,
+            "sending": counts.sending,
+            "uncertain": counts.uncertain,
+            "received_and_not_seen": unseen,
+            "oldest_at": None if counts.oldest_at is None else counts.oldest_at.isoformat(),
+        },
+        "meetings": meetings,
+    }
+    print(json.dumps(document, sort_keys=True, default=str), flush=True)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - the command line
+    raise SystemExit(main())

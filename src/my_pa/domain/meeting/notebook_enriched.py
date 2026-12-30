@@ -15,6 +15,8 @@ gets here (`has_codes`), and its notebook is built as before.
   prep run sent gets no notebook at all.
 * **Warnings**: the content is all there, but not as asked: a chart that cannot be drawn is
   its table with a line saying so.
+* **Checked for the immutable editions** (`check_brief`, MPI-DDEP): there every rule of the
+  contract counts, also those that this module can lay out without. There is no other layout.
 * Source tags lose their ids in the detail and go from page 1, as in every notebook.
 """
 
@@ -26,7 +28,7 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from itertools import pairwise
 from typing import Any, Final, NoReturn
 
@@ -35,19 +37,22 @@ from my_pa.domain.meeting.notebook import Font, Line, Measure, Operation, Page, 
 
 __all__ = [
     "CODES_VERSION",
+    "CONTRACT",
     "NOT_THE_BRIEF_SENT",
     "STANDARD_LAYOUT_MARKER",
     "ContentHoldError",
     "build_coded_notebook",
     "build_uncoded_notebook",
+    "check_brief",
     "has_codes",
+    "own_text",
     "parse_brief",
 ]
 
 #: Part of a coded notebook's input digest: raise it when this module changes the pages.
 CODES_VERSION: Final = "ncs-1.0/1"
 
-_CONTRACT: Final = "1.0"
+CONTRACT: Final = "1.0"
 _MAX_CODE: Final = 1_000
 _MAX_BLOCKS: Final = 2_000
 _MAX_COLUMNS: Final = 15
@@ -97,7 +102,8 @@ _TAG: Final = re.compile(
     re.IGNORECASE,
 )
 _RUN_FOOTER: Final = re.compile(
-    r"\n\n_Prep run: \d+ items, \d+ expected to be discussed \(prep_render_v\d+\)\._\Z"
+    r"\n\n_Prep run: (?:items not counted|\d+ items, (?:\d+ expected to be discussed"
+    r"|number expected to be discussed not known)) \(prep_render_v\d+\)\._\Z"
 )
 
 
@@ -149,7 +155,7 @@ def has_codes(markdown: str | None) -> bool:
     return markdown is not None and _ANY_CODE.search(_HIDDEN.sub("", markdown)) is not None
 
 
-def _own_text(body: str, brief_sha256: str | None) -> str:
+def own_text(body: str, brief_sha256: str | None) -> str:
     """The brief without the line the server adds, proved by the digest its prep run kept."""
     if brief_sha256 is None:
         return body
@@ -345,7 +351,7 @@ def parse_brief(body: str, *, most_topics: int = _MAX_TOPICS) -> Brief:
     filled = [index for index, line in enumerate(lines) if line.strip()]
     if len(filled) < 3:
         _hold("no_key_topics")
-    if _code(lines[filled[0]]) != ("document", {"version": _CONTRACT}):
+    if _code(lines[filled[0]]) != ("document", {"version": CONTRACT}):
         _hold("unknown_version")
     title, key = lines[filled[1]].strip(), lines[filled[2]].strip()
     if not title.startswith("# ") or key != f"## {_KEY_TOPICS}":
@@ -439,6 +445,86 @@ def _kept(block: Block) -> Block:
     )
 
 
+# --- every rule of the contract ----------------------------------------------------------
+
+_CONTROL: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+#: What page 1 never has: a source, a date, or a page number that somebody wrote.
+_NOT_ON_PAGE_ONE: Final = re.compile(
+    r"\[[^\]]+\]|\b(?:source|citation):|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d\d-\d\d\b"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}\b"
+    r"|\b(?:page|pg\.?|p\.)\s*\d+",
+    re.IGNORECASE,
+)
+_MAX_ROWS: Final = 200
+_MAX_CELL: Final = 10_000
+
+
+def check_brief(body: str, title: str) -> Brief:
+    """The brief of the Meeting called `title`, by every rule of the contract, or a hold.
+
+    Stricter than `parse_brief`: what that one would lay out in some other way is refused,
+    so that whoever wrote the brief corrects it.
+    """
+    if not body.startswith("<!-- notebook:document ") or _CONTROL.search(body):
+        _hold("bad_code")
+    brief = parse_brief(body)
+    lines = _checked_lines(body)
+    at_title = next(index for index, line in enumerate(lines) if line.startswith("# "))
+    if _name(lines[at_title][2:]) != _name(nb.strip_source_tags(title)):
+        _hold("title_of_another_meeting")
+    if len({topic.title for topic in brief.topics}) != len(brief.topics):
+        _hold("topic_named_twice")
+    on_page_one = False
+    for line in body.split("\n"):
+        if line.startswith("## "):
+            on_page_one = line.strip() == f"## {_KEY_TOPICS}"
+        elif on_page_one and not line.startswith("Detail:") and _NOT_ON_PAGE_ONE.search(line):
+            _hold("source_date_or_page_on_page_one")
+    _even_tables(lines)
+    if len(brief.blocks) > _MAX_BLOCKS // 4:
+        _hold("too_long")
+    for block, after in zip(brief.blocks, (*brief.blocks[1:], None), strict=True):
+        if block.kind == "heading":
+            if block.level > 4:
+                _hold("heading_too_deep")
+            if after is None or (after.kind == "heading" and after.level <= block.level):
+                _hold("section_without_content")
+        if block.rows:
+            _checked_table(block)
+    return brief
+
+
+def _even_tables(lines: Sequence[str]) -> None:
+    at = 0
+    while at < len(lines):
+        if not _is_table(lines, at):
+            at += 1
+            continue
+        wide = len(_cells(lines[at]))
+        while at < len(lines) and lines[at].startswith("|"):
+            if len(_cells(lines[at])) != wide:
+                _hold("table_row_of_another_width")
+            at += 1
+        if at < len(lines) and "|" in lines[at] and not lines[at].startswith("<!--"):
+            _hold("table_row_of_another_width")
+
+
+def _checked_table(block: Block) -> None:
+    headers, data = block.rows[0], block.rows[1:]
+    if not all(headers) or len(set(headers)) != len(headers):
+        _hold("table_headers")
+    if not 1 <= len(data) <= _MAX_ROWS or any(len(c) > _MAX_CELL for row in data for c in row):
+        _hold("table_size")
+    if set(block.props.get("align", ())) - set(headers):
+        _hold("table_headers")
+    if block.kind == "metrics":
+        names = [block.props[key] for key in ("label", "value", "unit")]
+        if sorted(names) != sorted(headers) or len(data) > 4 or not all(map(all, data)):
+            _hold("metrics_data")
+    if block.kind == "chart" and _numbers(block) is None:
+        _hold("chart_data")
+
+
 # --- the detail pages --------------------------------------------------------------------
 
 _X0: Final = nb.LEFT
@@ -456,6 +542,12 @@ _CELL_LEAD: Final = 11.2
 _DASHES: Final = ((1.0, 0.0), (7.0, 3.0), (2.0, 2.5), (14.0, 3.0), (4.0, 7.0))
 _SHADES: Final = (0.16, 0.45, 0.65, 0.80, 0.92)
 _HEAD_SIZES: Final[Mapping[int, float]] = {2: 13.0, 3: 10.5}
+#: The smallest type of a chart's own words. What does not fit is moved or wrapped.
+_CHART_TYPE: Final = 7.5
+#: Where bars begin, how short their scale may get, and the least room for their values.
+_BARS_LEFT: Final = 170.0
+_BARS_WIDTH: Final = 100.0
+_VALUES_X: Final = 390.0
 _NO_CHART: Final = "Chart unavailable; values shown in table"
 
 
@@ -498,6 +590,39 @@ def _shown(kind: str, chart: _Chart) -> list[str]:
             for raw, (low, high) in zip(chart.raw, chart.values, strict=True)
         ]
     return [raw[0] if len(raw) == 1 else format(sum(map(Decimal, raw)), "f") for raw in chart.raw]
+
+
+def _said_number(value: Decimal) -> str:
+    text = format(value.normalize(), "f")
+    return "0" if text in ("-0", "") else text
+
+
+def _axis(chart: _Chart) -> tuple[tuple[Decimal, ...], str]:
+    """The marks of a line chart's one scale, and what is said of it.
+
+    Round steps around every value. The scale starts at zero unless all values lie so close
+    together, far from zero, that their course could not be seen; then it says so.
+    """
+    values = [Decimal(cell) for row in chart.raw for cell in row]
+    low, high = min(values), max(values)
+    if low == high:
+        low, high = min(low, Decimal(0)), max(high, Decimal(0))
+        if low == high:
+            high = Decimal(1)
+    if (low > 0 and high - low >= high / 4) or low == 0:
+        low = Decimal(0)
+    elif (high < 0 and high - low >= -low / 4) or high == 0:
+        high = Decimal(0)
+    rough = (high - low) / 4
+    size = Decimal(1).scaleb(rough.adjusted())
+    step = next(size * n for n in (1, 2, Decimal("2.5"), 5, 10) if size * n >= rough)
+    first = (low / step).to_integral_value(ROUND_FLOOR)
+    last = (high / step).to_integral_value(ROUND_CEILING)
+    marks = tuple(step * n for n in range(int(first), int(last) + 1))
+    ends = f"{_said_number(marks[0])} to {_said_number(marks[-1])}"
+    if marks[0] <= 0 <= marks[-1]:
+        return marks, f"Scale: {ends}."
+    return marks, f"Scale: {ends}. It does not start at zero, so heights are not in proportion."
 
 
 class _Pages:
@@ -606,7 +731,7 @@ class _Pages:
         series = props.get("series", ())
         if len(series) > 1:
             height += sum(11.3 * len(self.lines(key, _CELL, _WIDTH - 30)) + 1.7 for key in series)
-        return height + (150.0 if props["type"] == "line" else 24.0 * (len(block.rows) - 1))
+        return height + (178.0 if props["type"] == "line" else 24.0 * (len(block.rows) - 1))
 
     def cards(self, block: Block) -> list[tuple[list[nb.WrappedLine], list[nb.WrappedLine]]]:
         """Each metric's label and value lines; none when the table does not fit the code."""
@@ -824,9 +949,7 @@ class _Pages:
         if kind == "line":
             fits = self.trend_ends(chart) is not None
         else:
-            fits = max(map(len, labels)) <= 2 and all(
-                self.measure(text, Font.BOLD, 7.0) <= nb.RIGHT - 390 for text in shown
-            )
+            fits = max(map(len, labels)) <= 2 and self.values_at(shown) is not None
         if not fits:
             self.as_table(block)
             return
@@ -854,7 +977,7 @@ class _Pages:
             pad = max(0.5, abs(low) * 0.1)
             low, high = low - pad, high + pad
         if kind == "line":
-            self.trend(chart, low, high)
+            self.trend(chart, block.props["unit"])
         else:
             self.bars(kind, chart, labels, shown, low, high)
         self.y -= 6
@@ -874,7 +997,8 @@ class _Pages:
         low: float,
         high: float,
     ) -> None:
-        left, right = 170.0, 380.0
+        beside = self.values_at(shown) or _VALUES_X
+        left, right = _BARS_LEFT, beside - 10
 
         def at(value: float) -> float:
             return left + (right - left) * (value - low) / (high - low)
@@ -904,22 +1028,40 @@ class _Pages:
                     else:
                         self.swatch(start, base, end - start, 11, shade)
                     before += value
-            size = _CELL
-            while size > 7 and self.measure(text, Font.BOLD, size) > nb.RIGHT - 390:
-                size = max(7.0, size - 0.5)
-            self.ops.append(Text(390, base + 3, text, Font.BOLD, size, nb.INK))
+            self.value(text, beside, base)
             self.y -= 24
+
+    def value(self, text: str, beside: float, base: float) -> None:
+        told = self.lines(text, _CELL, nb.RIGHT - beside, bold=True)
+        for index, line in enumerate(told):
+            self.draw(line, beside, base + (8 if len(told) > 1 else 3) - 10 * index, _CELL, nb.INK)
+
+    def values_at(self, shown: Sequence[str]) -> float | None:
+        """Where the values beside the bars begin: the bars make room for a long one, which may
+        take two lines. `None`: then there is no room for bars."""
+        for lines in (1, 2):
+            widest = 0.0
+            for text in shown:
+                parts = [text] if lines == 1 else re.split(r"(?<= to) ", text)
+                widest = max(widest, *(self.measure(p, Font.BOLD, _CELL) for p in parts))
+            at = min(_VALUES_X, nb.RIGHT - widest - 1)
+            if at - 10 - _BARS_LEFT >= _BARS_WIDTH:
+                return at
+        return None
 
     def trend_ends(self, chart: _Chart) -> tuple[float, float] | None:
         """The first and the last point's x, or `None` when the labels would not fit."""
         wide = [self.measure(name, Font.REGULAR, _CELL) for name in chart.names]
         if len(chart.keys) == 1:
-            values = [self.measure(row[0], Font.BOLD, 7.5) for row in chart.raw]
+            values = [self.measure(row[0], Font.BOLD, _CHART_TYPE) for row in chart.raw]
             wide = [max(pair) for pair in zip(wide, values, strict=True)]
-        left = _X0 + max(14.0, wide[0] / 2)
+        marks = max(
+            self.measure(_said_number(m), Font.REGULAR, _CHART_TYPE) for m in _axis(chart)[0]
+        )
+        left = _X0 + marks + 5 + max(14.0, wide[0] / 2)
         right = nb.RIGHT - max(14.0, wide[-1] / 2)
         if len(wide) == 1:
-            if wide[0] > _WIDTH - 28:
+            if wide[0] > _WIDTH - marks - 33:
                 return None
             return (left + right) / 2, (left + right) / 2
         step = (right - left) / (len(wide) - 1)
@@ -948,11 +1090,23 @@ class _Pages:
             )
             at += drawn + empty
 
-    def trend(self, chart: _Chart, low: float, high: float) -> None:
+    def trend(self, chart: _Chart, unit: str) -> None:
+        """Every series over one scale, whose marks are printed. A single one has its values
+        at its points too; those of several stand in the table below, which is never left out."""
         left, right = self.trend_ends(chart) or (_X0, nb.RIGHT)
+        self.write(unit, size=_CHART_TYPE, gray=nb.GRAY, gap=0)
         base = self.y - 130
         step = (right - left) / max(1, len(chart.names) - 1)
-        self.ops.append(Line(_X0, base, nb.RIGHT, base, 0.6, nb.GRAY))
+        marks, note = _axis(chart)
+        low, high = float(marks[0]), float(marks[-1])
+        edge = max(self.measure(_said_number(m), Font.REGULAR, _CHART_TYPE) for m in marks) + _X0
+        for mark in marks:
+            y = base + 8 + 108 * (float(mark) - low) / (high - low)
+            said = _said_number(mark)
+            x = edge - self.measure(said, Font.REGULAR, _CHART_TYPE)
+            self.ops.append(Text(x, y - 2.6, said, Font.REGULAR, _CHART_TYPE, nb.INK))
+            strong = (0.6, nb.GRAY) if mark == 0 else (0.35, nb.LIGHT)
+            self.ops.append(Line(edge + 5, y, nb.RIGHT, y, *strong))
         for series in range(len(chart.keys)):
             points = [
                 (left + step * i, base + 8 + 108 * (row[series] - low) / (high - low))
@@ -964,12 +1118,17 @@ class _Pages:
                 self.ops.append(Rect(x - 2.2, y - 2.2, 4.4, 4.4, nb.INK))
             if len(chart.keys) == 1:
                 for (x, y), row in zip(points, chart.raw, strict=True):
-                    width = self.measure(row[0], Font.BOLD, 7.5)
-                    self.ops.append(Text(x - width / 2, y + 5, row[0], Font.BOLD, 7.5, nb.INK))
+                    width = self.measure(row[0], Font.BOLD, _CHART_TYPE)
+                    self.ops.append(
+                        Text(x - width / 2, y + 5, row[0], Font.BOLD, _CHART_TYPE, nb.INK)
+                    )
         for index, name in enumerate(chart.names):
             x = left + step * index - self.measure(name, Font.REGULAR, _CELL) / 2
             self.ops.append(Text(x, base - 12, name, Font.REGULAR, _CELL, nb.INK))
         self.y = base - 16
+        if len(chart.keys) > 1:
+            note = f"{note} The same scale for every series; exact values in the table."
+        self.write(note, size=_CHART_TYPE, gray=nb.GRAY, gap=0)
 
 
 # --- the notebook ------------------------------------------------------------------------
@@ -1035,7 +1194,7 @@ def build_coded_notebook(
     meeting: nb.NotebookMeeting, body: str, measure: Measure, *, brief_sha256: str | None
 ) -> nb.NotebookLayout:
     """The notebook of a coded brief: the same pages in the same order as every other one."""
-    brief = parse_brief(_own_text(body, brief_sha256))
+    brief = parse_brief(own_text(body, brief_sha256))
     laid = _Pages(measure)
     laid.lay(brief.blocks)
     details = [ops for ops in laid.pages if ops]
@@ -1102,5 +1261,5 @@ def build_uncoded_notebook(
     meeting: nb.NotebookMeeting, body: str, measure: Measure, *, brief_sha256: str | None
 ) -> nb.NotebookLayout:
     """The standard layout of a brief whose codes cannot be followed; page 1 says so."""
-    text = without_codes(_own_text(body, brief_sha256))
+    text = without_codes(own_text(body, brief_sha256))
     return nb.build_regular_notebook(meeting, text, measure, marker=STANDARD_LAYOUT_MARKER)

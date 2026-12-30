@@ -1224,6 +1224,14 @@ DYNAMIC_ATTRIBUTE_LOOKUPS: Final[dict[tuple[str, str], str]] = {
         "the closed identity-effect subject declaration supplies column names from an exact "
         "allowlist; this reads one already-fetched row to compare the stored after-state"
     ),
+    ("my_pa.infrastructure.persistence.meeting_notebook_editions", "getattr(edition, f.name)"): (
+        "reads each declared field of the frozen `Edition` value to store it as JSON; "
+        "`dataclasses.fields` gives the names, and the value holds no port"
+    ),
+    ("my_pa.infrastructure.persistence.meeting_notebook_editions", "getattr(notice, f.name)"): (
+        "reads each declared field of the frozen `Notice` value to store it as JSON; "
+        "`dataclasses.fields` gives the names, and the value holds no port"
+    ),
     ("my_pa.infrastructure.persistence.relationship_memory", "getattr(row, name)"): (
         "the three-family memory identity-effect map supplies only opaque binding columns; "
         "this reads one already-fetched row to compare the stored after-state"

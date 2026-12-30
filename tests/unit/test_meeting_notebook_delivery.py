@@ -107,6 +107,9 @@ class FakeLedger:
             if meeting == meeting_id and kind is not NotebookDeliveryKind.REGULAR
         )
 
+    def claimed_by_an_edition(self, principal_id: str, meeting_id: str) -> bool:
+        return meeting_id in self.world.editions
+
     def ordinary_deliveries(
         self, principal_id: str, meeting_id: str
     ) -> tuple[NotebookDeliveryRecord, ...]:
@@ -245,6 +248,8 @@ class World:
     rows: dict[tuple[str, int, NotebookDeliveryKind], NotebookDeliveryRecord] = field(
         default_factory=dict
     )
+    #: Meetings of which an immutable edition was sent.
+    editions: set[str] = field(default_factory=set)
     locks: int = 0
     versions: list[dict[str, Any]] = field(default_factory=list)
     logs: list[dict[str, object]] = field(default_factory=list)

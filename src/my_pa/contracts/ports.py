@@ -147,6 +147,9 @@ from my_pa.domain.meeting.model import (
     MeetingStatus,
     NormalizedAttendee,
 )
+from my_pa.domain.meeting.prep_dispatch import PrepJob
+from my_pa.domain.meeting.prep_sources import RegisterReading
+from my_pa.domain.meeting.prep_write import PrepWriteOrder, PrepWriteReceipt
 from my_pa.domain.meeting_sync.model import (
     EventStatus,
     ProviderBindingState,
@@ -705,6 +708,7 @@ __all__ = [
     "MeetingTranscriptRecord",
     "MeetingWriteRequestRecord",
     "MemoryFeedFacts",
+    "NotCreatedError",
     "NotebookDeliveryEntry",
     "NotebookDeliveryError",
     "NotebookDeliveryKind",
@@ -7705,6 +7709,48 @@ class PrepLessonRepository(ABC):
         raise NotImplementedError
 
 
+class PrepWriteRepository(Protocol):
+    """The rows and locks of the dispatcher's prep write, in its own transaction (MPI-DDEP 07)."""
+
+    def hold_register(self, wait_ms: int) -> None:
+        """Until this transaction ends, nobody can change what a register's version is made of."""
+        ...
+
+    def register(
+        self, principal_id: str, meeting_id: str, project_id: str | None
+    ) -> RegisterReading: ...
+
+    def lock_job(self, principal_id: str, job_id: str) -> PrepJob | None: ...
+
+    def now(self) -> datetime:
+        """The database's own clock."""
+        ...
+
+    def lay(self, principal_id: str, order: PrepWriteOrder) -> bool: ...
+
+    def order(self, principal_id: str, job_id: str, attempt: int) -> PrepWriteOrder | None: ...
+
+    def receipt(self, principal_id: str, job_id: str, attempt: int) -> PrepWriteReceipt | None: ...
+
+    def receipt_of(
+        self, principal_id: str, meeting_id: str, version: int
+    ) -> PrepWriteReceipt | None: ...
+
+    def insert_receipt(self, principal_id: str, receipt: PrepWriteReceipt) -> None: ...
+
+    def reading(self, principal_id: str, request_id: str, sha256: str) -> bytes | None:
+        """A judgement of the reader that still counts and is the last one of its request."""
+        ...
+
+    def judged(self, principal_id: str, request_id: str, sha256s: Sequence[str]) -> bool:
+        """Whether each of these judgements of the request still counts."""
+        ...
+
+    def keep_basis(self, principal_id: str, meeting_id: str, basis: bytes) -> None:
+        """What the refresh of this first prep is compared with, in place of an older one."""
+        ...
+
+
 class UnitOfWork(ABC):
     """One transaction, and the repositories that run inside it.
 
@@ -7749,6 +7795,15 @@ class UnitOfWork(ABC):
         A refusing default rather than an abstract member, on the
         `record_events` precedent: a double that never serves prep need not
         carry it. Every SQL unit of work overrides this.
+        """
+        raise NotImplementedError
+
+    @property
+    def prep_writes(self) -> PrepWriteRepository:
+        """What the dispatcher's prep write checks and stores (MPI-DDEP 07).
+
+        A refusing default, on the `meeting_prep` precedent; every SQL unit of
+        work overrides it.
         """
         raise NotImplementedError
 
@@ -18990,6 +19045,14 @@ class MeetingNotebookRepository(ABC):
         """
 
     @abstractmethod
+    def claimed_by_an_edition(self, principal_id: str, meeting_id: str) -> bool:
+        """Whether an immutable edition of that Meeting was, or may have been, sent.
+
+        Takes the Meeting's sending lock until the transaction ends, so the answer holds for
+        an `uploading` row that is saved in the same transaction (MPI-DDEP).
+        """
+
+    @abstractmethod
     def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
         """Insert the row, or replace every non-key column of the existing one."""
 
@@ -19022,6 +19085,10 @@ class NotebookDeliveryError(PortError):
         that the capability walk would otherwise see here.
         """
         return self.detail or None
+
+
+class NotCreatedError(NotebookDeliveryError):
+    """The provider states that it created nothing. Never raised for a lost answer."""
 
 
 @dataclass(frozen=True, slots=True)

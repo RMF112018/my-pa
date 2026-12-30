@@ -19,11 +19,13 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from typing import Any
 
-from sqlalchemy import ColumnElement, Table, and_, func, null, or_, select, update
+from sqlalchemy import ColumnElement, Table, and_, func, null, or_, select, union_all, update
 from sqlalchemy.engine import Connection, RowMapping
 
+from my_pa.domain.meeting.notebook_edition import EditionState
 from my_pa.domain.meeting.notebook_reads import (
     DueNotebook,
+    EditionAtPath,
     NotebookReadPage,
     NotebookReadRecord,
     NotebookReadStatus,
@@ -39,6 +41,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
 from my_pa.infrastructure.persistence.tables import (
     meeting_note_versions,
     meeting_notebook_deliveries,
+    meeting_notebook_editions,
     meeting_notebook_read_pages,
     meeting_notebook_reads,
     meeting_notebook_transcriptions,
@@ -55,6 +58,7 @@ writes = meeting_notebook_writes
 pages = meeting_notebook_read_pages
 transcriptions = meeting_notebook_transcriptions
 deliveries = meeting_notebook_deliveries
+editions = meeting_notebook_editions
 reports = report_notebook_deliveries
 
 
@@ -138,35 +142,85 @@ class SqlNotebookReadStore:
         """Delivered notebooks of Meetings that ended in `[ended_after, ended_before]`.
 
         One entry per (Meeting, cloud path): a notebook replaced in place under
-        the same path is one notebook.
+        the same path is one notebook. A confirmed notebook edition (MPI-DDEP) is one too;
+        `edition_at` says what must be there.
         """
+        older = self._due(
+            principal_id,
+            deliveries,
+            (deliveries.c.status == "delivered", deliveries.c.remote_path.is_not(None)),
+            ended_after,
+            ended_before,
+            limit,
+        )
+        ours = self._due(
+            principal_id,
+            editions,
+            (editions.c.state == EditionState.CONFIRMED.value,),
+            ended_after,
+            ended_before,
+            limit,
+        )
+        # A path that both ledgers have is one entry, which the pull then holds.
+        found = {(one.meeting_id, one.remote_path): one for one in (*older, *ours)}
+        ordered = sorted(found.values(), key=lambda one: one.remote_path)
+        return tuple(sorted(ordered, key=lambda one: one.end_at, reverse=True)[:limit])
+
+    def edition_at(self, principal_id: str, remote_path: str) -> EditionAtPath | None:
+        """The edition that has this path, whatever its state: nothing else may write there."""
+        row = self._connection.execute(
+            select(
+                editions.c.edition_id,
+                editions.c.meeting_id,
+                editions.c.body["remote_id"].astext.label("document_id"),
+            ).where(_mine(editions, principal_id), editions.c.remote_path == remote_path)
+        ).one_or_none()
+        if row is None:
+            return None
+        others = (
+            select(ledger.c.remote_path).where(
+                _mine(ledger, principal_id), ledger.c.remote_path == remote_path
+            )
+            for ledger in (deliveries, reports)
+        )
+        older = self._connection.execute(union_all(*others).limit(1)).first()
+        return EditionAtPath(row.edition_id, row.meeting_id, row.document_id, older is not None)
+
+    def _due(
+        self,
+        principal_id: str,
+        ledger: Table,
+        where: Sequence[ColumnElement[bool]],
+        ended_after: datetime,
+        ended_before: datetime,
+        limit: int,
+    ) -> tuple[DueNotebook, ...]:
         rows = self._connection.execute(
             select(
-                deliveries.c.meeting_id,
-                deliveries.c.remote_path,
+                ledger.c.meeting_id,
+                ledger.c.remote_path,
                 func.max(meetings.c.title).label("title"),
                 func.max(meetings.c.start_at).label("start_at"),
                 func.max(meetings.c.end_at).label("end_at"),
                 func.max(meetings.c.timezone_name).label("timezone_name"),
             )
             .select_from(
-                deliveries.join(
+                ledger.join(
                     meetings,
                     and_(
-                        matching_partition_criterion(meetings, deliveries),
-                        meetings.c.meeting_id == deliveries.c.meeting_id,
+                        matching_partition_criterion(meetings, ledger),
+                        meetings.c.meeting_id == ledger.c.meeting_id,
                     ),
                 )
             )
             .where(
-                _mine(deliveries, principal_id),
-                deliveries.c.status == "delivered",
-                deliveries.c.remote_path.is_not(None),
+                _mine(ledger, principal_id),
+                *where,
                 meetings.c.end_at >= ended_after,
                 meetings.c.end_at <= ended_before,
             )
-            .group_by(deliveries.c.meeting_id, deliveries.c.remote_path)
-            .order_by(func.max(meetings.c.end_at).desc(), deliveries.c.remote_path)
+            .group_by(ledger.c.meeting_id, ledger.c.remote_path)
+            .order_by(func.max(meetings.c.end_at).desc(), ledger.c.remote_path)
             .limit(limit)
         ).mappings()
         return tuple(
@@ -562,13 +616,20 @@ class SqlNotebookReadStore:
         )
 
     def transcribed_reads(self, principal_id: str, *, limit: int) -> tuple[NotebookReadRecord, ...]:
-        """Reads waiting for the append step, oldest first; never a daily report's."""
+        """Reads waiting for the append step, oldest first; never a daily report's.
+
+        Nor those of a notebook edition: nothing is written into one, so its transcription
+        stays where it is and holds up no other.
+        """
         rows = self._connection.execute(
             self._reads_with_meeting()
             .where(
                 _mine(reads, principal_id),
                 reads.c.status == NotebookReadStatus.TRANSCRIBED.value,
                 reads.c.source_kind == "meeting",
+                reads.c.remote_path.not_in(
+                    select(editions.c.remote_path).where(_mine(editions, principal_id))
+                ),
             )
             .order_by(reads.c.updated_at, reads.c.read_id)
             .limit(limit)

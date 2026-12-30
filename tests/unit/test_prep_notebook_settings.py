@@ -1,0 +1,92 @@
+"""MPI-DDEP 07 T01 and T09: what the switches need, and who is enrolled. Nothing is composed."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from my_pa.bootstrap.settings import Settings
+from my_pa.domain.meeting.prep_roster import Disposition, EligibilityRules
+from tests.ddep_joint.service import service_settings
+from tests.unit.test_prep_dispatch import FRIDAY_NOON, RULES, World, meeting
+
+FERN = "mser_synthetic0001"
+URL = "postgresql+psycopg://nobody@localhost/my_pa_none"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"prep_dispatch_exclusions": ""},
+        {"prep_enrolled_series_ids": ""},
+        {"prep_dispatch_enabled": False},
+        {"meeting_notebooks_standup_series_id": FERN},
+        {"notebook_editions_attempts_dir": ""},
+        {"notebook_editions_attempts_dir": "attempts"},
+        {"notebook_editions_attempts_dir": "/a/../b"},
+        {"notebook_editions_attempts_store_id": ""},
+        {"notebook_editions_folder": ""},
+        {"notebook_editions_folder_id": ""},
+        {"meeting_notebooks_rmapi_config": ""},
+        {"meeting_notebooks_workspace_id": "elsewhere"},
+    ],
+)
+def test_t01_a_switch_that_lacks_something_refuses_the_settings(
+    tmp_path: Path, missing: dict[str, object]
+) -> None:
+    assert service_settings(URL, tmp_path, FERN).notebook_editions_enabled
+    with pytest.raises(ValidationError) as refused:
+        service_settings(URL, tmp_path, FERN, **missing)
+    named = next(iter(missing)).upper()
+    assert named in str(refused.value) or "MY_PA_PREP_ENROLLED_SERIES_IDS" in str(refused.value)
+
+
+def test_t01_the_notebooks_have_a_folder_of_their_own(tmp_path: Path) -> None:
+    older = Settings(database_url=URL).meeting_notebooks_remote_folder
+    daily = {"report_notebooks_remote_folder": "/Synthetic/Daily"}
+    for folder in (older, "/Synthetic/Daily"):
+        with pytest.raises(ValidationError, match="folder of its own"):
+            service_settings(URL, tmp_path, FERN, notebook_editions_folder=folder, **daily)
+
+
+def test_t01_the_worker_asks_for_these_steps_once_and_runs_with_that_switch_alone() -> None:
+    tree = ast.parse((Path(__file__).parents[2] / "apps" / "worker.py").read_text())
+    (cycles,) = (
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_cycles"
+    )
+    calls = [
+        node.func.id
+        for node in ast.walk(cycles)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert calls.count("prep_notebook_steps") == 1
+    asked = {node.attr for node in ast.walk(cycles.body[2]) if isinstance(node, ast.Attribute)}
+    assert "prep_dispatch_enabled" in asked
+
+
+@pytest.mark.parametrize("enrolled", [frozenset({"series-a"}), frozenset(), None])
+def test_t09_a_meeting_that_is_not_enrolled_is_counted_and_nothing_else(
+    enrolled: frozenset[str] | None,
+) -> None:
+    world = World()
+    world.rules = EligibilityRules(
+        excluded_series_titles=RULES.excluded_series_titles,
+        excluded_titles=RULES.excluded_titles,
+        enrolled_series_ids=enrolled,
+    )
+    world.restart()
+    world.source.put(
+        meeting(1, meeting_series_id="series-a"),
+        meeting(2, meeting_series_id="series-b"),
+        meeting(3),
+    )
+    report = world.at(FRIDAY_NOON)
+    count = 3 if enrolled is None else len(enrolled)
+    wanted = {Disposition.ELIGIBLE: count, Disposition.NOT_ENROLLED: 3 - count}
+    assert report.dispositions == {name: n for name, n in wanted.items() if n}
+    assert len({job.meeting_id for job in world.ledger.jobs.values()}) == count

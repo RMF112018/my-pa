@@ -98,6 +98,7 @@ from my_pa.domain.meeting.notebook_reads import (
     PAGES_SCHEMA,
     TRANSCRIPTION_SCHEMA,
     DueNotebook,
+    EditionAtPath,
     NotebookFormatError,
     NotebookReadPage,
     NotebookReadRecord,
@@ -175,6 +176,7 @@ class NotebookReadStore(Protocol):
         self, principal_id: str, remote_path: str
     ) -> tuple[NotebookReadRecord, ...]: ...
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
+    def edition_at(self, principal_id: str, remote_path: str) -> EditionAtPath | None: ...
     def current_read(self, principal_id: str, remote_path: str) -> NotebookReadRecord | None: ...
     def latest_version(self, principal_id: str, remote_path: str) -> int: ...
     def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]: ...
@@ -487,6 +489,15 @@ class NotebookReadsPull:
             current = store.current_read(principal_id, path)
             own_pages = store.own_page_ids(principal_id, path)
             history = store.read_before(principal_id, path) if daily else ()
+            edition = store.edition_at(principal_id, path)
+        if edition is not None:
+            # An immutable edition: only the very document that was confirmed is read.
+            if edition.also_older:
+                return PullOutcome(path, "path_in_both_ledgers")
+            if edition.meeting_id != notebook.meeting_id:
+                return PullOutcome(path, "edition_of_another_meeting")
+            if edition.document_id is None or edition.document_id != first.document_id:
+                return PullOutcome(path, "another_document")
         if not force:
             if current is not None and _same_identity(
                 first, current.document_id, current.remote_modified_client

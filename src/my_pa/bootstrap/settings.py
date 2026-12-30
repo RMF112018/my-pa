@@ -49,7 +49,9 @@ now refuses to start rather than choosing a target.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from collections.abc import Mapping
 from datetime import date, time
 from enum import StrEnum
@@ -99,6 +101,7 @@ from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS, parse_self_review_platforms
+from my_pa.domain.meeting.prep_roster import EligibilityRules
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.project_documents.quiet_windows import (
@@ -1284,6 +1287,51 @@ class Settings(StrictModel):
     entity_links_max_sources: int = Field(default=2000, ge=1, le=100_000)
     #: `MY_PA_ENTITY_LINKS_MAX_SECONDS`: the longest one pass resolves sources.
     entity_links_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: MPI-DDEP D2: the report-only prep dispatch step, env
+    #: `MY_PA_PREP_DISPATCH_REPORT_ENABLED`. Default off. On, the `cycles` plane reads the
+    #: native Meetings, keeps `prep_dispatch_jobs` in step and logs counts of what a
+    #: dispatcher would do. No setting turns it into one: it can offer, wake and write nothing.
+    prep_dispatch_report_enabled: bool = False
+    #: `MY_PA_PREP_DISPATCH_REPORT_INTERVAL_SECONDS`: how often the step runs.
+    prep_dispatch_report_interval_seconds: int = Field(default=900, ge=300, le=86_400)
+    #: `MY_PA_PREP_DISPATCH_EXCLUSIONS`: the standing exclusions, as a JSON object with the
+    #: lists `titles` and `series_titles`, and if wanted `series_ids` and `on_dates` (pairs
+    #: of a local date and a Meeting id). They name real Meetings, so there is no default:
+    #: the step and the command refuse to start without it. `repr=False` for that reason.
+    prep_dispatch_exclusions: str = Field(default="", repr=False)
+    #: MPI-DDEP D2: the prep dispatcher itself, env `MY_PA_PREP_DISPATCH_ENABLED`. Default
+    #: off. On, the `cycles` plane offers a job for each enrolled Meeting, keeps the claims
+    #: and settles what ended. It researches nothing, and it can write no prep: My PA's own
+    #: submit cannot refuse a write over a newer version, so every commit is refused.
+    prep_dispatch_enabled: bool = False
+    #: `MY_PA_PREP_DISPATCH_INTERVAL_SECONDS`: how often it looks.
+    prep_dispatch_interval_seconds: int = Field(default=60, ge=30, le=900)
+    #: `MY_PA_PREP_ENROLLED_SERIES_IDS`: the MeetingSeries (`mser_...`, separated by commas)
+    #: that the dispatcher prepares and the edition step makes notebooks for. Nothing else is
+    #: touched. Empty by default. Never the standup's series.
+    prep_enrolled_series_ids: str = ""
+    #: MPI-DDEP D3: the immutable notebook step, env `MY_PA_NOTEBOOK_EDITIONS_ENABLED`.
+    #: Default off. On, the older step (`MY_PA_MEETING_NOTEBOOKS_ENABLED`) leaves the
+    #: enrolled series to this one. It needs the dispatcher, whose jobs admit each prep.
+    notebook_editions_enabled: bool = False
+    #: `MY_PA_NOTEBOOK_EDITIONS_FOLDER` and `..._FOLDER_ID`: the one existing cloud folder for
+    #: editions, by path and by the cloud's own id.
+    notebook_editions_folder: str = ""
+    notebook_editions_folder_id: str = Field(
+        default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9-]{0,127})?$"
+    )
+    #: `MY_PA_NOTEBOOK_EDITIONS_ATTEMPTS_DIR`: the lasting folder of the upload attempts, on a
+    #: volume that outlives the container, and `..._ATTEMPTS_STORE_ID`, the id in it
+    #: (`edition_rmapi.make_attempt_store`). With another folder in its place nothing is sent.
+    notebook_editions_attempts_dir: str = ""
+    notebook_editions_attempts_store_id: str = Field(
+        default="", pattern=r"^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$"
+    )
+    #: `MY_PA_NOTEBOOK_EDITIONS_TEMPLATE_SHA256` and `..._RENDERER_SHA256`: the page template
+    #: and renderer that briefs with layout codes were accepted with. Empty, or another one
+    #: installed: such a brief gets no notebook.
+    notebook_editions_template_sha256: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+    notebook_editions_renderer_sha256: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     #: WP-MPL: the mail project link step, env `MY_PA_MAIL_PROJECT_LINKS_ENABLED`.
     #: Default off; needs no model. On, the `cycles` plane derives, by deterministic
     #: rules only (project number token, title-rule signal, participant
@@ -2125,6 +2173,105 @@ class Settings(StrictModel):
                 "timeout in reserve before it moves anything"
             )
 
+    def prep_dispatch_excluded(self) -> EligibilityRules:
+        """The standing exclusions. Refuses when they were not stated, or not exactly."""
+        found = None
+        try:
+            stated = json.loads(self.prep_dispatch_exclusions)
+            titles, series = stated.pop("titles"), stated.pop("series_titles")
+            ids, dated = stated.pop("series_ids", []), stated.pop("on_dates", [])
+            if (
+                not stated
+                and all(isinstance(part, list) for part in (titles, series, ids, dated))
+                and all(name and name == " ".join(name.split()) for name in (*titles, *series))
+                and all(re.fullmatch(r"mser_[A-Za-z0-9]{8,64}", key) for key in ids)
+                and all(re.fullmatch(r"mtg_[A-Za-z0-9]{8,64}", key) for _, key in dated)
+            ):
+                found = EligibilityRules(
+                    excluded_titles=frozenset(titles),
+                    excluded_series_titles=frozenset(series),
+                    excluded_series_ids=frozenset(ids),
+                    excluded_on=frozenset((date.fromisoformat(day), key) for day, key in dated),
+                )
+        except (ValueError, KeyError, TypeError, AttributeError):
+            found = None
+        if found is None:
+            # The text itself never leaves: it names real Meetings.
+            raise SettingsError(
+                "MY_PA_PREP_DISPATCH_EXCLUSIONS must be a JSON object with the lists "
+                "'titles' and 'series_titles', each name without surplus spaces, and if "
+                "wanted 'series_ids' and 'on_dates' (pairs of a date and a Meeting id)"
+            )
+        return found
+
+    def _check_prep_dispatch_report(self) -> None:
+        if (
+            self.prep_dispatch_report_enabled
+            or self.prep_dispatch_enabled
+            or self.prep_dispatch_exclusions
+        ):
+            self.prep_dispatch_excluded()
+
+    def prep_enrolled_series(self) -> frozenset[str]:
+        """The enrolled series, or an error when the list is not one."""
+        if not self.prep_enrolled_series_ids:
+            return frozenset()
+        ids = self.prep_enrolled_series_ids.split(",")
+        if len(set(ids)) != len(ids) or not all(
+            re.fullmatch(r"mser_[A-Za-z0-9]{8,64}", one) for one in ids
+        ):
+            raise SettingsError(
+                "MY_PA_PREP_ENROLLED_SERIES_IDS must be different mser_... ids, separated by "
+                "commas without spaces"
+            )
+        return frozenset(ids)
+
+    def _check_prep_notebooks(self) -> None:
+        """MPI-DDEP SI-02: everything a switch needs is named, or nothing starts."""
+        enrolled = self.prep_enrolled_series()
+        if self.meeting_notebooks_standup_series_id in enrolled:
+            # Its delivered notebook is never followed by a second one (owner, 2026-12-27).
+            raise SettingsError("MY_PA_PREP_ENROLLED_SERIES_IDS must not name the standup's series")
+        if self.prep_dispatch_enabled and not enrolled:
+            raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED needs MY_PA_PREP_ENROLLED_SERIES_IDS")
+        if not self.notebook_editions_enabled:
+            return
+        if not self.prep_dispatch_enabled:
+            raise SettingsError("MY_PA_NOTEBOOK_EDITIONS_ENABLED needs MY_PA_PREP_DISPATCH_ENABLED")
+        for env, path in (
+            ("MY_PA_NOTEBOOK_EDITIONS_FOLDER", self.notebook_editions_folder),
+            ("MY_PA_NOTEBOOK_EDITIONS_ATTEMPTS_DIR", self.notebook_editions_attempts_dir),
+        ):
+            parts = path[1:].split("/")
+            if (
+                not path.startswith("/")
+                or len(path) > 500
+                or any(
+                    part in ("", ".", "..") or part != part.strip() or not part.isprintable()
+                    for part in parts
+                )
+            ):
+                raise SettingsError(f"{env} must be a clean absolute path when enabled")
+        older = {self.meeting_notebooks_remote_folder, self.report_notebooks_remote_folder}
+        if self.notebook_editions_folder in older:
+            raise SettingsError("MY_PA_NOTEBOOK_EDITIONS_FOLDER must be a folder of its own")
+        if not self.notebook_editions_folder_id or not self.notebook_editions_attempts_store_id:
+            raise SettingsError(
+                "MY_PA_NOTEBOOK_EDITIONS_ENABLED needs MY_PA_NOTEBOOK_EDITIONS_FOLDER_ID and "
+                "MY_PA_NOTEBOOK_EDITIONS_ATTEMPTS_STORE_ID"
+            )
+        config = self.meeting_notebooks_rmapi_config
+        if not config.startswith("/") or "\x00" in config:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG must be an absolute path when enabled"
+            )
+        if self.meeting_notebooks_workspace_id not in {
+            workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_standup_snapshots(self) -> None:
         """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""
         try:
@@ -2504,6 +2651,8 @@ class Settings(StrictModel):
         self._check_report_notebooks()
         self._check_notebook_reads()
         self._check_notebook_writes()
+        self._check_prep_dispatch_report()
+        self._check_prep_notebooks()
         self._check_standup_snapshots()
         self._check_standup_signals()
         if self.remote_mcp_enabled and not all(

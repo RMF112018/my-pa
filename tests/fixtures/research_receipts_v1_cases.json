@@ -1,0 +1,875 @@
+{
+ "schema": "research-receipts-v1-cases",
+ "simulation": true,
+ "note": "Invented for tests. No case is a receipt of a run that took place.",
+ "base": {
+  "cell": {
+   "request_id": "req-sim",
+   "request_revision": 1,
+   "attempt_id": "att-1",
+   "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+   "topic_id": "T9",
+   "lane": "DOCUMENTS",
+   "scope_id": "s-main",
+   "project_id": "p-sim",
+   "window_start": "2027-01-12T05:00:00Z",
+   "cutoff_at": "2027-01-19T07:45:00Z",
+   "source_ids": [
+    "D1"
+   ],
+   "added_topics": 1
+  },
+  "policy": {
+   "schema": "research-extension-policy-v1",
+   "policy_id": "pol-sim",
+   "revision": 1,
+   "owner_approval_ref": "simulated owner approval",
+   "owner_approved_at": "2027-01-01T00:00:00Z",
+   "controllers": [
+    "controller-sim"
+   ],
+   "lanes": [
+    "DOCUMENTS",
+    "MEETINGS"
+   ],
+   "scope_ids": [
+    "s-main"
+   ],
+   "project_ids": [
+    "p-sim"
+   ],
+   "source_categories": [
+    "project_records"
+   ],
+   "earliest_window_start": "2027-01-05T05:00:00Z",
+   "max_added_topics": 2
+  },
+  "policy_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "authorization": {
+   "schema": "research-extension-authorization-v1",
+   "simulation": true,
+   "authorization_id": "aut-1",
+   "request_id": "req-sim",
+   "request_revision": 1,
+   "attempt_id": "att-1",
+   "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+   "topic_id": "T9",
+   "lane": "DOCUMENTS",
+   "scope_id": "s-main",
+   "project_id": "p-sim",
+   "window_start": "2027-01-12T05:00:00Z",
+   "cutoff_at": "2027-01-19T07:45:00Z",
+   "source_ids": [
+    "D1"
+   ],
+   "source_categories": [
+    "project_records"
+   ],
+   "approved_by": "controller-sim",
+   "approved_at": "2027-01-19T07:44:00Z",
+   "policy_id": "pol-sim",
+   "policy_revision": 1,
+   "policy_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "workers": [
+   "att-1",
+   "worker-sim"
+  ],
+  "asked": {
+   "request_id": "req-sim",
+   "attempt_id": "att-1",
+   "topic_id": "T9",
+   "lane": "DOCUMENTS",
+   "scope_id": "s-main",
+   "window_start": "2027-01-12T05:00:00Z",
+   "all_dates": false,
+   "cutoff_at": "2027-01-19T07:45:00Z"
+  },
+  "stated": {
+   "coverage_start_at": "2027-01-12T05:00:00Z",
+   "coverage_end_at": "2027-01-19T07:45:00Z",
+   "sources": [
+    {
+     "source_id": "D1",
+     "version": "1",
+     "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+   ]
+  },
+  "read": {
+   "schema": "research-read-receipt-v1",
+   "simulation": true,
+   "request_id": "req-sim",
+   "attempt_id": "att-1",
+   "topic_id": "T9",
+   "lane": "DOCUMENTS",
+   "scope_id": "s-main",
+   "reader": "reader-sim",
+   "basis": "observed",
+   "read_from": "2027-01-12T05:00:00Z",
+   "all_dates": false,
+   "read_end": "2027-01-19T07:45:00Z",
+   "started_at": "2027-01-19T07:45:10Z",
+   "finished_at": "2027-01-19T07:46:00Z",
+   "trace_sha256": "abababababababababababababababababababababababababababababababab",
+   "terminal": true,
+   "sources": [
+    {
+     "source_id": "D1",
+     "version": "1",
+     "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+   ]
+  }
+ },
+ "cases": [
+  {
+   "name": "approved within the limits, read exactly",
+   "change": {},
+   "authorization": [],
+   "coverage": []
+  },
+  {
+   "name": "the same moments with +00:00",
+   "change": {
+    "cell.cutoff_at": "2027-01-19T07:45:00+00:00",
+    "authorization.window_start": "2027-01-12T05:00:00+00:00",
+    "asked.cutoff_at": "2027-01-19T07:45:00+00:00",
+    "stated.coverage_start_at": "2027-01-12T05:00:00+00:00",
+    "read.read_from": "2027-01-12T05:00:00+00:00"
+   },
+   "authorization": [],
+   "coverage": []
+  },
+  {
+   "name": "the same moments in New York time",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12T00:00:00-05:00",
+    "read.read_end": "2027-01-19T02:45:00-05:00"
+   },
+   "authorization": [],
+   "coverage": []
+  },
+  {
+   "name": "stated start: no offset",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12T05:00:00"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: no offset",
+   "change": {
+    "read.read_from": "2027-01-12T05:00:00"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: offset not known",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12T05:00:00-00:00"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: offset not known",
+   "change": {
+    "read.read_from": "2027-01-12T05:00:00-00:00"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: a day that does not exist",
+   "change": {
+    "stated.coverage_start_at": "2027-02-30T05:00:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: a day that does not exist",
+   "change": {
+    "read.read_from": "2027-02-30T05:00:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: a space for the T",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12 05:00:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: a space for the T",
+   "change": {
+    "read.read_from": "2027-01-12 05:00:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: a date alone",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: a date alone",
+   "change": {
+    "read.read_from": "2027-01-12"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: an offset without its colon",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12T05:00:00+0000"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: an offset without its colon",
+   "change": {
+    "read.read_from": "2027-01-12T05:00:00+0000"
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "stated start: not a text",
+   "change": {
+    "stated.coverage_start_at": 5
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "read start: not a text",
+   "change": {
+    "read.read_from": 5
+   },
+   "authorization": [],
+   "coverage": [
+    "not_a_moment"
+   ]
+  },
+  {
+   "name": "approval moment without offset",
+   "change": {
+    "authorization.approved_at": "2027-01-19T07:44:00"
+   },
+   "authorization": [
+    "not_a_moment"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "no authorization",
+   "change": {
+    "authorization": null
+   },
+   "authorization": [
+    "authorization_not_established"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "no policy",
+   "change": {
+    "policy": null
+   },
+   "authorization": [
+    "authorization_not_established"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "a remark in the place of an authorization",
+   "change": {
+    "authorization": {
+     "approved_by": "simulated controller: scope unchanged"
+    }
+   },
+   "authorization": [
+    "authorization_not_complete"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another request_id",
+   "change": {
+    "authorization.request_id": "req-x"
+   },
+   "authorization": [
+    "authorization_of_another_request_id"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another request_revision",
+   "change": {
+    "authorization.request_revision": 2
+   },
+   "authorization": [
+    "authorization_of_another_request_revision"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another attempt_id",
+   "change": {
+    "authorization.attempt_id": "att-2"
+   },
+   "authorization": [
+    "authorization_of_another_attempt_id"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another plan_sha256",
+   "change": {
+    "authorization.plan_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+   },
+   "authorization": [
+    "authorization_of_another_plan_sha256"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another topic_id",
+   "change": {
+    "authorization.topic_id": "T8"
+   },
+   "authorization": [
+    "authorization_of_another_topic_id"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another lane",
+   "change": {
+    "authorization.lane": "MEETINGS"
+   },
+   "authorization": [
+    "authorization_of_another_lane"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another scope_id",
+   "change": {
+    "authorization.scope_id": "s-x"
+   },
+   "authorization": [
+    "authorization_of_another_scope_id"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorization of another project_id",
+   "change": {
+    "authorization.project_id": "p-x"
+   },
+   "authorization": [
+    "authorization_of_another_project_id"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "cutoff changed",
+   "change": {
+    "authorization.cutoff_at": "2027-01-19T07:46:00Z"
+   },
+   "authorization": [
+    "authorization_of_another_cutoff"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "window changed",
+   "change": {
+    "authorization.window_start": "2027-01-13T05:00:00Z"
+   },
+   "authorization": [
+    "authorization_of_another_window"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "policy of another revision",
+   "change": {
+    "authorization.policy_revision": 2
+   },
+   "authorization": [
+    "authorization_under_another_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "policy of another text",
+   "change": {
+    "policy_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+   },
+   "authorization": [
+    "authorization_under_another_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "policy that the owner did not approve",
+   "change": {
+    "policy.owner_approval_ref": ""
+   },
+   "authorization": [
+    "policy_not_approved"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "approved by the worker",
+   "change": {
+    "authorization.approved_by": "worker-sim"
+   },
+   "authorization": [
+    "approved_by_a_worker"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "approved by somebody else",
+   "change": {
+    "authorization.approved_by": "somebody"
+   },
+   "authorization": [
+    "approved_by_no_controller"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "lane outside the policy",
+   "change": {
+    "policy.lanes": [
+     "MEETINGS"
+    ]
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "scope outside the policy",
+   "change": {
+    "policy.scope_ids": [
+     "s-other"
+    ]
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "project outside the policy",
+   "change": {
+    "policy.project_ids": [
+     "p-other"
+    ]
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "category outside the policy",
+   "change": {
+    "authorization.source_categories": [
+     "personal_mail"
+    ]
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "too many topics",
+   "change": {
+    "cell.added_topics": 3
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "window wider than the policy lets",
+   "change": {
+    "policy.earliest_window_start": "2027-01-13T05:00:00Z"
+   },
+   "authorization": [
+    "outside_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "source not authorized",
+   "change": {
+    "cell.source_ids": [
+     "D1",
+     "D2"
+    ]
+   },
+   "authorization": [
+    "source_not_authorized"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "approved before the policy was",
+   "change": {
+    "policy.owner_approved_at": "2027-01-19T07:44:30Z"
+   },
+   "authorization": [
+    "approved_before_the_policy"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorized after the reading began",
+   "change": {
+    "authorization.approved_at": "2027-01-19T07:45:30Z"
+   },
+   "authorization": [
+    "authorized_after_the_reading_began"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "authorized at the very moment of the reading",
+   "change": {
+    "authorization.approved_at": "2027-01-19T07:45:10Z"
+   },
+   "authorization": [
+    "authorized_after_the_reading_began"
+   ],
+   "coverage": []
+  },
+  {
+   "name": "nothing stated",
+   "change": {
+    "stated": null
+   },
+   "authorization": [],
+   "coverage": [
+    "no_row"
+   ]
+  },
+  {
+   "name": "start not stated",
+   "change": {
+    "stated.coverage_start_at": null
+   },
+   "authorization": [],
+   "coverage": [
+    "no_coverage_start"
+   ]
+  },
+  {
+   "name": "another start stated, one second later",
+   "change": {
+    "stated.coverage_start_at": "2027-01-12T05:00:01Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "another_coverage_start"
+   ]
+  },
+  {
+   "name": "another end stated",
+   "change": {
+    "stated.coverage_end_at": "2027-01-19T07:44:59Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "another_coverage_end"
+   ]
+  },
+  {
+   "name": "no read receipt",
+   "change": {
+    "read": null
+   },
+   "authorization": [
+    "no_read_receipt"
+   ],
+   "coverage": [
+    "no_read_receipt"
+   ]
+  },
+  {
+   "name": "start copied from the plan",
+   "change": {
+    "read.basis": "planned"
+   },
+   "authorization": [],
+   "coverage": [
+    "read_not_observed"
+   ]
+  },
+  {
+   "name": "start said to be unknown",
+   "change": {
+    "read.basis": "unknown",
+    "read.read_from": null
+   },
+   "authorization": [],
+   "coverage": [
+    "read_not_observed"
+   ]
+  },
+  {
+   "name": "observed, but no start",
+   "change": {
+    "read.read_from": null
+   },
+   "authorization": [],
+   "coverage": [
+    "read_not_observed"
+   ]
+  },
+  {
+   "name": "no trace of the reading",
+   "change": {
+    "read.trace_sha256": null
+   },
+   "authorization": [],
+   "coverage": [
+    "read_not_observed"
+   ]
+  },
+  {
+   "name": "the worker is its own reader",
+   "change": {
+    "read.reader": "worker-sim"
+   },
+   "authorization": [],
+   "coverage": [
+    "read_not_independent"
+   ]
+  },
+  {
+   "name": "receipt of another attempt",
+   "change": {
+    "read.attempt_id": "att-2"
+   },
+   "authorization": [],
+   "coverage": [
+    "receipt_of_another_cell"
+   ]
+  },
+  {
+   "name": "read one second less at the start",
+   "change": {
+    "read.read_from": "2027-01-12T05:00:01Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "window_not_read"
+   ]
+  },
+  {
+   "name": "read one second more at the start",
+   "change": {
+    "read.read_from": "2027-01-12T04:59:59Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "read_beyond_the_window"
+   ]
+  },
+  {
+   "name": "read over all dates",
+   "change": {
+    "read.read_from": null,
+    "read.all_dates": true
+   },
+   "authorization": [],
+   "coverage": [
+    "read_beyond_the_window"
+   ]
+  },
+  {
+   "name": "read less at the end",
+   "change": {
+    "read.read_end": "2027-01-19T07:44:59Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "window_not_read"
+   ]
+  },
+  {
+   "name": "read past the cutoff",
+   "change": {
+    "read.read_end": "2027-01-19T07:45:01Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "read_beyond_the_window"
+   ]
+  },
+  {
+   "name": "read before the cutoff had come",
+   "change": {
+    "read.started_at": "2027-01-19T07:44:10Z",
+    "read.finished_at": "2027-01-19T07:44:50Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "window_not_read"
+   ]
+  },
+  {
+   "name": "ended before it began",
+   "change": {
+    "read.started_at": "2027-01-19T07:47:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "impossible_times"
+   ]
+  },
+  {
+   "name": "not read to the end",
+   "change": {
+    "read.terminal": false
+   },
+   "authorization": [],
+   "coverage": [
+    "not_read_to_the_end"
+   ]
+  },
+  {
+   "name": "another version read",
+   "change": {
+    "stated.sources": [
+     {
+      "source_id": "D1",
+      "version": "2",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+     }
+    ]
+   },
+   "authorization": [],
+   "coverage": [
+    "another_source_version"
+   ]
+  },
+  {
+   "name": "the same version with other bytes",
+   "change": {
+    "stated.sources": [
+     {
+      "source_id": "D1",
+      "version": "1",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    ]
+   },
+   "authorization": [],
+   "coverage": [
+    "another_source_version"
+   ]
+  },
+  {
+   "name": "a source that was not read",
+   "change": {
+    "stated.sources": [
+     {
+      "source_id": "D1",
+      "version": "1",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+     },
+     {
+      "source_id": "D2",
+      "version": "1",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    ]
+   },
+   "authorization": [],
+   "coverage": [
+    "source_not_read"
+   ]
+  },
+  {
+   "name": "a source left out",
+   "change": {
+    "stated.sources": []
+   },
+   "authorization": [],
+   "coverage": [
+    "source_left_out"
+   ]
+  },
+  {
+   "name": "no window asked",
+   "change": {
+    "asked.window_start": null
+   },
+   "authorization": [],
+   "coverage": [
+    "no_valid_window_asked"
+   ]
+  },
+  {
+   "name": "the asked window begins at its end",
+   "change": {
+    "asked.window_start": "2027-01-19T07:45:00Z"
+   },
+   "authorization": [],
+   "coverage": [
+    "no_valid_window_asked"
+   ]
+  }
+ ]
+}

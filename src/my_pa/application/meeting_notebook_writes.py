@@ -124,6 +124,7 @@ from my_pa.contracts.ports import (
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.meeting.notebook_reads import (
     DueNotebook,
+    EditionAtPath,
     InkSet,
     NotebookFormatError,
     NotebookReadPage,
@@ -221,6 +222,7 @@ class NotebookWriteStore(Protocol):
     def due_notebooks(
         self, principal_id: str, *, ended_after: datetime, ended_before: datetime, limit: int
     ) -> tuple[DueNotebook, ...]: ...
+    def edition_at(self, principal_id: str, remote_path: str) -> EditionAtPath | None: ...
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
     def read(self, principal_id: str, read_id: str) -> NotebookReadRecord | None: ...
     def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]: ...
@@ -625,6 +627,9 @@ class NotebookWriter:
             own = store.own_page_ids(principal_id, path)
             latest = store.latest_transcription(principal_id, read.read_id)
             stored = store.pages(principal_id, read.read_id, read.ink_pages)
+            edition = store.edition_at(principal_id, path)
+        if edition is not None:
+            return WriteOutcome(path, "immutable_edition", read.read_id)
         if state.blocked_reason is not None:
             return WriteOutcome(path, "append_blocked", read.read_id)
         if latest is None:
@@ -832,6 +837,10 @@ class NotebookWriter:
                 remote_path=path, meeting_id=meeting_id
             )
             own = store.own_page_ids(principal_id, path)
+            edition = store.edition_at(principal_id, path)
+        if edition is not None:
+            # Whether a recording's summary may ever go into one is not decided. Until then: no.
+            return WriteOutcome(path, "immutable_edition")
         if state.blocked_reason is not None or state.summary_blocked_reason is not None:
             return WriteOutcome(path, "summary_blocked")
         if _GLOB.intersection(path):

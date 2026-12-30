@@ -452,6 +452,12 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "file_publication_snapshots",
         # BWFP WP7 stacks who may watch one.
         "file_publication_observers",
+        # MPI-DDEP D2 stacks the prep job ledger.
+        "prep_dispatch_jobs",
+        # MPI-DDEP D3 R02B stacks the notebook edition ledger.
+        "meeting_notebook_editions",
+        "meeting_notebook_holds",
+        "meeting_notebook_notices",
         "meeting_prep_versions",
         "meeting_series_provider_bindings",
         "meeting_provider_bindings",
@@ -555,6 +561,22 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "meeting_notebook_writes",
         # SCI-EB stacks the daily report notebook ledger.
         "report_notebook_deliveries",
+        # MPI-DDEP 07 stacks the prep writes, the prep worker with its research, and the
+        # prep watch.
+        "prep_write_orders",
+        "prep_write_receipts",
+        "prep_commit_locks",
+        "prep_worker_runs",
+        "prep_research_attempts",
+        "prep_research_returns",
+        "prep_research_earlier",
+        "research_role_members",
+        "research_records",
+        "prep_service_heartbeats",
+        "prep_service_alerts",
+        "prep_notice_inbox",
+        "prep_enrollment_checks",
+        "notebook_upload_attempts",
         # WP-PDI-1 stacks the Project Document Intelligence admission catalog.
         "project_document_registrations",
         "project_document_kind_states",

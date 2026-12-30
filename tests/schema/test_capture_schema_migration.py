@@ -1653,6 +1653,11 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             # ADR-020. The Meeting prep revision installs the same append-only
             # guard over its own function.
             "meeting_prep_versions_are_append_only",
+            # MPI-DDEP 07. The prep service revision lets a research record name only
+            # its own writer, and refuses its change, its removal and a TRUNCATE.
+            "a_research_record_names_its_writer",
+            "a_research_record_stays",
+            "research_records_are_not_truncated",
             # Communications intelligence WP2. The provider binding revision
             # installs identity immutability and the one-kind-per-UID guard on
             # the occurrence bindings, append-only on the series bindings, and a

@@ -63,9 +63,9 @@ The FAST skip count is not measurable at collection and is carried
 
 | Tier or corpus | Selection | Collected (floor) | Last measured execution |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 80,323 | 80,264 passed, 59 skipped |
-| Architecture | `pytest tests/architecture` | 14,771 | 14,771 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 10,522 | 10,522 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 80,343 | 80,284 passed, 59 skipped |
+| Architecture | `pytest tests/architecture` | 14,776 | 14,776 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 10,527 | 10,527 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
 | mypy corpus | `mypy` (`[tool.mypy] files`) | 1,253 files | no issues found |
 | Source modules | `find src/my_pa -name "*.py"` | 980 |  |

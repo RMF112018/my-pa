@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -1051,16 +1052,20 @@ def _claims_in(path: Path, text: str, offset: int = 0) -> list[Claim]:
     return found
 
 
-def claims() -> list[Claim]:
+@cache
+def claims() -> tuple[Claim, ...]:
+    """Every spelled count in the swept corpus, read once, when a test first asks.
+
+    Not at import: the sweep takes minutes, and pytest imports this module in every
+    CI job that collects the suite, including the many that run none of its tests.
+    """
     found: list[Claim] = []
     for path in swept_files():
         found.extend(_claims_in(path, path.read_text(encoding="utf-8")))
     for section, offset in plan_current_state():
         found.extend(_claims_in(PLAN, section, offset=offset))
-    return found
+    return tuple(found)
 
-
-CLAIMS = claims()
 
 #: The fewest claims before this guard is deciding anything. An extractor that
 #: silently returned nothing would satisfy every rule below.
@@ -1068,14 +1073,14 @@ FEWEST_CLAIMS = 25
 
 
 def test_the_sweep_found_claims_to_check() -> None:
-    assert len(CLAIMS) >= FEWEST_CLAIMS, f"only {len(CLAIMS)} spelled counts parsed"
+    assert len(claims()) >= FEWEST_CLAIMS, f"only {len(claims())} spelled counts parsed"
 
 
 def test_every_spelled_count_matches_the_set_it_names() -> None:
     wrong = sorted(
         f"{claim.where} says {stated(claim.number)}, the set holds "
         f"{expected(claim.noun, claim.number, claim.subset())}"
-        for claim in CLAIMS
+        for claim in claims()
         if claim.excused_by() is None
         and stated(claim.number) != expected(claim.noun, claim.number, claim.subset())
     )
@@ -1095,7 +1100,7 @@ def test_every_excused_claim_is_still_there() -> None:
     stale = [
         f"{path} '{phrase}' ({reason})"
         for path, phrase, context, reason in EXCUSED
-        if not any(claim.excused_by() == (path, phrase, context, reason) for claim in CLAIMS)
+        if not any(claim.excused_by() == (path, phrase, context, reason) for claim in claims())
     ]
     assert not stale, (
         f"{len(stale)} allowlist entries match no claim at head; remove them rather "
@@ -1384,7 +1389,8 @@ _COUNTED_LIST = re.compile(
 _CODE_SPAN = re.compile(r"`[^`]+`")
 
 
-def counted_lists() -> list[tuple[str, str, int, int]]:
+@cache
+def counted_lists() -> tuple[tuple[str, str, int, int], ...]:
     r"""Every ``N, `a`, `b`, ... and `c` `` in the swept corpus."""
     found: list[tuple[str, str, int, int]] = []
     for path in swept_files():
@@ -1399,10 +1405,7 @@ def counted_lists() -> list[tuple[str, str, int, int]]:
                     len(_CODE_SPAN.findall(match.group("items"))),
                 )
             )
-    return found
-
-
-COUNTED_LISTS = counted_lists()
+    return tuple(found)
 
 
 def test_the_sweep_found_a_counted_list_to_check() -> None:
@@ -1434,7 +1437,7 @@ def test_the_sweep_found_a_counted_list_to_check() -> None:
     here rather than left, because a withdrawal note that misnames its own reason
     is the shape this module exists to catch.
     """
-    assert COUNTED_LISTS, (
+    assert counted_lists(), (
         "no `<number>, `a`, `b`` claim parsed from the swept corpus; the pattern "
         "has gone stale and this rule is deciding nothing"
     )
@@ -1451,7 +1454,7 @@ def test_every_number_followed_by_its_list_matches_that_list() -> None:
     """
     wrong = sorted(
         f"{where} says {stated_count} and then lists {listed}"
-        for where, _, stated_count, listed in COUNTED_LISTS
+        for where, _, stated_count, listed in counted_lists()
         if stated_count != listed
     )
     assert wrong == [], (
@@ -1476,7 +1479,7 @@ def test_no_excused_entry_excuses_more_than_one_claim() -> None:
     because nothing decides which of the two the recorded reason describes.
     """
     covered: dict[tuple[str, str, str, str], list[str]] = {}
-    for claim in CLAIMS:
+    for claim in claims():
         entry = claim.excused_by()
         if entry is not None:
             covered.setdefault(entry, []).append(claim.where)

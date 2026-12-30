@@ -49,8 +49,8 @@ jobs:
   #   docs_only == 'true')" under `!cancelled()`, so a failed `classify` runs
   #   everything rather than skipping it; on push and workflow_dispatch the
   #   event test alone keeps every job.
-  # - The aggregators `validate`, `dependency-floor`, `migration-edge` and
-  #   `database-tier` (the required-check compatible names) also need
+  # - The aggregators `validate`, `dependency-floor`, `migration-edge`,
+  #   `database-current-head` and `database-tier` (the required-check compatible names) also need
   #   `classify`. Each fails unless `classify` is exactly `success`. A needed
   #   job may then be `skipped` only on a docs-only PR; otherwise the rule is
   #   unchanged (every needed result exactly `success`). `validate` also needs
@@ -355,10 +355,11 @@ jobs:
         shell: bash
         run: |
           # Collection only: no test runs here and no database is needed to
-          # collect the migration selection. Each command collects unsharded
+          # collect the database selections. Each command collects unsharded
           # and once per shard, concurrently, and compares node-ID sets.
           python -m tests.ci_shard verify --lane fast --shards 3 -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"
           python -m tests.ci_shard verify --lane migration --shards 7 -m "migration_edge or migration"
+          python -m tests.ci_shard verify --lane current-head --shards 4 -m "(database_clone or database_transactional) and not recovery and not e2e and not migration_edge and not migration_empty_to_head and not migration"
 
       - name: Package governance candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1173,24 +1174,25 @@ jobs:
             fi
           done
 
-  database-current-head:
-    # Ordinary current-schema tests. One Alembic upgrade per worker, then clones.
+  database-current-head-shard:
+    # Ordinary current-schema tests as four deterministic file-level shards
+    # (`tests/ci_shard.py`, lane `current-head`), one matrix leg per shard. One
+    # Alembic upgrade per leg, then clones. Each leg has its own throwaway
+    # PostgreSQL service, so legs share no database state. The partition proof
+    # for this selection runs in `validate-static`.
+    # Split on 2026-12-30 (owner): the single job had grown to 106-169 minutes
+    # of its 180. No test is added, dropped or skipped by the split.
     # Skipped only on a docs-only PR (see `classify`).
     if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.classify.result == 'success' && needs.classify.outputs.docs_only == 'true') }}
     needs:
       - classify
     runs-on: ubuntu-latest
-    # Main took 3071 s (pytest 2971 s); the PR's pytest ran 3555 s and was
-    # cancelled at the old 60 minutes with ~97% of tests done, so pytest
-    # projects to ~3665 s (3555/0.97) and the job to ~3780 s with main's
-    # ~100 s of setup and profile-proof overhead (3071 - 2971).
-    # Of 90 minutes (5400 s): ~70% projected, main 57%.
-    # Measurement headroom, not an SLA.
-    # 2026-12-08 (PREPLOOP WP4, #430): #429 took 89.5 min and #430 was cancelled
-    # at 90 min twice with pytest at 99%, so the tier now needs ~91 min on a
-    # slow runner. Raised to 120 minutes (~75% projected); sharding this job is
-    # the follow-up if it keeps growing.
-    timeout-minutes: 180
+    # Expected at 45-60 minutes a leg. Measurement headroom, not an SLA.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17
@@ -1264,13 +1266,16 @@ jobs:
           MY_PA_MIGRATION_DATABASE_URL: postgresql+psycopg://my_pa@localhost:5432/my_pa_ci
           PGPASSWORD: ci_throwaway_not_a_secret
           PYTEST_PROVISIONING_REPORT: "1"
+          CI_SHARD: ${{ matrix.shard }}/4
         run: >-
           python -m pytest -m
           "(database_clone or database_transactional) and not recovery and not e2e
           and not migration_edge and not migration_empty_to_head and not migration"
-
+          --ci-shard "$CI_SHARD" --ci-shard-lane current-head --durations=50
 
       - name: Verify MCP profiles and request witness on isolated PostgreSQL
+        # Once, on the first leg: it is not part of the sharded selection.
+        if: matrix.shard == 1
         shell: bash
         run: |
           python - <<'PYTEST'
@@ -1326,6 +1331,50 @@ jobs:
               "required isolated PostgreSQL profile proof did not pass completely"
           )
           PYTEST
+
+  database-current-head:
+    # Required-check compatible aggregator over the database-current-head shards.
+    # `database-tier` still needs this job, so it still fails closed on any
+    # shard that failed, was cancelled or was skipped -- except that on a
+    # docs-only PR (`classify` succeeded with `docs_only=true`) skipped shards
+    # pass. `classify` must be `success`.
+    if: always()
+    needs:
+      - classify
+      - database-current-head-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile database-current-head shards
+        shell: bash
+        env:
+          CLASSIFY: ${{ needs.classify.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          EVENT_NAME: ${{ github.event_name }}
+          SHARDS: ${{ needs.database-current-head-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "classify=${CLASSIFY}"
+          echo "docs_only=${DOCS_ONLY}"
+          echo "event_name=${EVENT_NAME}"
+          echo "database-current-head-shard=${SHARDS}"
+          if [[ "${CLASSIFY}" != "success" ]]; then
+            echo "::error::classify did not succeed: ${CLASSIFY}"
+            exit 1
+          fi
+          docs_lane="false"
+          if [[ "${EVENT_NAME}" == "pull_request" && "${DOCS_ONLY}" == "true" ]]; then
+            docs_lane="true"
+          fi
+          for result in "${SHARDS}"; do
+            if [[ "${result}" == "skipped" && "${docs_lane}" == "true" ]]; then
+              continue
+            fi
+            if [[ "${result}" != "success" ]]; then
+              echo "::error::database-current-head lane failed: ${result}"
+              exit 1
+            fi
+          done
 
   database-recovery:
     # Skipped only on a docs-only PR (see `classify`).
@@ -1728,8 +1777,8 @@ jobs:
     # migration_historical has no tests on this tree and the repository has no
     # scheduled/release workflow appropriate to add one inside this change.
     # Historical compatibility remains a bounded follow-up, not a new job.
-    # `classify` must be `success`; `migration-edge` (itself an `always()`
-    # aggregator) must be `success`; the other lanes `success`, or `skipped`
+    # `classify` must be `success`; `migration-edge` and `database-current-head`
+    # (themselves `always()` aggregators) must be `success`; the other lanes `success`, or `skipped`
     # on a docs-only PR.
     if: always()
     needs:
@@ -1771,13 +1820,13 @@ jobs:
           if [[ "${EVENT_NAME}" == "pull_request" && "${DOCS_ONLY}" == "true" ]]; then
             docs_lane="true"
           fi
-          for result in "${EDGE}"; do
+          for result in "${EDGE}" "${CURRENT_HEAD}"; do
             if [[ "${result}" != "success" ]]; then
               echo "::error::database-tier lane failed: ${result}"
               exit 1
             fi
           done
-          for result in "${CURRENT_HEAD}" "${RECOVERY}" "${EMPTY_TO_HEAD}" "${E2E}"; do
+          for result in "${RECOVERY}" "${EMPTY_TO_HEAD}" "${E2E}"; do
             if [[ "${result}" == "skipped" && "${docs_lane}" == "true" ]]; then
               continue
             fi

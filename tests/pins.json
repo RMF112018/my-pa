@@ -214,10 +214,10 @@
     "revision_files": 206
   },
   "census": {
-    "architecture": 14771,
-    "database": 10522,
+    "architecture": 14776,
+    "database": 10527,
     "evaluation": 58,
-    "fast_collected": 80323,
+    "fast_collected": 80343,
     "fast_skipped": 59,
     "mypy_files": 1253,
     "src_modules": 980,

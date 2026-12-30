@@ -12,7 +12,7 @@ operator, what is held and who has not been told.
 | Meetings, jobs, editions, notices | PostgreSQL | read and written |
 | Native prep | the protected write (`prep_write`) | only what a hand-over laid; there is none |
 | Commit lock | one row in PostgreSQL | held from before a write until it is settled |
-| Notebook cloud | `EditionRmapi`, not admitted | an edition stays held: `create_only_not_proven` |
+| Notebook cloud | `EditionRmapi`, needs the upload rule | without it: held, `upload_rule_not_set` |
 | Series | those that passed their check (`prep_ownership`) | the older step keeps the others |
 | Notice sink | the inbox in PostgreSQL (`prep_watch`) | received there; nothing leaves My PA |
 | Wake | none | nobody is woken |
@@ -406,17 +406,14 @@ def _nas(settings: Settings, engine: Engine) -> WorkspaceCopies:
 def _provider(
     settings: Settings, store: EditionStore, engine: Engine, principal_id: str
 ) -> EditionRmapi:
-    """The reMarkable client, not admitted: nobody has proven that its create never replaces.
-
-    `admitted` is no setting. It takes a change of this line, with that proof.
-    """
+    """The reMarkable client. It sends only under the upload rule, which is empty by default."""
     return EditionRmapi(
         folder=settings.notebook_editions_folder,
         folder_id=settings.notebook_editions_folder_id,
         owner=store.path_owner,
         attempts=Path(settings.notebook_editions_attempts_dir),
         store_id=settings.notebook_editions_attempts_store_id,
-        admitted=False,
+        admitted=bool(settings.notebook_editions_upload_rule),
         mirror=SqlUploadAttempts(engine, principal_id),
         config_path=Path(settings.meeting_notebooks_rmapi_config),
         timeout_seconds=float(settings.meeting_notebooks_rmapi_timeout_s),

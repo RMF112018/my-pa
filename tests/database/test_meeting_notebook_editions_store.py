@@ -214,7 +214,7 @@ def test_what_changed_in_the_tables_is_not_sent(engine: Engine) -> None:
 
 def test_of_many_senders_one_wins(engine: Engine) -> None:
     clock = Clock(START - 150 * MINUTE)
-    provider = Provider(clock, proven=False)
+    provider = Provider(clock, admitted=False)
     store = Seen(engine)
     service(store, clock, provider).run()
     (held,) = store.editions([mtg(1)])
@@ -292,7 +292,7 @@ def test_an_older_row_that_appears_meanwhile_stops_the_send(world: World) -> Non
     seen = store.occurrence(meeting)
     assert seen is not None
     clock = Clock(seen.start_at - 100 * MINUTE)
-    service(store, clock, Provider(clock, proven=False)).run()
+    service(store, clock, Provider(clock, admitted=False)).run()
     (held,) = store.editions([meeting])
     sending = replace(held, state=EditionState.SENDING, row_version=held.row_version + 1)
     with world.ledger()() as unit:

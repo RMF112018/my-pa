@@ -8,8 +8,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from my_pa.bootstrap.prep_notebooks import _provider
 from my_pa.bootstrap.settings import Settings
 from my_pa.domain.meeting.prep_roster import Disposition, EligibilityRules
+from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.persistence.meeting_notebook_editions import SqlEditionStore
 from tests.ddep_joint.service import service_settings
 from tests.unit.test_prep_dispatch import FRIDAY_NOON, RULES, World, meeting
 
@@ -42,6 +45,20 @@ def test_t01_a_switch_that_lacks_something_refuses_the_settings(
         service_settings(URL, tmp_path, FERN, **missing)
     named = next(iter(missing)).upper()
     assert named in str(refused.value) or "MY_PA_PREP_ENROLLED_SERIES_IDS" in str(refused.value)
+
+
+def test_nothing_is_uploaded_until_the_one_upload_rule_is_set(tmp_path: Path) -> None:
+    def admitted(**rule: object) -> bool:
+        settings = service_settings(URL, tmp_path, FERN, **rule)
+        engine = create_database_engine(URL)
+        store = SqlEditionStore(engine, "prn_synthetic0001")
+        return _provider(settings, store, engine, "prn_synthetic0001").admitted
+
+    assert not admitted()
+    assert admitted(notebook_editions_upload_rule="never_replace_report_duplicates")
+    for other in ("never_replace", "true", "never_replace_report_duplicates "):
+        with pytest.raises(ValidationError):
+            admitted(notebook_editions_upload_rule=other)
 
 
 def test_t01_the_notebooks_have_a_folder_of_their_own(tmp_path: Path) -> None:

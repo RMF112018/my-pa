@@ -135,7 +135,9 @@ def _held(body: dict[str, Any]) -> HeldRefresh:
 def _edition(body: dict[str, Any]) -> Edition:
     row = dict(body)
     for name in _TIMES:
-        row[name] = None if row[name] is None else datetime.fromisoformat(row[name])
+        # A row from before the field was added has none; `Edition` gives it the default.
+        if row.get(name) is not None:
+            row[name] = datetime.fromisoformat(row[name])
     row["phase"], row["state"] = EditionPhase(row["phase"]), EditionState(row["state"])
     row["remote_state"] = RemoteState(row["remote_state"])
     row["events"] = tuple(

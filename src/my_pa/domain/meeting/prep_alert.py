@@ -25,6 +25,9 @@ class AlertKind(StrEnum):
     NOT_STARTED = "service_not_started"
     VOLUME_MISSING = "attempts_volume_missing"
     DELIVERY_UNCERTAIN = "delivery_uncertain"
+    #: Another document has the notebook's name. Nothing was replaced; a person looks which of
+    #: them was written in.
+    DUPLICATE_NOTEBOOK = "duplicate_notebook"
     MISSING_NOTEBOOK = "missing_notebook"
     #: Its deadline is over and no prep of that phase was verified. A notebook without a prep
     #: is no prep.

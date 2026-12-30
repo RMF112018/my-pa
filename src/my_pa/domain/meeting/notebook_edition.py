@@ -228,6 +228,10 @@ class Edition:
     confirmed_at: datetime | None = None
     remote_state: RemoteState = RemoteState.NOT_CHECKED
     remote_checked_at: datetime | None = None
+    #: How many other documents had the notebook's name when it was last looked at.
+    remote_twins: int = 0
+    #: When a look last found more of them than the look before it.
+    remote_twins_at: datetime | None = None
     events: tuple[EditionEvent, ...] = ()
     #: Of a brief with layout codes: `notebook_binding.layout_receipt`.
     layout: Mapping[str, object] | None = None
@@ -843,6 +847,7 @@ def _stages(edition: Edition, policy: EditionPolicy) -> dict[str, object]:
             "confirmed_at": edition.confirmed_at,
             "last_seen": edition.remote_state.value,
             "last_checked_at": edition.remote_checked_at,
+            "duplicates": edition.remote_twins,
         },
         "device": UNKNOWN,
         "target_at": target,
@@ -1014,6 +1019,8 @@ def occurrence_status(
         alerts.append("remote_absent")
     if any(e.remote_state is RemoteState.OTHER for e in sent):
         alerts.append("remote_is_another")
+    if any(e.remote_twins for e in sent):
+        alerts.append("duplicate_notebook")
     if any(e.nas_state != "verified" for e in sent if e.edition_id != LEGACY_ID):
         alerts.append("nas_not_verified")
     if sent and (cancelled or any(e.schedule_digest not in ("", current) for e in sent)):

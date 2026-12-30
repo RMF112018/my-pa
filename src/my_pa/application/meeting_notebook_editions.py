@@ -1,12 +1,18 @@
 """Deliver immutable notebook editions: one primary per Meeting, then separate updates.
 
-MPI-DDEP D3 R02B, a local candidate. **Nothing composes this service**: no step, switch or
-command runs it, and the older `meeting_notebook_delivery` is unchanged. The only provider
-that exists is a test's.
+MPI-DDEP D3 R02B. `bootstrap.prep_notebooks` composes it behind
+`MY_PA_NOTEBOOK_EDITIONS_ENABLED`, which is off by default, with `EditionRmapi` as provider. The
+older `meeting_notebook_delivery` is unchanged.
 
 **Nothing is ever replaced.** `CreateOnlyProvider` can create a document under a free name
-and look; it has no call that overwrites, deletes, moves or changes one. A provider that
-has not been proven to refuse a taken name (`proven`) is never called to create.
+and look; it has no call that overwrites, deletes, moves or changes one. A provider that was
+not admitted under the upload rule (`admitted`) is never called to create.
+
+**The upload rule** (owner, 2026-12-30): never replace a notebook, and find and report a
+duplicate. A cloud can let another writer take the same name in the same moment, so a second
+document of the name is not ruled out. Ours is known by its own id and is confirmed beside the
+other one. The other one is counted at every look (`Edition.remote_twins`), told as
+`duplicate_notebook`, and left alone: only a person knows which of the two was written in.
 
 **Immutable from the first possible effect.** The edition is stored as `sending` in the
 transaction that reads the Meeting, its status and its prep again and finds them as built.
@@ -133,6 +139,7 @@ from my_pa.domain.meeting.refresh_result import Delta, RefreshKind
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
+    "UPLOAD_RULE_NOT_SET",
     "CreateOnlyProvider",
     "EditionSettings",
     "EditionStore",
@@ -144,10 +151,14 @@ __all__ = [
     "read_status",
 ]
 
+#: No upload rule was accepted for the provider, so nothing is sent.
+UPLOAD_RULE_NOT_SET: Final = "upload_rule_not_set"
 _PAGE: Final = 50
 #: 2,000 Meetings within one window: more means that the read is wrong.
 _MAX_PAGES: Final = 40
-_NO_PROVIDER: Final = frozenset({"provider_not_configured", "create_only_not_proven"})
+_NO_PROVIDER: Final = frozenset({"provider_not_configured", UPLOAD_RULE_NOT_SET})
+#: The name is there, but not as our document.
+_ANOTHER: Final = frozenset({"ambiguous_name", "identity_is_another"})
 #: Held for the layout that is installed, not for the prep: tried again when that changes.
 _OTHER_LAYOUT: Final = frozenset(
     LAYOUT_PREFIX + code
@@ -172,8 +183,8 @@ class CreateOnlyProvider(Protocol):
     """Where notebooks go. A document that exists cannot be changed through this."""
 
     @property
-    def proven(self) -> bool:
-        """Shown on the real provider, by an authorized test, to refuse a taken name."""
+    def admitted(self) -> bool:
+        """Accepted under the upload rule: it never replaces, and it finds a duplicate."""
         ...
 
     def create(self, folder: str, name: str, pdf: bytes, *, seconds: float) -> None:
@@ -185,7 +196,12 @@ class CreateOnlyProvider(Protocol):
         ...
 
     def find(self, path: str) -> RemoteDocument | None:
-        """The document at `path`; `None` only when the provider says there is none."""
+        """The document at `path`; `None` only when the provider says there is none. Of several
+        with the name it is ours, when ours is among them."""
+        ...
+
+    def twins(self, path: str) -> int:
+        """How many documents besides the one that `find` gave last had the name then."""
         ...
 
     def content_sha256(self, path: str) -> str:
@@ -728,7 +744,8 @@ class MeetingNotebookEditions:
         if not wanted:
             return drop
         if any(e.state.unsettled for e in editions):
-            return None  # it holds the Meeting until it is read back
+            # It holds the Meeting until it is read back. What was confirmed is still looked at.
+            return self._recheck(seen, [e for e in editions if e.state.settled], now)
         sent = [e for e in editions if e.state.settled]
         phase = EditionPhase.UPDATE if sent else EditionPhase.PRIMARY
         if sent:
@@ -737,7 +754,7 @@ class MeetingNotebookEditions:
         elif seen.prep_version == 0 and now < seen.start_at - policy.without_prep:
             return None
         if waiting is not None and _same_inputs(waiting, seen) and not self._ready(waiting, now):
-            return None
+            return self._recheck(seen, sent, now)  # an update that is held stops no look
         return _Need(
             policy.target(phase, seen.start_at),
             "send",
@@ -757,7 +774,7 @@ class MeetingNotebookEditions:
     def _ready(self, waiting: Edition, now: datetime) -> bool:
         """Whether to try an unsent edition again although its inputs are the same."""
         if waiting.reason in _NO_PROVIDER:
-            return self._provider is not None and self._provider.proven
+            return self._provider is not None and self._provider.admitted
         if waiting.reason in _OTHER_LAYOUT:
             pinned = self._settings.layout
             return pinned is not None and self._installed() == pinned
@@ -812,8 +829,8 @@ class MeetingNotebookEditions:
         provider = self._provider
         if provider is None:
             return self._keep(edition, EditionState.HELD, "provider_not_configured")
-        if not provider.proven:
-            return self._keep(edition, EditionState.HELD, "create_only_not_proven")
+        if not provider.admitted:
+            return self._keep(edition, EditionState.HELD, UPLOAD_RULE_NOT_SET)
         since = self._monotonic()
         try:
             taken = provider.find(edition.remote_path)
@@ -1085,29 +1102,32 @@ class MeetingNotebookEditions:
 
     # ---- reading back ----------------------------------------------------------
 
-    def _look(self, edition: Edition) -> tuple[RemoteState, RemoteDocument | None, str]:
-        """What the provider has at the edition's path: read only."""
-        provider = self._provider
+    def _look(self, edition: Edition) -> tuple[RemoteState, RemoteDocument | None, str, int]:
+        """What the provider has at the edition's path, and how many others have its name: read
+        only. A look that finds nothing out leaves the number as it was."""
+        provider, twins = self._provider, edition.remote_twins
         if provider is None:
-            return RemoteState.UNREADABLE, None, "provider_not_configured"
+            return RemoteState.UNREADABLE, None, "provider_not_configured", twins
         since = self._monotonic()
         try:
             found = provider.find(edition.remote_path)
+            twins = provider.twins(edition.remote_path)
             if found is None:
-                return RemoteState.ABSENT, None, "not_there"
+                return RemoteState.ABSENT, None, "not_there", twins
             if provider.content_sha256(edition.remote_path) != edition.pdf_sha256:
-                return RemoteState.OTHER, found, "other_content"
-            return RemoteState.PRESENT, found, "read_back"
+                return RemoteState.OTHER, found, "other_content", twins
+            return RemoteState.PRESENT, found, "read_back", twins
         except NotebookDeliveryError as error:
-            return RemoteState.UNREADABLE, None, error.code
+            state = RemoteState.OTHER if error.code in _ANOTHER else RemoteState.UNREADABLE
+            return state, None, error.code, twins
         except Exception:
-            return RemoteState.UNREADABLE, None, "internal_error"
+            return RemoteState.UNREADABLE, None, "internal_error", twins
         finally:
             self._timed("read_back", since)
 
     def _settle(self, edition: Edition) -> str:
         """Confirm an edition that may have been sent, or leave it uncertain."""
-        state, found, reason = self._look(edition)
+        state, found, reason, twins = self._look(edition)
         now = self._clock()
         if state is RemoteState.PRESENT and found is not None:
             return self._keep(
@@ -1118,6 +1138,7 @@ class MeetingNotebookEditions:
                 remote_version=found.version,
                 remote_modified=found.modified_client,
                 confirmed_at=now,
+                **_counted(edition, twins, now),
                 remote_state=state,
                 remote_checked_at=now,
                 next_attempt_at=None,
@@ -1127,6 +1148,7 @@ class MeetingNotebookEditions:
             edition,
             EditionState.UNCERTAIN,
             reason,
+            **_counted(edition, twins, now),
             remote_state=state,
             remote_checked_at=now,
             attempts=attempts,
@@ -1135,7 +1157,7 @@ class MeetingNotebookEditions:
 
     def _look_again(self, need: _Need, seen: Occurrence, edition: Edition) -> str:
         edition = self._copy_later(need, seen, edition)
-        state, found, reason = self._look(edition)
+        state, found, reason, twins = self._look(edition)
         if state is RemoteState.PRESENT and found is not None:
             same = (found.document_id, found.version, found.modified_client) == (
                 edition.remote_id,
@@ -1145,11 +1167,13 @@ class MeetingNotebookEditions:
             state = RemoteState.PRESENT if same else RemoteState.CHANGED
             if found.document_id != edition.remote_id:
                 state = RemoteState.OTHER
+        now = self._clock()
         looked = replace(
             edition,
             row_version=edition.row_version + 1,
             remote_state=state,
-            remote_checked_at=self._clock(),
+            remote_checked_at=now,
+            **_counted(edition, twins, now),
         )
         self._store.replace(looked, edition.row_version)
         return f"looked_again:{reason if state is RemoteState.UNREADABLE else state.value}"
@@ -1252,6 +1276,12 @@ def _same_inputs(edition: Edition, seen: Occurrence) -> bool:
         and edition.prep_version == seen.prep_version
         and edition.schedule_digest == schedule_digest(seen.meeting)
     )
+
+
+def _counted(edition: Edition, twins: int, now: datetime) -> dict[str, Any]:
+    """More of them than before is news, also when it was as many once and somebody removed them."""
+    more = twins > edition.remote_twins
+    return {"remote_twins": twins, "remote_twins_at": now if more else edition.remote_twins_at}
 
 
 def _moved(

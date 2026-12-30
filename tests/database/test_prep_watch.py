@@ -35,6 +35,7 @@ from tests.database.test_prep_service import native
 from tests.ddep_integration.composition import PRINCIPAL
 from tests.ddep_joint.packets import MINUTE
 from tests.ddep_joint.service import Service, Told, enroll, owned
+from tests.unit.test_meeting_notebook_editions import Document
 
 pytestmark = pytest.mark.database
 
@@ -203,6 +204,25 @@ def test_a_foreign_writer_a_lost_volume_and_an_uncertain_upload_are_told(
     assert len(stage.comp.cloud.calls) == 1  # and nothing was sent a second time
 
 
+def test_a_duplicate_is_told_once_for_each_time_that_there_are_more(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    stage = service(cloned_database_url, tmp_path)
+    assert first(stage).outcome == "verified"
+    (edition,) = stage.comp.store.editions([stage.first.meeting_id])
+    assert (edition.state, edition.remote_twins) == (EditionState.CONFIRMED, 0)
+    assert "duplicate_notebook" not in dog(stage).run()[0]
+    for others, news in ((1, 1), (2, 1), (1, 0), (0, 0), (1, 1)):
+        stage.comp.cloud.others[edition.remote_path] = [Document("not-ours", b"")] * others
+        stage.comp.clock.now += 16 * MINUTE
+        stage.plane()
+        (seen,) = stage.comp.store.editions([stage.first.meeting_id])
+        assert (seen.state, seen.remote_twins) == (EditionState.CONFIRMED, others)
+        assert dog(stage).run()[0].get("duplicate_notebook", 0) == news
+        assert "duplicate_notebook" not in dog(stage).run()[0]
+    assert len(stage.comp.cloud.calls) == 1
+
+
 def test_an_alert_of_a_time_that_no_longer_holds_is_not_told_and_the_new_time_is_judged(
     cloned_database_url: str, tmp_path: Path
 ) -> None:
@@ -255,7 +275,7 @@ def test_the_product_as_it_is_holds_every_enrolment_with_all_its_reasons(
         link.execute(text("DELETE FROM knowledge.research_role_members"))
     reasons = check(stage)
     assert reasons == (
-        "provider:create_only_not_proven",
+        "provider:upload_rule_not_set",
         "not_running:notebook_editions", "not_running:notebook_notices",
         "not_running:prep_dispatch", "not_running:prep_worker", "not_running:watchdog",
         "nobody_is:owner", "nobody_is:controller", "nobody_is:reader",
@@ -282,14 +302,19 @@ def test_a_series_is_owned_once_every_reason_is_gone_and_only_under_the_same_set
 ) -> None:
     stage = native(cloned_database_url, tmp_path)
     every_part_runs(stage)
-    assert check(stage, provider_proven=True) == ()
+    assert check(stage, provider_admitted=True) == ()
     assert owner(stage) == {stage.series}
     other = stage.settings.model_copy(update={"notebook_editions_folder_id": "another"})
     assert owner(stage, other) == frozenset()
     off = stage.settings.model_copy(update={"notebook_editions_enabled": False})
     assert owner(stage, off) == frozenset()
-    assert check(stage) == ("provider:create_only_not_proven",)
+    assert check(stage) == ("provider:upload_rule_not_set",)
     assert owner(stage) == frozenset()
+    # The rule in the settings is what admits the product's provider, and is part of the check.
+    rule = {"notebook_editions_upload_rule": "never_replace_report_duplicates"}
+    stage.settings, without = stage.settings.model_copy(update=rule), stage.settings
+    assert check(stage) == () and owner(stage) == {stage.series}
+    assert owner(stage, without) == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -316,7 +341,7 @@ def test_each_thing_that_is_missing_holds_the_enrolment(
     with stage.comp.engine.begin() as link:
         for one in change.split(";"):
             link.execute(text(one))
-    reasons = check(stage, provider_proven=True)
+    reasons = check(stage, provider_admitted=True)
     assert [one.split(":mtg_")[0] for one in reasons] == ([why] if why else [])
 
 
@@ -332,13 +357,13 @@ def test_preps_and_notebooks_of_others_and_a_near_start_hold_the_enrolment(
     assert stage.comp.older_step() == {"delivered": 1}
     every_part_runs(stage)
     key = stage.first.meeting_id
-    assert check(stage, provider_proven=True) == (
+    assert check(stage, provider_admitted=True) == (
         f"too_late_to_plan:{key}",
         f"prep_of_another_writer:{key}",
         f"notebook_of_the_older_step:{key}",
     )
     shutil.rmtree(tmp_path / "run" / "attempts")
-    assert "volume:attempts_volume_missing" in check(stage, provider_proven=True)
+    assert "volume:attempts_volume_missing" in check(stage, provider_admitted=True)
 
 
 def test_after_a_possible_upload_the_meeting_stays_with_the_new_step(

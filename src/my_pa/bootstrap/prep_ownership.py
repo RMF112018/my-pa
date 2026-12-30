@@ -49,15 +49,13 @@ _SILENT: Final = timedelta(hours=1)
 #: As far back as a Meeting that has started is still looked at by anybody.
 _LOOK_BACK: Final = timedelta(days=3)
 _PARTS: Final = ("prep_dispatch", "prep_worker", "notebook_editions")
-#: Which proof the provider's create was admitted with. It changes with that line of
-#: `prep_notebooks._provider`, and every check made before is then void.
-_PROVIDER_PROOF: Final = "none"
 
 
 def settings_sha256(settings: Settings) -> str:
-    """Of what a check was made against. Another folder, volume, layout or exclusion is another."""
+    """Of what a check was made against. Another upload rule, folder,
+    volume, layout or exclusion is another."""
     said = [
-        _PROVIDER_PROOF,
+        settings.notebook_editions_upload_rule,
         settings.meeting_notebooks_rmapi_config,
         settings.prep_dispatch_exclusions,
         settings.notebook_editions_folder,

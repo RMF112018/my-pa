@@ -138,7 +138,10 @@ class World:
     def write(self, name: str, data: bytes) -> None:
         path = self.root / DAYS / DAY.isoformat() / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        # In one move, as My PA stores a file: a step that runs beside this never reads half of it.
+        whole = self.root.parent / f"{path.name}.whole"
+        whole.write_bytes(data)
+        whole.replace(path)
 
     def file(self, name: str) -> Path:
         return self.root / DAYS / DAY.isoformat() / name

@@ -47,7 +47,8 @@ FIXTURES: Final = ROOT / "tests" / "db" / "fixtures.py"
 #: The repository-checks pytest lanes, by the stable check name that gates them
 #: (the others are web-security, validate-static and the database-tier
 #: aggregator, none of which runs a pytest selection). `validate`,
-#: `dependency-floor` and `migration-edge` are aggregators over matrix shards.
+#: `dependency-floor`, `migration-edge` and `database-current-head` are aggregators
+#: over matrix shards.
 PYTEST_JOBS: Final = frozenset(
     {
         "validate",
@@ -378,6 +379,7 @@ def test_the_pytest_lanes_and_aggregator_are_the_expected_jobs() -> None:
         f"{prefix} / validate-fast": f"{prefix} / validate",
         f"{prefix} / dependency-floor-fast": f"{prefix} / dependency-floor",
         f"{prefix} / migration-edge-shard": f"{prefix} / migration-edge",
+        f"{prefix} / database-current-head-shard": f"{prefix} / database-current-head",
     }
     assert aggregator_needs()[f"{prefix} / database-tier"] == {
         f"{prefix} / {job}"

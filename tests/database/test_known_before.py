@@ -27,6 +27,7 @@ from my_pa.application.communications_search import (
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.errors import ConflictError, InvalidRequestError
 from my_pa.bootstrap.communications_ingest import parse_for_ingestion
+from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.ingestion import SqlIngestionRepository
 from my_pa.infrastructure.persistence.tables import communication_messages, meeting_notebook_reads
 from tests.database import test_meeting_record as meetings
@@ -103,7 +104,13 @@ def mail(migrated_engine: Engine) -> Mail:
     return Mail(migrated_engine)
 
 
-def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
+def _not_loaded(*_: object) -> None:
+    raise AssertionError("a search loaded the full records")
+
+
+def test_what_came_late_is_in_no_answer_before_its_cutoff(
+    mail: Mail, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first = _file([_record(n) for n in range(EARLY)])
     proven = mail.put("a", first)
     late = [_record(1000 + n, thread=n % 31) for n in range(LATE)]
@@ -131,6 +138,8 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
     # A search names those of its page whose text is stored from the later copy.
     same = {mail.id_of(n) for n in range(10)}
     named: set[str] = set()
+    # Only the origin of each text is looked up: the full records are not loaded for it.
+    monkeypatch.setattr(SqlCommunicationsRepository, "list_messages", _not_loaded)
     fields: dict[str, Any] = {"collapse": "none", "limit": 50, "known_before": cutoff}
     page = mail.reads().search(P, SearchRequest(**fields))
     while True:
@@ -143,6 +152,7 @@ def test_what_came_late_is_in_no_answer_before_its_cutoff(mail: Mail) -> None:
             break
         page = mail.reads().search(P, SearchRequest(**fields, cursor=page.next_cursor))
     assert named == same
+    monkeypatch.undo()
     # The same cutoff to the microsecond: at the moment of proof it is not proven before.
     assert mail.everything(known_before=proven)[0] == []
 
@@ -460,6 +470,7 @@ def test_only_the_newest_reading_of_a_notebook_can_be_pending(world: World) -> N
     second = _read_of(world, meeting, "pending") | {
         "read_id": "nbrd_aaaa0002aaaa0002",
         "version": 2,
+        "ink_set_sha256": "c" * 64,  # written on since: other ink
         "created_at": later,
         "updated_at": later,
     }
@@ -470,14 +481,7 @@ def test_only_the_newest_reading_of_a_notebook_can_be_pending(world: World) -> N
     }
 
     def pending(rows: list[dict[str, Any]], known_before: str) -> int:
-        with world.engine.begin() as connection:
-            connection.execute(text("SET LOCAL session_replication_role = replica"))
-            connection.execute(delete(meeting_notebook_reads))
-            for row in rows:
-                connection.execute(insert(meeting_notebook_reads).values(row))
-        asked = {"meeting_ids": [meeting], "known_before": known_before}
-        (one,) = world.ok(RECORD, asked)["meetings"]
-        return int(one["availability"]["pending_handwriting"])
+        return _pending(world, meeting, rows, known_before)
 
     before, after = "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z"
     assert pending([first, second], after) == 1  # the new handwriting
@@ -487,6 +491,71 @@ def test_only_the_newest_reading_of_a_notebook_can_be_pending(world: World) -> N
     bare = _read_of(world, meeting, "stale")
     assert pending([bare, second | added], before) == 1
     assert pending([bare, second | added], after) == 0
+
+
+def _pending(world: World, meeting: str, rows: list[dict[str, Any]], known_before: str) -> int:
+    with world.engine.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        connection.execute(delete(meeting_notebook_reads))
+        for row in rows:
+            connection.execute(insert(meeting_notebook_reads).values(row))
+    asked = {"meeting_ids": [meeting], "known_before": known_before}
+    (one,) = world.ok(RECORD, asked)["meetings"]
+    return int(one["availability"]["pending_handwriting"])
+
+
+_BEFORE, _AFTER = "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z"
+
+
+def _second(world: World, meeting: str, status: str, **more: Any) -> dict[str, Any]:  # noqa: ANN401
+    later = datetime(2026, 12, 5, 15, tzinfo=UTC)
+    return (
+        _read_of(world, meeting, status)
+        | {"read_id": "nbrd_aaaa0002aaaa0002", "created_at": later, "updated_at": later}
+        | more
+    )
+
+
+def test_another_owners_reading_hides_none_of_mine(world: World) -> None:
+    """REVIEW-R03 P3: the newer reading must be of the same owner."""
+    meeting = world.meeting()
+    mine = _read_of(world, meeting, "stale")
+    for more in ({"version": 2}, {"remote_path": "/Synthetic/two"}):
+        for status in ("pending", "appended"):
+            newer = _second(world, meeting, status, **more)
+            assert _pending(world, meeting, [mine, newer], _AFTER) == (status == "pending")
+            theirs = newer | {"principal_id": "prn_" + "0" * 32}
+            assert _pending(world, meeting, [mine, theirs], _AFTER) == 1
+            assert _pending(world, meeting, [theirs], _AFTER) == 0
+
+
+def test_a_moved_notebook_does_not_stay_pending_under_its_old_path(world: World) -> None:
+    meeting = world.meeting()
+    moved = {"remote_path": "/Synthetic/two"}
+    old = _read_of(world, meeting, "pending")
+    # Moved and written on; or uploaded anew with the same ink.
+    same_document = moved | {"ink_set_sha256": "c" * 64}
+    same_ink = moved | {"document_id": "another-document"}
+    for more in (same_document, same_ink):
+        for status, left in (("appended", 0), ("pending", 1), ("failed", 1)):
+            rows = [old, _second(world, meeting, status, **more)]
+            assert _pending(world, meeting, rows, _AFTER) == left, (more, status)
+            assert _pending(world, meeting, rows, _BEFORE) == 1  # not moved yet
+    # The same ink is in the notes from the other path, whichever was read first.
+    first = _read_of(world, meeting, "appended") | same_ink
+    late = _second(world, meeting, "pending")
+    assert _pending(world, meeting, [first, late], _AFTER) == 0
+    # More was written since: that ink was read nowhere else.
+    more_ink = late | {"ink_set_sha256": "c" * 64}
+    assert _pending(world, meeting, [first, more_ink], _AFTER) == 1
+    # Two notebooks, each with ink of its own, are two, however often one was read.
+    other = _second(world, meeting, "pending", **same_document, document_id="another-document")
+    assert _pending(world, meeting, [old, other | {"version": 2}], _AFTER) == 2
+    added = _second(world, meeting, "appended", **same_document, document_id="another-document")
+    assert _pending(world, meeting, [old, added], _AFTER) == 1
+    # The same ink filed under another Meeting is in that one's notes, not in these.
+    elsewhere = _second(world, world.meeting(), "appended", **same_ink)
+    assert _pending(world, meeting, [old, elsewhere], _AFTER) == 1
 
 
 def _read_of(world: World, meeting: str, status: str) -> dict[str, Any]:

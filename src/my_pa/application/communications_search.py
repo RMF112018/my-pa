@@ -878,12 +878,13 @@ class _Cutoff:
         """What may be used. A batch committed after the clocks were read is not on it."""
         return tuple(s for s in sorted(self.clocks) if self.of(s) is Eligibility.BEFORE)
 
-    def by_digest(self, messages: Iterable[CommunicationMessageRecord]) -> tuple[str, ...]:
-        """Those whose text is stored from a copy that was not readable before the cutoff."""
+    def by_digest(self, texts: Iterable[tuple[str, str]]) -> tuple[str, ...]:
+        """Of `(message, batch of its stored text)`, the messages whose batch was not readable
+        before the cutoff."""
         return tuple(
-            message.message_id
-            for message in messages
-            if self.of(message.projection.text_snapshot_id) is not Eligibility.BEFORE
+            message_id
+            for message_id, snapshot_id in texts
+            if self.of(snapshot_id) is not Eligibility.BEFORE
         )
 
     def as_known(self, **found: object) -> AsKnown:
@@ -1105,8 +1106,10 @@ class CommunicationsReads:
                     )
                 )
             if as_known is not None and cutoff is not None and page:
-                stored = repository.list_messages(principal_id, [row.message_id for row in page])
-                as_known = replace(as_known, text_by_digest=cutoff.by_digest(stored))
+                ids = [row.message_id for row in page]
+                origin = repository.text_snapshots(principal_id, ids)
+                texts = cutoff.by_digest((one, origin[one]) for one in ids)
+                as_known = replace(as_known, text_by_digest=texts)
             statuses = self._statuses(
                 repository.list_status_views(principal_id, [row.message_id for row in page])
                 if page and state.state != STATUS_NOT_COMPUTED and cutoff is None
@@ -1307,7 +1310,9 @@ class CommunicationsReads:
             withheld.append(Withheld(message.message_id, reason, tuple(exports)))
         return known, cutoff.as_known(
             withheld=tuple(withheld),
-            text_by_digest=cutoff.by_digest(known),
+            text_by_digest=cutoff.by_digest(
+                (message.message_id, message.projection.text_snapshot_id) for message in known
+            ),
         )
 
     def _assemble(

@@ -56,6 +56,7 @@ from my_pa.domain.reports.daily_candidates import (
     read_ledger,
     thread_counts,
     unknown_arrival,
+    unknown_order,
     unsettled,
 )
 from my_pa.domain.reports.daily_feedback import (
@@ -639,11 +640,14 @@ _DAY_FIELDS: Final = frozenset(
 )
 
 
-def _covered(said: Mapping[str, Any], ledger: Ledger | None, earlier: Ledger | None) -> Coverage:
+def _covered(
+    said: Mapping[str, Any], ledger: Ledger | None, earlier: Ledger | None, *, first: bool
+) -> Coverage:
     """What the day says it covered. A candidate that is not settled makes it incomplete,
     whatever the day says: it may be anything, the owner's own action too. So does a lane that
-    was not read to its end, and a ledger not compared with the one it was made on. A candidate
-    of unknown arrival was read; the day only says so."""
+    was not read to its end, and a ledger not compared with the one it was made on, or made on
+    none though this is not the `first` day. A candidate of unknown arrival was read; the day
+    only says so, and so of one whose two versions nobody can put in order."""
     covered = Coverage(**{**said, "gaps": tuple(said["gaps"])})
     if ledger is None:
         return covered
@@ -659,13 +663,18 @@ def _covered(said: Mapping[str, Any], ledger: Ledger | None, earlier: Ledger | N
         gaps.append(f"{many} found and not settled yet ({lanes}).")
     if short := [lane for lane in LANES if lane not in ledger.enumerated]:
         gaps.append(f"Not read to the end: {', '.join(map(_lane, short))}.")
-    if ledger.basis and (earlier is None or earlier.digest != ledger.basis):
+    compared = earlier is not None and earlier.digest == ledger.basis
+    if not (compared if ledger.basis else first):
         gaps.append("The items were not compared with those of the day before.")
     if gaps:
         covered = Coverage(actions=False, replies=False, others=False, gaps=(*covered.gaps, *gaps))
     if undated := unknown_arrival(ledger):
         many, lanes = items(undated)
         said_ = f"{many} used without knowing when received ({lanes})."
+        covered = replace(covered, gaps=(*covered.gaps, said_))
+    if unordered := unknown_order(ledger):
+        many, lanes = items(unordered)
+        said_ = f"{many} read again: which of two versions is newer is not known ({lanes})."
         covered = replace(covered, gaps=(*covered.gaps, said_))
     return covered
 
@@ -695,8 +704,9 @@ def next_day(
     if set(said) - {"candidates"} != _DAY_FIELDS or said["operating_date"] != day.isoformat():
         _hold("accountability_fields")
     notes: list[Note] = [note for data in feedback for note in read_feedback(data)[1]]
+    known = read_register(prior)
     register = advance(
-        read_register(prior),
+        known,
         day=day,
         cutoff=day_times(day).cutoff,
         owner=said["owner"],
@@ -739,7 +749,7 @@ def next_day(
 
     made = plan(
         register,
-        coverage=_covered(said["coverage"], ledger, before),
+        coverage=_covered(said["coverage"], ledger, before, first=not known.items),
         threads=said["threads"],
         lanes=lanes,
         pulse=said["pulse"],

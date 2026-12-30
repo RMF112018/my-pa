@@ -285,6 +285,20 @@ _OVER: Final = re.compile(
     r"|closed|approved|released|accepted|passed|resolved|paid|received|cancell?ed|ok|okay"
     r"|go ahead|proceed|no hold|(?:hold )?(?:is )?(?:lifted|released|over))(?!\w)"
 )
+_NOT_YET: Final = r"(?:approved|accepted|completed?|released|finished)"
+_PAPERS: Final = (
+    r"(?:drawing|plan|submittal|rfi|sketch|detail|design|spec|specification|permit|quote|proposal"
+    r"|schedule|sample|contract|report|calculation|calc|change order)s?"
+)
+#: Phrases that wait although they hold such a word. Any other wording is asked about.
+_STILL_WAITS: Final = re.compile(
+    # approved drawings from Lee
+    rf"^{_NOT_YET} (?:(?!the |my |all |these |those )[\w-]+ )?{_PAPERS} from (?=\w)"
+    rf"|\bno (?:{_NOT_YET}|closed|paid|received|resolved) (?=[^\W\d])"  # no approved drawings
+    # Lee to have it released; "was able to have it released" says that it is.
+    rf"|(?<!able )(?<!managed )(?<!got )\bto have (?:it|this|that|them|these) {_NOT_YET}(?!\w)"
+    r"|(?<=\w )(?:ok|okay|approved|accepted|released|paid) first$"  # Dana ok first
+)
 #: Only words that wait: "to" and "for" alone also stand in "email to Lee sent".
 _AWAITED: Final = re.compile(
     r"\b(?:until|till|after|before|when|once|if|pending|wait\w*|hold|needs?|to be)\b"
@@ -325,7 +339,9 @@ _NEGATED: Final = re.compile(
     r"|(?:ca|wo|do|does|did|is|was|are|were|has|have|had|should|could|would)n['\u2019]?t)\b"
 )
 #: Beginnings that turn a word into its opposite.
-_OPPOSITE: Final = ("un", "dis", "in", "im", "ir", "non", "non-")
+_OPPOSITE: Final = tuple(
+    start + dash for start in ("un", "dis", "in", "im", "il", "ir", "non") for dash in ("", "-")
+)
 #: How alike two readings of one free note are.
 _NEAR: Final = 0.8
 #: What a row has one of: writing it again takes the place of what was there.
@@ -441,6 +457,10 @@ _QUESTIONS: Final = {
 UNREAD: Final = ("page_not_read", "ink_not_read")
 #: The ink of such a question is gone: nothing is left to ask.
 _UNREAD_GONE: Final = "unread_ink_gone"
+#: Held words that a later reading no longer finds on their row: `gone` names their note. It
+#: asks nothing itself; the register uses it for an action that is over.
+WORDS_GONE: Final = "held_words_gone"
+_SILENT: Final = (*UNREAD, _UNREAD_GONE, WORDS_GONE)
 _UNREAD_TEXT: Final = "Handwriting that was not read"
 #: A mark lower than this, this near a row that was read, is a dot or a stroke of it.
 _STRAY: Final = 6.0
@@ -471,6 +491,7 @@ def _no_reason_to_wait(text: str) -> bool:
     said = _plain(text)
     if _NO_HOLD.fullmatch(said):
         return True
+    said = _STILL_WAITS.sub("", said)
     over = _OVER.search(said)
     return over is not None and _AWAITED.search(said[: over.start()]) is None
 
@@ -486,6 +507,8 @@ def same_words(one: str, other: str) -> bool:
     """
     words = [set(re.findall(r"[\w'\u2019-]+", _plain(text))) for text in (one, other)]
     only = (words[0] - words[1], words[1] - words[0])
+    if ("without" in words[0]) != ("without" in words[1]):
+        return False
     if any(p + a == b or p + b == a for p in _OPPOSITE for a in only[0] for b in only[1]):
         return False
     numbers = [re.findall(r"\d+", text) for text in (one, other)]
@@ -527,7 +550,8 @@ def interpret(
     """
     edition = str(anchors.binding["operating_date"])
     asked = [note for note in before if note.reason in UNREAD]
-    before = [note for note in before if note.reason not in (*UNREAD, _UNREAD_GONE)]
+    gone = {key: note.key for note in before for key in note.value.get("gone", ())}
+    before = [note for note in before if note.reason not in _SILENT]
 
     def ask(page: int, reason: str, label: str | None = None, item: str | None = None) -> None:
         for old in asked:
@@ -627,6 +651,8 @@ def interpret(
                         key = same[0].key
                     elif again:  # changed since: the same words later are a new change
                         key = _key(key, read_version)
+                while key in gone:  # wiped and written again: a new note
+                    key = _key(key, gone[key])
                 read_now.add(key)
                 notes[key] = Note(
                     key=key,
@@ -842,7 +868,10 @@ def carried(
     spoken = {(note.page, note.label) for note in now if not note.free}
     kept = []
     for note in before:
-        if note.key in keys or note.reason in (*UNREAD, _UNREAD_GONE):
+        if note.reason == WORDS_GONE:
+            kept.append(note)  # so that the same words, written again, are a new note
+            continue
+        if note.key in keys or note.reason in _SILENT:
             continue
         rows = anchors.on(note.page)
         still = (
@@ -865,14 +894,18 @@ def erased(
     pages: Sequence[int],
     available_at: str,
 ) -> tuple[Note, ...]:
-    """Notes of the same pages that are gone: a question, never a change of mind by itself."""
+    """Notes of the same pages that are gone: a question, never a change of mind by itself.
+
+    Of held words, which are a question already, it is only noted that they are gone; and only
+    where the row is known to have changed."""
     there = {(note.page, note.label, _plain(note.text)) for note in now}
     # A new date or hold on the row takes the place of the old one.
     replaced = {(n.page, n.label, n.directive) for n in now if n.directive in _REPLACED}
     kept = {note.value.get("key") for note in now}
+    kept |= {key for note in now for key in note.value.get("settles", ())}
     gone = []
     for note in before:
-        if note.page not in pages or note.status == "held":
+        if note.page not in pages or note.reason in _SILENT:
             continue
         if (note.page, note.label, _plain(note.text)) in there or note.key in kept:
             continue
@@ -881,6 +914,21 @@ def erased(
         rows = [row for row in anchors.on(note.page) if row.label == note.label]
         if rows and not note.free and _read_already(rows, note.label, fresh.get(note.page)):
             continue  # nothing changed on that row: only this reading left it out
+        if note.status == "held":
+            if rows and not note.free and fresh.get(note.page) is not None:
+                gone.append(
+                    replace(
+                        note,
+                        key=_key(note.key, "gone"),
+                        reason=WORDS_GONE,
+                        question="",
+                        observed_at=available_at,
+                        available_at=available_at,
+                        read_version=note.read_version + 1,
+                        value={"gone": [note.key]},
+                    )
+                )
+            continue
         gone.append(
             Note(
                 # The reading it was last in: written again and wiped again is asked again.
@@ -898,7 +946,7 @@ def erased(
                 observed_at=available_at,
                 available_at=available_at,
                 read_version=note.read_version + 1,
-                value={"key": note.key},
+                value={"key": note.key, "was": note.directive},
                 free=note.free,
             )
         )

@@ -1645,6 +1645,17 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             ).scalars()
         )
 
+    def text_snapshots(self, principal_id: str, message_ids: Sequence[str]) -> Mapping[str, str]:
+        if not message_ids:
+            return {}
+        messages = communication_messages
+        rows = self._connection.execute(
+            select(messages.c.message_id, messages.c.text_snapshot_id).where(
+                _mine(messages, principal_id), messages.c.message_id.in_(message_ids)
+            )
+        )
+        return {row.message_id: row.text_snapshot_id for row in rows}
+
     def count_text_replaced(
         self,
         principal_id: str,

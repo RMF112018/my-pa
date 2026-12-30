@@ -75,6 +75,16 @@ def test_nothing_else_ever_does(basis: Basis) -> None:
         ({"limit": Decimal(5000)}, {}, Standing.LIMIT_UNKNOWN),
         ({}, {"amount": Decimal(1)}, Standing.LIMIT_NOT_STATED),
         ({"unlimited": True}, {"amount": Decimal(10**9)}, Standing.AUTHORIZED),
+        # Said both ways, the stated limit holds.
+        *(
+            ({"unlimited": True, "limit": Decimal(5000)}, amount, expected)
+            for amount, expected in (
+                ({"amount": Decimal(5001)}, Standing.OVER_LIMIT),
+                ({"amount": Decimal(5000)}, Standing.AUTHORIZED),
+                ({}, Standing.LIMIT_UNKNOWN),
+            )
+        ),
+        ({"unlimited": True}, {}, Standing.AUTHORIZED),
         ({"in_force_from": None}, {}, Standing.START_NOT_STATED),
         ({}, {"act": "sign the agreement"}, Standing.NOT_VERIFIED),
         ({"project": "North Pier"}, {}, Standing.NOT_VERIFIED),

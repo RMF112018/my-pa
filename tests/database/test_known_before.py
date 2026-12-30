@@ -558,6 +558,114 @@ def test_a_moved_notebook_does_not_stay_pending_under_its_old_path(world: World)
     assert _pending(world, meeting, [old, elsewhere], _AFTER) == 1
 
 
+def test_a_copy_written_anew_does_not_hide_the_ink_of_the_first_notebook(world: World) -> None:
+    """REVIEW-R04 Q1: what a path held once hides nothing when it holds other ink now."""
+    meeting = world.meeting()
+    first = _read_of(world, meeting, "pending")
+    copy = {"remote_path": "/Synthetic/two", "document_id": "another-document"}
+    copied = _second(world, meeting, "stale", **copy)
+    later = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    anew = {"read_id": "nbrd_aaaa0003aaaa0003", "version": 2, "ink_set_sha256": "c" * 64}
+    anew |= {"created_at": later, "updated_at": later}
+    end = "2026-12-08T00:00:00Z"
+    for status, left in (("appended", 1), ("pending", 2)):
+        rows = [first, copied, _second(world, meeting, status, **copy) | anew]
+        assert _pending(world, meeting, rows, end) == left
+        assert _pending(world, meeting, rows, _AFTER) == 1  # the copy still held the same ink
+    # Moved, not copied: the newest reading under the new path is of the same document.
+    moved = {"remote_path": "/Synthetic/two"}
+    rows = [first, _second(world, meeting, "stale", **moved)]
+    rows.append(_second(world, meeting, "appended", **moved) | anew)
+    assert _pending(world, meeting, rows, end) == 0
+    # A third notebook read more often says nothing about the one that was moved.
+    third = {"remote_path": "/Synthetic/three", "document_id": "a-third-document"}
+    rows = [first, _second(world, meeting, "pending", **moved)]
+    rows.append(_second(world, meeting, "appended", **third) | anew | {"version": 5})
+    assert _pending(world, meeting, rows, end) == 1
+    # The copy's ink was added before it was replaced: it is in the notes.
+    added = _second(world, meeting, "appended", **copy) | {"status": "stale"}
+    rows = [first, added, _second(world, meeting, "appended", **copy) | anew]
+    assert _pending(world, meeting, rows, end) == 0
+    # Another owner's reading of that path is not the newest of mine.
+    theirs = _second(world, meeting, "pending", **copy) | anew
+    theirs |= {"principal_id": "prn_" + "0" * 32}
+    assert _pending(world, meeting, [first, copied, theirs], end) == 1
+
+
+def test_a_document_added_under_its_new_path_leaves_nothing_pending_behind(world: World) -> None:
+    """REVIEW-R05 R1: also when that path was given a new document since."""
+    meeting = world.meeting()
+    first = _read_of(world, meeting, "pending")
+    moved = {"remote_path": "/Synthetic/two", "ink_set_sha256": "b" * 64}
+    rebuilt = moved | {"read_id": "nbrd_aaaa0003aaaa0003", "version": 2}
+    rebuilt |= {"document_id": "a-rebuilt-document", "ink_set_sha256": "c" * 64}
+    later = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    rebuilt |= {"created_at": later, "updated_at": later}
+    last = _second(world, meeting, "appended", **moved) | rebuilt
+    end = "2026-12-08T00:00:00Z"
+    added = _second(world, meeting, "appended", **moved) | {"status": "stale"}
+    assert _pending(world, meeting, [first, added, last], end) == 0
+    # Not added, nobody can tell that its ink went on: it is counted.
+    unread = _second(world, meeting, "stale", **moved)
+    assert _pending(world, meeting, [first, unread, last], end) == 1
+    # An earlier reading of the document says nothing about ink that came after it.
+    early = datetime(2026, 12, 3, 15, tzinfo=UTC)
+    before = added | {"created_at": early, "updated_at": early}
+    assert _pending(world, meeting, [first, before, last], end) == 1
+    # Nor does one of another document, another Meeting's or another owner's.
+    for other in (
+        {"document_id": "another-document"},
+        {"meeting_id": world.meeting()},
+        {"principal_id": "prn_" + "0" * 32},
+    ):
+        assert _pending(world, meeting, [first, added | other, last], end) == 1, other
+
+
+def test_a_reading_at_the_instant_is_not_yet_the_newest_of_its_path(world: World) -> None:
+    """REVIEW-R05 R4: at the instant it is not known; a microsecond before, it is."""
+    meeting = world.meeting()
+    copy = {"remote_path": "/Synthetic/two", "document_id": "another-document"}
+    at = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    anew = {"read_id": "nbrd_aaaa0003aaaa0003", "version": 2, "ink_set_sha256": "c" * 64}
+    rows = [_read_of(world, meeting, "pending"), _second(world, meeting, "stale", **copy)]
+    rows.append(_second(world, meeting, "pending", **copy) | anew)
+    rows[-1] |= {"created_at": at, "updated_at": at}
+    for moment, left in (
+        ("2026-12-07T14:59:59.999999Z", 1),
+        ("2026-12-07T15:00:00Z", 1),
+        ("2026-12-07T15:00:00.000001Z", 2),
+    ):
+        assert _pending(world, meeting, rows, moment) == left, moment
+
+
+def test_two_readings_of_one_path_never_hide_each_other(world: World) -> None:
+    """REVIEW-R04 Q1: the later version may have the earlier time when a clock was set back."""
+    meeting = world.meeting()
+    first = _second(world, meeting, "stale")
+    second = _read_of(world, meeting, "pending") | {"read_id": "nbrd_aaaa0003aaaa0003"}
+    assert first["created_at"] > second["created_at"]
+    assert _pending(world, meeting, [first, second | {"version": 2}], _AFTER) == 1
+
+
+def test_the_text_of_another_owners_message_is_not_looked_up(mail: Mail) -> None:
+    """REVIEW-R04 Q5."""
+    mail.put("a", _file([_record(1), _record(2)]))
+    with mail.scene.engine.connect() as connection:
+        rows = connection.execute(
+            select(
+                communication_messages.c.principal_id,
+                communication_messages.c.message_id,
+                communication_messages.c.text_snapshot_id,
+            )
+        ).all()
+        assert rows
+        found = SqlCommunicationsRepository(connection).text_snapshots
+        ids = [row.message_id for row in rows]
+        mine = rows[0].principal_id
+        assert found(mine, ids) == {row.message_id: row.text_snapshot_id for row in rows}
+        assert found("prn_" + "0" * 32, ids) == {}
+
+
 def _read_of(world: World, meeting: str, status: str) -> dict[str, Any]:
     at = datetime(2026, 12, 4, 15, tzinfo=UTC)
     read: dict[str, Any] = {

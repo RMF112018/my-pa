@@ -95,9 +95,11 @@ transcript are the newest versions stored strictly before it, and each Meeting a
 `availability`: its state (`ready`, `notes_only`, `transcript_only`, `after_cutoff`,
 `handwriting_pending`, `cancelled`, `not_ended`, `nothing_recorded`), how many later
 versions there are and how many notebooks whose newest handwriting is not in the notes, and
-who can supply what is missing. A notebook that was moved, or uploaded again with the same ink,
-counts once, by its newest reading; ink that is in the notes from one path is not pending under
-another. Where neither the document nor the ink is the same, the two paths count each. An empty record
+who can supply what is missing. Of one path only the newest reading counts. An older path is not
+counted beside a newer one whose newest reading is of the same document or has the same ink, nor
+once that ink, or a later reading of the same document, is in the notes. Otherwise the paths count
+each: also a notebook uploaded again as a new document and then written on, although its first ink
+is in both. Then the count can stay too high, never too low. An empty record
 never says that a Meeting was not held. A Meeting stores no earlier schedule:
 `schedule.as_known` is `false` when its row changed at or after the instant.
 

@@ -288,16 +288,23 @@ _OVER: Final = re.compile(
 _NOT_YET: Final = r"(?:approved|accepted|completed?|released|finished)"
 _PAPERS: Final = (
     r"(?:drawing|plan|submittal|rfi|sketch|detail|design|spec|specification|permit|quote|proposal"
-    r"|schedule|sample|contract|report|calculation|calc|change order)s?"
+    r"|schedule|sample|contract|report|calculation|calc|change order|invoice)s?"
 )
-#: Phrases that wait although they hold such a word. Any other wording is asked about.
+#: The end of the note, or a day it is wanted by: "from Lee arrived" is no reason to wait.
+_ENDS: Final = rf"(?=(?:,? (?:by|before) (?:{_WHEN}))?$)"
+#: Phrases that wait although they hold such a word: each is the whole note, or its end. Any
+#: other wording is asked about, also one that may tell what happened ("Lee paid first").
 _STILL_WAITS: Final = re.compile(
     # approved drawings from Lee
-    rf"^{_NOT_YET} (?:(?!the |my |all |these |those )[\w-]+ )?{_PAPERS} from (?=\w)"
-    rf"|\bno (?:{_NOT_YET}|closed|paid|received|resolved) (?=[^\W\d])"  # no approved drawings
-    # Lee to have it released; "was able to have it released" says that it is.
-    rf"|(?<!able )(?<!managed )(?<!got )\bto have (?:it|this|that|them|these) {_NOT_YET}(?!\w)"
-    r"|(?<=\w )(?:ok|okay|approved|accepted|released|paid) first$"  # Dana ok first
+    rf"^approved (?:(?!the |my |all |these |those )[\w-]+ )?{_PAPERS}"
+    rf" from (?:the )?[\w'\u2019-]+{_ENDS}"
+    # no approved drawings, no paid invoice yet
+    rf"|\bno (?:{_NOT_YET}|closed|paid|received|resolved) (?:[\w-]+ )?{_PAPERS}(?: yet)?$"
+    # Lee to have it released; "going to" and "was able to" are the owner's own telling.
+    r"|^(?!(?:going|able|used|glad|happy|managed|got|had) )[\w'\u2019-]+"
+    rf" to have (?:it|this|that|them|these) {_NOT_YET}(?=(?: (?:{_WHEN}))?$|{_ENDS})"
+    # Dana ok first
+    r"|^(?!(?:got|gave|given|had|has|have|was|is|all|it) )[\w'\u2019-]+ (?:ok|okay) first$"
 )
 #: Only words that wait: "to" and "for" alone also stand in "email to Lee sent".
 _AWAITED: Final = re.compile(
@@ -342,6 +349,15 @@ _NEGATED: Final = re.compile(
 _OPPOSITE: Final = tuple(
     start + dash for start in ("un", "dis", "in", "im", "il", "ir", "non") for dash in ("", "-")
 )
+#: The same for "a", which begins too many other words ("across").
+_OPPOSITE_WORDS: Final = tuple(
+    {start + word, word}
+    for word in ("typical", "symmetric", "symmetrical")
+    for start in ("a", "a-")
+)
+#: Such beginnings that are no word by themselves, however they are tied to the next one.
+_APART: Final = re.compile(r"\b(un|dis|il|ir|non)[\s-]{1,3}(?=\w)")
+_DASHES: Final = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"))
 #: How alike two readings of one free note are.
 _NEAR: Final = 0.8
 #: What a row has one of: writing it again takes the place of what was there.
@@ -505,11 +521,14 @@ def same_words(one: str, other: str) -> bool:
 
     A "not" more or less is no letter, nor is "unapproved" for "approved": it says the opposite.
     """
-    words = [set(re.findall(r"[\w'\u2019-]+", _plain(text))) for text in (one, other)]
+    said = [_APART.sub(r"\1", _plain(text).translate(_DASHES)) for text in (one, other)]
+    words = [set(re.findall(r"[\w'\u2019-]+", text)) for text in said]
     only = (words[0] - words[1], words[1] - words[0])
     if ("without" in words[0]) != ("without" in words[1]):
         return False
     if any(p + a == b or p + b == a for p in _OPPOSITE for a in only[0] for b in only[1]):
+        return False
+    if any({a, b} in _OPPOSITE_WORDS for a in only[0] for b in only[1]):
         return False
     numbers = [re.findall(r"\d+", text) for text in (one, other)]
     negated = [len(_NEGATED.findall(_plain(text))) for text in (one, other)]

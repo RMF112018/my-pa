@@ -950,10 +950,19 @@ def test_a_note_and_its_opposite_are_not_the_same_words() -> None:
         ("without", "with"),
         ("with", "without"),
         ("non-compliant", "compliant"),
+        *((f"un{dash}approved", "approved") for dash in ("\u2010", "\u2013", " ", " - ")),
+        ("non compliant", "compliant"),
+        ("in\u2013complete", "complete"),
+        ("atypical", "typical"),
+        ("typical", "a-typical"),
     ):
         assert not same_words(f"RFI 12 is {one} drawings", f"RFI 12 is {other} drawings")
     assert same_words("pour without the pump truck", "pour without the pump truk")
     assert same_words("the under slab drawings", "the undr slab drawings")
+    assert same_words("RFI 12 is un approved", "RFI 12 is unapproved")
+    assert same_words("RFI 12 is un\u2013approved", "RFI 12 is un-approved")
+    assert same_words("run the pipe across the hall", "run the pipe cross the hall")
+    assert same_words("send a typical detail", "send typical detail")
     assert same_words("RFI 12 approved?", "RFI 12 approved")
     assert same_words("RFI No. 12 approved", "RFI No 12 approved")
     (no,) = _notes(_entry("RFI 12 not approved", "1"))
@@ -1348,6 +1357,10 @@ def _all_notes(
                 "Lee to have it released",
                 "Dana ok first",
                 "Dana ok first.",
+                "approved drawings from the architect by Friday",
+                "Lee to have it released by Friday",
+                "Lee to have it released Friday",
+                "no approved shop drawings yet",
             )
         ),
         *(
@@ -1383,6 +1396,17 @@ def _all_notes(
                 "Dana ok",
                 "ok first",
                 "Dana ok first, sent",
+                "completed report from Lee",
+                "Lee paid first",
+                "got ok first",
+                "got it approved first",
+                "going to have it released today",
+                "Lee going to have it released today",
+                "no closed items left",
+                "no approved drawings left",
+                "approved drawings from Lee arrived",
+                "approved drawings from Lee today",
+                "approved drawings from Lee by mail",
             )
         ),
         (_entry("Done", "1", confidence="low"), "unknown", "low_confidence"),

@@ -462,6 +462,7 @@ def _shown(ledger: Ledger, **more: Any) -> str:  # noqa: ANN401
     return json.dumps(made.projection)
 
 
+_BEGINS: Final = "The list of items begins with this day"
 _BOTH: Final = [Finding("m1", "new", ("HB-m",)), Finding("r1", "new", ("HB-r",))]
 
 
@@ -470,7 +471,9 @@ def test_a_day_is_complete_only_when_its_ledger_says_so() -> None:
     seen = [_seen("m1", MEETINGS), _seen("r1", CONTROLS)]
     complete = "all six research lanes, complete"
     first = settle(EMPTY, _plan(EMPTY, seen), _BOTH, day=DAY, expected=EMPTY.digest)
-    assert first.basis == "" and complete in _shown(first)  # nothing to compare the first with
+    shown = _shown(first)
+    # Nothing to compare the first with; nobody can tell it from one begun again.
+    assert first.basis == "" and f"Not complete: {_BEGINS}" in shown and complete not in shown
 
     some = [lane for lane in LANES if lane != MEETINGS]
     short = settle(
@@ -482,7 +485,8 @@ def test_a_day_is_complete_only_when_its_ledger_says_so() -> None:
     start = Ledger("2027-02-01")
     prior = settle(start, _plan(start, seen), _BOTH, day=DAY - _A_DAY, expected=start.digest)
     ledger = settle(prior, _plan(prior, seen), [], day=DAY, expected=prior.digest)
-    assert complete in _shown(ledger, earlier=ledger_document(prior))
+    shown = _shown(ledger, earlier=ledger_document(prior))
+    assert complete in shown and _BEGINS not in shown
     other = replace(prior, lines=prior.lines[:1])  # not the ledger it was made on
     for more in ({}, {"earlier": ledger_document(other)}):
         shown = _shown(ledger, **more)
@@ -516,6 +520,12 @@ def test_a_ledger_begun_afresh_on_a_later_day_was_compared_with_nothing() -> Non
         shown = json.dumps(made.projection)
         assert "The items were not compared with those of the day before." in shown
         assert "all six research lanes, complete" not in shown
+        assert _BEGINS not in shown
+    # No action, and yet no first day: something was dealt with, or put off, before.
+    for more in ({"notes": ["ntf_" + "0" * 24]}, {"next_day": ["HB-A"]}):
+        _, made = _planned(_reported(ledger), DAY, prior=empty_register() | more)
+        shown = json.dumps(made.projection)
+        assert "The items were not compared with those of the day before." in shown
 
 
 _A_DAY: Final = timedelta(days=1)
@@ -529,7 +539,7 @@ def test_the_report_compares_its_ledger_with_the_earlier_one() -> None:
     ]
     ledger = settle(EMPTY, _plan(EMPTY, seen), found, day=DAY, expected=EMPTY.digest)
     _, made = _day(_reported(ledger), earlier=ledger_document(EMPTY))
-    assert "all six research lanes, complete" in json.dumps(made.projection)
+    assert _BEGINS in json.dumps(made.projection)
     lost = ledger_document(replace(ledger, day=EMPTY.day))
     lost["candidates"] = [*lost["candidates"], lost["candidates"][0] | {"candidate": "gone"}]
     with _refused("candidate_dropped at gone"):

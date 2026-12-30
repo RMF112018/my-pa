@@ -88,7 +88,8 @@ class Source:
     instrument: str = ""
     revision: int = 0
     limit: Decimal | None = None
-    #: It says in words that no limit applies. Without that, no `limit` is an unknown one.
+    #: It says in words that no limit applies. Without that, no `limit` is an unknown one;
+    #: with a `limit` as well, the limit holds.
     unlimited: bool = False
     in_force_from: date | None = None
     in_force_to: date | None = None
@@ -143,10 +144,11 @@ def _day_in(source: Source, day: date) -> Standing:
 
 def _allows(source: Source, asked: Question) -> Standing:
     held = _day_in(source, asked.on_day)
-    if held is not Standing.AUTHORIZED or source.unlimited:
+    if held is not Standing.AUTHORIZED:
         return held
     if source.limit is None:
-        return held if asked.amount is None else Standing.LIMIT_NOT_STATED
+        stated = source.unlimited or asked.amount is None
+        return held if stated else Standing.LIMIT_NOT_STATED
     if asked.amount is None:
         return Standing.LIMIT_UNKNOWN
     return Standing.OVER_LIMIT if asked.amount > source.limit else held

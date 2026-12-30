@@ -16,7 +16,8 @@ why they are the same, and a ledger that somebody else has moved on (`expected`)
 
 A candidate nobody sees any more is `not_observed`, never resolved. One whose source came at or
 after the cutoff waits for the next day. One whose arrival nobody knows is read and kept, and
-the ledger says so (owner decision of 2026-12-29); so it does of a lane not read to its end.
+the ledger says so (owner decision of 2026-12-29); so it does of a lane not read to its end, and
+of a candidate read again because nobody knows which of its two versions is the newer.
 """
 
 from __future__ import annotations
@@ -48,10 +49,11 @@ __all__ = [
     "settle",
     "thread_counts",
     "unknown_arrival",
+    "unknown_order",
     "unsettled",
 ]
 
-LEDGER_SCHEMA: Final = "tbr-daily-candidate-ledger/1.0"
+LEDGER_SCHEMA: Final = "tbr-daily-candidate-ledger/1.1"
 
 #: What a reader may find about a candidate.
 _OPEN: Final = ("new", "changed", "still_open")
@@ -114,6 +116,8 @@ class Line:
     #: The last day it was read, and on how many days since it was not reached.
     read_on: str | None = None
     waited: int = 0
+    #: Read then because its version was another one, of which nobody knows whether it is newer.
+    unordered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +141,8 @@ class Work:
 
     #: The ledger it was planned on.
     basis: str
-    #: What to read, and why: `new`, `changed`, `overlap` or `unresolved`.
+    #: What to read, and why: `new`, `changed`, `unordered` (another version, and nobody knows
+    #: which is the newer), `overlap` or `unresolved`.
     read: Mapping[str, str]
     #: As seen now, for every candidate to be read.
     seen: Mapping[str, Seen]
@@ -195,10 +200,13 @@ def plan(
             why = "new"
         elif one.version != line.version:
             # Which of two came first is known only when both arrivals are.
-            if at and line.readable_by and at < _moment(line.readable_by, name):
+            if at is None or line.readable_by is None:
+                why = "unordered"
+            elif at < _moment(line.readable_by, name):
                 older.append(name)
                 continue
-            why = "changed"
+            else:
+                why = "changed"
         elif line.disposition in _UNSETTLED:
             why = "unresolved"
         elif name in overlap:
@@ -314,6 +322,7 @@ def settle(
             one.thread_class,
             seen.due,
             day.isoformat(),
+            unordered=work.read[name] == "unordered",
         )
     for name in work.not_observed:
         if before[name].disposition not in ("resolved", "irrelevant"):
@@ -375,6 +384,14 @@ def unknown_arrival(ledger: Ledger) -> dict[str, int]:
         line.lane
         for line in ledger.lines
         if line.readable_by is None and line.read_on == ledger.day
+    )
+    return dict(sorted(found.items()))
+
+
+def unknown_order(ledger: Ledger) -> dict[str, int]:
+    """Per lane, how many were read again that day as nobody knows which version is newer."""
+    found = Counter(
+        line.lane for line in ledger.lines if line.unordered and line.read_on == ledger.day
     )
     return dict(sorted(found.items()))
 
@@ -482,6 +499,7 @@ def _line(one: object) -> Line:
         or not all(isinstance(each, str) for each in owed)
         or type(waited) is not int
         or waited < 0
+        or type(one["unordered"]) is not bool
     ):
         _refuse("wrong_fields", name)
     if one["readable_by"] is not None:

@@ -38,6 +38,11 @@ class AlertKind(StrEnum):
     #: The register changed after the prep was committed. The prep stays; a refresh is owed.
     REFRESH_DUE = "refresh_due"
     ENROLLMENT_HELD = "enrollment_held"
+    #: Wakes were sent and nobody asked for the job: the mail does not arrive, or what should
+    #: start on it does not.
+    WAKE_UNANSWERED = "wake_unanswered"
+    #: Wakes did not go out at all: the mail server, the login or the password file.
+    WAKE_NOT_SENT = "wake_not_sent"
     #: The new step may not have the Meeting, and the older step is switched off.
     NO_OWNER = "no_owner"
 

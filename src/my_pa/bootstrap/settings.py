@@ -56,6 +56,7 @@ from collections.abc import Mapping
 from datetime import date, time
 from enum import StrEnum
 from itertools import pairwise
+from pathlib import Path
 from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -102,6 +103,7 @@ from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS, parse_self_review_platforms
 from my_pa.domain.meeting.prep_roster import EligibilityRules
+from my_pa.domain.meeting.prep_wake_account import WakeMailAccount
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.project_documents.quiet_windows import (
@@ -1306,6 +1308,20 @@ class Settings(StrictModel):
     prep_dispatch_enabled: bool = False
     #: `MY_PA_PREP_DISPATCH_INTERVAL_SECONDS`: how often it looks.
     prep_dispatch_interval_seconds: int = Field(default=60, ge=30, le=900)
+    #: MPI-DDEP D2: the wake email, env `MY_PA_PREP_WAKE_ENABLED`. Default off. On, each offered
+    #: job sends one small message with a fixed subject and a random word, and nothing else.
+    prep_wake_enabled: bool = False
+    #: `MY_PA_PREP_WAKE_HOST` and `..._PORT`: the submission server; only STARTTLS is spoken.
+    prep_wake_host: str = ""
+    prep_wake_port: int = Field(default=587, ge=1, le=65_535)
+    #: `MY_PA_PREP_WAKE_SENDER` and `..._RECIPIENT`: two different mailboxes. `..._USERNAME`:
+    #: the login; empty, it is the sender. `repr=False`: these are a person's addresses.
+    prep_wake_sender: str = Field(default="", repr=False)
+    prep_wake_recipient: str = Field(default="", repr=False)
+    prep_wake_username: str = Field(default="", repr=False)
+    #: `MY_PA_PREP_WAKE_PASSWORD_FILE`: a file that only this process's user can read. It is
+    #: read for each message. The password itself is never a setting.
+    prep_wake_password_file: str = Field(default="", repr=False)
     #: `MY_PA_PREP_ENROLLED_SERIES_IDS`: the MeetingSeries (`mser_...`, separated by commas)
     #: that the dispatcher prepares and the edition step makes notebooks for. Nothing else is
     #: touched. Empty by default. Never the standup's series.
@@ -2240,6 +2256,7 @@ class Settings(StrictModel):
             raise SettingsError("MY_PA_PREP_ENROLLED_SERIES_IDS must not name the standup's series")
         if self.prep_dispatch_enabled and not enrolled:
             raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED needs MY_PA_PREP_ENROLLED_SERIES_IDS")
+        self._check_prep_wake()
         if not self.notebook_editions_enabled:
             return
         if not self.prep_dispatch_enabled:
@@ -2277,6 +2294,36 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
+
+    def _check_prep_wake(self) -> None:
+        if not self.prep_wake_enabled:
+            return
+        for env, value in (
+            ("MY_PA_PREP_WAKE_HOST", self.prep_wake_host),
+            ("MY_PA_PREP_WAKE_SENDER", self.prep_wake_sender),
+            ("MY_PA_PREP_WAKE_RECIPIENT", self.prep_wake_recipient),
+        ):
+            if not value.strip():
+                raise SettingsError(f"MY_PA_PREP_WAKE_ENABLED needs {env}")
+        if not self.prep_wake_password_file.startswith("/"):
+            raise SettingsError("MY_PA_PREP_WAKE_PASSWORD_FILE must be an absolute path")
+        try:
+            self.prep_wake_account()
+        except ValueError as error:
+            raise SettingsError(
+                f"MY_PA_PREP_WAKE_HOST, _SENDER, _RECIPIENT or _USERNAME: {error}"
+            ) from None
+
+    def prep_wake_account(self) -> WakeMailAccount:
+        """`ValueError`: no such account can wake anybody."""
+        return WakeMailAccount(
+            host=self.prep_wake_host,
+            port=self.prep_wake_port,
+            sender=self.prep_wake_sender,
+            recipient=self.prep_wake_recipient,
+            username=self.prep_wake_username or self.prep_wake_sender,
+            password_file=Path(self.prep_wake_password_file),
+        )
 
     def _check_standup_snapshots(self) -> None:
         """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""

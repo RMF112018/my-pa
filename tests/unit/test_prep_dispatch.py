@@ -27,6 +27,7 @@ from my_pa.application.prep_dispatch import (
     SubmitRefusedError,
     SubmitUncertainError,
     TickReport,
+    wake_again,
 )
 from my_pa.domain.meeting.model import MeetingStatus
 from my_pa.domain.meeting.prep_dispatch import (
@@ -2054,6 +2055,95 @@ def test_a_wake_that_was_not_sent_says_why() -> None:
     world.wakes.broken = WakeNotSentError("login_refused")
     report = world.at(MONDAY_8 - 240 * MINUTE)
     assert Alert(AlertCode.WAKE_FAILED, world.job(1).job_id, "login_refused") in report.alerts
+
+
+def test_offers_made_before_the_wakes_were_switched_on_use_up_none_of_them() -> None:
+    world = World()
+    world.source.put(meeting(1))
+    now = MONDAY_8 - 240 * MINUTE
+    world.service.wake = None
+    for n in range(8):
+        world.at(now + n * 10 * MINUTE)
+    assert (world.job(1).state, world.job(1).wakes) == (JobState.OFFERED, 0)
+    world.restart()
+    for n in range(8, 16):
+        world.at(now + n * 10 * MINUTE)
+    assert len(world.wakes.nonces) == world.policy.max_wakes == 6
+
+
+@pytest.mark.parametrize("later", [True, False])
+def test_an_outage_of_the_mail_uses_up_no_wakes(later: bool) -> None:
+    """Whether the route says so at once or, as the desk does, only at a later turn."""
+    world = World()
+    world.source.put(meeting(1))
+    now, lost = MONDAY_8 - 240 * MINUTE, {}
+    if later:
+        world.service.unsent = lambda: dict.fromkeys(world.wakes.nonces, "server_unreachable")
+    else:
+        world.wakes.broken = WakeNotSentError("server_unreachable")
+    for n in range(9):
+        world.at(now + n * 10 * MINUTE)  # the offer of the turn before lapses in this one
+    job = world.job(1)
+    assert job.wakes == (1 if later else 0)  # of the last one nothing is known yet
+    lost = [event for event in job.events if event.reason == "wake_not_sent:server_unreachable"]
+    assert len(lost) == (8 if later else 9)
+    world.wakes.nonces.clear()
+    world.wakes.broken = False
+    world.service.unsent = dict
+    for n in range(9, 14):
+        world.at(now + n * 10 * MINUTE)
+    assert len(world.wakes.nonces) == 5
+
+
+@pytest.mark.parametrize(
+    "error", [WakeNotSentError("send_unconfirmed", maybe_sent=True), RuntimeError("synthetic")]
+)
+def test_a_wake_that_may_have_gone_out_is_counted(error: Exception) -> None:
+    world = World()
+    world.source.put(meeting(1))
+    world.wakes.broken = error
+    world.at(MONDAY_8 - 240 * MINUTE)
+    assert world.job(1).wakes == 1
+
+
+def test_jobs_that_nobody_answers_keep_no_slot_from_one_that_can_be_woken() -> None:
+    world = World(max_wakes=1)
+    world.source.put(meeting(1), meeting(2), meeting(3))
+    now = MONDAY_8 - 240 * MINUTE
+    first = set(world.at(now).offered)
+    second = set(world.at(now + 10 * MINUTE).offered)
+    every = {world.job(n).job_id for n in (1, 2, 3)}
+    assert len(first) == 2
+    assert every - first <= second
+    assert len(world.wakes.nonces) == 3
+
+
+def test_an_answer_starts_the_count_again() -> None:
+    world = World()
+    world.source.put(meeting(1))
+    now = MONDAY_8 - 240 * MINUTE
+    world.at(now)
+    world.at(now + 10 * MINUTE)
+    assert world.job(1).wakes == 2
+    assert world.service.claim_next() is not None
+    assert world.job(1).wakes == 0
+
+
+def test_an_operator_starts_the_count_of_every_open_offer_again() -> None:
+    world = World(max_wakes=1)
+    world.source.put(meeting(1), meeting(2))
+    now = MONDAY_8 - 240 * MINUTE
+    for n in range(3):
+        world.at(now + n * 10 * MINUTE)
+    assert len(world.wakes.nonces) == 2
+    before = {n: world.job(n) for n in (1, 2)}
+    assert (wake_again(world.ledger, "operator"), wake_again(world.ledger, "operator")) == (2, 0)
+    for n, job in before.items():
+        after = world.job(n)
+        assert (after.state, after.nonce, after.attempt) == (job.state, job.nonce, job.attempt)
+        assert after.events[-1].reason == "released:operator:wake-again"
+    world.at(now + 30 * MINUTE)
+    assert len(world.wakes.nonces) == 4
 
 
 # ------------------------------------------------------- everything at once, at random

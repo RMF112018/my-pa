@@ -23,6 +23,9 @@ rail, a blank notes page, Prep Detail pages, two blank pages), checks it,
 writes a copy to the NAS files workspace, and uploads it to the reMarkable
 cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
 
+**Nothing is sent on a Saturday or Sunday** (New York time; owner, December 30, 2026), also not
+for a Meeting on that day. Only `notebooks deliver`, which a person runs, still does.
+
 * **Skip.** A Meeting with no attendee other than RMF gets no notebook. RMF is
   the owner's address set (`self_from_sent_lane_v3`, WP-SELFADDR).
 * **No prep.** The notebook still goes out, with the spec's fallback text.

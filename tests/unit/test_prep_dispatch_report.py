@@ -161,7 +161,13 @@ def test_a_ledger_in_use_by_a_dispatcher_is_left_as_it_is(state: JobState) -> No
 
 
 @pytest.mark.parametrize(
-    "trace", [{"state": JobState.VERIFIED, "attempt": 1}, {"attempt": 1}, {"wakes": 1}]
+    "trace",
+    [
+        {"state": JobState.VERIFIED, "attempt": 1},
+        {"attempt": 1},
+        {"wakes": 1},
+        {"offered_at": MONDAY_8},
+    ],
 )
 def test_a_job_that_a_dispatcher_ever_touched_is_in_use_too(trace: dict[str, object]) -> None:
     shadow = Shadow()

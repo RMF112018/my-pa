@@ -8,9 +8,11 @@ addresses are under `.example`; no name is resolved and nothing leaves the host.
 from __future__ import annotations
 
 import base64
+import os
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -41,6 +43,7 @@ class FakeMailServer:
 
     certificate: Path
     fault: str = ""
+    ways: str = "PLAIN"
     #: `(inside TLS, line)` for everything the client said.
     said: list[tuple[bool, str]] = field(default_factory=list)
     mailbox: list[str] = field(default_factory=list)
@@ -77,13 +80,16 @@ class FakeMailServer:
             stream.write(text.encode() + b"\r\n")
             stream.flush()
 
+        if self.fault == "mute":
+            stream.readline()  # says nothing and waits, until the client gives up
+            return
         answer("220 fake")
         while raw := stream.readline():
             line = raw.decode().rstrip("\r\n")
             self.said.append((inside, line))
             verb = line.split(" ")[0].upper()
             if verb == "EHLO":
-                offers = "AUTH PLAIN" if inside or self.fault == "no_tls" else "STARTTLS"
+                offers = f"AUTH {self.ways}" if inside or self.fault == "no_tls" else "STARTTLS"
                 answer(f"250-fake\r\n250 {offers}")
             elif verb == "STARTTLS":
                 answer("220 go")
@@ -92,7 +98,11 @@ class FakeMailServer:
                 connection = context.wrap_socket(connection, server_side=True)
                 stream, inside = connection.makefile("rwb"), True
             elif verb == "AUTH":
-                answer("535 no" if self.fault == "login" else "235 yes")
+                if line.upper() == "AUTH LOGIN" or line.upper().startswith("AUTH LOGIN "):
+                    answer("334 UGFzc3dvcmQ6")
+                    self.said.append((inside, stream.readline().decode().strip()))
+                answers = {"login": "535 no", "busy": "454 later"}
+                answer(answers.get(self.fault, "235 yes"))
             elif verb == "RCPT":
                 answer("550 no" if self.fault == "recipient" else "250 ok")
             elif verb == "DATA":
@@ -240,6 +250,72 @@ def test_each_refusal_has_a_fixed_word(
     assert server.mailbox == []
 
 
+def logins(server: FakeMailServer) -> int:
+    return sum(line.upper().startswith("AUTH") for _, line in server.said)
+
+
+def test_a_refused_password_is_tried_once_until_its_file_is_another(
+    server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    server.fault, server.ways = "login", "LOGIN PLAIN CRAM-MD5"
+    assert [refused(emitter) for _ in range(3)] == ["login_refused", "login_paused", "login_paused"]
+    assert logins(server) == 1  # one way of logging in, once
+    server.fault = ""
+    emitter.account.password_file.write_text("synthetic-second")
+    emitter.emit(NONCE)
+    assert (logins(server), len(server.mailbox)) == (2, 1)
+
+
+def test_a_login_that_is_only_put_off_is_tried_again(
+    server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    server.fault = "busy"
+    assert [refused(emitter), refused(emitter)] == ["login_failed", "login_failed"]
+    server.fault = ""
+    emitter.emit(NONCE)
+    assert len(server.mailbox) == 1
+
+
+@pytest.mark.parametrize(("ways", "sent"), [("LOGIN", True), ("XOAUTH2", False)])
+def test_the_login_takes_what_the_server_offers(
+    ways: str, sent: bool, server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    server.ways = ways
+    if sent:
+        emitter.emit(NONCE)
+    else:
+        assert refused(emitter) == "login_failed"
+    assert (len(server.mailbox), logins(server)) == (int(sent), int(sent))
+
+
+def test_only_a_message_that_may_have_gone_out_is_called_so(
+    server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    for fault, maybe in (("silent", True), ("recipient", False)):
+        server.fault = fault
+        with pytest.raises(WakeNotSentError) as caught:
+            emitter.emit(NONCE)
+        assert caught.value.maybe_sent is maybe
+
+
+def test_a_server_that_says_nothing_is_given_up(
+    server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    server.fault = "mute"
+    emitter = replace(emitter, account=replace(emitter.account, timeout_seconds=0.3))
+    began = time.monotonic()
+    assert refused(emitter) == "server_unreachable"
+    assert time.monotonic() - began < 3  # the fake server itself hangs up only after 5
+
+
+def test_a_password_file_of_another_user_is_refused(
+    server: FakeMailServer, emitter: SmtpWakeEmitter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    assert refused(emitter) == "password_file_of_another_user"
+    assert server.said == []
+
+
 def test_a_server_that_is_not_there(server: FakeMailServer, emitter: SmtpWakeEmitter) -> None:
     server.stop()
     assert refused(emitter) == "server_unreachable"
@@ -296,6 +372,8 @@ def test_a_changed_password_is_used_without_a_restart(
         ("worker@mailbox.example", "Worker@Mailbox.example"),
         ("worker+wake@mailbox.example", "worker@mailbox.example"),
         ("a.b.c@gmail.com", "abc+x@googlemail.com"),
+        ("one@icloud.com", "one+x@me.com"),
+        ("one@mac.com", "one@icloud.com"),
         ("two@a.example, three@a.example", "worker@mailbox.example"),
         ("Name <wake@sender.example>", "worker@mailbox.example"),
         ("wake@sender.example\nBcc: x@y.example", "worker@mailbox.example"),
@@ -308,7 +386,18 @@ def test_the_account_must_be_another_single_mailbox(
         replace(emitter.account, sender=sender, recipient=recipient)
 
 
-@pytest.mark.parametrize("changes", [{"host": " "}, {"username": ""}, {"timeout_seconds": 31}])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"host": " "},
+        {"host": "mail.example:587"},
+        {"host": "mail..example"},
+        {"host": "m\u00e4il.example"},
+        {"port": 0},
+        {"username": ""},
+        {"timeout_seconds": 31},
+    ],
+)
 def test_an_unusable_account_is_refused(
     changes: dict[str, object], emitter: SmtpWakeEmitter
 ) -> None:

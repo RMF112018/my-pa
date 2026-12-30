@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from my_pa.application import meeting_notebook_editions
 from my_pa.application.meeting_notebook_editions import (
     EditionSettings,
     MeetingNotebookEditions,
@@ -539,13 +540,15 @@ def test_n04_a_moved_or_retitled_meeting_keeps_its_one_notebook(newer: Occurrenc
     assert "sent_before_the_meeting_changed" in world.status()["alerts"]  # type: ignore[operator]
 
 
-def test_n04_two_meetings_of_one_name_get_two_notebooks() -> None:
+def test_n04_two_meetings_of_one_name_get_two_notebooks(monkeypatch: pytest.MonkeyPatch) -> None:
     world = World()
     world.store.put(occurrence(1), occurrence(2))
     assert world.tick() == {"confirmed": 2}
     paths = {row.remote_path for row in world.store.rows.values()}
     assert (len(paths), set(world.cloud.docs)) == (2, paths)
-    # The hour that comes twice when the clocks go back.
+    # The hour that comes twice when the clocks go back. It is on a Sunday, when nothing is
+    # sent; the names must be told apart all the same.
+    monkeypatch.setattr(meeting_notebook_editions, "is_weekend", lambda _: False)
     first = datetime(2027, 11, 7, 5, 30, tzinfo=UTC)
     autumn = World(first - 60 * MINUTE)
     autumn.store.put(occurrence(1, first), occurrence(2, first + 60 * MINUTE))
@@ -1755,3 +1758,31 @@ def test_another_title_is_not_called_verified() -> None:
 def test_only_a_section_named_sources_is_left_out(before: str) -> None:
     old, new = "Crane\n$50k\n\nBode\n$60k\n", "Crane\n$60k\n\nBode\n$50k\n"
     assert compare_preps(before + old, before + new).unproven
+
+
+# ------------------------------------------------------------------- no weekend
+
+
+@pytest.mark.parametrize("day", [16, 17])
+def test_nothing_is_sent_on_a_weekend(day: int) -> None:
+    start = datetime(2027, 1, day, 9, 0, tzinfo=ET).astimezone(UTC)
+    world = World(start - 150 * MINUTE)
+    world.store.put(occurrence(start=start))
+    assert world.tick() == {}
+    # It is held back on purpose: no alert at any time, up to the start and after it.
+    for _ in range(4):
+        assert world.tick(40 * MINUTE) == {}
+        assert world.service.run().alerts == ()
+        assert (world.status()["alerts"], world.cloud.calls) == ([], [])
+    assert world.status()["meeting"]["gets_a_notebook"] is False  # type: ignore[index]
+
+
+def test_what_was_sent_before_a_weekend_is_still_looked_after() -> None:
+    start = datetime(2027, 1, 16, 1, 0, tzinfo=ET).astimezone(UTC)
+    world = World(start - 150 * MINUTE)  # Friday, 10:30 p.m.
+    world.store.put(occurrence(start=start))
+    world.cloud.before_create = lambda: setattr(world.cloud, "find_error", "rmapi_error")
+    assert world.tick() == {"uncertain": 1}
+    world.cloud.find_error = None
+    assert world.tick(95 * MINUTE) == {"confirmed": 1}  # Saturday
+    assert len(world.cloud.calls) == 1

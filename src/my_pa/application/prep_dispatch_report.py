@@ -475,7 +475,7 @@ class PrepDispatchReport(RosterPlanner):
 
 
 def _own(job: PrepJob) -> PrepJob:
-    if job.state not in _REPORT_STATES or job.attempt or job.wakes:
+    if job.state not in _REPORT_STATES or job.attempt or job.wakes or job.offered_at:
         raise LedgerInUseError
     return job
 

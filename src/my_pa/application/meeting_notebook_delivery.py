@@ -115,6 +115,7 @@ from my_pa.domain.meeting.notebook import (
     NotebookLayout,
     NotebookMeeting,
     build_regular_notebook,
+    is_weekend,
 )
 from my_pa.domain.meeting.notebook_enriched import (
     CODES_VERSION,
@@ -379,6 +380,8 @@ class MeetingNotebookDelivery:
         self._circuit_open_until = None
         deadline = started + self._settings.tick_budget.total_seconds()
         now = self._clock()
+        if is_weekend(now):
+            return NotebookRunReport(due=0, counts={})
         with self._unit_of_work() as unit:
             due = unit.meeting_notebooks.due_meetings(
                 principal_id,

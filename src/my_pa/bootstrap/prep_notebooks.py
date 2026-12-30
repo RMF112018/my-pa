@@ -3,7 +3,7 @@
 `compose_prep_notebooks` is the only place in the product that puts these parts together, and
 only the `cycles` plane calls it (`prep_notebook_steps` in `apps/worker.py`). With both switches
 off it is not called at all. `python -m my_pa.bootstrap.prep_notebooks status` lists, for an
-operator, what is held and who has not been told.
+operator, what is held and who has not been told; `wake-test` sends one wake email.
 
 **What the product supplies today** (`PrepPorts()`, which is what the worker passes):
 
@@ -15,7 +15,7 @@ operator, what is held and who has not been told.
 | Notebook cloud | `EditionRmapi`, needs the upload rule | without it: held, `upload_rule_not_set` |
 | Series | those that passed their check (`prep_ownership`) | the older step keeps the others |
 | Notice sink | the inbox in PostgreSQL (`prep_watch`) | received there; nothing leaves My PA |
-| Wake | none | nobody is woken |
+| Wake | an email (`prep_wake_mail`), off by default | without it nobody is woken |
 | Research (controller, reader, book, queue) | none | there is no worker and no hand-over |
 
 `stored_research` makes the research ports from the stores of migration `f0b7d24c8e16`. The
@@ -59,11 +59,13 @@ from my_pa.application.meeting_notebook_editions import (
 )
 from my_pa.application.notebook_notices import NotebookNotices, NoticeSink
 from my_pa.application.prep_dispatch import (
+    AlertCode,
     CommitLock,
     NativePrep,
     PrepDispatch,
     TickReport,
     WakeEmitter,
+    wake_again,
 )
 from my_pa.application.prep_handover import (
     BriefDesk,
@@ -80,6 +82,7 @@ from my_pa.application.prep_notebook_link import (
     refresh_check,
 )
 from my_pa.application.prep_service import PrepWorker, ResearchQueue, WorkerRuns
+from my_pa.application.prep_wake import WakeDesk
 from my_pa.application.prep_write import prep_writer
 from my_pa.application.research_admission import Authority
 from my_pa.application.research_stores import StoredBook, StoredReader
@@ -91,7 +94,7 @@ from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.notebook_binding import LayoutIdentity
 from my_pa.domain.meeting.notebook_edition import EditionPolicy, Occurrence
-from my_pa.domain.meeting.prep_dispatch import PrepDispatchPolicy, PrepJob
+from my_pa.domain.meeting.prep_dispatch import PrepDispatchPolicy, PrepJob, WakeNotSentError
 from my_pa.domain.meeting.prep_roster import Ownership
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
@@ -120,6 +123,7 @@ from my_pa.infrastructure.persistence.prep_watch import (
     SqlUploadAttempts,
 )
 from my_pa.infrastructure.persistence.prep_writes import SqlPrepCommitLock, SqlPrepReceipts
+from my_pa.infrastructure.prep_wake_mail import SmtpWakeEmitter
 
 __all__ = [
     "NOTEBOOK_NOTICES_LOCK_KEY",
@@ -205,6 +209,8 @@ class PrepNotebooks:
     owned: Callable[[], Ownership]
     #: One for each piece of research that may run at a time. None without the research side.
     workers: tuple[PrepWorker, ...] = ()
+    #: What sends the wakes. `None`: nothing does, or a test gave its own.
+    desk: WakeDesk | None = None
 
     def look_again(self) -> None:
         """Before each turn: a check can end, and be made again, while the process runs."""
@@ -252,6 +258,8 @@ def compose_prep_notebooks(
         return ownership(settings, engine, principal_id, ports.clock())
 
     enrolled = owned()
+    policy = ports.policy or PrepDispatchPolicy()
+    desk = None if ports.wake is not None else _wake_desk(settings, policy, log)
     receipts = SqlPrepReceipts(engine, principal_id)
     units = ingest_unit_of_work(engine)
     writer = prep_writer(units, principal_id, SqlNativePrep(engine, principal_id))
@@ -269,8 +277,9 @@ def compose_prep_notebooks(
             enrolled_series_ids=enrolled.series,
             begun_meeting_ids=enrolled.begun,
         ),
-        policy=ports.policy or PrepDispatchPolicy(),
-        wake=ports.wake,
+        policy=policy,
+        wake=ports.wake or desk,
+        **({} if desk is None else {"unsent": desk.unsent}),
         head_must_be_checked=True,
     )
     store = ports.store or SqlEditionStore(engine, principal_id, owned)
@@ -329,7 +338,7 @@ def compose_prep_notebooks(
     if ports.research is not None and handover is not None:
         side = ports.research
         if side.runs is not None and side.queue is not None:
-            slots = (ports.policy or PrepDispatchPolicy()).research_slots
+            slots = policy.research_slots
             workers = tuple(
                 PrepWorker(
                     name=f"{ports.worker}-{n}",
@@ -347,7 +356,17 @@ def compose_prep_notebooks(
             )
     beat = SqlHeartbeats(engine, principal_id).beat
     return PrepNotebooks(
-        dispatch, ledger, editions, store, notices, handover, ports.clock, beat, owned, workers
+        dispatch,
+        ledger,
+        editions,
+        store,
+        notices,
+        handover,
+        ports.clock,
+        beat,
+        owned,
+        workers,
+        desk,
     )
 
 
@@ -403,6 +422,41 @@ def _nas(settings: Settings, engine: Engine) -> WorkspaceCopies:
     return WorkspaceCopies(files, locked)
 
 
+def wake_mail(settings: Settings) -> SmtpWakeEmitter:
+    """The sender that the settings describe. `ValueError`: no such account can wake anybody."""
+    return SmtpWakeEmitter(settings.prep_wake_account())
+
+
+def _wake_desk(settings: Settings, policy: PrepDispatchPolicy, log: Log) -> WakeDesk | None:
+    if not settings.prep_wake_enabled:
+        return None
+    try:
+        return WakeDesk(wake_mail(settings), policy.offer_ttl)
+    except ValueError:
+        # The jobs are offered all the same, and the watchdog says that nobody answers.
+        log({"event": "prep_wake.disabled", "reason": "account_refused"})
+        return None
+
+
+def _wake_test(settings: Settings) -> int:
+    """One wake without a job, for an operator. Its word is on no offer, so it grants nothing."""
+    word = secrets.token_urlsafe(32)
+    try:
+        if not settings.prep_wake_enabled:
+            raise WakeNotSentError("switched_off")
+        wake_mail(settings).emit(word)
+    except WakeNotSentError as error:
+        # `null`: it may have gone out all the same, and the mailbox tells.
+        said = {"sent": None, "word": word} if error.maybe_sent else {"sent": False}
+        print(json.dumps({**said, "reason": error.reason}), flush=True)
+        return 1
+    except ValueError:
+        print(json.dumps({"sent": False, "reason": "account_refused"}), flush=True)
+        return 1
+    print(json.dumps({"sent": True, "word": word}), flush=True)
+    return 0
+
+
 def _provider(
     settings: Settings, store: EditionStore, engine: Engine, principal_id: str
 ) -> EditionRmapi:
@@ -426,14 +480,20 @@ def _provider(
 def dispatch_counts(report: TickReport) -> dict[str, object]:
     """Counts and closed codes: no Meeting, title or person."""
     alerts: dict[str, int] = {}
+    silent: dict[str, int] = {}
     for alert in report.alerts:
         alerts[alert.code.value] = alerts.get(alert.code.value, 0) + 1
+        if alert.code is AlertCode.WAKE_FAILED:
+            why = alert.detail or "failed"
+            silent[why] = silent.get(why, 0) + 1
     return {
         "roster_read": report.roster is not None,
         "dispositions": {k.value: n for k, n in sorted(report.dispositions.items()) if n},
         "open": report.open_jobs,
         "waiting": report.waiting,
         "offered": len(report.offered),
+        # Offers of this turn that woke nobody, and why.
+        "not_woken": dict(sorted(silent.items())),
         "alerts": alerts,
     }
 
@@ -460,15 +520,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="prep_notebooks", description=(__doc__ or "").split("\n")[0]
     )
-    parser.add_argument("command", choices=("status",))
-    parser.parse_args(argv)
+    parser.add_argument("command", choices=("status", "wake-test", "wake-again"))
+    command = parser.parse_args(argv).command
     try:
         settings = load_settings()
     except SettingsError:
         print(json.dumps({"refused": "settings"}), flush=True)
         return 1
+    if command == "wake-test":
+        return _wake_test(settings)
     principal, now = local_principal().principal_id, utc_now()
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
+    if command == "wake-again":
+        try:
+            ledger = SqlPrepJobLedger(engine, principal, Provenance.DISPATCH)
+            print(json.dumps({"woken_again": wake_again(ledger, "operator")}), flush=True)
+        except Exception:
+            print(json.dumps({"refused": "run_failed"}), flush=True)
+            return 1
+        finally:
+            engine.dispose()
+        return 0
     try:
         # Read whatever the switches say: what is held stays visible after a switch-off.
         store = SqlEditionStore(engine, principal)
@@ -497,6 +569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         engine.dispose()
     document = {
         "dispatch_enabled": settings.prep_dispatch_enabled,
+        "wake_enabled": settings.prep_wake_enabled,
         "editions_enabled": settings.notebook_editions_enabled,
         "enrolled_series": len(settings.prep_enrolled_series()),
         # Why this login could not be the worker's. The product composes no research side at all.

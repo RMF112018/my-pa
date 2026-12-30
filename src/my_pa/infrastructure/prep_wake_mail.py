@@ -5,12 +5,14 @@ or count is in the message, and the word grants nothing: it lets the dispatcher
 tell a genuine wake from any other mail. A lost, late or repeated message is
 harmless, because the offer stands in the ledger and is claimed there once.
 
-Nothing composes this yet. It needs an account that is not the mailbox it writes
-to: a message a mailbox sent to itself did not start the worker (D1, 12/26/26).
+`bootstrap.prep_notebooks` composes it, behind `MY_PA_PREP_WAKE_ENABLED`.
+It needs an account that is not the mailbox it writes to: a message a mailbox
+sent to itself did not start the worker (D1, 12/26/26).
 """
 
 from __future__ import annotations
 
+import os
 import re
 import smtplib
 import ssl
@@ -20,64 +22,41 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
-from pathlib import Path
 from typing import Final
 
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
+from my_pa.domain.meeting.prep_wake_account import WakeMailAccount
 
 __all__ = ["WAKE_SUBJECT", "SmtpWakeEmitter", "WakeMailAccount"]
 
 WAKE_SUBJECT: Final = "MYPA-PREP-WAKE"
-_ADDRESS: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 _NONCE: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _MAX_PASSWORD_BYTES: Final = 1024
 
 
-def _mailbox(address: str) -> str:
-    """The mailbox an address delivers to, so that an alias does not pass as another."""
-    local, _, domain = address.lower().partition("@")
-    local = local.partition("+")[0]
-    if domain in ("gmail.com", "googlemail.com"):
-        return f"{local.replace('.', '')}@gmail.com"
-    return f"{local}@{domain}"
-
-
-@dataclass(frozen=True, slots=True)
-class WakeMailAccount:
-    """Where to send from and to. The password is a file, read for each message."""
-
-    host: str
-    sender: str
-    recipient: str
-    username: str
-    password_file: Path
-    port: int = 587
-    timeout_seconds: float = 10.0
-
-    def __post_init__(self) -> None:
-        if not all(_ADDRESS.fullmatch(a) for a in (self.sender, self.recipient)):
-            raise ValueError("the wake mail needs one plain address on each side")
-        if _mailbox(self.sender) == _mailbox(self.recipient):
-            raise ValueError("a mailbox that writes to itself does not wake the worker")
-        if not self.host.strip() or not self.username.strip():
-            raise ValueError("the wake mail needs a host and a user name")
-        if not 0 < self.timeout_seconds <= 30:
-            raise ValueError("the wake mail runs inside a tick: at most 30 seconds per step")
-
-
 @dataclass(frozen=True, slots=True)
 class SmtpWakeEmitter:
-    """`WakeEmitter` over mail submission. The password is sent only inside verified TLS."""
+    """`WakeEmitter` over mail submission. The password is sent only inside verified TLS.
+
+    A refused password is not tried again until its file is another one: a mail provider can lock
+    an account after some wrong logins.
+    """
 
     account: WakeMailAccount
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     tls: Callable[[], ssl.SSLContext] = field(default=ssl.create_default_context)
+    #: The password file whose login was refused last; empty after none.
+    _refused: list[tuple[int, int, int]] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
 
     def emit(self, nonce: str) -> None:
         if not _NONCE.fullmatch(nonce):
             raise WakeNotSentError("nonce_refused")
         message = self._message(nonce)
-        password = self._password()
+        password, which = self._password()
+        if which in self._refused:
+            raise WakeNotSentError("login_paused")
         account = self.account
         try:
             # The fixed local name keeps the name of this machine out of the message.
@@ -91,6 +70,10 @@ class SmtpWakeEmitter:
             raise WakeNotSentError("server_unreachable") from None
         try:
             self._send(client, message, password)
+        except WakeNotSentError as error:
+            if error.reason == "login_refused":
+                self._refused[:] = [which]
+            raise
         finally:
             # Not `quit`: its answer could turn an accepted message into a failure.
             client.close()
@@ -101,9 +84,11 @@ class SmtpWakeEmitter:
         except (OSError, smtplib.SMTPException):
             raise WakeNotSentError("no_verified_tls") from None
         try:
-            client.login(self.account.username, password)
-        except smtplib.SMTPAuthenticationError:
-            raise WakeNotSentError("login_refused") from None
+            self._login(client, password)
+        except smtplib.SMTPAuthenticationError as error:
+            # 4xx is "not now" and says nothing about the password.
+            refused = error.smtp_code >= 500
+            raise WakeNotSentError("login_refused" if refused else "login_failed") from None
         except (OSError, smtplib.SMTPException, UnicodeError):
             raise WakeNotSentError("login_failed") from None
         try:
@@ -112,7 +97,19 @@ class SmtpWakeEmitter:
             raise WakeNotSentError("message_refused") from None
         except (OSError, smtplib.SMTPException):
             # It may have gone out. A second one would do no harm.
-            raise WakeNotSentError("send_unconfirmed") from None
+            raise WakeNotSentError("send_unconfirmed", maybe_sent=True) from None
+
+    def _login(self, client: smtplib.SMTP, password: str) -> None:
+        """One way only. `SMTP.login` tries each one offered: two wrong logins for one wake."""
+        client.ehlo_or_helo_if_needed()
+        offered = client.esmtp_features.get("auth", "").upper().split()
+        client.user, client.password = self.account.username, password
+        if "PLAIN" in offered:
+            client.auth("PLAIN", client.auth_plain)
+        elif "LOGIN" in offered:
+            client.auth("LOGIN", client.auth_login)
+        else:
+            raise WakeNotSentError("login_failed")
 
     def _message(self, nonce: str) -> EmailMessage:
         message = EmailMessage()
@@ -124,12 +121,15 @@ class SmtpWakeEmitter:
         message.set_content(f"wake={nonce}\n")
         return message
 
-    def _password(self) -> str:
+    def _password(self) -> tuple[str, tuple[int, int, int]]:
         path = self.account.password_file
         try:
             status = path.lstat()
             if not stat.S_ISREG(status.st_mode) or status.st_mode & 0o077:
                 raise WakeNotSentError("password_file_not_private")
+            if status.st_uid != os.geteuid():
+                # An operator's own login could read a file that the worker cannot.
+                raise WakeNotSentError("password_file_of_another_user")
             if not 0 < status.st_size <= _MAX_PASSWORD_BYTES:
                 raise WakeNotSentError("password_file_unusable")
             password = path.read_text(encoding="ascii").strip()
@@ -137,4 +137,4 @@ class SmtpWakeEmitter:
             raise WakeNotSentError("password_file_unusable") from None
         if not password:
             raise WakeNotSentError("password_file_unusable")
-        return password
+        return password, (status.st_ino, status.st_mtime_ns, status.st_size)

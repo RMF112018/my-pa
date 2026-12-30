@@ -198,6 +198,7 @@ def compose_watchdog(
                     prepared=answer is Disposition.ELIGIBLE or answer.held,
                     basis=reading.has_basis(jobs),
                     lapsed=entry.meeting_series_id not in owned.series,
+                    wakes=settings.prep_wake_enabled,
                 )
             )
         return service, found

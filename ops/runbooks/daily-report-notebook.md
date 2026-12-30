@@ -74,6 +74,11 @@ makes that impossible for our own workers, not for another program on the same a
 Reading the handwriting on it is another switch, `MY_PA_REPORT_NOTEBOOK_READS_ENABLED`
 (`meeting-notebook-reads.md` section 10), also `false` by default.
 
+A handwritten hold that also holds a word such as "approved", "released" or "ok" is taken as a hold
+only in a few plain wordings; any other is asked about in the next notebook, and nothing is lost.
+Some that are clear to a reader are asked about too: a name of two words ("Dana Cole to have it
+released"), a day such as "next week", or a thing that is not a paper ("no approved steel").
+
 It uses the rmapi credential, workspace, fonts, tick budget and call timeout of
 `meeting-notebooks.md`, and `MY_PA_REPORT_CONTENT_ROOT` for a report above the inline limit.
 A bad value refuses the process at startup; missing fonts or a misconfigured workspace
@@ -112,7 +117,10 @@ by its key and does nothing twice. The accountability document must answer each 
 `--ledger` is the candidate ledger of the day before. Leave it out only on the first day.
 `plan` compares the two, so that no candidate goes missing unseen; a day made on an earlier
 ledger that `plan` was not given, or was given another one, is delivered as "Not complete".
-So is a day whose ledger was begun afresh although the register already holds actions.
+So is a day whose ledger was begun afresh although the register already holds something. With
+an empty register nobody can tell the first day from a later one: the page then says "Not
+complete" and that the list of items begins with this day. Expect that on the first day; on a
+later one `--ledger` was left out, or the day before had no candidate at all.
 So is a day with a lane not read to its end, with candidates not settled, or with a candidate
 used although nobody knows when it arrived; each is named on the page. The page also names
 the candidates read again because nobody knows which of their two versions is the newer.

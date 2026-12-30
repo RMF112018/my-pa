@@ -647,7 +647,9 @@ def _covered(
     whatever the day says: it may be anything, the owner's own action too. So does a lane that
     was not read to its end, and a ledger not compared with the one it was made on, or made on
     none though this is not the `first` day. A candidate of unknown arrival was read; the day
-    only says so, and so of one whose two versions nobody can put in order."""
+    only says so, and so of one whose two versions nobody can put in order. A register that
+    holds nothing may be the first or that of an empty day: then the day says that its ledger
+    begins with it."""
     covered = Coverage(**{**said, "gaps": tuple(said["gaps"])})
     if ledger is None:
         return covered
@@ -668,6 +670,9 @@ def _covered(
         gaps.append("The items were not compared with those of the day before.")
     if gaps:
         covered = Coverage(actions=False, replies=False, others=False, gaps=(*covered.gaps, *gaps))
+    if first and not ledger.basis:
+        said_ = "The list of items begins with this day: there was no earlier one to compare with."
+        covered = replace(covered, gaps=(*covered.gaps, said_))
     if undated := unknown_arrival(ledger):
         many, lanes = items(undated)
         said_ = f"{many} used without knowing when received ({lanes})."
@@ -749,7 +754,7 @@ def next_day(
 
     made = plan(
         register,
-        coverage=_covered(said["coverage"], ledger, before, first=not known.items),
+        coverage=_covered(said["coverage"], ledger, before, first=known == Register(known.day, ())),
         threads=said["threads"],
         lanes=lanes,
         pulse=said["pulse"],

@@ -113,6 +113,8 @@ IMPORTERS = {
     "contracts/ports.py",
     "infrastructure/persistence/ingestion.py",
     "application/communications_exports.py",
+    # SCI-EB: the data check before the briefing summarizes the mail's coverage.
+    "application/daily_start.py",
     # WP3a-I2: the composition root injects the WP1 parser into that consumer.
     "bootstrap/communications_ingest.py",
     # WP4-S3: the rederive re-derives stored messages to the current search

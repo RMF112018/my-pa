@@ -24,7 +24,7 @@ import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
@@ -177,16 +177,28 @@ def is_operating_day(day: date) -> bool:
 class DayTimes:
     """One operating day's own moments, in UTC (the zone's offset of that day)."""
 
+    #: Evidence is from before it.
     cutoff: datetime
+    #: A research lane without its final receipt is not waited for any longer.
+    lanes_due: datetime
     publish_by: datetime
+    #: Nothing is made or sent for the day from here on.
     recovery_stops: datetime
 
 
-def day_times(day: date) -> DayTimes:
-    def at(hour: int, minute: int) -> datetime:
-        return datetime.combine(day, time(hour, minute), tzinfo=ZONE).astimezone(UTC)
+def times_of(cutoff: datetime, latest: datetime) -> DayTimes:
+    """The day's limits: the work follows its own cutoff, the end follows the latest one."""
+    return DayTimes(
+        cutoff,
+        cutoff + timedelta(minutes=40),
+        cutoff + timedelta(minutes=90),
+        latest + timedelta(minutes=165),
+    )
 
-    return DayTimes(cutoff_of(day), at(4, 15), at(5, 30))
+
+def day_times(day: date) -> DayTimes:
+    """A day without a `START.json`: 2:45, 3:25, 4:15 and 5:30 a.m."""
+    return times_of(cutoff_of(day), cutoff_of(day))
 
 
 def client_intent_id(day: date) -> str:
@@ -243,6 +255,8 @@ class Admitted:
     run_id: str
     status: str
     ready_at: datetime
+    #: Evidence is from before this moment.
+    cutoff: datetime
     #: Published after 04:15 New York time: delivered all the same, and said so.
     late: bool
     limitations: tuple[str, ...]
@@ -304,6 +318,7 @@ def manifest_document(
     limitations: Sequence[str],
     qualification: FileRef | None,
     times: Mapping[str, str],
+    cutoff: datetime | None = None,
 ) -> dict[str, Any]:
     """`lanes`: name to `{"status": "COMPLETE"|"QUALIFIED", "receipt": FileRef fields}`, or
     `{"status": "ABSENT", "receipt": None}` for one that gave no result that can be used."""
@@ -312,7 +327,7 @@ def manifest_document(
         "delivery_contract_revision": CONTRACT_REVISION,
         "operating_date": day.isoformat(),
         "run_id": run_id,
-        "cutoff_at": day_times(day).cutoff.isoformat(),
+        "cutoff_at": (cutoff or day_times(day).cutoff).isoformat(),
         "lanes": {name: dict(value) for name, value in lanes.items()},
         "synthesis": {"receipt": asdict(synthesis), "projection": asdict(projection)},
         "coverage": {"placed": placed, "expected": expected},
@@ -481,8 +496,20 @@ def ready_manifest(ready: bytes, *, day: date, root: str) -> FileRef:
     return _file(document["manifest"], root, "manifest_reference")
 
 
-def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime) -> Admitted:
-    """This day's report, admitted for its one notebook; `root` is the day's own folder."""
+def admit(
+    ready: bytes,
+    manifest: bytes,
+    *,
+    day: date,
+    root: str,
+    now: datetime,
+    times: DayTimes | None = None,
+) -> Admitted:
+    """This day's report, admitted for its one notebook; `root` is the day's own folder.
+
+    `times` are those of the day's `START.json` (`daily_start.Start.times`). Without one the
+    cutoff is 2:45 a.m., and READY may name no other.
+    """
     ref = ready_manifest(ready, day=day, root=root)
     if len(manifest) != ref.bytes or hashlib.sha256(manifest).hexdigest() != ref.sha256:
         _hold("manifest_mismatch")
@@ -497,11 +524,12 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
     if not isinstance(said["run_id"], str) or not _RUN_ID.fullmatch(said["run_id"]):
         _hold("run_id")
 
-    times = day_times(day)
+    times = times or day_times(day)
+    cutoff = times.cutoff
     ready_at = _moment(said["ready_at"], "ready_time")
-    if _moment(said["cutoff_at"], "cutoff_time") != times.cutoff:
+    if _moment(said["cutoff_at"], "cutoff_time") != cutoff:
         _hold("cutoff_time")
-    if not times.cutoff < ready_at <= times.recovery_stops or ready_at > now:
+    if not cutoff < ready_at <= times.recovery_stops or ready_at > now:
         _hold("ready_time")
 
     limitations = said["limitations"]
@@ -534,6 +562,7 @@ def admit(ready: bytes, manifest: bytes, *, day: date, root: str, now: datetime)
         run_id=said["run_id"],
         status=said["status"],
         ready_at=ready_at,
+        cutoff=cutoff,
         late=ready_at > times.publish_by,
         limitations=tuple(limitations),
         qualification=qualification,
@@ -607,12 +636,14 @@ def check_placed(
         _hold("text_changed")
 
 
-def notebook_of(day: date, body: str, measure: Measure, *, limited: bool) -> ReportNotebook:
+def notebook_of(
+    day: date, body: str, measure: Measure, *, limited: bool, cutoff: datetime | None = None
+) -> ReportNotebook:
     """The day's notebook, as the producer's preflight and the worker both draw it."""
     banner = Banner("BRIEFING WITH LIMITATIONS", "Verified items only") if limited else None
-    return build_report_notebook(
-        day, body, measure, as_of="Information before 2:45 a.m. ET", banner=banner
-    )
+    until = (cutoff or day_times(day).cutoff).astimezone(ZONE)
+    as_of = f"Information before {until.hour}:{until:%M} a.m. ET"
+    return build_report_notebook(day, body, measure, as_of=as_of, banner=banner)
 
 
 def anchors_of(composed: Composed, drawn: ReportNotebook, binding: Mapping[str, Any]) -> Anchors:
@@ -758,6 +789,7 @@ def next_day(
     undated: Mapping[str, str] | None = None,
     set_aside: int = 0,
     earlier: object = None,
+    cutoff: datetime | None = None,
 ) -> tuple[Register, Plan]:
     """The day's register and projection, from what the synthesis said and the owner wrote.
 
@@ -773,12 +805,13 @@ def next_day(
         _hold("accountability_fields")
     notes: list[Note] = [note for data in feedback for note in read_feedback(data)[1]]
     known = read_register(prior)
+    until = cutoff or day_times(day).cutoff
     register = advance(
         known,
         day=day,
-        cutoff=day_times(day).cutoff,
+        cutoff=until,
         owner=said["owner"],
-        proposals=_unknown_arrival(said["proposals"], undated or {}, day_times(day).cutoff),
+        proposals=_unknown_arrival(said["proposals"], undated or {}, until),
         notes=notes,
         answers=said["answers"],
         rechecks=said["rechecks"],
@@ -807,7 +840,7 @@ def next_day(
     def fits(projection: dict[str, Any]) -> int | str:
         try:
             body = compose(projection, day=day).body
-            return notebook_of(day, body, measure, limited=bool(limitations)).opening
+            return notebook_of(day, body, measure, limited=bool(limitations), cutoff=cutoff).opening
         except ContentHoldError as hold:
             if hold.code == MY_DAY_TOO_LONG:
                 return OPENING[0]

@@ -27,11 +27,14 @@ from typing import Final
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
 from my_pa.domain.meeting.prep_wake_account import WakeMailAccount
 
-__all__ = ["WAKE_SUBJECT", "SmtpWakeEmitter", "WakeMailAccount"]
+__all__ = ["WAKE_SUBJECT", "RefusedLogin", "SmtpWakeEmitter", "WakeMailAccount"]
 
 WAKE_SUBJECT: Final = "MYPA-PREP-WAKE"
+_SUBJECT: Final = re.compile(r"MYPA(-[A-Z]{2,20}){1,4}")
 _NONCE: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _MAX_PASSWORD_BYTES: Final = 1024
+
+type RefusedLogin = list[tuple[int, int, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,17 +48,23 @@ class SmtpWakeEmitter:
     account: WakeMailAccount
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     tls: Callable[[], ssl.SSLContext] = field(default=ssl.create_default_context)
-    #: The password file whose login was refused last; empty after none.
-    _refused: list[tuple[int, int, int]] = field(
-        default_factory=list, init=False, repr=False, compare=False
-    )
+    #: Fixed for each kind of work: a task watches for its own and starts on no other.
+    subject: str = WAKE_SUBJECT
+
+    #: The password file whose login was refused last; empty after none. Senders that share the
+    #: account share this list, so one wrong password is one wrong login and not one for each.
+    refused: RefusedLogin = field(default_factory=list, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not _SUBJECT.fullmatch(self.subject):
+            raise ValueError("the wake mail needs a fixed subject of capitals and hyphens")
 
     def emit(self, nonce: str) -> None:
         if not _NONCE.fullmatch(nonce):
             raise WakeNotSentError("nonce_refused")
         message = self._message(nonce)
         password, which = self._password()
-        if which in self._refused:
+        if which in self.refused:
             raise WakeNotSentError("login_paused")
         account = self.account
         try:
@@ -72,7 +81,7 @@ class SmtpWakeEmitter:
             self._send(client, message, password)
         except WakeNotSentError as error:
             if error.reason == "login_refused":
-                self._refused[:] = [which]
+                self.refused[:] = [which]
             raise
         finally:
             # Not `quit`: its answer could turn an accepted message into a failure.
@@ -115,7 +124,7 @@ class SmtpWakeEmitter:
         message = EmailMessage()
         message["From"] = self.account.sender
         message["To"] = self.account.recipient
-        message["Subject"] = WAKE_SUBJECT
+        message["Subject"] = self.subject
         message["Date"] = format_datetime(self.clock())
         message["Message-ID"] = make_msgid(domain=self.account.sender.partition("@")[2])
         message.set_content(f"wake={nonce}\n")

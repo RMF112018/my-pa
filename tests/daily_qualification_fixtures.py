@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 
 from my_pa.domain.reports.daily_accountability import REGISTER_SCHEMA
@@ -214,8 +214,14 @@ class Day:
         ]
         self.synthesis: dict[str, Any] = {"consumer_eligible": True}
         self.useful_because: str | None = "It names today's crane reply and the open pile risk."
+        #: The day's cutoff: 2:45, or that of its START.json.
+        self.cutoff = CUTOFF
         #: The last word on the case, just before it is used.
         self.case: dict[str, Any] = {}
+
+    def after(self, minutes: int) -> str:
+        """That long after the day's cutoff."""
+        return f"{datetime.fromisoformat(self.cutoff) + timedelta(minutes=minutes):%FT%TZ}"
 
     def item(self, name: str) -> dict[str, Any]:
         return next(one for one in self.items if one["id"] == name)
@@ -235,8 +241,8 @@ class Day:
         """`lane` gave nothing by the time it was waited for."""
         self.absent[lane] = {
             "state": "missing",
-            "observed_at": "2027-02-09T08:30:00Z",
-            "waited_until": "2027-02-09T08:29:00Z",
+            "observed_at": self.after(45),
+            "waited_until": self.after(44),
             "reason": "No final result was published.",
             "scope": "New and changed records of this night.",
             "known_items": None,
@@ -268,7 +274,7 @@ class Day:
             data.append(canonical(document))
             return pin(data[-1], f"DAYS/{DAY}/{path}")
 
-        head = {"run_id": RUN, "operating_date": DAY.isoformat(), "source_cutoff": CUTOFF}
+        head = {"run_id": RUN, "operating_date": DAY.isoformat(), "source_cutoff": self.cutoff}
         evidence: dict[str, Any] = {}
         slots: dict[str, Any] = {}
         for lane, said in self.lanes.items():
@@ -306,8 +312,8 @@ class Day:
             "schema": CASE_SCHEMA,
             "operating_date": DAY.isoformat(),
             "run_id": RUN,
-            "cutoff_at": CUTOFF,
-            "decided_at": "2027-02-09T08:40:00Z",
+            "cutoff_at": self.cutoff,
+            "decided_at": self.after(55),
             "policy": {"overlay_sha256": sha(OVERLAY), "amendment_sha256": sha(AMENDMENT)},
             "control": [pin(OVERLAY, "CONTROL/A.md"), pin(AMENDMENT, "CONTROL/B.md")],
             "heads": [{"name": n, "expected": f"{n}-7", "found": f"{n}-7"} for n in HEADS],
@@ -336,12 +342,17 @@ class Day:
 
 
 def notebook_day(
-    accountability: Mapping[str, Any], *, limited: bool, known: Sequence[str] = ("HB-LEAD",)
+    accountability: Mapping[str, Any],
+    *,
+    limited: bool,
+    known: Sequence[str] = ("HB-LEAD",),
+    cutoff: str = CUTOFF,
 ) -> Day:
     """A day that decided every action, finding and measure of the synthesis's own document,
     for the one notebook; `known` were open before. On a limited day the documents lane gave
     nothing, and what it had is left out."""
     day = Day().quiet()
+    day.cutoff = cutoff
     kinds = {"Decision": "decision", "Risk": "risk"}
     owed = {
         "personal_reply": "reply",

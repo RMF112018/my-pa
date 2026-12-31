@@ -46,12 +46,14 @@ from my_pa.domain.reports.daily_brief import (
     LANES,
     ZONE,
     DailyBriefHold,
+    DayTimes,
     canonical,
     day_times,
     is_operating_day,
     strict_json,
 )
 from my_pa.domain.reports.daily_opening import NOTHING_NEW, PULSE_KEYS, UNDATED, is_undated_count
+from my_pa.domain.reports.daily_start import Start
 
 __all__ = [
     "AMENDMENT_SHA256",
@@ -82,9 +84,6 @@ EFFECTIVE_FROM: Final = date(2027, 1, 4)
 
 #: The native registers whose last version must still be the one the day was made on.
 HEADS: Final = ("action_register", "pulse_register", "synthesis_register")
-
-#: Until then a lane may still deliver: "missing" is not said earlier.
-_LANES_DUE: Final = time(3, 25)
 
 _READY: Final = "RESEARCH_READY"
 _LIMITED: Final = "RESEARCH_READY_WITH_LIMITATIONS"
@@ -139,6 +138,8 @@ _MACHINE: Final = re.compile(r"\b[a-z][a-z0-9]*_[0-9a-f]{12,}\b|\b[0-9a-f]{32,}\
 
 #: The weight of a remark on what a finding rests on; every lighter one is a missing part.
 _REMARK: Final = 6
+#: Of what comes before everything that is missing.
+_FIRST: Final = -1
 
 
 class Disposition(StrEnum):
@@ -408,26 +409,37 @@ class _Lane:
 
 @dataclass(slots=True)
 class _Found:
+    #: Evidence is from before their cutoff (`daily_start`; without a start, 2:45 a.m.).
+    times: DayTimes
     #: `(weight, text)`: lighter ones first.
     limits: list[tuple[int, str]] = field(default_factory=list)
     blocks: list[str] = field(default_factory=list)
+
+    @property
+    def cutoff(self) -> datetime:
+        return self.times.cutoff
 
     def limit(self, weight: int, text: str) -> None:
         self.limits.append((weight, text))
 
 
-def _cutoff_right(document: Mapping[str, Any], day: date) -> bool | None:
+def _until(moment: datetime) -> str:
+    local = moment.astimezone(ZONE)
+    return f"{local.hour}:{local:%M} a.m. ET"
+
+
+def _cutoff_right(document: Mapping[str, Any], cutoff: datetime) -> bool | None:
     """Whether every cutoff that a file gives is this day's; `None` when it gives none."""
     names = ("source_cutoff", "source_cutoff_exclusive", "cutoff_at")
     said = [document[name] for name in names if isinstance(document.get(name), str)]
-    return all(_same_moment(one) == day_times(day).cutoff for one in said) if said else None
+    return all(_same_moment(one) == cutoff for one in said) if said else None
 
 
-def _same_run(document: Mapping[str, Any], day: date, run_id: str) -> bool:
+def _same_run(document: Mapping[str, Any], day: date, run_id: str, cutoff: datetime) -> bool:
     return (
         document.get("operating_date") == day.isoformat()
         and document.get("run_id") == run_id
-        and _cutoff_right(document, day) is True
+        and _cutoff_right(document, cutoff) is True
     )
 
 
@@ -499,9 +511,9 @@ def _lane(
         )
         observed = _moment(slot["observed_at"], "lanes")
         waited = _moment(slot["waited_until"], "lanes")
-        due = datetime.combine(day, _LANES_DUE, tzinfo=ZONE).astimezone(UTC)
+        due = out.times.lanes_due
         # A lane that says itself that it failed is not waited for.
-        since = day_times(day).cutoff if state == "failed" else due
+        since = out.cutoff if state == "failed" else due
         if not since <= waited <= observed <= decided:
             _malformed("lane_not_waited_for")
         known = slot["known_items"]
@@ -535,7 +547,7 @@ def _lane(
             isinstance(document.get(key), str) and _NOT_FINAL.search(document[key])
             for key in _KIND_OF_RECEIPT
         )
-        and _same_run(document, day, run_id)
+        and _same_run(document, day, run_id, out.cutoff)
         and (
             status in (_READY, _LIMITED)
             or (status.startswith("BLOCKED") and set(status.split("_")) <= _COVERAGE_WORDS)
@@ -553,7 +565,7 @@ def _lane(
     complete = done and rejected is None and status == _READY and flagged is True
     if complete:
         moment = _moment(through, "lanes") if through is not None else None
-        complete = moment is not None and moment <= day_times(day).cutoff
+        complete = moment is not None and moment <= out.cutoff
     if not complete:
         because = slot["because"]
         if because is not None:
@@ -564,7 +576,9 @@ def _lane(
     if status != _READY and flagged is True:
         # The receipt calls an incomplete lane complete: the rule here answers, not the flag.
         made["flag_refused"] = True
-    return _Lane(True, True, complete, _vouched(lane, document, files, day, run_id), made)
+    return _Lane(
+        True, True, complete, _vouched(lane, document, files, day, run_id, out.cutoff), made
+    )
 
 
 def _same_path(one: str, other: str) -> bool:
@@ -612,7 +626,12 @@ def _rows(manifest: Mapping[str, Any], run_id: str) -> Iterable[tuple[str, str]]
 
 
 def _vouched(
-    lane: str, receipt: Mapping[str, Any], files: Files, day: date, run_id: str
+    lane: str,
+    receipt: Mapping[str, Any],
+    files: Files,
+    day: date,
+    run_id: str,
+    cutoff: datetime,
 ) -> frozenset[str]:
     """The digests of the files that a lane's final receipt vouches for: those it names itself,
     and those that its own output manifest lists, when the receipt pins that manifest.
@@ -652,7 +671,7 @@ def _vouched(
             continue
         if listed.get("operating_date", day.isoformat()) != day.isoformat():
             continue
-        if _cutoff_right(listed, day) is False:
+        if _cutoff_right(listed, cutoff) is False:
             continue
         refused |= _digests(listed)[1]
         rows += _rows(listed, run_id)
@@ -672,7 +691,7 @@ _SOURCE: Final = (
 
 def _sources(value: object, day: date, out: _Found) -> list[dict[str, Any]]:
     """Each source by its own timetable; the mail's 2 a.m. one is not everybody's."""
-    cutoff, made, seen = day_times(day).cutoff, [], set()
+    cutoff, made, seen = out.cutoff, [], set()
     for one in _list(value, "sources"):
         source = _fields(one, _SOURCE, "sources")
         name, effect = _text(source["name"], "sources"), _text(source["effect"], "sources")
@@ -701,7 +720,9 @@ def _sources(value: object, day: date, out: _Found) -> list[dict[str, Any]]:
             if cycle != "succeeded":
                 faults.append(f"its last expected update is {cycle}.")
             elif not proven:
-                faults.append("it is not proven that its last update was in before 2:45 a.m. ET.")
+                faults.append(
+                    f"it is not proven that its last update was in before {_until(cutoff)}."
+                )
             elif through is None or through < expected:
                 faults.append("its last update does not reach as far as expected.")
             if faults:
@@ -781,12 +802,16 @@ def _plain(text: str) -> str:
 
 
 def _origin_fault(
-    value: object, evidence: bytes | None, named: frozenset[str], sha: str, day: date
+    value: object,
+    evidence: bytes | None,
+    named: frozenset[str],
+    sha: str,
+    day: date,
+    cutoff: datetime,
 ) -> tuple[str | None, bool]:
     """Why this source does not carry a statement, in one closed word, or `None` when it does;
     and whether the evidence itself says when the record could be read. When it does not, the
     time of arrival is unknown: a time that only the case gives is its word, and no proof."""
-    cutoff = day_times(day).cutoff
     source = _fields(value, _ORIGIN, "source")
     _one_of(source["workspace"], ("mcp", "work"), "source")
     basis = _one_of(
@@ -928,7 +953,7 @@ def _items(
             out.blocks.append(f"item_identity:{name}")
         pin = pin_of(item["evidence"], "items")
         origin, timed = _origin_fault(
-            item["source"], files.read(pin), lane.named, pin["sha256"], day
+            item["source"], files.read(pin), lane.named, pin["sha256"], day, out.cutoff
         )
         fault = "lane_not_usable" if not lane.usable else origin
         authority = item["authority"]
@@ -1080,7 +1105,7 @@ def _metrics(
             late = _day(one["as_of"], "metrics") > day
             pin = pin_of(one["evidence"], "metrics")
             origin, timed = _origin_fault(
-                one["source"], files.read(pin), lane.named, pin["sha256"], day
+                one["source"], files.read(pin), lane.named, pin["sha256"], day, out.cutoff
             )
             fault = "lane_not_usable" if not lane.usable else origin
             fault = fault or ("dated_after_today" if late else None)
@@ -1161,7 +1186,7 @@ def _control(
     made = _fields(case["synthesis"], "receipt projection crosswalk", "synthesis")
     pins = {name: pin_of(pin, "synthesis") for name, pin in made.items()}
     receipt = files.document(pins["receipt"])
-    if receipt is None or not _same_run(receipt, day, case["run_id"]):
+    if receipt is None or not _same_run(receipt, day, case["run_id"], out.cutoff):
         out.blocks.append("synthesis_receipt")
         return False
     named = set(_strings(receipt))
@@ -1263,6 +1288,7 @@ def check_record(
     limitations: Sequence[str],
     lanes: Mapping[str, str],
     synthesis_sha256: str,
+    cutoff: datetime,
 ) -> None:
     """The private file is this very day's, of the synthesis that the manifest names, and says
     what READY and the manifest say. Its case itself is not here, so it is not judged again."""
@@ -1281,7 +1307,7 @@ def check_record(
         != {"overlay_sha256": OVERLAY_SHA256, "amendment_sha256": AMENDMENT_SHA256}
         or (said["operating_date"], said["run_id"]) != (day.isoformat(), run_id)
         or not isinstance(said["cutoff_at"], str)
-        or _same_moment(said["cutoff_at"]) != day_times(day).cutoff
+        or _same_moment(said["cutoff_at"]) != cutoff
         or not isinstance(said["decided_at"], str)
         or _same_moment(said["decided_at"]) is None
         or not isinstance(said["synthesis"], dict)
@@ -1301,20 +1327,30 @@ def check_record(
         raise DailyBriefHold("another_qualification")
 
 
-def decide(case: object, files: Files) -> Decision:
-    """The one answer for this day. A case that is not well formed is a `DailyBriefHold`."""
+def decide(case: object, files: Files, start: Start | None = None) -> Decision:
+    """The one answer for this day. A case that is not well formed is a `DailyBriefHold`.
+
+    `start` is the day's own `START.json`: its cutoff rules, and what My PA could not
+    confirm in the night comes before what the research lacks.
+    """
     said = _fields(case, _CASE, "fields")
     if said["schema"] != CASE_SCHEMA:
         _malformed("schema")
-    day, out = _day(said["operating_date"], "day"), _Found()
-    times, decided = day_times(day), _moment(said["decided_at"], "decided_at")
+    day = _day(said["operating_date"], "day")
+    times = day_times(day) if start is None else start.times
+    decided = _moment(said["decided_at"], "decided_at")
+    if start is not None and start.day != day:
+        _malformed("start_of_another_day")
+    out = _Found(times)
+    for text in () if start is None else start.limitations:
+        out.limit(0, text)
     if not isinstance(said["run_id"], str) or not said["run_id"].endswith(day.isoformat()):
         _malformed("run_id")
-    if _moment(said["cutoff_at"], "cutoff") != times.cutoff:
+    if _moment(said["cutoff_at"], "cutoff") != out.cutoff:
         out.blocks.append("another_cutoff")
     if not is_operating_day(day):
         out.blocks.append("not_an_operating_day")
-    if not times.cutoff < decided <= times.recovery_stops:
+    if not out.cutoff < decided <= times.recovery_stops:
         out.blocks.append("decided_outside_the_day")
     slots = _fields(said["lanes"], " ".join(LANES), "lanes")
     lanes = {
@@ -1362,7 +1398,7 @@ def decide(case: object, files: Files) -> Decision:
         if not useful:
             # The owner still gets a page: silence would look like a failure, or like a quiet
             # day. It is first, and page 1 then names everything that is missing.
-            out.limit(0, NOTHING_NEW)
+            out.limit(_FIRST, NOTHING_NEW)
         elif because is None or not str(because).strip():
             out.blocks.append("no_reason_why_it_is_useful")
         if because is not None and str(because).strip():

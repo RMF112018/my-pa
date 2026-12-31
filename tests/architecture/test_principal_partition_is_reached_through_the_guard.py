@@ -123,6 +123,9 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # retire through `partition_criterion`, the insert through
         # `principal_bound_values`.
         "infrastructure/persistence/constraint_external_refs.py",
+        # SCI-EB: the unfinished work before the daily briefing starts. Every count, read
+        # and join through `partition_criterion`; it writes nothing.
+        "infrastructure/persistence/daily_open_work.py",
         # WP-CITE: the citation lookups. Every read through `partition_criterion`
         # (each joined table too), the one outer join through
         # `matching_partition_criterion`; it writes nothing.
@@ -877,6 +880,11 @@ PER_MODULE_ONLY: Final = {
         "The state upsert's `ON CONFLICT DO UPDATE` is on its key, which includes "
         "`principal_id`, so it reaches only the inserting partition's row. Per module "
         "because the link reads and deletes share one locally composed predicate."
+    ),
+    "infrastructure/persistence/daily_open_work.py": (
+        "every count and read passes through `partition_criterion` for each table it names, "
+        "and `tests/database/test_daily_open_work.py` puts another principal's rows beside "
+        "them; the statement-level tests here cover other planes"
     ),
     "infrastructure/persistence/citations.py": (
         "WP-CITE: read-only. Every SELECT composes `partition_criterion` for each table it "

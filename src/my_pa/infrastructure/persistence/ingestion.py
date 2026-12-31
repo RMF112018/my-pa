@@ -485,6 +485,47 @@ class SqlIngestionRepository(IngestionRepository):
         ).one_or_none()
         return None if row is None else _to_run(row)
 
+    def latest_finished_run(
+        self, principal_id: str, ingest_source_id: str
+    ) -> IngestRunRecord | None:
+        runs = ingest_runs
+        row = self._connection.execute(
+            select(*_RUN_COLUMNS)
+            .where(
+                _mine(runs, principal_id),
+                runs.c.ingest_source_id == ingest_source_id,
+                runs.c.finished_at.is_not(None),
+            )
+            .order_by(runs.c.started_at.desc(), runs.c.run_id.desc())
+            .limit(1)
+        ).one_or_none()
+        return None if row is None else _to_run(row)
+
+    def count_refused(self, principal_id: str, ingest_source_id: str, since: datetime) -> int:
+        paths, seen, runs = ingest_snapshot_paths, ingest_snapshots, ingest_runs
+        rejected = self._connection.execute(
+            select(func.count(paths.c.relative_path.distinct())).where(
+                _mine(paths, principal_id),
+                _mine(seen, principal_id),
+                paths.c.ingest_source_id == ingest_source_id,
+                paths.c.superseded_at.is_(None),
+                seen.c.snapshot_id == paths.c.snapshot_id,
+                seen.c.status == IngestSnapshotStatus.REJECTED.value,
+                seen.c.first_seen_at >= since,
+            )
+        ).scalar_one()
+        # A process counts a file that is too large once and then leaves it alone.
+        large = self._connection.execute(
+            select(runs.c.counts).where(
+                _mine(runs, principal_id),
+                runs.c.ingest_source_id == ingest_source_id,
+                runs.c.finished_at.is_not(None),
+                runs.c.started_at >= since,
+            )
+        ).scalars()
+        most = max(((counts or {}).get("skipped_too_large", 0) for counts in large), default=0)
+        return int(rejected) + int(most)
+
     def finish_run(
         self,
         principal_id: str,

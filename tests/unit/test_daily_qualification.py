@@ -27,9 +27,9 @@ from my_pa.domain.reports.daily_authority import (
     Standing,
     resolve,
 )
-from my_pa.domain.reports.daily_brief import LANES, DailyBriefHold, admit, canonical
+from my_pa.domain.reports.daily_brief import LANES, DailyBriefHold, admit, canonical, day_times
 from my_pa.domain.reports.daily_notebook_check import check_commits, check_notebook, check_qa
-from my_pa.domain.reports.daily_opening import PULSE_KEYS
+from my_pa.domain.reports.daily_opening import NOTHING_NEW, PULSE_KEYS
 from my_pa.domain.reports.daily_qualification import (
     Decision,
     Disposition,
@@ -37,6 +37,7 @@ from my_pa.domain.reports.daily_qualification import (
     decide,
     ordinary,
 )
+from my_pa.domain.reports.daily_start import Start
 from tests.daily_qualification_fixtures import (
     AMENDMENT,
     CUTOFF,
@@ -952,7 +953,7 @@ def test_the_worker_takes_only_this_days_private_file(change: dict[str, Any]) ->
     assert made.lanes == dict.fromkeys(LANES, "COMPLETE") | {"DOCUMENTS": "ABSENT"}
     receipt = json.loads(made.record)["synthesis"]["receipt"]
     said = {"day": DAY, "run_id": RUN, "limitations": made.limitations, "lanes": made.lanes}
-    said |= {"synthesis_sha256": receipt["sha256"]}
+    said |= {"synthesis_sha256": receipt["sha256"], "cutoff": day_times(DAY).cutoff}
     check_record(made.record, **said)
     with pytest.raises(DailyBriefHold, match="another_qualification"):
         check_record(canonical(json.loads(made.record) | change), **said)
@@ -989,3 +990,42 @@ def test_the_kit_alone_decides_and_trusts_only_the_real_documents(tmp_path: Path
 def test_the_reader_never_sees_a_machine_name(text: str) -> None:
     with pytest.raises(DailyBriefHold, match="case_lanes"):
         _decided(Day().without("DOCUMENTS", reason=text))
+
+
+def test_a_day_that_my_pa_started_has_its_own_cutoff() -> None:
+    """My PA started it at 3:12: nothing of 3:12 or later counts, and 2:45 is not said."""
+    start = Start(DAY, datetime(2027, 2, 9, 8, 12, tzinfo=UTC), True, ())
+    day = Day()
+    day.cutoff = start.cutoff.isoformat()
+    day.without("ENTITY_RELATIONSHIP")
+    day.item("HB-3")["source"]["available_at"] = "2027-02-09T08:12:00Z"
+    day.metrics[8]["source"]["available_at"] = "2027-02-09T08:12:00Z"
+    bare = [
+        {name: one["source"][name] for name in ("record", "version", "locator")}
+        for one in [*day.items, *day.metrics]
+        if one.get("lane", "PROJECT_CONTROLS") == "PROJECT_CONTROLS"
+    ]
+    day.evidence["PROJECT_CONTROLS"] = {"findings": bare}
+    made = decide(*day.build(), start)
+    assert made.disposition is LIMITED, made.refused
+    assert made.excluded["HB-3"] == "readable_only_after_the_cutoff"
+    assert [one["state"] for one in made.metrics if one["key"] == PULSE_KEYS[8]] == ["unavailable"]
+    said = " ".join(made.limitations)
+    assert "Arrival time unknown for 12 measures" in said and "2:45" not in said
+
+    assert made.record is not None
+    receipt = json.loads(made.record)["synthesis"]["receipt"]["sha256"]
+    told = {"day": DAY, "run_id": RUN, "limitations": made.limitations, "lanes": made.lanes}
+    check_record(made.record, **told, synthesis_sha256=receipt, cutoff=start.cutoff)
+    with pytest.raises(DailyBriefHold, match="another_qualification"):
+        check_record(made.record, **told, synthesis_sha256=receipt, cutoff=day_times(DAY).cutoff)
+
+
+def test_on_a_day_without_a_finding_that_comes_before_what_was_not_confirmed() -> None:
+    night = ("E-mail: late.", "The calendar: late.")
+    start = Start(DAY, datetime(2027, 2, 9, 9, tzinfo=UTC), False, night)
+    day = Day().quiet()
+    day.cutoff = start.cutoff.isoformat()
+    made = decide(*day.build(), start)
+    assert made.disposition is LIMITED
+    assert made.limitations[:3] == (NOTHING_NEW, *night)

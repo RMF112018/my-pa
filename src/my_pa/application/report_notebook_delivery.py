@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Final, Protocol
 
+from my_pa.application.day_files import DayFiles
 from my_pa.contracts.ports import (
     FileWorkspaceStore,
     NotebookDeliveryError,
@@ -40,9 +41,6 @@ from my_pa.contracts.ports import (
     ReportNotebookStatus,
     UnitOfWork,
 )
-from my_pa.domain.common.identifiers import IdKind
-from my_pa.domain.files.errors import FilesRefusal
-from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.meeting.notebook import (
     PAGE_HEIGHT,
     PAGE_WIDTH,
@@ -75,10 +73,10 @@ from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
 from my_pa.domain.reports.daily_feedback import ANCHORS_NAME, anchors_document
 from my_pa.domain.reports.daily_qualification import check_record
+from my_pa.domain.reports.daily_start import START_NAME, Start, check_started, read_start
 from my_pa.domain.reports.errors import ReportValidationError
 from my_pa.domain.reports.records import StoredReportVersion
 from my_pa.domain.reports.vocabulary import ContentFormat, LifecycleState
-from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
     "BuiltReportNotebook",
@@ -87,8 +85,6 @@ __all__ = [
     "ReportNotebookSettings",
 ]
 
-#: The most of one private file this step reads.
-_MOST_BYTES: Final = 4 * 1024 * 1024
 #: Between two looks at a day that is held or not confirmed.
 _WAIT: Final = timedelta(minutes=2)
 #: The least a claim holds. Never less than twice the tick's budget (`lease`): a claim that
@@ -175,7 +171,9 @@ class ReportNotebookDelivery:
         log: Log,
     ) -> None:
         self._unit_of_work = unit_of_work
-        self._stores = stores
+        self._files = DayFiles(
+            unit_of_work=unit_of_work, stores=stores, workspace_id=settings.workspace_id
+        )
         self._content_store = content_store
         self._pdf = pdf
         self._delivery = delivery
@@ -191,8 +189,7 @@ class ReportNotebookDelivery:
         first = self._settings.first_day
         if first is None or day < first or not is_operating_day(day):
             return _IDLE
-        times = day_times(day)
-        if now < times.cutoff:
+        if now < day_times(day).cutoff:
             return _IDLE
         with self._unit_of_work() as unit:
             record = unit.report_notebooks.read(principal_id, day)
@@ -201,19 +198,20 @@ class ReportNotebookDelivery:
             return _IDLE
         if record is not None and record.check_after > now:
             return ReportNotebookRun("waiting", day, record.reason_code)
-        open_ = now < times.recovery_stops
         # An upload that began may have arrived, whatever happened to its worker since.
         begun = record is not None and record.attempts > 0
         try:
             if record is not None and begun:
+                # First, and with no private file: what has arrived is delivered in any case.
                 found = self._look_again(principal_id, record)
                 if found is not None:
                     return found
-                if not open_ or record.attempts >= _MOST_ATTEMPTS:
-                    return self._unconfirmed(principal_id, record, "not_in_the_cloud")
+            open_ = self._open(day, now)
+            if record is not None and begun and (not open_ or record.attempts >= _MOST_ATTEMPTS):
+                return self._unconfirmed(principal_id, record, "not_in_the_cloud")
             if not open_:
                 return _IDLE
-            ready = self._read(self._path(day, "READY.json"))
+            ready = self._files.read(self._path(day, "READY.json"))
             if ready is None:
                 return ReportNotebookRun("waiting", day, "no_ready")
             built = self._build(principal_id, day, ready, now)
@@ -230,46 +228,55 @@ class ReportNotebookDelivery:
 
     def build(self, principal_id: str, day: date) -> BuiltReportNotebook:
         """The day's notebook as it would be sent, for the operator; nothing is written."""
-        ready = self._read(self._path(day, "READY.json"))
+        ready = self._files.read(self._path(day, "READY.json"))
         if ready is None:
             raise DailyBriefHold("no_ready")
         return self._build(principal_id, day, ready, self._clock())
 
     # ---- admitting and drawing --------------------------------------------------------
 
+    def _begun(self, day: date) -> Start | None:
+        """The START.json of a day that My PA started itself: its cutoff and its limits rule."""
+        began = self._files.read(self._path(day, START_NAME))
+        return None if began is None else read_start(began, day)
+
+    def _open(self, day: date, now: datetime) -> bool:
+        """Whether the day may still be sent. Only a start of its own can move the end."""
+        if now < day_times(day).recovery_stops:
+            return True
+        try:
+            return now < self._stops(day)
+        except DailyBriefHold:
+            return False  # not known to be open; the next look asks again
+
+    def _stops(self, day: date) -> datetime:
+        start = self._begun(day)
+        return (day_times(day) if start is None else start.times).recovery_stops
+
     def _path(self, day: date, name: str) -> str:
         return f"{self._settings.days_root}/{day.isoformat()}/{name}"
-
-    def _read(self, path: str) -> bytes | None:
-        """One private file whole, or `None` when it is not there."""
-        store = self._stores(self._settings.workspace_id)
-        try:
-            entry = store.stat(path)
-        except FilesRefusal as refusal:
-            if refusal.reason is FilesReason.NOT_FOUND:
-                return None
-            raise DailyBriefHold("files_unavailable") from None
-        if entry.size is None or entry.size > _MOST_BYTES:
-            raise DailyBriefHold("file_too_large")
-        try:
-            reader = store.open_download(path, expected_version=entry.version)
-            try:
-                return b"".join(reader.read_range(0, entry.size))
-            finally:
-                reader.close()
-        except FilesRefusal:
-            raise DailyBriefHold("files_unavailable") from None
 
     def _build(
         self, principal_id: str, day: date, ready: bytes, now: datetime
     ) -> BuiltReportNotebook:
         root = f"{self._settings.days_root}/{day.isoformat()}"
-        manifest = self._read(ready_manifest(ready, day=day, root=root).path)
+        start = self._begun(day)
+        manifest = self._files.read(ready_manifest(ready, day=day, root=root).path)
         if manifest is None:
             raise DailyBriefHold("manifest_missing")
-        admitted = admit(ready, manifest, day=day, root=root, now=now)
+        admitted = admit(
+            ready,
+            manifest,
+            day=day,
+            root=root,
+            now=now,
+            times=None if start is None else start.times,
+        )
+        if start is not None:
+            # What My PA could not confirm must be said.
+            check_started(start, admitted.limitations)
         if (ref := admitted.qualification) is not None:
-            record = self._read(ref.path)
+            record = self._files.read(ref.path)
             if record is None or (len(record), hashlib.sha256(record).hexdigest()) != (
                 ref.bytes,
                 ref.sha256,
@@ -282,10 +289,11 @@ class ReportNotebookDelivery:
                 limitations=admitted.limitations,
                 lanes=admitted.lanes,
                 synthesis_sha256=admitted.synthesis.sha256,
+                cutoff=admitted.cutoff,
             )
         content = self._report(principal_id, admitted)
         body = content.body or ""
-        projection = self._read(admitted.projection.path)
+        projection = self._files.read(admitted.projection.path)
         if (
             projection is None
             or len(projection) != admitted.projection.bytes
@@ -306,7 +314,13 @@ class ReportNotebookDelivery:
         ):
             raise DailyBriefHold("report_data")
 
-        drawn = notebook_of(day, body, self._pdf.measure, limited=bool(admitted.limitations))
+        drawn = notebook_of(
+            day,
+            body,
+            self._pdf.measure,
+            limited=bool(admitted.limitations),
+            cutoff=admitted.cutoff,
+        )
         layout, digest = drawn.layout, layout_sha256(drawn.layout)
         pages = len(layout.pages)
         if digest != admitted.preflight.layout_sha256 or pages != admitted.preflight.pages:
@@ -373,8 +387,7 @@ class ReportNotebookDelivery:
             raise DailyBriefHold("report_revised_after_ready")
         if stored.root.lifecycle_state is not LifecycleState.ACTIVE:
             raise DailyBriefHold("report_not_active")
-        times = day_times(admitted.day)
-        if not times.cutoff < version.recorded_at <= admitted.ready_at:
+        if not admitted.cutoff < version.recorded_at <= admitted.ready_at:
             raise DailyBriefHold("report_time")
         if facts.format is not ContentFormat.MIXED or facts.decoded_sha256 != ref.content_sha256:
             raise DailyBriefHold("report_content")
@@ -460,7 +473,7 @@ class ReportNotebookDelivery:
             remote_path=f"{self._settings.remote_folder}/{name}",
         )
         # The earlier contract's receipt means that the day was already sent, by e-mail.
-        if self._read(self._path(day, "DELIVERY.json")) is not None:
+        if self._files.read(self._path(day, "DELIVERY.json")) is not None:
             raise DailyBriefHold("day_has_a_delivery")
         cloud = self._cloud()
         self._check_folder(cloud)
@@ -472,11 +485,11 @@ class ReportNotebookDelivery:
         ours = began
         if there and not ours:
             raise DailyBriefHold("document_already_there")
-        self._keep(self._path(day, f"NOTEBOOK/{name}.pdf"), built.pdf)
-        self._keep(self._path(day, ANCHORS_NAME), built.anchors)
+        self._files.keep(self._path(day, f"NOTEBOOK/{name}.pdf"), built.pdf)
+        self._files.keep(self._path(day, ANCHORS_NAME), built.anchors)
 
         now = self._clock()
-        if not there and now >= day_times(day).recovery_stops:
+        if not there and now >= self._stops(day):
             raise DailyBriefHold("recovery_is_over")
         with self._unit_of_work() as unit:
             fence = unit.report_notebooks.claim(
@@ -486,7 +499,7 @@ class ReportNotebookDelivery:
             return ReportNotebookRun("waiting", day, "claimed_by_another")
         self._attempt(binding, fence, now)
         now = self._clock()
-        if not there and now >= day_times(day).recovery_stops:
+        if not there and now >= self._stops(day):
             return ReportNotebookRun("waiting", day, "recovery_is_over")
         with self._unit_of_work() as unit:
             if not unit.report_notebooks.begin_upload(principal_id, day, fence, at=now):
@@ -575,7 +588,9 @@ class ReportNotebookDelivery:
                 "intent": {**asdict(binding), "operating_date": binding.operating_date.isoformat()},
             }
         )
-        self._keep(self._path(binding.operating_date, f"NOTEBOOK/ATTEMPT-{fence:03}.json"), said)
+        self._files.keep(
+            self._path(binding.operating_date, f"NOTEBOOK/ATTEMPT-{fence:03}.json"), said
+        )
 
     def _receipt(self, record: ReportNotebookRecord) -> None:
         """`DELIVERY.json`, once; made from the ledger alone, so a lost write is made again."""
@@ -585,11 +600,10 @@ class ReportNotebookDelivery:
         day = record.operating_date
         path = self._path(day, "DELIVERY.json")
         try:
-            self._stores(self._settings.workspace_id).stat(path)
-            return
-        except FilesRefusal as refusal:
-            if refusal.reason is not FilesReason.NOT_FOUND:
+            if self._files.there(path):
                 return
+        except DailyBriefHold:
+            return
         said = canonical(
             {
                 "schema_version": "2.0",
@@ -627,41 +641,9 @@ class ReportNotebookDelivery:
             }
         )
         try:
-            self._keep(path, said)
+            self._files.keep(path, said)
         except DailyBriefHold as hold:
             self._log({"event": "report_notebooks.receipt", "reason": hold.code})
-
-    def _keep(self, path: str, data: bytes) -> None:
-        """A new file, whole, or the same bytes already there; never another's replaced."""
-        try:
-            store = self._stores(self._settings.workspace_id)
-            with self._unit_of_work() as unit:
-                unit.file_workspace.lock_workspace(self._settings.workspace_id)
-                try:
-                    if store.stat(path, include_sha256=True).sha256 == _sha256(data):
-                        return
-                    raise DailyBriefHold("evidence_differs")
-                except FilesRefusal as refusal:
-                    if refusal.reason is not FilesReason.NOT_FOUND:
-                        raise
-                _folder(store, path.rpartition("/")[0])
-                upload_id = issue_identifier(IdKind.FILE_UPLOAD)
-                store.begin_upload(upload_id)
-                try:
-                    store.append_upload(upload_id, 0, (data,), limit=len(data))
-                    store.publish_upload(upload_id, path, length=len(data), sha256=_sha256(data))
-                finally:
-                    store.discard_upload(upload_id)
-        except FilesRefusal:
-            raise DailyBriefHold("evidence_not_written") from None
-
-
-def _folder(store: FileWorkspaceStore, path: str) -> None:
-    try:
-        store.mkdir(path, parents=True)
-    except FilesRefusal as refusal:
-        if refusal.reason is not FilesReason.EXISTS:
-            raise
 
 
 def _sha256(data: bytes) -> str:

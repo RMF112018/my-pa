@@ -271,6 +271,7 @@ SYNTHESIS: Final = b"synthesis"
 def limited_record(
     limitations: tuple[str, ...],
     day: date = DAY,
+    cutoff: datetime | None = None,
     **change: Any,  # noqa: ANN401
 ) -> bytes:
     """The private file that a limited day needs, as far as the worker reads it."""
@@ -286,7 +287,7 @@ def limited_record(
             "run_id": RUN,
             "limitations": list(limitations),
             "lanes": dict.fromkeys(LANES, lane),
-            "cutoff_at": day_times(day).cutoff.isoformat(),
+            "cutoff_at": (cutoff or day_times(day).cutoff).isoformat(),
             "decided_at": day_times(day).cutoff.isoformat(),
             "synthesis": {"receipt": {"sha256": hashlib.sha256(SYNTHESIS).hexdigest()}},
             "heads": [{"name": name} for name in HEADS],
@@ -316,6 +317,7 @@ def day_files(
     day: date = DAY,
     ready_at: datetime | None = None,
     limitations: tuple[str, ...] = LIMITS,
+    cutoff: datetime | None = None,
 ) -> tuple[bytes, bytes, dict[str, Any]]:
     """READY, the manifest, and the manifest as a document."""
     manifest = manifest_document(
@@ -335,10 +337,13 @@ def day_files(
         preflight=preflight,
         qa=file_ref(root, f"RUNS/{RUN}/QA.json", b"qa"),
         limitations=limitations,
-        qualification=file_ref(root, f"RUNS/{RUN}/{RECORD_NAME}", limited_record(limitations, day))
+        qualification=file_ref(
+            root, f"RUNS/{RUN}/{RECORD_NAME}", limited_record(limitations, day, cutoff)
+        )
         if limitations
         else None,
         times={"synthesis_done": "2027-02-09T08:30:00+00:00"},
+        cutoff=cutoff,
     )
     data = canonical(manifest)
     ready = ready_document(

@@ -106,6 +106,8 @@ _OVER: Final = ("closed", "withdrawn")
 _MOST_GROUPS: Final = 4
 #: A first gap of more characters than this leaves page 1 no room for the actions.
 _LONGEST_GAP: Final = 1100
+#: And of all that it names after the first one.
+_MORE_GAPS: Final = 700
 _GROUPS: Final = ("now", "actions", "replies", "team", "issues", "waiting")
 
 
@@ -393,32 +395,44 @@ class _Day:
             made.append(f"{several}, {said}: {label} {_numbers_said(numbers)}, in {_OWED}.")
         return made
 
-    def opening(self, room: Mapping[str, int], *, one_page: bool) -> list[dict[str, Any]]:
+    def opening(
+        self, room: Mapping[str, int], named: int, *, one_page: bool
+    ) -> list[dict[str, Any]]:
+        """`named`: the most gaps that are said in words; the others are counted."""
         coverage = "Checked: all six research lanes, complete."
         if self.coverage.gaps:
             main, *others = self.coverage.gaps
             if main == NOTHING_NEW and others:
-                return self.bare_opening(others, room, one_page=one_page)
+                return self.bare_opening(others, room, named, one_page=one_page)
             if len(main) > _LONGEST_GAP:
                 main = f"the reason is too long for this page and stands first in {_COVERAGE}."
             coverage = f"Not complete: {main}"
             # How much is of unknown arrival is said on this page, whatever else is missing.
             count = [gap for gap in others if is_undated_count(gap)]
-            coverage += "".join(f" {gap}" for gap in count)
-            more = len(others) - len(count)
+            # And every other gap that fits: a missing source is not only counted.
+            shown: list[str] = []
+            for gap in others:
+                if len(shown) == named:
+                    break
+                if gap not in count and len(" ".join((*shown, gap))) <= _MORE_GAPS:
+                    shown.append(gap)
+            coverage += "".join(f" {gap}" for gap in (*shown, *count))
+            more = len(others) - len(shown) - len(count)
             coverage += f" {more} more in {_COVERAGE}." if more else ""
         elif not self.coverage.complete:
             raise AccountabilityError("gap_not_said")
         return self.groups([{"type": "text", "text": coverage}], room, one_page=one_page)
 
     def bare_opening(
-        self, missing: Sequence[str], room: Mapping[str, int], *, one_page: bool
+        self, missing: Sequence[str], room: Mapping[str, int], named: int, *, one_page: bool
     ) -> list[dict[str, Any]]:
         """Page 1 of a day without a finding: what is missing, each on its own line."""
         # How much is of unknown arrival is said on this page in any case.
         count = [gap for gap in missing if is_undated_count(gap)]
         shown: list[str] = []
         for gap in missing:
+            if len(shown) == named:
+                break
             if gap not in count and len(" ".join((*shown, gap))) <= _LONGEST_GAP:
                 shown.append(gap)
         first: list[dict[str, Any]] = [{"type": "text", "text": f"Not complete: {NOTHING_NEW}"}]
@@ -892,17 +906,22 @@ def plan(
             if len(items) > room[group]
         ]
         rest = [{"title": ADDITIONAL, "blocks": [*targets, {"type": "text", "text": "Rest."}]}]
-        return fits(projection(made.opening(room, one_page=one_page), rest))
+        return fits(projection(made.opening(room, named, one_page=one_page), rest))
 
     # No page holds more rows of one kind than this, so none is drawn to find that out.
     room = {
         group: len(items) if group == "now" else min(len(items), _MOST_ROWS)
         for group, items in made.today.items()
     }
+    named = len(coverage.gaps)
     one_page = tried(room, one_page=True) == 1
     while not one_page and isinstance(long := tried(room, one_page=False), str):
         groups = _GROUPS[1:3] if long == OPENING[0] else _GROUPS[3:]
         most = max(groups, key=lambda group: room[group])
+        if room[most] == 0 and long == OPENING[0] and named:
+            # A night with much missing still has its page: the last ones are only counted.
+            named -= 1
+            continue
         if room[most] == 0:
             raise AccountabilityError("opening_does_not_fit", long)
         room[most] -= 1
@@ -933,5 +952,5 @@ def plan(
         for at, item in enumerate(items):
             shown = at < room[group]
             homes[item.id] = (section if shown else ADDITIONAL, shown)
-    opening = made.opening(room, one_page=one_page)
+    opening = made.opening(room, named, one_page=one_page)
     return Plan(projection(opening, rest), made.numbers, made.tiers, homes)

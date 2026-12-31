@@ -489,6 +489,19 @@ class FakeIngestion(IngestionRepository):
     def get_run(self, principal_id: str, run_id: str) -> IngestRunRecord | None:
         return self.w.runs.get((principal_id, run_id))
 
+    def latest_finished_run(
+        self, principal_id: str, ingest_source_id: str
+    ) -> IngestRunRecord | None:
+        ended = [
+            run
+            for run in self.w.mine(principal_id, self.w.runs)
+            if run.ingest_source_id == ingest_source_id and run.finished_at is not None
+        ]
+        return max(ended, key=lambda run: (run.started_at, run.run_id), default=None)
+
+    def count_refused(self, principal_id: str, ingest_source_id: str, since: datetime) -> int:
+        raise NotImplementedError
+
     def finish_run(
         self,
         principal_id: str,

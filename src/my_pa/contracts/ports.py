@@ -16679,6 +16679,17 @@ class IngestionRepository(ABC):
         """One run, or `None`."""
 
     @abstractmethod
+    def latest_finished_run(
+        self, principal_id: str, ingest_source_id: str
+    ) -> IngestRunRecord | None:
+        """The source's finished run that started last, or `None`."""
+
+    @abstractmethod
+    def count_refused(self, principal_id: str, ingest_source_id: str, since: datetime) -> int:
+        """Files first seen from `since` on that were rejected and still stand at their path,
+        and those that a run from `since` on found too large."""
+
+    @abstractmethod
     def finish_run(
         self,
         principal_id: str,

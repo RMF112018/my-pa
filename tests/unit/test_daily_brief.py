@@ -24,7 +24,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 import pytest
 
-from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Text
+from my_pa.domain.meeting.notebook import PAGE_HEIGHT, PAGE_WIDTH, Text, plain_text
 from my_pa.domain.meeting.notebook_enriched import ContentHoldError, build_coded_notebook
 from my_pa.domain.reports.content import content_of
 from my_pa.domain.reports.daily_brief import (
@@ -225,6 +225,45 @@ def test_a_section_or_a_topic_in_the_words_of_a_citation_costs_no_day() -> None:
     assert changed_texts(drawn.brief, made.texts) == ()
     assert f"\n## {title}\n" in made.body
     assert [topic.summary for topic in drawn.brief.topics][:2] == [title, "The pour moves."]
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        ("Pour. {}", "Pour."),
+        ("Pour. {}. {}", "Pour."),
+        ("Pour.\n{}", "Pour."),
+        ("Pour. **Email** {rest}", "Pour."),
+        ("Pour. \u200b{}", "Pour."),
+        ("Pour ({}) ({})", "Pour"),
+        ("Pour. Notes from the meeting OAC at 9:30 AM on 02/08/2027 ({})", "Pour."),
+        ("({})", "({})"),
+        ("Source: {}", "Source: {}"),
+        ("[{}]", "[{}]"),
+        ("Answer {}", "Answer {}"),
+    ],
+)
+def test_a_summary_with_a_citation_is_read_back_as_it_was_written(said: str, shown: str) -> None:
+    mail = "Email from Alice at 9:14\u00a0AM on 12/30/2026 with subject Crane"
+    value = _one({"type": "text", "text": "The pour moves."})
+    value["topics"][0]["summary"] = said.format(mail, mail, rest=mail.removeprefix("Email "))
+    made = compose(value, day=DAY)
+    drawn = notebook_of(DAY, made.body, notebook_pdf().measure, limited=False)
+    assert changed_texts(drawn.brief, made.texts) == ()
+    summary = plain_text(drawn.brief.topics[0].summary)
+    assert summary == shown.format(mail.replace("\u00a0", " "))
+
+
+def test_a_source_on_a_line_of_its_own_is_kept_only_where_the_topic_has_no_other_text() -> None:
+    source = "Source: Notes from the meeting OAC at 9:30 AM on 02/08/2027"
+    value = _one({"type": "text", "text": "The pour moves."})
+    value["topics"][0]["summary"] = "Pour."
+    body = compose(value, day=DAY).body
+    for said, shown in ((f"Pour.\n{source}", "Pour."), (source, source)):
+        text = body.replace("\nPour.\n", f"\n{said}\n", 1)
+        assert text != body
+        drawn = notebook_of(DAY, text, notebook_pdf().measure, limited=False)
+        assert drawn.brief.topics[0].summary == shown
 
 
 def test_nothing_comes_before_the_answers() -> None:

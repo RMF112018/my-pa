@@ -151,19 +151,41 @@ def test_a_heading_in_the_words_of_the_table_stays() -> None:
 @pytest.mark.parametrize(
     ("line", "left"),
     [
-        (f"Pour on 12/07 {SAID}", "Pour on 12/07"),
+        (f"Pour on 12/07. {SAID}", "Pour on 12/07."),
+        (f"Pour (on 12/07) {SAID}", "Pour (on 12/07)"),
+        (f"Pour - {SAID}", "Pour"),
+        (f"Pour. {SAID}. {NOTES}", "Pour."),
+        (f"Pour (Sources: {SAID}; {NOTES})", "Pour"),
+        # No sign of the citation stays behind, and none of the text goes with it.
+        (f"Pour. **Source:** {SAID}", "Pour."),
+        (f"Pour. **Source**: {SAID}", "Pour."),
+        (f"Pour. *Source: {SAID}*", "Pour."),
+        (f"Pour. *{NOTES}*", "Pour."),
+        (f"Pour. __{SAID}__", "Pour."),
+        (f"Pour *({SAID})* today", "Pour today"),
+        (f"**Pour. {SAID}**", "**Pour.**"),
         (f"Pour on 12/07. Source: {SAID}", "Pour on 12/07."),
         (f"Pour on 12/07 ({SAID})", "Pour on 12/07"),
         (f"Pour on 12/07 [{SAID}] and more", "Pour on 12/07 and more"),
         (f"Pour; {SAID}; {NOTES}.", "Pour"),
         (f"Pour. Source: {SAID}. Crew is late", "Pour. Crew is late"),
         (f"Pour (Source: {SAID}; {NOTES})", "Pour"),
-        (f"Pour {SAID.replace('Crane', 'RE: Crane')}", "Pour"),
+        (f"Pour. {SAID.replace('Crane', 'RE: Crane')}", "Pour."),
         # A subject has no end sign: what comes behind may be the text, and it stays.
         *(
             (one, one)
             for one in (
                 f"Pour; {SAID}. Crew is late",
+                # What the item is about, not where it is from.
+                f"Answer {SAID}",
+                f"Answer: {SAID}",
+                f"Alice sent {SAID} today",
+                "Review Prep for the meeting OAC at 9:30 AM on 12/30/2026",
+                # Each of these signs may begin the text, also in the first of two subjects.
+                f"Gate. {SAID}: moved",
+                f"Gate. {SAID}; moved",
+                f"Gate. {SAID}, moved; {NOTES}",
+                f"Gate ({SAID}] moved",
                 f"{SAID}: Alice wants the crane moved to Friday",
                 f"Gate. {SAID}, Alice wants the crane moved",
                 f"Gate. Source: {SAID} - moved to Friday",
@@ -173,10 +195,10 @@ def test_a_heading_in_the_words_of_the_table_stays() -> None:
                 f"{SAID}",
             )
         ),
-        ("Pour Email from Al sent at 9:14 AM on 12/30/2026 without a subject", "Pour"),
-        ("Pour Email from Al dated 12/30/2026 with subject X", "Pour"),
-        ("Pour Notes from the meeting OAC at 9:30 AM on 12/30/2026", "Pour"),
-        ("Pour Handwritten notes in the notebook OAC of 12/30/2026", "Pour"),
+        ("Pour. Email from Al sent at 9:14 AM on 12/30/2026 without a subject", "Pour."),
+        ("Pour. Email from Al dated 12/30/2026 with subject X", "Pour."),
+        ("Pour. Notes from the meeting OAC at 9:30 AM on 12/30/2026", "Pour."),
+        ("Pour. Handwritten notes in the notebook OAC of 12/30/2026", "Pour."),
         # Part of the sentence, or not of the table's form: nothing is taken away.
         (f"Ask about the {SAID}", f"Ask about the {SAID}"),
         ("Email from Alice is late", "Email from Alice is late"),

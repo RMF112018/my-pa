@@ -130,6 +130,16 @@ class Composed:
         return hashlib.sha256(self.body.encode("utf-8")).hexdigest()
 
 
+def _without_citations(value: object) -> object:
+    """A summary as page 1 reads it back; one that is nothing but a citation stays."""
+    if not isinstance(value, str):
+        return value
+    text = _BOLD.sub(r"\1", _one_line(value))
+    while (left := without_plain_citations(text).strip()) != text and left.strip(" .;,"):
+        text = left
+    return text
+
+
 def _one_line(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", _HIDDEN.sub("", value)).split())
 
@@ -447,8 +457,7 @@ def compose(projection: object, *, day: date) -> Composed:
         out.where = f"topics[{index}]"
         out.fields(topic, ("title", "summary", "section"))
         # The page is read back without the citations in it: here they go before, and are no change.
-        said = topic["summary"]
-        summary = out.said((isinstance(said, str) and without_plain_citations(said)) or said)
+        summary = out.said(_without_citations(topic["summary"]))
         # Page 1 has no source tags at all, so a summary must not look like one.
         if summary.startswith(("Detail:", "#", ">", "|", "-", "+")) or (
             nb.strip_source_tags(summary) != summary

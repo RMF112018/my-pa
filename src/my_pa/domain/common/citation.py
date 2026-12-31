@@ -801,19 +801,27 @@ _PLAIN: Final = re.compile(
     rf"(?:{_WHEN}|on \d\d/\d\d/\d{{4}}|at an unknown time)"
     r"|Handwritten notes in the notebook \S.{0,240}? (?:of \d\d/\d\d/\d{4}|without a date)"
 )
-_A_BEGINNING: Final = re.compile(rf"(?<!\w)(?:{_BEGINS})")
-_AND_ANOTHER: Final = re.compile(rf"[;,]\s{{0,9}}(?={_BEGINS})")
-#: What stands right before a citation: an open bracket, or the word for a source.
-_OPENED: Final = re.compile(r"[ \t]*([(\[])\s?(?:(?:source|see|per):?\s)?$", re.IGNORECASE)
-_LABEL: Final = re.compile(r"[ \t]*(?:[-\u2013\u2014;,]\s?)?(?<!\w)[Ss]ources?:\s?$")
-_SEPARATOR: Final = re.compile(r"[ \t]*(?:[-\u2013\u2014;,]\s?)?$")
-_CLOSED: Final = re.compile(r"[.;]?([)\]])")
-_THE_END: Final = re.compile(r"[.;,]?\s*$")
-_NEXT_SENTENCE: Final = re.compile(r"[.;]\s+[A-Z]")
-#: Before a citation that is a word of the sentence itself: "ask about the Email from ...".
-_PART_OF_THE_SENTENCE: Final = re.compile(
-    r"(?i)\b(?:the|an?|this|that|his|her|their|our|about|to|in|on|with|of|is|was|see|per|from)\s?$"
+_A_BEGINNING: Final = re.compile(rf"(?<![^\W_])(?:{_BEGINS})")
+_AND_ANOTHER: Final = re.compile(rf"[.;,]\s{{0,9}}(?={_BEGINS})")
+#: What stands right before a citation: an open bracket, or the word for a source, both perhaps
+#: with the signs of bold or slanted text.
+_OPENED: Final = re.compile(r"[ \t]*\\?([(\[])\s?(?:(?:sources?|see|per):?\s)?$", re.IGNORECASE)
+_LABEL: Final = re.compile(
+    r"[ \t]*(?:[-\u2013\u2014;,]\s?)?(?<!\w)(?<![*_])[*_]{0,3}[Ss]ources?(?:[*_]{1,3}:|:[*_]{0,3})"
+    r"\s?[*_]{0,3}$"
 )
+#: The end of what an item says. Without such a sign the citation can be what the sentence is
+#: about ("Answer Email from ..."), and with a colon it is: it stays.
+_SAID: Final = re.compile(
+    r"(?:[.!?)\]][\"'\u201d\u2019]?[*_]{0,3}|[ \t]*[;,]"
+    r"|\s[-\u2013\u2014])\s{0,3}(?<![*_])[*_]{0,3}$"
+)
+_SEPARATOR: Final = re.compile(r"(?:[ \t]*[-\u2013\u2014;,])?\s{0,3}(?<![*_])[*_]{0,3}$")
+_CLOSED: Final = re.compile(r"[.;]?\\?([)\]])")
+_THE_END: Final = re.compile(r"[*_]{0,3}[.;,]?[*_]{0,3}\s*$")
+_NEXT_SENTENCE: Final = re.compile(r"[.;]\s+[A-Z]")
+#: Signs at the end of a line that may belong to text before the citation.
+_SIGNS_LAST: Final = re.compile(r"([*_])\1{0,2}(?=\s*$)")
 _ANSWER_SIGNS: Final = re.compile(r"(?:(?:re|fwd?|aw|wg):\s*)*", re.IGNORECASE)
 #: A subject has no sign at its end: behind one of these the text of the item may have begun.
 _MAY_BE_TEXT: Final = re.compile(r"[:;,]|\s[-\u2013\u2014]\s")
@@ -826,8 +834,8 @@ def without_plain_citations(text: str) -> str:
 
     An assistant that still writes `citation` in a prep leaves no id by which to know it. One goes
     only where it can be told from the text: in brackets, after "Source:", or at the end of an
-    item that says something before it. A heading, and the name of one, is never touched. In
-    doubt it stays: a line too much is better than a fact lost."""
+    item, behind the sign that ends what it says. A heading, and the name of one, is never
+    touched. In doubt it stays: a line too much is better than a fact lost."""
     return "\n".join(map(_without_plain, text.split("\n")))
 
 
@@ -858,21 +866,41 @@ def _place(line: str, at: int, begin: int, end: int, doubt: bool) -> tuple[int, 
     before = line[near:begin]
     opened, closed = _OPENED.search(before), _CLOSED.match(line, end)
     if opened and closed and f"{opened[1]}{closed[1]}" in ("()", "[]"):
-        return near + opened.start(), closed.end()
+        return _with_signs(line, near + opened.start(), closed.end())
     last = _THE_END.match(line, end)
     if doubt:
         return None
     if label := _LABEL.search(before):
         start = near + label.start()
         if last:
-            return start, last.end()
+            return start, _but_for_signs(line, start, last.end())
         ended = line[:start].endswith((".", ";"))  # one full stop is enough
         return (start, end + ended) if _NEXT_SENTENCE.match(line, end) else None
     said = _ITEM_MARK.sub("", line[:begin], count=1)
-    if last is None or not said or _PART_OF_THE_SENTENCE.search(before):
-        return None
     separator = _SEPARATOR.search(before)
-    return near + (separator.start() if separator else len(before)), last.end()
+    if last is None or not said or separator is None or not _SAID.search(before):
+        return None
+    start = near + separator.start()
+    return start, _but_for_signs(line, start, last.end())
+
+
+def _with_signs(line: str, start: int, end: int) -> tuple[int, int]:
+    """The same place with the signs of slanted or bold text that stood around nothing else."""
+    for signs in ("***", "**", "*", "__", "_"):
+        if line.startswith(signs, end) and line.endswith(signs, 0, start):
+            begin = start - len(signs)
+            while begin and line[begin - 1] in " \t":
+                begin -= 1
+            return begin, end + len(signs)
+    return start, end
+
+
+def _but_for_signs(line: str, start: int, end: int) -> int:
+    """`end`, or before the signs there when what opens them is text that stays."""
+    signs = _SIGNS_LAST.search(line, start, end)
+    if signs is None or line.count(signs[0], start, signs.start()):
+        return end
+    return signs.start() if line.count(signs[0], 0, start) % 2 else end
 
 
 def _blank(match: re.Match[str], group: int = 0) -> str:

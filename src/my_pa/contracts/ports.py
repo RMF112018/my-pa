@@ -15674,9 +15674,10 @@ class FileWorkspaceEntry:
     """One `lstat` observation of a workspace entry (contract section 4).
 
     `path` is workspace-relative (never a host path); `size` is the byte count
-    of a file and `None` otherwise; `mtime_ns` is `st_mtime_ns`, formatted as
-    RFC 3339 UTC by the caller; `version` is the `fv1_` token of the same
-    observation. `sha256` is present only when it was asked for.
+    of a file and `None` otherwise; `mtime_ns` is `st_mtime_ns` and `ctime_ns`
+    `st_ctime_ns`, both formatted as RFC 3339 UTC by the caller; `version` is
+    the `fv1_` token of the same observation. `sha256` is present only when it
+    was asked for.
     """
 
     path: str
@@ -15684,6 +15685,7 @@ class FileWorkspaceEntry:
     kind: FileEntryKind
     size: int | None
     mtime_ns: int
+    ctime_ns: int
     version: str
     sha256: str | None = None
 

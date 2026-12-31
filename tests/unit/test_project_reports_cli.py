@@ -148,6 +148,7 @@ class _DirectoryStore(FakeStore):
             kind=EntryKind.DIRECTORY,
             size=None,
             mtime_ns=0,
+            ctime_ns=0,
             version="fv1_dir",
         )
 

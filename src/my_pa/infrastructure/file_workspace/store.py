@@ -493,6 +493,7 @@ def _entry(
         kind=kind,
         size=status.st_size if kind is EntryKind.FILE else None,
         mtime_ns=status.st_mtime_ns,
+        ctime_ns=status.st_ctime_ns,
         version=_token(status),
         sha256=sha256,
     )

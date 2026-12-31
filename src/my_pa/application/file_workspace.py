@@ -277,6 +277,11 @@ def _modified_at(mtime_ns: int) -> str:
     return format_rfc3339(moment)
 
 
+def _changed_at(ctime_ns: int) -> str:
+    """The next whole millisecond: never earlier than the change itself."""
+    return _modified_at(ctime_ns + 999_999)
+
+
 #: Contract section 18.3: a pending change's default lifetime (15 minutes).
 APPROVAL_TTL_DEFAULT_SECONDS: Final = 900
 #: Contract section 18.3: at most this many pending changes per workspace at once.
@@ -348,6 +353,7 @@ def entry_shape(
         "kind": entry.kind.value,
         "size": entry.size,
         "modified_at": _modified_at(entry.mtime_ns),
+        "changed_at": _changed_at(entry.ctime_ns),
         "version": entry.version,
     }
     if sha256:

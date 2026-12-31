@@ -21,6 +21,7 @@ from datetime import date, datetime
 from typing import Any, Final, NoReturn
 from zoneinfo import ZoneInfo
 
+from my_pa.domain.common.citation import misworded_email
 from my_pa.domain.meeting.notebook import readable_source_tags
 from my_pa.domain.reports.daily_accountability import (
     EARLIER_LIST,
@@ -200,7 +201,10 @@ def _sources(value: object, where: str) -> tuple[list[tuple[str, str]], bool]:
             _refuse("source_fields", where)
         told = [_plain(one[name]) for name in ("type", "reference", "locator") if one.get(name)]
         day = _day_in(one.get("at"))
-        told += [f"of {_said(day)}"] if day else []
+        if len(told) > 1 and told[1].startswith("Email from ") and not misworded_email(told[1]):
+            told = told[1:]  # cited as everywhere: it says what it is, and when it came
+        elif day:
+            told.append(f"of {_said(day)}")
         if text := ", ".join(dict.fromkeys(part for part in told if part)):
             found.append((day.isoformat() if day else "", text))
         else:

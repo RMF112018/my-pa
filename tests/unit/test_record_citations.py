@@ -18,6 +18,7 @@ import typing
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final
 
@@ -26,6 +27,7 @@ import pytest
 from my_pa.application.citations import (
     ASSEMBLED_SUBMISSIONS,
     CITED_READS,
+    CLIENT_RULE,
     CONTENT_SUBMISSIONS,
     KIND_READS,
     OWN_ID_KEYS,
@@ -37,6 +39,7 @@ from my_pa.application.citations import (
     cite_records_payload,
     enforcement_payload,
     is_machine_format,
+    old_tags_in,
     own_record_ids,
     resolve_citations,
     submitted_texts,
@@ -65,13 +68,22 @@ from my_pa.domain.common.citation import (
     ELLIPSIS,
     INTERNAL_ONLY,
     MAX_HUMAN_CHARS,
-    citation,
+    citation_tag,
+    cite,
     eastern_date,
     eastern_time,
     escape_field,
     file_citation,
     find_bare_ids,
+    find_old_tags,
     human_readable,
+    misworded_email,
+    not_available,
+    old_words,
+    shown_text,
+    tags_in,
+    unescape_field,
+    with_current_words,
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability
@@ -96,95 +108,83 @@ SENT: Final = datetime(2026, 7, 14, 13, 5, tzinfo=UTC)  # 09:05 EDT
 #: One golden per format: the values the resolver supplies and the exact output.
 GOLDENS: Final[dict[IdKind, tuple[dict[str, Any], str]]] = {
     IdKind.COMMUNICATION_MESSAGE: (
-        {"subject": "Weekly look-ahead", "sender": "Example Builders", "sent_at": SENT},
-        "email_Weekly look-ahead_Example Builders_07/14/26_09:05",
+        {"subject": "Weekly look-ahead", "sender": "Alice Example", "received_at": SENT},
+        "Email from Alice Example at 9:05 AM on 07/14/2026 with subject Weekly look-ahead",
     ),
     IdKind.MEETING: (
         {"title": "OAC meeting", "start_at": SENT},
-        "notes_OAC meeting_07/14/26_09:05",
+        "Notes from the meeting OAC meeting at 9:05 AM on 07/14/2026",
     ),
     IdKind.MEETING_TRANSCRIPT: (
         {"title": "OAC meeting", "start_at": SENT},
-        "transcript_OAC meeting_07/14/26_09:05",
+        "Transcript of the meeting OAC meeting at 9:05 AM on 07/14/2026",
     ),
-    IdKind.TASK: ({"title": "Send the RFI log"}, "task_Send the RFI log"),
+    IdKind.MEETING_PREP_VERSION: (
+        {"title": "OAC meeting", "start_at": SENT},
+        "Prep for the meeting OAC meeting at 9:05 AM on 07/14/2026",
+    ),
+    IdKind.NOTEBOOK_READ: (
+        {"notebook_name": "OAC", "meeting_date": SENT},
+        "Handwritten notes in the notebook OAC of 07/14/2026",
+    ),
+    IdKind.MEETING_SERIES: ({"title": "Weekly OAC"}, "Meeting series Weekly OAC"),
+    IdKind.TASK: ({"title": "Send the RFI log"}, "Task Send the RFI log"),
+    IdKind.COMMITMENT: ({"title": "Return the submittal"}, "Commitment Return the submittal"),
+    IdKind.PROJECT_CONSTRAINT: ({"title": "Steel shop drawings"}, "Constraint Steel shop drawings"),
     IdKind.INGEST_SNAPSHOT: (
-        {"project_number": "SYN-001", "report_name": "rfi-log", "published_on": date(2026, 7, 1)},
-        "pul_SYN-001_rfi-log_07/01/26",
-    ),
-    IdKind.ENTITY: (
-        {"display_name": "Ana Example", "entity_type": "person"},
-        "entity_Ana Example_person",
-    ),
-    IdKind.PROJECT: (
-        {"project_number": "SYN-001", "name": "Riverside Phase 2"},
-        "project_SYN-001_Riverside Phase 2",
-    ),
-    IdKind.PROJECT_CONSTRAINT: (
-        {"project_number": "SYN-001", "title": "Steel shop drawings"},
-        "constraint_SYN-001_Steel shop drawings",
-    ),
-    IdKind.COMMITMENT: ({"title": "Return the submittal"}, "commitment_Return the submittal"),
-    IdKind.KNOWLEDGE_ASSERTION: (
-        {"statement": "x" * 100},
-        "knowledge_" + "x" * 80,
+        {"project_number": "SYN-001", "report_name": "RFI log", "published_on": date(2026, 7, 1)},
+        "Report RFI log of 07/01/2026 for project SYN-001",
     ),
     IdKind.REPORT: (
         {"title": "Weekly report", "report_date": date(2026, 7, 10)},
-        "report_Weekly report_07/10/26",
+        "Report Weekly report of 07/10/2026",
     ),
     IdKind.INTELLIGENCE_ARTIFACT: (
         {"title": "Daily brief", "cycle_date": date(2026, 7, 10)},
-        "report_Daily brief_07/10/26",
-    ),
-    IdKind.MEETING_SERIES: ({"title": "Weekly OAC"}, "mtg_series_Weekly OAC"),
-    IdKind.MEETING_PREP_VERSION: (
-        {"title": "OAC meeting", "start_at": SENT},
-        "prep_OAC meeting_07/14/26_09:05",
+        "Report Daily brief of 07/10/2026",
     ),
     IdKind.SCHEDULE_ACTIVITY: (
         {"project_number": "SYN-001", "activity_code": "A1010", "activity_name": "Pour slab"},
-        "sch_act_SYN-001_A1010_Pour slab",
+        "Schedule activity A1010 Pour slab, project SYN-001",
     ),
     IdKind.SCHEDULE_PUBLICATION: (
         {"project_number": "SYN-001", "data_date": date(2026, 7, 1)},
-        "sch_pub_SYN-001_07/01/26",
+        "Schedule with data date 07/01/2026, project SYN-001",
     ),
     IdKind.CONSTRAINT_SIGNAL: (
         {"title": "Steel shop drawings", "signal_date": SENT},
-        "sig_constraint_Steel shop drawings_07/14/26",
+        "Signal of 07/14/2026 on the constraint Steel shop drawings",
     ),
     IdKind.STANDUP_SIGNAL: (
         {"standup_date": date(2026, 7, 14), "item_label": "Crane permit"},
-        "sig_standup_07/14/26_Crane permit",
+        "Standup signal of 07/14/2026 on Crane permit",
     ),
-    IdKind.CAPTURE: (
-        {"title": "y" * 70, "captured_on": SENT},
-        "capture_" + "y" * 60 + "_07/14/26",
-    ),
-    IdKind.CONVERSATION: (
-        {"title": "Site walk", "date": SENT},
-        "conversation_Site walk_07/14/26",
-    ),
-    IdKind.TIMELINE_ITEM: ({"title": "Met on site", "date": SENT}, "timeline_Met on site_07/14/26"),
-    IdKind.NOTEBOOK_READ: (
-        {"notebook_name": "20260714-0905-OAC", "meeting_date": SENT},
-        "notebook_20260714-0905-OAC_07/14/26",
-    ),
-    IdKind.PERSON: (
-        {"display_name": "Ana Example", "entity_type": "person"},
-        "entity_Ana Example_person",
-    ),
-    IdKind.ORGANIZATION: (
-        {"display_name": "Example Builders", "entity_type": "organization"},
-        "entity_Example Builders_organization",
-    ),
-    IdKind.MANAGED_DOCUMENT: ({"title": "Scope letter"}, "document_Scope letter"),
-    IdKind.SITUATION: ({"title": "Crane delay"}, "situation_Crane delay"),
-    IdKind.RELATIONSHIP_MEMORY: ({"title": "Prefers mail"}, "memory_Prefers mail"),
     IdKind.STANDUP_LIST_SNAPSHOT: (
         {"title": "TBR list", "as_of": date(2026, 7, 14)},
-        "standup_list_TBR list_07/14/26",
+        "Standup list TBR list of 07/14/2026",
+    ),
+    IdKind.PROJECT: (
+        {"project_number": "SYN-001", "name": "Riverside Phase 2"},
+        "Project SYN-001 Riverside Phase 2",
+    ),
+    IdKind.ENTITY: ({"display_name": "Ana Example", "entity_type": "Person"}, "Person Ana Example"),
+    IdKind.PERSON: ({"display_name": "Ana Example"}, "Person Ana Example"),
+    IdKind.ORGANIZATION: ({"display_name": "Example Builders"}, "Organization Example Builders"),
+    IdKind.CONVERSATION: (
+        {"title": "Site walk", "date": SENT},
+        "Conversation Site walk of 07/14/2026",
+    ),
+    IdKind.TIMELINE_ITEM: (
+        {"title": "Met on site", "date": SENT},
+        "Timeline entry Met on site of 07/14/2026",
+    ),
+    IdKind.MANAGED_DOCUMENT: ({"title": "Scope letter"}, "Document Scope letter"),
+    IdKind.SITUATION: ({"title": "Crane delay"}, "Situation Crane delay"),
+    IdKind.RELATIONSHIP_MEMORY: ({"title": "Prefers mail"}, "Relationship note Prefers mail"),
+    IdKind.KNOWLEDGE_ASSERTION: ({"statement": "x" * 100}, "Recorded fact " + "x" * 80 + ELLIPSIS),
+    IdKind.CAPTURE: (
+        {"title": "y" * 70, "captured_on": SENT},
+        "Captured note " + "y" * 60 + ELLIPSIS + " of 07/14/2026",
     ),
 }
 
@@ -198,9 +198,9 @@ def test_each_format_renders_its_golden(kind: IdKind) -> None:
     values, expected = GOLDENS[kind]
     assert human_readable(kind, values) == expected
     record_id = _id(kind)
-    assert citation(kind, record_id, values) == f"[{record_id} | {expected}]"
+    assert citation_tag(kind, record_id, values) == f"[{record_id} | {expected}]"
     # A citation is never itself a bare id.
-    assert find_bare_ids(citation(kind, record_id, values)) == ()
+    assert find_bare_ids(citation_tag(kind, record_id, values)) == ()
 
 
 def test_every_id_kind_is_citable_or_internal_only() -> None:
@@ -238,28 +238,47 @@ def test_escaping_is_reversible_and_one_line() -> None:
     assert escape_field("one\ntwo\tthree\r") == "one two three "
     assert (
         human_readable(IdKind.TASK, {"title": "Fix [A|B] \\ now\nplease"})
-        == "task_Fix \\[A\\|B\\] \\\\ now please"
+        == "Task Fix [A|B] \\ now please"
     )
-    # `_` is a separator, never escaped inside a value; `-` is never a separator.
-    assert human_readable(IdKind.TASK, {"title": "a_b-c"}) == "task_a_b-c"
+    task = _id(IdKind.TASK)
+    tag = citation_tag(IdKind.TASK, task, {"title": "Fix [A|B] \\ now"})
+    assert tag == f"[{task} | Task Fix \\[A\\|B\\] \\\\ now]"
+    assert tags_in(tag) == ((task, "Task Fix \\[A\\|B\\] \\\\ now"),)
+    assert unescape_field(tags_in(tag)[0][1]) == "Task Fix [A|B] \\ now"
 
 
-def test_a_missing_value_is_named_unknown() -> None:
-    assert human_readable(IdKind.PROJECT, {"name": "Riverside"}) == "project_unknown_Riverside"
-    assert human_readable(IdKind.MEETING, {"title": "OAC"}) == "notes_OAC_unknown_unknown"
+def test_what_is_not_known_is_said_and_never_made_up() -> None:
+    mail, said = IdKind.COMMUNICATION_MESSAGE, human_readable
+    assert said(mail, {}) == "Email from an unnamed sender at an unknown time without a subject"
+    whole = {"sender": "Alice Example", "subject": "Crane"}
+    # Only a received time is a received time.
+    assert said(mail, whole | {"sent_at": SENT}) == (
+        "Email from Alice Example sent at 9:05 AM on 07/14/2026 with subject Crane"
+    )
+    assert said(mail, whole | {"dated": SENT}) == (
+        "Email from Alice Example dated 07/14/2026 with subject Crane"
+    )
+    assert said(IdKind.MEETING, {"title": "OAC"}) == "Notes from the meeting OAC at an unknown time"
+    assert said(IdKind.PROJECT, {"name": "Riverside"}) == "Project Riverside"
+    assert said(IdKind.REPORT, {"title": " "}) == "Report without a title without a date"
+    for kind in CITATION_FORMATS:
+        words = said(kind, {})
+        assert "_" not in words and "None" not in words and "  " not in words
 
 
 @pytest.mark.parametrize(
     ("instant", "day", "clock"),
     [
         # Spring forward, 2026-03-08: 06:59Z is 01:59 EST, 07:00Z is 03:00 EDT.
-        (datetime(2026, 3, 8, 6, 59, tzinfo=UTC), "03/08/26", "01:59"),
-        (datetime(2026, 3, 8, 7, 0, tzinfo=UTC), "03/08/26", "03:00"),
+        (datetime(2026, 3, 8, 6, 59, tzinfo=UTC), "03/08/2026", "1:59 AM"),
+        (datetime(2026, 3, 8, 7, 0, tzinfo=UTC), "03/08/2026", "3:00 AM"),
         # Fall back, 2026-11-01: 05:30Z is 01:30 EDT, 06:30Z is 01:30 EST.
-        (datetime(2026, 11, 1, 5, 30, tzinfo=UTC), "11/01/26", "01:30"),
-        (datetime(2026, 11, 1, 6, 30, tzinfo=UTC), "11/01/26", "01:30"),
+        (datetime(2026, 11, 1, 5, 30, tzinfo=UTC), "11/01/2026", "1:30 AM"),
+        (datetime(2026, 11, 1, 6, 30, tzinfo=UTC), "11/01/2026", "1:30 AM"),
         # A UTC instant after midnight UTC is still the previous Eastern day.
-        (datetime(2026, 7, 15, 2, 15, tzinfo=UTC), "07/14/26", "22:15"),
+        (datetime(2026, 7, 14, 4, 5, tzinfo=UTC), "07/14/2026", "12:05 AM"),
+        (datetime(2026, 7, 14, 16, 0, tzinfo=UTC), "07/14/2026", "12:00 PM"),
+        (datetime(2026, 7, 15, 2, 15, tzinfo=UTC), "07/14/2026", "10:15 PM"),
     ],
 )
 def test_times_are_eastern_across_daylight_saving(instant: datetime, day: str, clock: str) -> None:
@@ -272,39 +291,116 @@ def test_a_naive_time_is_refused() -> None:
         eastern_time(datetime(2026, 7, 14, 9, 5))
 
 
-def test_the_length_rule_cuts_text_at_a_field_boundary_and_keeps_dates_whole() -> None:
-    values = {"subject": "s" * 300, "sender": "n" * 30, "sent_at": SENT}
-    human = human_readable(IdKind.COMMUNICATION_MESSAGE, values)
-    assert len(human) == MAX_HUMAN_CHARS
-    assert human.endswith(f"{ELLIPSIS}_{'n' * 30}_07/14/26_09:05")
-    assert human.startswith("email_sss")
-    # Two long fields: the longest is cut first, then the other, both ending `…`.
-    both = human_readable(
-        IdKind.COMMUNICATION_MESSAGE, {"subject": "s" * 200, "sender": "n" * 200, "sent_at": SENT}
-    )
-    assert len(both) <= MAX_HUMAN_CHARS
-    assert both.endswith("_07/14/26_09:05")
-    assert both.count(ELLIPSIS) == 2
+def test_the_length_rule_cuts_long_text_and_never_a_date_or_a_short_name() -> None:
+    mail = IdKind.COMMUNICATION_MESSAGE
+    human = human_readable(mail, {"subject": "s" * 300, "sender": "n" * 30, "received_at": SENT})
+    assert len(human) == MAX_HUMAN_CHARS and human.endswith(f"s{ELLIPSIS}")
+    assert human.startswith(f"Email from {'n' * 30} at 9:05 AM on 07/14/2026 with subject sss")
+    # Two long fields: the longest is cut first, then the other, both ending in an ellipsis.
+    both = human_readable(mail, {"subject": "s" * 200, "sender": "n" * 200, "received_at": SENT})
+    assert len(both) <= MAX_HUMAN_CHARS and both.count(ELLIPSIS) == 2
+    assert " at 9:05 AM on 07/14/2026 with subject " in both
     # Exactly at the limit is not cut.
-    title = "t" * (MAX_HUMAN_CHARS - len("task_"))
-    assert human_readable(IdKind.TASK, {"title": title}) == f"task_{title}"
+    title = "t" * (MAX_HUMAN_CHARS - len("Task "))
+    assert human_readable(IdKind.TASK, {"title": title}) == f"Task {title}"
 
 
-def test_a_cut_never_splits_an_escape() -> None:
-    human = human_readable(IdKind.TASK, {"title": "|" * 300})
-    assert len(human) <= MAX_HUMAN_CHARS
-    body = human.removeprefix("task_").removesuffix(ELLIPSIS)
-    assert body == "\\|" * (len(body) // 2)
+def test_a_file_is_named_and_its_address_is_only_in_the_tag() -> None:
+    tag = file_citation("https://example.test/a/Gate%20log.pdf")
+    assert tag == "[file: https://example.test/a/Gate%20log.pdf | File Gate log.pdf]"
+    assert shown_text(f"Seen {tag}.") == "Seen [File Gate log.pdf]."
+    assert file_citation("https://example.test/q").endswith(" | File without a name]")
 
 
-def test_a_file_cites_its_url() -> None:
-    assert file_citation("https://example.test/a b|c") == "[file: https://example.test/a b\\|c]"
+OLD_WORDS: Final = [
+    (IdKind.COMMUNICATION_MESSAGE, "email_Crane plan_Alice Example_12/22/26_09:15",
+     "Email from Alice Example at 9:15 AM on 12/22/2026 with subject Crane plan"),
+    (IdKind.COMMUNICATION_MESSAGE, "email_Crane plan_Alice Example_12/22/26",
+     "Email from Alice Example on 12/22/2026 with subject Crane plan"),
+    (IdKind.COMMUNICATION_MESSAGE, "email_Crane plan_unknown_12/22/26_unknown",
+     "Email from an unnamed sender on 12/22/2026 with subject Crane plan"),
+    (IdKind.MEETING, "notes_Weekly_12/04/26_15:30",
+     "Notes from the meeting Weekly at 3:30 PM on 12/04/2026"),
+    (IdKind.PROJECT_CONSTRAINT, "constraint_SYN-1_Late steel", "Constraint Late steel"),
+    (IdKind.INGEST_SNAPSHOT, "pul_SYN-1_RFI log_07/01/26",
+     "Report RFI log of 07/01/2026 for project SYN-1"),
+    (IdKind.SCHEDULE_ACTIVITY, "sch_act_SYN-1_A10_Pour",
+     "Schedule activity A10 Pour, project SYN-1"),
+    # A field with a "_" of its own can be read in two ways, and a day has to be one: then the
+    # words stay as they are, without the signs of a code.
+    (IdKind.COMMUNICATION_MESSAGE, "email_a_b_Alice Example_12/22/26_09:15",
+     "Email a b Alice Example 12/22/26 09:15"),
+    (IdKind.MEETING, "notes_Weekly_13/40/26_15:30", "Meeting notes Weekly 13/40/26 15:30"),
+    (IdKind.TASK, "task_a_b", "Task a_b"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("kind", "old", "new"), OLD_WORDS)
+def test_a_tag_from_before_is_shown_in_the_new_words(kind: IdKind, old: str, new: str) -> None:
+    record = _id(kind)
+    text = f"So said [{record} | {old}]."
+    assert find_old_tags(text) == (record,)
+    assert shown_text(text) == f"So said [{new}]."
+    # The record itself says it best, and the id stays in what is stored.
+    now = with_current_words(text, {record: "Its words | today"})
+    assert now == f"So said [{record} | Its words \\| today]."
+    assert shown_text(now) == "So said [Its words \\| today]."
+    assert with_current_words(text, {record: None}) == text
+    # Words of the new form stay as they were written.
+    assert with_current_words(now, {record: "Another title"}) == now
+
+
+def test_old_words_are_known_for_every_kind_that_had_them() -> None:
+    for kind in CITATION_FORMATS:
+        words = not_available(kind)
+        assert words.endswith(" (record not available)") and "_" not in words
+        assert not old_words(human_readable(kind, {}))
+        assert not words.startswith("Record ")
+
+
+@pytest.mark.parametrize(
+    ("tag", "shown"),
+    [
+        ("[file: https://h.test/s/Plan.pdf?d=1]", "[File Plan.pdf]"),
+        ("[file: https://h.test/s/Plan.pdf | page:3]", "[File Plan.pdf, page 3]"),
+        ("[file: https://h.test/s/x | Leveling.pdf]", "[File Leveling.pdf]"),
+        ("[file: https://h.test/h.pdf | Hoist study.pdf]", "[File Hoist study.pdf]"),
+        ("[file: https://h.test/h.pdf | Hoist study]", "[File h.pdf, Hoist study]"),
+        ("[nas_x/A B/Plan.pdf | file_Plan.pdf | page:3]", "[File Plan.pdf, page 3]"),
+        ("[nas_x/A\\|B/P.pdf | File P.pdf, sheet A1]", "[File P.pdf, sheet A1]"),
+    ],
+)
+def test_a_file_tag_is_shown_without_its_place_on_a_disk(tag: str, shown: str) -> None:
+    assert shown_text(f"a {tag} b") == f"a {shown} b"
+
+
+@pytest.mark.parametrize(
+    ("source", "wrong"),
+    [
+        ("Email from Alice Example at 9:15 AM on 12/22/2026 with subject Crane", False),
+        ("Source: Email from Alice Example sent at 9:15 AM on 12/22/2026 without a subject", False),
+        ("Email from Alice Example dated 12/22/2026 with subject Crane", False),
+        ("Email from Alice Example, 12/22/26", True),
+        ("Email from Alice Example at 09:15 on 12/22/2026 with subject Crane", True),
+        ("E-mail of Alice Example", True),
+        ("E-mail: late.", False),
+        ("Task Send the RFI log", False),
+    ],
+)
+def test_an_email_has_one_wording(source: str, wrong: bool) -> None:
+    assert misworded_email(source) is wrong
+
+
+def test_the_four_assistants_have_one_rule() -> None:
+    runbook = Path("ops/runbooks/record-citations.md").read_text(encoding="utf-8")
+    assert " ".join(CLIENT_RULE.split()) in " ".join(runbook.replace("\n> ", " ").split())
+    assert not find_bare_ids(CLIENT_RULE)
 
 
 def test_find_bare_ids() -> None:
     message = _id(IdKind.COMMUNICATION_MESSAGE)
     task = _id(IdKind.TASK, "b")
-    cited = citation(IdKind.TASK, task, {"title": "A [x|y] task"})
+    cited = citation_tag(IdKind.TASK, task, {"title": "A [x|y] task"})
     text = f"See {message}, then {cited}, and {message} again; per_week op_codes."
     assert find_bare_ids(text) == (message,)
     # Short or non-hex suffixes and longer words are not ids.
@@ -365,7 +461,7 @@ def test_resolution_is_neutral_for_anything_it_cannot_cite() -> None:
         remote=True,
     )
     assert resolved == {
-        mine: f"[{mine} | task_Mine]",
+        mine: "Task Mine",
         foreign: None,
         meeting: None,  # no meetings.read grant: never looked up
         audit: None,
@@ -375,8 +471,13 @@ def test_resolution_is_neutral_for_anything_it_cannot_cite() -> None:
     payload = cite_records_payload([foreign, mine], resolved)
     assert payload == {
         "citations": [
-            {"record_id": foreign, "citation": None, "status": "unavailable"},
-            {"record_id": mine, "citation": f"[{mine} | task_Mine]", "status": "cited"},
+            {"record_id": foreign, "citation": None, "citation_tag": None, "status": "unavailable"},
+            {
+                "record_id": mine,
+                "citation": "Task Mine",
+                "citation_tag": f"[{mine} | Task Mine]",
+                "status": "cited",
+            },
         ]
     }
 
@@ -399,18 +500,39 @@ def test_payload_objects_gain_a_citation_beside_their_own_id() -> None:
         ],
     }
     assert own_record_ids(payload) == (task, transcript, meeting, project)
-    resolved = {task: "[T]", transcript: "[TR]", meeting: None, project: "[P]"}
+    resolved = {task: "T", transcript: "TR", meeting: None, project: "P"}
     cited = cite_payload(payload, resolved)
     assert cited["task"] == {
         "task_id": task,
         "project_id": project,
         "title": "T",
-        "citation": "[T]",
+        "citation": "T",
+        "citation_tag": f"[{task} | T]",
     }
-    assert cited["records"][0]["citation"] == "[TR]"
+    assert cited["records"][0]["citation"] == "TR"
     assert "citation" not in cited["records"][1]
-    assert cited["records"][2]["citation"] == "[P]"
+    assert cited["records"][2]["citation"] == "P"
     assert cited["records"][3]["citation"] == "[kept]"
+
+
+def test_a_stored_text_keeps_its_tags_and_has_a_form_to_show() -> None:
+    task, mail = _id(IdKind.TASK), _id(IdKind.COMMUNICATION_MESSAGE, "b")
+    stored = f"One [{task} | task_Old]. Two [{mail} | {cite(mail, 'Email x')[len(mail) + 4 : -1]}]."
+    payload: dict[str, Any] = {"prep": {"body_markdown": stored}, "note": {"body_markdown": "No."}}
+    assert own_record_ids(payload) == (task,)
+    cited = cite_payload(payload, {task: "Task Renamed"})
+    assert cited["prep"]["body_markdown"] == stored
+    assert cited["prep"]["body_for_reading"] == "One [Task Renamed]. Two [Email x]."
+    assert cited["note"] == {"body_markdown": "No."}
+
+
+def test_old_words_in_a_new_text_are_a_finding_of_their_own() -> None:
+    task = _id(IdKind.TASK)
+    old = old_tags_in([f"[{task} | task_x]", f"[{task} | Task x]"])
+    assert old == (task,)
+    found = enforcement_payload((), {task: "Task x"}, old)
+    assert found["code"] == "old_citation_words" and found["bare_record_ids"] == []
+    assert found["old_citation_tags"] == [{"record_id": task, "citation_tag": f"[{task} | Task x]"}]
 
 
 def test_cited_reads_exclude_the_development_exception_and_writes() -> None:
@@ -435,12 +557,12 @@ def test_submitted_texts_are_only_the_free_text_fields() -> None:
     texts = submitted_texts(report)
     assert bare_ids_in(texts) == (message, task)  # the JSON `data` is a machine payload
     assert submitted_texts(CiteRecords(record_ids=(task,))) == ()
-    found = enforcement_payload((message, task), {message: f"[{message} | email_x]"})
+    found = enforcement_payload((message, task), {message: "Email x"})
     assert found == {
         "code": "bare_record_id",
         "bare_record_ids": [
-            {"record_id": message, "citation": f"[{message} | email_x]"},
-            {"record_id": task, "citation": None},
+            {"record_id": message, "citation_tag": f"[{message} | Email x]"},
+            {"record_id": task, "citation_tag": None},
         ],
         "truncated": False,
     }
@@ -473,7 +595,7 @@ def test_records_cite_accepts_fifty_ids_of_any_kind() -> None:
 def test_a_sealed_document_is_never_cited_inside() -> None:
     """A digest is computed over a manifest, content or `<key>_sha256` sibling."""
     task = _id(IdKind.TASK)
-    resolved = {task: f"[{task} | task_Pour slab]"}
+    resolved = {task: "Task Pour slab"}
     payload = {
         "manifest": {"items": [{"task_id": task}]},
         "content": [{"task_id": task}],
@@ -661,7 +783,7 @@ def test_a_refusal_problem_lists_at_most_ten_ids_with_citations() -> None:
     assert problem.bare_record_ids is not None
     assert [entry.record_id for entry in problem.bare_record_ids] == ids[:MAX_BARE_RECORD_IDS]
     dumped = problem.model_dump(mode="json")
-    assert dumped["bare_record_ids"][0] == {"record_id": ids[0], "citation": None}
+    assert dumped["bare_record_ids"][0] == {"record_id": ids[0], "citation_tag": None}
     # Absent from every other problem, and refused on any other code.
     other = problem_detail(InvalidRequestError(), correlation_id=_id(IdKind.CORRELATION))
     assert "bare_record_ids" not in other.model_dump(mode="json")

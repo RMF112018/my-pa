@@ -49,8 +49,9 @@ from typing import Final
 
 from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError, SafeDetail
 from my_pa.contracts.ports import ProjectDocumentRelationRepository
+from my_pa.domain.common.citation import cite
 from my_pa.domain.common.identifiers import IdKind
-from my_pa.domain.project_documents.citation import document_citation
+from my_pa.domain.project_documents.citation import cited_file
 from my_pa.domain.project_documents.reads import (
     Eligibility,
     EvidenceKind,
@@ -328,7 +329,7 @@ class RelationPages:
             "current_eligibility": (
                 Eligibility.CURRENT_EXACT_VERSION if current else Eligibility.HISTORICAL
             ).value,
-            "citation": document_citation(
+            **cited_file(
                 web_url=web_url,
                 drive_id=endpoint.drive_id or "",
                 item_id=endpoint.item_id or "",
@@ -352,7 +353,8 @@ class RelationPages:
             "record_id": endpoint.record_id,
             "record_id_kind": None if id_kind is None else id_kind.value,
             "version": endpoint.version,
-            "citation": facts.citations.get(endpoint.record_id or ""),
+            "citation": (said := facts.citations.get(endpoint.record_id or "")),
+            "citation_tag": None if said is None else cite(endpoint.record_id or "", said),
             "project_id": None if endpoint.kind is EndpointKind.ENTITY else self._project,
         }
 

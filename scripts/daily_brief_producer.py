@@ -48,7 +48,10 @@ limitation.
 
 No step writes over an earlier file, and none leaves only some of its files.
 
-Exit `0` done, `1` refused or BLOCKED with closed codes, `2` usage.
+Exit `0` done, `1` refused or BLOCKED with closed codes, `2` usage, `3` from `body` alone: its
+files are written and may be used, but `emails_not_as_cited` names sources that call an email
+other than My PA does. They are marked in the report. Put right, `plan` and `body` run once more
+into another folder.
 """
 
 from __future__ import annotations
@@ -276,6 +279,14 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
             for placement in composed.placements
         ],
     }
+    if composed.own_wording:
+        # Not refused: they are marked in the report. Put right, the day is prepared once more.
+        preflight["emails_not_as_cited"] = {
+            "count": len(composed.own_wording),
+            "lines": [{"where": where, "text": text} for where, text in composed.own_wording],
+            "wanted": "Email from NAME at TIME on MM/DD/YYYY with subject SUBJECT: copy the"
+            " `citation` that records.cite answers for the message.",
+        }
     files = {
         "BODY.md": said,
         "DATA.json": canonical(data),
@@ -283,12 +294,19 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
         "PREFLIGHT.json": canonical(preflight),
     }
     _write(args.out, files)
-    return {
+    answer = {
         "pages": pages,
         "placed": len(composed.placements),
         "body_sha256": _sha256(said),
         "notebook_sha256": _sha256(pdf),
     }
+    if composed.own_wording:
+        answer["emails_not_as_cited"] = preflight["emails_not_as_cited"]
+    return answer
+
+
+#: `body` wrote all its files and they may be used; it names emails that are worth putting right.
+OWN_WORDING_LEFT = 3
 
 
 def _texts(pdf: bytes) -> list[str]:
@@ -446,6 +464,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         said = run[args.command](args)
         print(json.dumps(said, sort_keys=True))
+        if "emails_not_as_cited" in said:
+            return OWN_WORDING_LEFT
         return int(said.get("disposition") == Disposition.BLOCKED)
     except (ProjectionError, AccountabilityError) as refused:
         print(json.dumps({"refused": refused.code, "where": refused.where}))

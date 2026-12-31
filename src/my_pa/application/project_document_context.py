@@ -393,6 +393,7 @@ def _relations(
                                         "name",
                                         "current_eligibility",
                                         "citation",
+                                        "citation_tag",
                                     )
                                 },
                                 "candidate_only": row.get("status") != "verified",
@@ -423,7 +424,13 @@ def _relations(
                                 **relation,
                                 "record": {
                                     key: other.get(key)
-                                    for key in ("kind", "record_id", "citation", "project_id")
+                                    for key in (
+                                        "kind",
+                                        "record_id",
+                                        "citation",
+                                        "citation_tag",
+                                        "project_id",
+                                    )
                                 },
                             }
                         )
@@ -450,6 +457,7 @@ def _relations(
                                 "item_id": member.get("item_id"),
                                 "source_etag": member.get("source_etag"),
                                 "citation": member.get("citation"),
+                                "citation_tag": member.get("citation_tag"),
                             },
                             "family_id": member.get("family_id"),
                             "status": membership.get("status"),
@@ -494,6 +502,7 @@ def _changes(reads: ProjectDocumentReads, project_id: str, since: str | None) ->
                 else None,
                 "name": _event_name(before, after),
                 "citation": event.get("citation"),
+                "citation_tag": event.get("citation_tag"),
                 "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
             }
         )
@@ -617,7 +626,7 @@ def check_current_version(
     ):
         return VersionCheck(current=False, reason="locator_not_found")
     item = found.get("item")
-    citation = item.get("citation") if isinstance(item, Mapping) else None
+    citation = item.get("citation_tag") if isinstance(item, Mapping) else None
     association = item.get("association") if isinstance(item, Mapping) else None
     block: Mapping[str, object] = association if isinstance(association, Mapping) else {}
     scope = block.get("authority_scope")
@@ -683,6 +692,7 @@ def _hit_ref(hit: Mapping[str, object], project_id: str) -> dict[str, object]:
         "version_key": hit.get("version_key"),
         "name": hit.get("name"),
         "citation": hit.get("citation"),
+        "citation_tag": hit.get("citation_tag"),
         "web_url": hit.get("web_url"),
         "evidence_kind": hit.get("evidence_kind"),
         "current_eligibility": hit.get("current_eligibility"),

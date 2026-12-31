@@ -2381,6 +2381,9 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "person",
                 # WP-CITE: a citation's human part is record text.
                 "citation",
+                "citation_tag",
+                "body_for_reading",
+                "brief_for_reading",
             }
         )
         == capture._OMITTED_KEYS

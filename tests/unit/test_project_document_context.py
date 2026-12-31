@@ -415,6 +415,18 @@ def test_the_plan_section_flags_open_decisions_and_reuses_an_unchanged_basis() -
         latest=_Plan({"project_documents": first}),  # type: ignore[arg-type]
     )
     assert again == first
+    # One stored with the citations of before 2026-12-31 is made new once.
+    before = json.loads(json.dumps(first))
+    for entry in before["evidence"]:
+        entry["citation"] = "[file: https://h.test/a.pdf | page:4]"
+        entry.pop("citation_tag", None)
+    made = documents_section(
+        answer,
+        topics=topics,
+        project_id=PROJECT,
+        latest=_Plan({"project_documents": before}),  # type: ignore[arg-type]
+    )
+    assert "https://h.test/a.pdf | page:4" not in json.dumps(made)
 
 
 def test_reuse_off_labels_the_same_evidence_against_the_latest_plan() -> None:

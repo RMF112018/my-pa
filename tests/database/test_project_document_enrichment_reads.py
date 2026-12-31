@@ -223,7 +223,7 @@ def test_the_register_joins_each_files_current_enrichment(eworld: EWorld) -> Non
     assert first["topics"] == ["synthetic"]
     assert first["fact_count"] == 14 and len(first["facts"]) == 12
     assert first["facts"][0]["kind"] == "identifier" and first["facts"][0]["value"] == "03 30 00"
-    assert first["facts"][0]["citation"].endswith(" | page 1]")
+    assert first["facts"][0]["citation"].endswith(", page 1")
     assert first["label"] == ENRICHMENT_LABEL
     assert first["coverage"]["complete"] is True
     # The classification summary key is unchanged beside the new block.
@@ -658,6 +658,7 @@ def test_closed_gates_serve_every_current_fact_as_evidence_end_to_end(eworld: EW
         "quote",
         "locator",
         "citation",
+        "citation_tag",
         "citations",
     }
     facts = _call(engine, "facts", FactsRequest.build(project_id=project_id), serving=closed)

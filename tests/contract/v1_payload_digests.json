@@ -664,9 +664,18 @@
       "reason": "ADR-022 (owner directive SCI-EB-RESEARCH-CORRECTIONS-LOCALCODE-R01, 2026-12-29): one optional field each, additive (known_before; cursor on capture.list); answers without it are unchanged except that capture.list now returns a next_cursor",
       "section": "tools",
       "to": "e61c1bd823f8fdbec16d4cc8ff0bf1fed7ed11868b1efac4c89ee5dcaa4514d3"
+    },
+    {
+      "date": "2026-12-31",
+      "from": "cc39ef681735b2a779dce8f25ad495cba75461aa3a1b88cd88cd7d46bbd1344a",
+      "kind": "changed",
+      "name": "records.cite",
+      "reason": "Owner rule on citations of 2026-12-31 (review of 33ab54376, F1): the description of record_ids says to show citation and to hand in citation_tag; the fields, their types and bounds are unchanged",
+      "section": "tools",
+      "to": "f7dab3dfbd189d760784744e27f45ad83678d0b86c97cf1af3003305fe30fba1"
     }
   ],
-  "seal": "ddc2049da41ac0c894558107783989cd2b478e3315952be0dbbae7273a8374d5",
+  "seal": "d89f948b6ab3dc895a69354065284d0249b3e3830eaa7c02c5f8cdcddcc64ed5",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -940,7 +949,7 @@
     "records.associations.reinstate": "ef6d37776394c3eb9fc0e6b656ad164e5ab4379b8ca38d3fd2af8de754fc0c7e",
     "records.backfill.plan": "a4f9ff80e456a06b3459dc1be0225b2f062f7d59a976c44e3b7c9fc17229103c",
     "records.backfill.report": "f750c6d0175bbdcc5b0fbf85465ea10453bd171f7673539b102bd7ca33a56270",
-    "records.cite": "cc39ef681735b2a779dce8f25ad495cba75461aa3a1b88cd88cd7d46bbd1344a",
+    "records.cite": "f7dab3dfbd189d760784744e27f45ad83678d0b86c97cf1af3003305fe30fba1",
     "records.lineage": "155cdb92895424c5819284134910427e9ba1ec33703a26319f1ae278b623fb64",
     "records.lineage.related": "bdc73e76888a4b26c9d773e9471d7fd3b45866c4c2dce14cc11417a58a1d2f66",
     "relationship_memory.archive": "bdb79f26fb568db1cd575148b60e80d6181256e53e6561ea997fc4f3bc7528d0",

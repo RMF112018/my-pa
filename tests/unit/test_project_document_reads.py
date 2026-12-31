@@ -22,9 +22,11 @@ from my_pa.application.project_document_reads import (
     SearchRequest,
 )
 from my_pa.domain.project_documents.citation import (
+    cited_file,
     document_citation,
-    escape_citation_text,
+    document_citation_tag,
     passage_citation,
+    passage_citation_tag,
 )
 from my_pa.domain.project_documents.reads import (
     CursorMalformedError,
@@ -168,49 +170,36 @@ def test_modified_bounds_are_utc_instants_and_a_date_only_end_covers_its_day() -
 # --- citations (operator ruling 2026-12-11) -----------------------------------------
 
 
-def test_a_document_citation_uses_the_safe_web_url() -> None:
+def test_a_file_is_cited_by_name_and_its_address_is_only_in_the_tag() -> None:
     url = "https://synthetic.example/sites/S/Shared Documents/Bid.pdf"
-    assert document_citation(web_url=url, drive_id=DRIVE, item_id="I-1", name="Bid.pdf") == (
-        f"[file: {url}]"
+    assert cited_file(web_url=url, drive_id=DRIVE, item_id="I-1", name="Bid.pdf") == {
+        "citation": "File Bid.pdf",
+        "citation_tag": f"[file: {url} | File Bid.pdf]",
+    }
+    assert cited_file(web_url=None, drive_id=DRIVE, item_id="I-1", name="Bid leveling.pdf") == {
+        "citation": "File Bid leveling.pdf",
+        "citation_tag": "[b!synthetic-team-drive/I-1 | File Bid leveling.pdf]",
+    }
+    # The address says the name when nothing else does; else there is none.
+    assert document_citation(web_url=url, name=None) == "File Bid.pdf"
+    assert document_citation(web_url=None, name=None) == "File without a name"
+
+
+def test_a_passage_citation_adds_its_place_in_words() -> None:
+    said = passage_citation(web_url=None, name="Spec.pdf", locator="page:3")
+    assert said == "File Spec.pdf, page 3"
+    assert passage_citation(web_url=None, name="S.xlsx", locator="Sheet1!A1").endswith(
+        ", Sheet1!A1"
     )
-
-
-def test_without_a_web_url_the_citation_names_drive_item_and_file() -> None:
-    assert (
-        document_citation(web_url=None, drive_id=DRIVE, item_id="I-1", name="Bid leveling.pdf")
-        == "[b!synthetic-team-drive/I-1 | file_Bid leveling.pdf]"
-    )
-
-
-def test_a_passage_citation_adds_its_locator() -> None:
-    url = "https://synthetic.example/Spec.pdf"
-    assert passage_citation(
-        web_url=url, drive_id=DRIVE, item_id="I-2", name="Spec.pdf", locator="page:3"
-    ) == (f"[file: {url} | page:3]")
-    assert passage_citation(
+    assert passage_citation_tag(
         web_url=None, drive_id=DRIVE, item_id="I-2", name="Spec.pdf", locator="sheet:A1"
-    ) == ("[b!synthetic-team-drive/I-2 | file_Spec.pdf | sheet:A1]")
+    ) == ("[b!synthetic-team-drive/I-2 | File Spec.pdf, sheet A1]")
 
 
-def test_citation_delimiters_are_escaped() -> None:
-    assert escape_citation_text("a|b[c]d") == "a\\|b\\[c\\]d"
-    # A literal backslash is escaped too, so an escape in the source is unambiguous.
-    assert escape_citation_text("a\\|b") == "a\\\\\\|b"
-    assert escape_citation_text("x\\]") == "x\\\\\\]"
-    assert escape_citation_text("line\nbreak\x7f") == "line break "
-    assert (
-        document_citation(web_url=None, drive_id="d|1", item_id="[i]", name="x|[y].pdf")
-        == "[d\\|1/\\[i\\] | file_x\\|\\[y\\].pdf]"
-    )
-    assert (
-        passage_citation(
-            web_url="https://synthetic.example/[a]|b.pdf",
-            drive_id=DRIVE,
-            item_id="I",
-            name="n",
-            locator="p|1]",
-        )
-        == "[file: https://synthetic.example/\\[a\\]\\|b.pdf | p\\|1\\]]"
+def test_citation_delimiters_are_escaped_in_the_tag_only() -> None:
+    assert document_citation(web_url=None, name="x|[y].pdf") == "File x|[y].pdf"
+    assert document_citation_tag(web_url=None, drive_id="d|1", item_id="[i]", name="x|[y].pdf") == (
+        "[d\\|1/\\[i\\] | File x\\|\\[y\\].pdf]"
     )
 
 

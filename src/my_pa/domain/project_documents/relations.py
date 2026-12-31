@@ -1057,8 +1057,11 @@ def _duplicates(collect: _Collector, documents: Sequence[DocumentVersion]) -> No
 
 
 _URL: Final = re.compile(r"https://[^\s<>()\[\]\"'|]+")
-#: A PDI document citation without a safe web URL: `[drive/item | file_name]`.
-_DOCUMENT_CITATION: Final = re.compile(r"\[([^\s\[\]|/]{1,512})/([^\s\[\]|]{1,512}) \| file_")
+#: The tag of a file without a safe web URL: `[drive/item | File name]`, before 2026-12-31
+#: `[drive/item | file_name]`.
+_DOCUMENT_CITATION: Final = re.compile(
+    r"\[([^\s\[\]|/]{1,512})/([^\s\[\]|]{1,512}) \| (?:file_|File )"
+)
 _NAME_BREAK: Final = re.compile(r"[\s/\\\"'<>|]")
 _FILE_TOKEN: Final = re.compile(
     r"(?i)([^\s/\\\"'<>|]{1,200}\.(?:pdf|docx?|xlsx|xlsm|xls|pptx?|dwg|csv|txt|zip))(?![A-Za-z0-9])"

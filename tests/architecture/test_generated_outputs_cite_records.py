@@ -26,7 +26,7 @@ from typing import Final
 from my_pa.adapters.mcp.tools import TOOLS
 from my_pa.application import standup_signals
 from my_pa.application.context import providers
-from my_pa.domain.common.citation import citation, find_bare_ids
+from my_pa.domain.common.citation import citation_tag, find_bare_ids
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.meeting import notebook
 from my_pa.domain.meeting.notebook import NotebookMeeting
@@ -74,7 +74,7 @@ def _request(brief: str | None) -> PrepRunRequest:
 
 def test_the_prep_item_list_cites_its_evidence_and_names_no_id() -> None:
     cited = {
-        MESSAGE: citation(
+        MESSAGE: citation_tag(
             IdKind.COMMUNICATION_MESSAGE,
             MESSAGE,
             {"subject": "Steel", "sender": "Example Builders", "sent_at": START},
@@ -84,7 +84,7 @@ def test_the_prep_item_list_cites_its_evidence_and_names_no_id() -> None:
     assert find_bare_ids(markdown) == ()
     assert cited[MESSAGE] in markdown
     # An evidence record that could not be cited is named by its kind alone.
-    assert "constraint record" in markdown
+    assert "\n  - A constraint\n" in markdown
     assert find_bare_ids(render_prep_markdown(_request(None))) == ()
 
 
@@ -104,7 +104,7 @@ def test_the_notebook_subjects_cite_the_meeting() -> None:
     )
     subject = notebook._subject(meeting)
     assert find_bare_ids(subject) == ()
-    assert f"[{MEETING} | notes_Synthetic Coordination_12/04/26_15:30]" in subject
+    assert "Notes from the meeting Synthetic Coordination at 3:30 PM on 12/04/2026" in subject
 
 
 @dataclass(frozen=True)
@@ -119,7 +119,7 @@ class _Meeting:
 def test_a_standup_row_source_cites_the_meeting() -> None:
     source = standup_signals._meeting_citation(_Meeting(MEETING, "TBR standup", START))
     assert find_bare_ids(f"My PA standup 2026-12-04 | {source} | notebook p1") == ()
-    assert source == f"[{MEETING} | notes_TBR standup_12/04/26_15:30]"
+    assert source == "Notes from the meeting TBR standup at 3:30 PM on 12/04/2026"
 
 
 def test_capabilities_get_tells_clients_to_use_the_citation_verbatim() -> None:
@@ -127,7 +127,7 @@ def test_capabilities_get_tells_clients_to_use_the_citation_verbatim() -> None:
     (tool,) = (tool for tool in TOOLS if tool.name == "capabilities.get")
     description = tool.description or ""
     assert "`citation`" in description
-    assert "verbatim" in description
+    assert "word for word" in description
 
 
 class _Plane:

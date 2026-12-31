@@ -44,6 +44,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Final, NoReturn
 
+from my_pa.domain.common.citation import misworded_email, without_plain_citations
 from my_pa.domain.meeting import notebook as nb
 from my_pa.domain.reports.daily_brief_notebook import (
     DETAIL,
@@ -54,6 +55,7 @@ from my_pa.domain.reports.daily_brief_notebook import (
 
 __all__ = [
     "COMPOSER",
+    "OWN_WORDING",
     "PROJECTION_SCHEMA",
     "Composed",
     "Item",
@@ -63,7 +65,9 @@ __all__ = [
 ]
 
 #: Names the text this module makes: raise it when the text changes.
-COMPOSER: Final = "tbr-daily-composer/2"
+COMPOSER: Final = "tbr-daily-composer/3"
+#: Behind an email that the producer worded itself. The report goes out all the same.
+OWN_WORDING: Final = "(source wording not checked)"
 PROJECTION_SCHEMA: Final = "tbr-daily-projection/2.0"
 
 _CHARTS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -117,10 +121,17 @@ class Composed:
     #: Every text and number of the projection, as the reader must find it.
     texts: tuple[str, ...]
     items: tuple[Item, ...] = ()
+    #: Each source line that names an email in other words than My PA's: where it is and its
+    #: words. The producer copies the `citation` that `records.cite` answers, and hands in again.
+    own_wording: tuple[tuple[str, str], ...] = ()
 
     @property
     def sha256(self) -> str:
         return hashlib.sha256(self.body.encode("utf-8")).hexdigest()
+
+
+def _one_line(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", _HIDDEN.sub("", value)).split())
 
 
 class _Writer:
@@ -132,6 +143,7 @@ class _Writer:
         self.items_shown: list[Item] = []
         self.targets: list[tuple[str, str]] = []
         self.names: list[str] = []
+        self.own_wording: list[tuple[str, str]] = []
 
     def refuse(self, code: str) -> NoReturn:
         raise ProjectionError(code, self.where)
@@ -156,7 +168,7 @@ class _Writer:
         """
         if not isinstance(value, str):
             self.refuse("not_text")
-        text = " ".join(unicodedata.normalize("NFC", _HIDDEN.sub("", value)).split())
+        text = _one_line(value)
         if not text and not empty:
             self.refuse("empty_text")
         if "notebook:" in text.casefold():
@@ -254,8 +266,16 @@ class _Writer:
         self.paragraph(self.fields(value, ("text",))["text"])
 
     def source_line(self, value: object) -> None:
-        """One `Source: ` line; a reference that already begins with the word keeps its own."""
+        """One `Source: ` line; a reference that already begins with the word keeps its own.
+
+        An email is named in the words of the shared table. One that is not is marked and told
+        to the producer, all of them at once; no day's report is lost for its wording."""
         text = self.said(value)
+        said = _BOLD.sub(r"\1", _one_line(str(value)))
+        if misworded_email(said):
+            self.own_wording.append((self.where, said))
+            text = f"{text} {OWN_WORDING}"
+            self.texts[-1] = f"{self.texts[-1]} {OWN_WORDING}"  # as the page is read back
         self.add(text if text.startswith("Source: ") else f"Source: {text}")
 
     def _source(self, value: dict[str, Any]) -> None:
@@ -426,7 +446,9 @@ def compose(projection: object, *, day: date) -> Composed:
     for index, topic in enumerate(topics):
         out.where = f"topics[{index}]"
         out.fields(topic, ("title", "summary", "section"))
-        summary = out.said(topic["summary"])
+        # The page is read back without the citations in it: here they go before, and are no change.
+        said = topic["summary"]
+        summary = out.said((isinstance(said, str) and without_plain_citations(said)) or said)
         # Page 1 has no source tags at all, so a summary must not look like one.
         if summary.startswith(("Detail:", "#", ">", "|", "-", "+")) or (
             nb.strip_source_tags(summary) != summary
@@ -462,4 +484,11 @@ def compose(projection: object, *, day: date) -> Composed:
         if out.names.count(target) != 1:
             out.refuse("detail_without_its_heading")
     body = "\n".join(out.lines).rstrip("\n") + "\n"
-    return Composed(body, tuple(placements), out.blocks, tuple(out.texts), tuple(out.items_shown))
+    return Composed(
+        body,
+        tuple(placements),
+        out.blocks,
+        tuple(out.texts),
+        tuple(out.items_shown),
+        tuple(out.own_wording),
+    )

@@ -86,11 +86,12 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Final, Protocol
 
+from my_pa.application.citations import KIND_READS, resolve_citations
 from my_pa.contracts.ports import (
     FileWorkspaceStore,
     NotebookDeliveryError,
@@ -102,6 +103,7 @@ from my_pa.contracts.ports import (
     RemoteDocument,
     UnitOfWork,
 )
+from my_pa.domain.common.citation import find_old_tags, with_current_words
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.communications.addresses import address_match_key
 from my_pa.domain.files.errors import FilesRefusal
@@ -124,6 +126,7 @@ from my_pa.domain.meeting.notebook_enriched import (
     build_coded_notebook,
     build_uncoded_notebook,
     has_codes,
+    own_text,
 )
 from my_pa.domain.meeting.prep_roster import Ownership
 from my_pa.domain.source.registry import issue_identifier
@@ -455,11 +458,13 @@ class MeetingNotebookDelivery:
             meeting = unit.meeting_notebooks.meeting_input(principal_id, meeting_id)
         if meeting is None:
             return None
-        return self.build(meeting)
+        return self.build(meeting, principal_id=principal_id)
 
     # ---- building --------------------------------------------------------------------
 
-    def build(self, meeting: NotebookMeetingInput) -> BuiltNotebook:
+    def build(
+        self, meeting: NotebookMeetingInput, *, principal_id: str | None = None
+    ) -> BuiltNotebook:
         """Lay out, render and check one notebook (pure apart from the renderer).
 
         A brief whose layout codes cannot be followed is built in the standard layout, and
@@ -475,6 +480,10 @@ class MeetingNotebookDelivery:
         )
         measure: Measure = self._pdf.measure
         body, sent = meeting.prep_markdown, meeting.prep_brief_sha256
+        if body is not None and principal_id is not None and (old := find_old_tags(body)):
+            # Its digest is proved first: from here on the words are no longer those sent.
+            body = own_text(body, sent) if has_codes(body) else body
+            body, sent = with_current_words(body, self._said_now(principal_id, old)), None
         if body is None or not has_codes(body):
             return self._rendered(build_regular_notebook(subject, body, measure))
         try:
@@ -490,6 +499,24 @@ class MeetingNotebookDelivery:
             reason = "layout_error"
         layout = build_uncoded_notebook(subject, body, measure, brief_sha256=sent)
         return replace(self._rendered(layout), fallback=reason)
+
+    def _said_now(self, principal_id: str, record_ids: Sequence[str]) -> Mapping[str, str | None]:
+        """How the owner's own records are cited today; without an answer the tag says it."""
+        try:
+            with self._unit_of_work() as unit:
+                return resolve_citations(
+                    unit.citations,
+                    principal_id,
+                    record_ids,
+                    served=frozenset(KIND_READS.values()),
+                    grants=None,
+                    remote=False,
+                )
+        except Exception as error:  # a citation never keeps a notebook back
+            self._log(
+                {"event": "meeting_notebooks.citations_failed", "error": type(error).__name__}
+            )
+            return {}
 
     def _rendered(self, layout: NotebookLayout) -> BuiltNotebook:
         pdf = self._pdf.render(layout)
@@ -561,7 +588,7 @@ class MeetingNotebookDelivery:
         if settled is not None:
             return settled
         try:
-            built = self.build(meeting)
+            built = self.build(meeting, principal_id=principal_id)
         except ContentHoldError as held:
             return self._layout_held(principal_id, meeting, kind, digest, row, held.code, now)
         except Exception:

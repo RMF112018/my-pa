@@ -115,7 +115,9 @@ def test_the_wired_read_answers_through_the_service_in_its_own_unit_of_work(
     # `citation` WP-CITE adds beside each record id it names.
     direct = context_payload(scene.read([meeting, theirs]))
     assert _uncited(payload) == direct
-    assert payload["meetings"][0]["meeting"]["citation"].startswith(f"[{meeting} | notes_")
+    cited = payload["meetings"][0]["meeting"]
+    assert cited["citation"].startswith("Notes from the meeting ")
+    assert cited["citation_tag"] == f"[{meeting} | {cited['citation']}]"
     assert payload["not_found"] == [theirs]
     (context,) = payload["meetings"]
     assert context["meeting"]["meeting_id"] == meeting
@@ -223,9 +225,10 @@ def test_a_restricted_profile_composition_never_serves_the_context_read(
 
 
 def _uncited(value: object) -> object:
-    """`value` without the `citation` keys a read answer adds (WP-CITE)."""
+    """`value` without the keys that a read answer adds to cite its records (WP-CITE)."""
+    cited = ("citation", "citation_tag")
     if isinstance(value, dict):
-        return {key: _uncited(child) for key, child in value.items() if key != "citation"}
+        return {key: _uncited(child) for key, child in value.items() if key not in cited}
     if isinstance(value, list):
         return [_uncited(child) for child in value]
     return value

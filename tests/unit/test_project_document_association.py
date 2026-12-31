@@ -337,25 +337,14 @@ def test_rank_orders_authority_and_puts_every_reference_after_every_subject() ->
     assert order == sorted(order) and len(set(order)) == len(order)
 
 
-def test_the_label_goes_in_the_human_part_only() -> None:
-    url = "https://example.invalid/sites/s/Doc.aspx?sourcedoc=x"
-    plain = document_citation(web_url=url, drive_id=DRIVE, item_id="I-1", name="R.pdf")
-    assert plain == f"[file: {url}]"
-    labelled = document_citation(
-        web_url=url, drive_id=DRIVE, item_id="I-1", name="R.pdf", label="related_none"
+def test_the_label_is_said_in_words_after_the_name() -> None:
+    assert document_citation(web_url=None, name="R.pdf") == "File R.pdf"
+    assert document_citation(web_url=None, name="R.pdf", label="related_none") == (
+        "File R.pdf (related none)"
     )
-    assert labelled == f"[file: {url} | related_none]"
-    assert (
-        passage_citation(
-            web_url=None,
-            drive_id=DRIVE,
-            item_id="I-1",
-            name="R.pdf",
-            locator="page:2",
-            label="external_reference_reference_only",
-        )
-        == f"[{DRIVE}/I-1 | file_R.pdf_external_reference_reference_only | page:2]"
-    )
+    assert passage_citation(
+        web_url=None, name="R.pdf", locator="page:2", label="external_reference_reference_only"
+    ) == ("File R.pdf (external reference reference only), page 2")
 
 
 # --- validation -------------------------------------------------------------------------------

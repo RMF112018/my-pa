@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import pytest
 
-from my_pa.domain.common.citation import citation, find_bare_ids
+from my_pa.domain.common.citation import citation_tag, find_bare_ids
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.sci.receipt import CalculationStatus
 from my_pa.domain.sci_dossier.document import (
@@ -95,8 +95,11 @@ def test_every_claim_line_carries_a_server_built_citation_per_handle() -> None:
 def test_the_citation_is_the_wp_cite_citation() -> None:
     values = {"subject": "Steel release", "sender": "Fabricator"}
     built = EvidenceHandle.build(IdKind.COMMUNICATION_MESSAGE, MAIL, values)
-    assert built.citation == citation(IdKind.COMMUNICATION_MESSAGE, MAIL, values)
-    assert built.citation == f"[{MAIL} | email_Steel release_Fabricator_unknown_unknown]"
+    assert built.citation == citation_tag(IdKind.COMMUNICATION_MESSAGE, MAIL, values)
+    assert (
+        built.citation
+        == f"[{MAIL} | Email from Fabricator at an unknown time with subject Steel release]"
+    )
 
 
 def test_digest_is_stable_under_reordering() -> None:

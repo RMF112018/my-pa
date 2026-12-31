@@ -1,70 +1,63 @@
-"""User-facing citation strings for project-document reads (WP-PDI-3, operator ruling 2026-12-11).
+"""How a project file is cited (WP-PDI-3; the forms of 2026-12-31).
 
-Every hit and record a `project_documents.*` read returns carries a `citation`
-string a client may show verbatim, beside (never instead of) the native id
-fields:
+* The *visible text*, ``File Gate log.pdf`` or, for a passage, ``File Gate log.pdf, page 4``: the
+  name and the place, never an address, a drive or a folder.
+* The *tag*, only for text handed in to My PA: ``[file: {webUrl} | {visible text}]`` from the
+  safe captured webUrl (`reads.safe_web_url`); without one ``[{drive_id}/{item_id} | {visible
+  text}]``. Escapes are the platform's own (`domain.common.citation`).
 
-* a document: ``[file: {webUrl}]`` from the safe canonical captured webUrl
-  (`reads.safe_web_url`); without one, ``[{drive_id}/{item_id} | file_{name}]``;
-* a passage: the same file citation plus its locator,
-  ``[file: {webUrl} | {locator}]`` (or ``[{drive_id}/{item_id} | file_{name} |
-  {locator}]``).
-
-Inside a citation a literal ``\\`` is written ``\\\\`` first, then ``|`` is
-``\\|`` and ``[`` / ``]`` are ``\\[`` / ``\\]``, so the delimiters stay
-unambiguous and the escaping reverses. A control character (captured names are
-producer data) becomes a space, so a citation is one line.
-
-No citation carries a date. (The ruling's America/New_York ``mm/dd/yy_hh:mm``
-format applies to dated human-readable labels; no WP-PDI-3 payload shows one,
-so no formatter is kept here.)
-
-WP-CITE: the escaping is the platform rule's own (`domain.common.citation`);
-this module keeps only the file forms.
-
-WP-PDI-14: a document's association label (`association.Effective.label`, e.g.
-``external_reference_reference_only``) goes in the *human* part only, so the
-id part and the rule are unchanged: in the identity form it is one more field
-of the human part, ``file_{name}_{label}``; in the webUrl form (whose id part is
-the URL and which has no human part otherwise) it is the human part,
-``[file: {webUrl} | {label}]`` (``[file: {webUrl} | {label} | {locator}]`` for a
-passage). No label: the forms above, byte for byte.
+WP-PDI-14: a document's association label (`association.Effective.label`) is said after the name,
+in words: ``File R.pdf (external reference reference only), page 2``. A file without a known name
+has the one its address ends in, else is ``File without a name``.
 """
 
 from __future__ import annotations
 
-from my_pa.domain.common.citation import escape_field
+from my_pa.domain.common.citation import (
+    escape_field,
+    file_name_citation,
+    name_in_address,
+    place_words,
+)
 
 __all__ = [
+    "cited_file",
     "document_citation",
-    "escape_citation_text",
+    "document_citation_tag",
     "passage_citation",
+    "passage_citation_tag",
 ]
 
 
-def escape_citation_text(value: str) -> str:
-    """`value` escaped for a citation: the platform rule (`domain.common.citation`)."""
-    return escape_field(value)
+def _words(name: str | None, web_url: str | None, label: str | None, locator: str | None) -> str:
+    shown = name or (name_in_address(web_url) if web_url else None) or "without a name"
+    if label:
+        shown = f"{shown} ({label.replace('_', ' ')})"
+    return file_name_citation(shown, None if locator is None else place_words(locator))
 
 
-def _file_part(
-    *,
-    web_url: str | None,
-    drive_id: str,
-    item_id: str,
-    name: str | None,
-    label: str | None = None,
-) -> tuple[str, str]:
-    """The citation's opening text and its human part (module doc)."""
-    shown = None if not label else escape_citation_text(label)
-    if web_url:
-        return f"file: {escape_citation_text(web_url)}", "" if shown is None else f" | {shown}"
-    identity = f"{escape_citation_text(drive_id)}/{escape_citation_text(item_id)}"
-    suffix = "" if shown is None else f"_{shown}"
-    return identity, f" | file_{escape_citation_text(name or '')}{suffix}"
+def _tag(web_url: str | None, drive_id: str, item_id: str, words: str) -> str:
+    where = (
+        f"file: {escape_field(web_url)}"
+        if web_url
+        else f"{escape_field(drive_id)}/{escape_field(item_id)}"
+    )
+    return f"[{where} | {escape_field(words)}]"
 
 
-def document_citation(
+def document_citation(*, web_url: str | None, name: str | None, label: str | None = None) -> str:
+    """The visible text. `web_url` must already be the safe form (`reads.safe_web_url`)."""
+    return _words(name, web_url, label, None)
+
+
+def passage_citation(
+    *, web_url: str | None, name: str | None, locator: str, label: str | None = None
+) -> str:
+    """The visible text, with the place in the file."""
+    return _words(name, web_url, label, locator)
+
+
+def document_citation_tag(
     *,
     web_url: str | None,
     drive_id: str,
@@ -72,19 +65,11 @@ def document_citation(
     name: str | None,
     label: str | None = None,
 ) -> str:
-    """``[file: {webUrl}]``, or ``[{drive_id}/{item_id} | file_{name}]`` without one.
-
-    `web_url` must already be the safe canonical form (`reads.safe_web_url`);
-    `None` (or empty) selects the identity form. `label`: the association
-    label, in the human part (module doc).
-    """
-    head, tail = _file_part(
-        web_url=web_url, drive_id=drive_id, item_id=item_id, name=name, label=label
-    )
-    return f"[{head}{tail}]"
+    """The tag of a file."""
+    return _tag(web_url, drive_id, item_id, _words(name, web_url, label, None))
 
 
-def passage_citation(
+def passage_citation_tag(
     *,
     web_url: str | None,
     drive_id: str,
@@ -93,8 +78,19 @@ def passage_citation(
     locator: str,
     label: str | None = None,
 ) -> str:
-    """The document citation plus `` | {locator}`` before the closing bracket."""
-    head, tail = _file_part(
-        web_url=web_url, drive_id=drive_id, item_id=item_id, name=name, label=label
-    )
-    return f"[{head}{tail} | {escape_citation_text(locator)}]"
+    """The tag of a place in a file."""
+    return _tag(web_url, drive_id, item_id, _words(name, web_url, label, locator))
+
+
+def cited_file(
+    *,
+    web_url: str | None,
+    drive_id: str,
+    item_id: str,
+    name: str | None,
+    locator: str | None = None,
+    label: str | None = None,
+) -> dict[str, object]:
+    """The two fields of an answer: `citation`, to show, and `citation_tag`, to hand in."""
+    words = _words(name, web_url, label, locator)
+    return {"citation": words, "citation_tag": _tag(web_url, drive_id, item_id, words)}

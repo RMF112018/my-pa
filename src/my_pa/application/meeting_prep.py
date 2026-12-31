@@ -132,7 +132,7 @@ from my_pa.contracts.ports import (
     PrepRunRecord,
     UnitOfWork,
 )
-from my_pa.domain.common.citation import CITATION_FORMATS
+from my_pa.domain.common.citation import CITATION_FORMATS, cite
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.communications.addresses import address_match_key
@@ -356,7 +356,8 @@ def _evidence_citations(
     if not record_ids:
         return {}
     resolved = resolve(record_ids) or {}
-    return {record_id: cited for record_id, cited in resolved.items() if cited is not None}
+    # The stored prep keeps each id in its tag; what is shown of it does not.
+    return {one: cite(one, said) for one, said in resolved.items() if said is not None}
 
 
 #: WP-PDI-6: whether `(project, drive, item, eTag, locator)` is the caller's
@@ -1486,6 +1487,16 @@ def _prior_documents(latest: PrepPlanRecord | None) -> Mapping[str, object] | No
     return found if isinstance(found, Mapping) else None
 
 
+def _cited_as_before(stored: object) -> bool:
+    """Whether a stored section still has citations of before 2026-12-31 (with an address, and
+    without a tag beside them): then it is made new once."""
+    if isinstance(stored, Mapping):
+        if isinstance(stored.get("citation"), str) and "citation_tag" not in stored:
+            return True
+        return any(_cited_as_before(one) for one in stored.values())
+    return isinstance(stored, list | tuple) and any(_cited_as_before(one) for one in stored)
+
+
 def _prior_index(prior: Mapping[str, object] | None) -> str | None:
     if prior is None:
         return None
@@ -1628,7 +1639,12 @@ def documents_section(
     }
     basis = _basis(section)
     prior = _prior_documents(latest)
-    if reuse and prior is not None and prior.get("basis_sha256") == basis:
+    if (
+        reuse
+        and prior is not None
+        and prior.get("basis_sha256") == basis
+        and not _cited_as_before(prior)
+    ):
         return dict(prior)
     comparison = compare_with_prior(evidence, _prior_evidence(prior))
     for entry, label in zip(evidence, comparison.labels, strict=True):

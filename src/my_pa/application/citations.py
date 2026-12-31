@@ -12,8 +12,9 @@ learns only that it is `unavailable`, never which of those it was.
 
 **Responses** (`cite_payload`). Every read in `CITED_READS` answers a
 `citation` beside each record's own id field: a payload object whose own record
-id (`OWN_ID_KEYS`, the most specific kind first) resolves gains
-``"citation": "[id | human-readable]"``. Additive: no key is removed or renamed,
+id (`OWN_ID_KEYS`, the most specific kind first) resolves gains two: `citation`, the visible text
+for a person, which has no id, and `citation_tag`, ``[id | visible text]``, only for text that is
+handed in to My PA. Additive: no key is removed or renamed,
 and an object that already carries a `citation` (the project-document reads) is
 left as it is.
 
@@ -40,8 +41,13 @@ from my_pa.contracts.v1.errors import MAX_BARE_RECORD_IDS
 from my_pa.domain.common.citation import (
     CITATION_FORMATS,
     CitationEnforcement,
-    citation,
+    cite,
     find_bare_ids,
+    find_old_tags,
+    human_readable,
+    ids_without_words,
+    shown_text,
+    with_current_words,
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, parse_identifier
 from my_pa.domain.identity.operation import Capability, granted_purposes
@@ -52,6 +58,7 @@ from my_pa.domain.reports.errors import ReportValidationError
 __all__ = [
     "ASSEMBLED_SUBMISSIONS",
     "CITED_READS",
+    "CLIENT_RULE",
     "CONTENT_SUBMISSIONS",
     "KIND_READS",
     "MAX_REPORTED_BARE_IDS",
@@ -68,9 +75,11 @@ __all__ = [
     "cite_records_payload",
     "enforcement_payload",
     "is_machine_format",
+    "old_tags_in",
     "own_record_ids",
     "resolve_citations",
     "submitted_texts",
+    "tag_of",
 ]
 
 type Grants = frozenset[tuple[Capability, Purpose | None]]
@@ -171,7 +180,7 @@ def resolve_citations(
     grants: Grants | None,
     remote: bool,
 ) -> dict[str, str | None]:
-    """Each id's citation, or `None` when it cannot be cited to this caller."""
+    """The visible text of each id's citation, or `None` when this caller gets none."""
     by_kind: dict[IdKind, list[str]] = {}
     answer: dict[str, str | None] = {}
     for record_id in dict.fromkeys(record_ids):
@@ -184,7 +193,7 @@ def resolve_citations(
         found = lookup.values(principal_id, kind, by_kind[kind])
         for record_id, values in found.items():
             if record_id in answer:
-                answer[record_id] = citation(kind, record_id, values)
+                answer[record_id] = human_readable(kind, values)
     return answer
 
 
@@ -196,9 +205,15 @@ def cite_records_payload(
     for record_id in record_ids:
         cited = resolved.get(record_id)
         if cited is None:
-            entries.append({"record_id": record_id, "citation": None, "status": UNAVAILABLE})
+            entries.append(
+                {"record_id": record_id, "citation": None, "citation_tag": None,
+                 "status": UNAVAILABLE}
+            )  # fmt: skip
         else:
-            entries.append({"record_id": record_id, "citation": cited, "status": "cited"})
+            entries.append(
+                {"record_id": record_id, "citation": cited,
+                 "citation_tag": cite(record_id, cited), "status": "cited"}
+            )  # fmt: skip
     return {"citations": entries}
 
 
@@ -408,10 +423,46 @@ def _objects(value: object) -> Iterator[dict[str, Any]]:
             yield from _objects(child)
 
 
+#: The one text of the citation rule for every connected assistant: ChatLLM, ChatGPT, Grok and
+#: Claude have the same (`ops/runbooks/record-citations.md` holds it to copy; a test compares).
+CLIENT_RULE: Final = (
+    "Name every My PA record the way My PA does. "
+    "To a person, show its `citation` word for word, for example: Email from Alice Smith at "
+    "9:14 AM on 12/30/2026 with subject Crane schedule. "
+    "Never show an id, a `citation_tag`, a web address or a file path. "
+    "In text you submit to My PA (reports, meeting preps, notes, documents), write the "
+    "`citation_tag` instead, unchanged: My PA keeps the id and never shows it. "
+    "If a read gives no citation, ask `records.cite`. If that has none either, say in plain words "
+    "what the record is, and make up no name, date or time. "
+    "To show a stored text, use its `body_for_reading` or `brief_for_reading` when it has one."
+)
+
+#: A stored text and, beside it, the same text as a person reads it.
+_READING: Final[Mapping[str, str]] = MappingProxyType(
+    {"body_markdown": "body_for_reading", "brief_markdown": "brief_for_reading"}
+)
+
+
+def _stored_texts(node: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """The texts of `node` that a person may ask to read, each with the key to show it under.
+
+    A general report keeps its body in the sealed `content`: its text to show stands beside that.
+    """
+    for key, shown in _READING.items():
+        if isinstance(text := node.get(key), str):
+            yield text, shown
+    content = node.get("content")
+    if isinstance(content, Mapping) and isinstance(body := content.get("body"), str):
+        yield body, "body_for_reading"
+
+
 def own_record_ids(payload: Mapping[str, Any]) -> tuple[str, ...]:
-    """Every own record id of every object in `payload`, each once."""
+    """Every own record id of every object in `payload`, and every id in its stored texts whose
+    tag has old words or none, each once."""
     found: dict[str, None] = {}
     for node in _objects(payload):
+        for text, _ in _stored_texts(node):
+            found.update(dict.fromkeys((*find_old_tags(text), *ids_without_words(text))))
         if "citation" in node:
             continue
         record_id = _own_id(node)
@@ -424,9 +475,14 @@ def cite_payload(payload: dict[str, Any], resolved: Mapping[str, str | None]) ->
     """`payload` with `citation` beside every object's resolved own record id.
 
     Mutates and returns `payload` (a handler's fresh dict). An object whose own
-    id did not resolve, or that already carries a `citation`, is unchanged.
+    id did not resolve, or that already carries a `citation`, is unchanged. A stored text
+    with tags stays as it is, and gets beside it the text to show (`_READING`).
     """
     for node in _objects(payload):
+        for text, shown in tuple(_stored_texts(node)):
+            said = shown_text(with_current_words(text, resolved), resolved)
+            if said != text:
+                node[shown] = said
         if "citation" in node:
             continue
         record_id = _own_id(node)
@@ -435,6 +491,7 @@ def cite_payload(payload: dict[str, Any], resolved: Mapping[str, str | None]) ->
         cited = resolved.get(record_id)
         if cited is not None:
             node["citation"] = cited
+            node["citation_tag"] = cite(record_id, cited)
     return payload
 
 
@@ -595,15 +652,35 @@ def bare_ids_in(texts: Iterable[str]) -> tuple[str, ...]:
     return tuple(found)
 
 
+def tag_of(record_id: str, resolved: Mapping[str, str | None]) -> str | None:
+    """What the submitted text has to say in place of this bare id."""
+    said = resolved.get(record_id)
+    return None if said is None else cite(record_id, said)
+
+
+def old_tags_in(texts: Iterable[str]) -> tuple[str, ...]:
+    """Every id across `texts` whose tag still has words of before 2026-12-31."""
+    return tuple(dict.fromkeys(one for text in texts for one in find_old_tags(text)))
+
+
 def enforcement_payload(
-    bare_ids: Sequence[str], resolved: Mapping[str, str | None]
+    bare_ids: Sequence[str],
+    resolved: Mapping[str, str | None],
+    old_tags: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """The bounded list of offending ids and the citation each should be."""
+    """The bounded lists of ids without a tag, and of tags in the replaced words, each with the
+    tag that belongs there."""
     listed = bare_ids[:MAX_REPORTED_BARE_IDS]
+    old = [
+        {"record_id": one, "citation_tag": tag_of(one, resolved)}
+        for one in old_tags[:MAX_REPORTED_BARE_IDS]
+    ]
     return {
-        "code": "bare_record_id",
+        "code": "bare_record_id" if bare_ids else "old_citation_words",
+        **({"old_citation_tags": old} if old else {}),
         "bare_record_ids": [
-            {"record_id": record_id, "citation": resolved.get(record_id)} for record_id in listed
+            {"record_id": record_id, "citation_tag": tag_of(record_id, resolved)}
+            for record_id in listed
         ],
-        "truncated": len(bare_ids) > MAX_REPORTED_BARE_IDS,
+        "truncated": max(len(bare_ids), len(old_tags)) > MAX_REPORTED_BARE_IDS,
     }

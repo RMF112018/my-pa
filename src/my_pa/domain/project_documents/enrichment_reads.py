@@ -90,7 +90,7 @@ from functools import lru_cache
 from types import MappingProxyType
 from typing import Final
 
-from my_pa.domain.project_documents.citation import passage_citation
+from my_pa.domain.project_documents.citation import cited_file
 from my_pa.domain.project_documents.classification import Evidence
 from my_pa.domain.project_documents.enrichment import (
     EXTRACTOR_IDS,
@@ -433,9 +433,11 @@ def _name(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
 
-def native_passage_citation(drive_id: str, path: str, locator: str) -> str:
-    """The WP-CITE passage citation of a register file (module docstring)."""
-    return passage_citation(
+def native_passage_citation(drive_id: str, path: str, locator: str | None) -> dict[str, object]:
+    """How a place in a register file is cited, to show and to hand in; without a place, not."""
+    if not locator:
+        return {"citation": None, "citation_tag": None}
+    return cited_file(
         web_url=None, drive_id=drive_id, item_id=path, name=_name(path), locator=locator
     )
 
@@ -446,9 +448,7 @@ def _citations(fact: ServedFact, drive_id: str, path: str) -> list[dict[str, obj
             "locator": ref.locator,
             "quote": ref.quote,
             "passage": ref.passage,
-            "citation": native_passage_citation(drive_id, path, ref.locator)
-            if ref.locator
-            else None,
+            **native_passage_citation(drive_id, path, ref.locator),
         }
         for ref in fact.evidence
     ]
@@ -473,13 +473,14 @@ def fact_payload(fact: ServedFact, *, drive_id: str, path: str) -> dict[str, obj
     """One structured fact (E2): the model's fields, labelled `reading: "model"`,
     `verified: false`, with every evidence span and its citations."""
     citations = _citations(fact, drive_id, path)
-    first = next((item["citation"] for item in citations if item["citation"]), None)
+    first = next((item for item in citations if item["citation"]), {})
     return {
         "fact_id": fact.fact_id,
         "kind": fact.kind,
         **_reading(fact),
         "citations": citations,
-        "citation": first,
+        "citation": first.get("citation"),
+        "citation_tag": first.get("citation_tag"),
     }
 
 
@@ -498,6 +499,7 @@ def evidence_payload(
         "quote": first.get("quote"),
         "locator": first.get("locator"),
         "citation": first.get("citation"),
+        "citation_tag": first.get("citation_tag"),
         "citations": citations,
     }
     if model_reading:

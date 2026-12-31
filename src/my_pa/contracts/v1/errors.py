@@ -172,19 +172,19 @@ MAX_ENTRY_INDEX: Final = 255
 class BareRecordId(StrictModel):
     """One bare record id a refused submission held, and the citation it should be.
 
-    `citation` is the id's citation resolved under the submitting caller's own
-    grants (the label a `records.cite` call would answer it), or `None` when
+    `citation_tag` is the id's tag resolved under the submitting caller's own
+    grants (the tag a `records.cite` call would answer it), or `None` when
     the id cannot be cited to that caller. Never another Principal's label.
     """
 
     record_id: str = Field(min_length=1, max_length=128)
-    citation: str | None = Field(default=None, max_length=512)
+    citation_tag: str | None = Field(default=None, max_length=512)
 
     @model_validator(mode="after")
     def _check(self) -> BareRecordId:
         """Bounded in shape, not only length: an issued id and its own citation.
 
-        `record_id` must parse as a my-pa identifier, and `citation` must be
+        `record_id` must parse as a my-pa identifier, and `citation_tag` must be
         the one-line ``[{record_id} | ...]`` the citation core builds for that
         same id -- never a free-form message.
         """
@@ -192,13 +192,13 @@ class BareRecordId(StrictModel):
             parse_identifier(self.record_id)
         except (InvalidIdentifierError, ValueError):
             raise ValueError("record_id must be a my-pa identifier") from None
-        cited = self.citation
+        cited = self.citation_tag
         if cited is not None and (
             not cited.startswith(f"[{self.record_id} | ")
             or not cited.endswith("]")
             or any(ord(character) < 0x20 or ord(character) == 0x7F for character in cited)
         ):
-            raise ValueError("citation must be the record's own one-line citation")
+            raise ValueError("citation_tag must be the record's own one-line tag")
         return self
 
 

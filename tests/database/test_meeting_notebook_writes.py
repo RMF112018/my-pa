@@ -11,6 +11,7 @@ synthetic. The fake's ModifiedClient stamps sit before the clock (2026-09-15
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -1163,3 +1164,40 @@ def test_a_content_missing_a_users_page_still_blocks_the_summary(bench: Bench) -
     bench.notebook(rmdoc(pages=4, pdf=typed_pdf(5)))
     assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
     assert bench.state()["summary_blocked_reason"] == "content_incomplete"
+
+
+@pytest.mark.parametrize("name", ["coded", "plain"])
+def test_a_notebook_from_before_the_new_citations_is_read_and_written_as_ever(
+    bench: Bench, name: str
+) -> None:
+    """Drawn by main 73668b25e: its pen notes, their transcription and the summary keep their
+    pages under the code that would draw it with other words."""
+    sample = (
+        Path(__file__).parents[1] / "fixtures" / "notebooks_before_citations" / f"{name}.pdf.b64"
+    )
+    before = rmdoc(
+        pages=5, pdf=base64.b64decode(sample.read_bytes()), inked={1: b"ink-one", 3: b"ink-three"}
+    )
+    printed = _texts(before)
+    assert len(printed) == 5 and "email_Crane" in "".join(printed)
+    bench.notebook(before, pages=5)
+    pull = bench.pull()
+    assert dict(pull.run_due(bench.world.mine).counts) == {"pulled": 1}
+    bench.submit(pages=(2, 4), text="Written before the install")
+    assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"inserted": 1}
+    archive = bench.fake.stored_archive(PATH)
+    front = _pages(archive) - 5
+    texts = _texts(archive)
+    assert front >= 1 and "Synthetic decision one" in "".join(texts[:front])
+    # Not one printed word is another, and every stroke is on the page it was written on.
+    assert texts[front:] == printed and _ink(archive) == _ink(before)
+    assert bench.pulled(pull) == {"unchanged"} and bench.rows() == [(1, "transcribed")]
+
+    assert dict(bench.writer().append_due(bench.world.mine).counts) == {"appended": 1}
+    archive = bench.fake.stored_archive(PATH)
+    texts = _texts(archive)
+    assert texts[front : front + 5] == printed and _ink(archive) == _ink(before)
+    typed = "".join(texts[front + 5 :])
+    assert "Written before the install" in typed and "NOT HANDWRITING" in typed
+    assert bench.pulled(pull) == {"unchanged"} and bench.rows() == [(1, "appended")]
+    bench.no_force()

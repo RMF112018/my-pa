@@ -257,7 +257,6 @@ ALLOWED_STRINGS: Final[Mapping[str, str]] = {
     "bid": _ENUM,
     "change_order": _ENUM,
     "chunk_locator": _SQL,
-    "citation": _KEY,
     "confidence": _FIELD,
     "content": _KEY,
     "content_publication_id": _KEY,

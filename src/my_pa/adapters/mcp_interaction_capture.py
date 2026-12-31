@@ -844,6 +844,9 @@ _OMITTED_KEYS: Final = frozenset(
         "note",
         "person",
         "citation",
+        "citation_tag",
+        "body_for_reading",
+        "brief_for_reading",
     }
 )
 #: EIX-2: the enrichment text keys every enrichment-bearing read omits. EIX-1c:

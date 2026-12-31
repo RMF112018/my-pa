@@ -673,7 +673,9 @@ def test_a_record_that_keeps_timing_out_no_longer_blocks_the_queue(world: World)
             "attempts": 3,
             "reason": "model_call_failed",
             # WP-CITE: a read answer cites each record it names.
-            "citation": f"[{prior[3]} | notes_{SERIES_TITLE}_11/26/26_10:00]",
+            "citation": f"Notes from the meeting {SERIES_TITLE} at 10:00 AM on 11/26/2026",
+            "citation_tag": f"[{prior[3]} | Notes from the meeting {SERIES_TITLE}"
+            " at 10:00 AM on 11/26/2026]",
         }
     ]
     assert len(carry["extracted"]) >= 1
@@ -1112,10 +1114,13 @@ def test_a_submitted_run_is_stored_rendered_and_becomes_the_prep(world: World) -
     assert read["runs"][0]["run_id"] == run["run_id"]
 
 
+_CITED: Final = ("citation", "citation_tag", "body_for_reading", "brief_for_reading")
+
+
 def _uncited(value: Any) -> Any:  # noqa: ANN401 - a JSON value
-    """`value` without the `citation` keys a read answer adds."""
+    """`value` without the keys of a citation that a read answer adds."""
     if isinstance(value, dict):
-        return {key: _uncited(child) for key, child in value.items() if key != "citation"}
+        return {key: _uncited(child) for key, child in value.items() if key not in _CITED}
     if isinstance(value, list):
         return [_uncited(child) for child in value]
     return value
@@ -1133,7 +1138,7 @@ def _cited(world: World, items: list[dict[str, Any]]) -> dict[str, str]:
     )
     answer = world.ok("records.cite", {"record_ids": record_ids})
     return {
-        entry["record_id"]: entry["citation"]
+        entry["record_id"]: entry["citation_tag"]
         for entry in answer["citations"]
         if entry["status"] == "cited"
     }
@@ -1430,4 +1435,5 @@ def test_evidence_is_cited_only_under_the_submitters_own_grants(world: World) ->
     assert subject not in restricted and mail not in restricted
 
     world.ok("prep.run.submit", submission(other), client=CLAUDE_CLIENT)
-    assert f"[{mail} | email_{subject}_" in _prep_markdown(world, other)
+    allowed = _prep_markdown(world, other)
+    assert f"[{mail} | Email from " in allowed and f" with subject {subject}]" in allowed

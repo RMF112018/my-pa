@@ -109,16 +109,16 @@ def test_the_renderer_is_deterministic_and_reads_only_the_manifest() -> None:
     assert "## 1. RFI 174 answer" in first
     assert "- Why: Open at last occurrence" in first
     # WP-CITE (v3): an evidence record is its citation, never a bare id.
-    assert "  - meeting record" in first
-    assert f"  - meeting [{PRIOR} | notes_Prior_12/01/26_09:00]" in render_prep_markdown(
+    assert "  - Notes from a meeting" in first
+    assert f"  - [{PRIOR} | notes_Prior_12/01/26_09:00]" in render_prep_markdown(
         _request(), citations={PRIOR: f"[{PRIOR} | notes_Prior_12/01/26_09:00]"}
     )
     assert (
-        "  - SharePoint: A <https://example.sharepoint.com/a.pdf>, modified "
-        "2026-11-30T12:00:00.000Z, query `spq_0123456789ab`"
+        "  - [file: https://example.sharepoint.com/a.pdf | File A, last changed at 7:00 AM on "
+        "11/30/2026]"
     ) in first
     assert "- Expected to be discussed: no" in first
-    assert first.endswith("_Rendered by prep_render_v3._\n")
+    assert first.endswith("_Written by My PA from the items of this prep._\n")
     assert RUN not in first
     cited = render_prep_markdown(_request(plan_id="pplan_unitprep0001", plan_version=3))
     assert "From the prep plan, version 3." in cited

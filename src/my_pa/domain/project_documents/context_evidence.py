@@ -279,6 +279,7 @@ def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dic
         "library": _text(hit.get("library")),
         "web_url": _text(hit.get("web_url")),
         "citation": _text(hit.get("citation")),
+        "citation_tag": _text(hit.get("citation_tag")),
         "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
         "authority": _text(hit.get("authority")),
         "association": _association(hit),

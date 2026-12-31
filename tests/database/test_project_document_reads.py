@@ -38,6 +38,7 @@ from my_pa.application.project_document_reads import (
     StatusRequest,
 )
 from my_pa.contracts.ports import ProjectDocumentMirrorRepository
+from my_pa.domain.common.citation import place_words
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.domain.project_documents.mirror import BindingStatus, MirrorBinding, MirrorCoverage
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -283,23 +284,23 @@ def test_a_search_hit_carries_the_plat14_citation_fields(scene: Scene) -> None:
     assert hit["authority"] == "not_an_approval"
     assert hit["web_url"] is None or hit["web_url"].startswith("https://")
     assert "?" not in json.dumps(hit["web_url"])
-    # The user-facing citation (operator ruling 2026-12-11) beside the native ids.
-    if hit["web_url"] is not None:
-        assert hit["citation"] == f"[file: {hit['web_url']}]"
-    else:
-        assert hit["citation"] == f"[{TEAM}/E-1 | file_Electrical bid leveling.pdf]"
+    # What a person reads, and the tag to hand in (owner, 2026-12-31), beside the native ids.
+    assert hit["citation"] == "File Electrical bid leveling.pdf"
+    where = f"{TEAM}/E-1" if hit["web_url"] is None else f"file: {hit['web_url']}"
+    assert hit["citation_tag"] == f"[{where} | {hit['citation']}]"
 
 
 def test_every_hit_and_record_carries_a_citation(scene: Scene) -> None:
     _ready(scene)
     for hit in _search(scene, "pdf")["hits"]:
-        assert hit["citation"].startswith("[") and hit["citation"].endswith("]")
+        assert hit["citation"].startswith("File ")
+        assert hit["citation_tag"].endswith(f" | {hit['citation']}]")
     for hit in _content(scene, "switchgear")["hits"]:
-        assert hit["citation"].endswith(f" | {hit['locator']}]")
+        assert hit["citation"].endswith(f", {place_words(hit['locator'])}")
     read = _read(scene, TEAM, "E-1", locators=["page:1"], include_history=True)
     for cited in (read["item"], read["current"], *read["passages"], *read["history"]):
-        assert cited["citation"].startswith("["), cited
-    assert read["passages"][0]["citation"].endswith(" | page:1]")
+        assert cited["citation"].startswith("File "), cited
+    assert read["passages"][0]["citation"].endswith(", page 1")
 
 
 # --- limits and cursors (PLAT-13/17) ------------------------------------------------------
@@ -1062,14 +1063,16 @@ def test_old_versions_stay_reachable_past_many_unchanged_generations(scene: Scen
     assert len(_read(scene, TEAM, "D-1", include_history=True)["history"]) == 20
     old = _read(scene, TEAM, "E-1", source_etag="etag-e1")["version"]
     assert old["name"] == "Electrical bid leveling.pdf"
-    assert old["citation"] == f"[file: {SITE}/E-1]"
+    assert old["citation_tag"] == f"[file: {SITE}/E-1 | File Electrical bid leveling.pdf]"
     # Each historical passage cites its own version, not the item's latest.
     passage = _read(scene, TEAM, "E-1", version_key=key, locators=["page:1"])["passages"][0]
-    assert passage["citation"] == f"[file: {SITE}/E-1 | page:1]"
+    assert passage["citation"] == "File Electrical bid leveling.pdf, page 1"
+    assert passage["citation_tag"] == f"[file: {SITE}/E-1 | {passage['citation']}]"
     hit = _content(scene, "switchgear", versions="historical")["hits"][0]
     assert (hit["name"], hit["web_url"]) == ("Electrical bid leveling.pdf", f"{SITE}/E-1")
-    assert hit["citation"] == f"[file: {SITE}/E-1 | page:1]"
-    assert _read(scene, TEAM, "E-1")["item"]["citation"] == f"[file: {SITE}/E-1-v2]"
+    assert hit["citation_tag"] == passage["citation_tag"]
+    latest = _read(scene, TEAM, "E-1")["item"]["citation_tag"]
+    assert latest.startswith(f"[file: {SITE}/E-1-v2 | File ")
 
 
 def test_modified_filters_compare_instants_and_a_date_only_end_covers_the_day(

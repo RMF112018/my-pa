@@ -48,8 +48,17 @@ from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+from my_pa.domain.common.citation import (
+    eastern_date,
+    eastern_time,
+    escape_field,
+    file_name_citation,
+    name_in_address,
+    place_words,
+    with_place,
+)
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.common.time import ensure_utc, format_rfc3339
 
@@ -578,26 +587,41 @@ def document_citation_key(version: tuple[str, str, str, str]) -> str:
 
 
 def _evidence_line(ref: EvidenceRef, citations: Mapping[str, str]) -> str:
+    """One source of an item, as a tag: the page shows its words, never an address or a code."""
     version = ref.document_version()
     if version is not None:
         # WP-PDI-6: the PDI citation (a captured version, never a live read).
         cited = citations.get(document_citation_key(version))
-        where = f" at {_flat(ref.locator)}" if ref.locator is not None else ""
-        label = cited if cited else "project document"
-        return f"{ref.kind.value} {label}{where} (captured version)"
+        if cited is None:
+            return "Project document" if ref.locator is None else (
+                f"Project document, {place_words(_flat(ref.locator))}")  # fmt: skip
+        return cited if ref.locator is None else with_place(cited, _flat(ref.locator))
     if ref.kind is not EvidenceKind.SHAREPOINT:
         # WP-CITE: a record is shown by its citation, never its bare id; one the
         # caller could not resolve is named by its kind alone.
-        cited = citations.get(ref.record_id or "")
-        return f"{ref.kind.value} {cited}" if cited else f"{ref.kind.value} record"
-    label = _flat(ref.title) if ref.title is not None else "SharePoint document"
-    parts = [f"SharePoint: {label} <{ref.url}>"]
+        return citations.get(ref.record_id or "") or _KIND_ALONE[ref.kind]
+    name = _flat(ref.title) if ref.title is not None else name_in_address(ref.url or "")
+    when = None
     if ref.last_modified is not None:
-        parts.append(f"modified {format_rfc3339(ref.last_modified)}")
-    if ref.query_id is not None:
-        # A plan query id, not a my-pa record id: kept as before.
-        parts.append(f"query `{ref.query_id}`")
-    return ", ".join(parts)
+        changed = f"{eastern_time(ref.last_modified)} on {eastern_date(ref.last_modified)}"
+        when = f"last changed at {changed}"
+    address = escape_field(quote(ref.url or "", safe=_IN_AN_ADDRESS))
+    said = file_name_citation(name or "from SharePoint without a name", when)
+    return f"[file: {address} | {escape_field(said)}]"
+
+
+#: What stays as it is in an address; a blank or a bracket would end the tag.
+_IN_AN_ADDRESS: Final = ":/?#@!$&'()*+,;=%-._~"
+_KIND_ALONE: Final[Mapping[EvidenceKind, str]] = MappingProxyType(
+    {
+        EvidenceKind.COMMUNICATION_MESSAGE: "An email",
+        EvidenceKind.MEETING: "Notes from a meeting",
+        EvidenceKind.CAPTURE: "A captured note",
+        EvidenceKind.CONSTRAINT: "A constraint",
+        EvidenceKind.KNOWLEDGE_ASSERTION: "A recorded fact",
+        EvidenceKind.PROJECT_REPORT: "A project report",
+    }
+)
 
 
 def render_prep_markdown(
@@ -639,12 +663,12 @@ def render_prep_markdown(
     lines.append(f"{len(request.items)} items, {request.expected_count} expected to be discussed.")
     for ordinal, item in enumerate(request.items, start=1):
         lines.extend(("", f"## {ordinal}. {_flat(item.title)}", ""))
-        lines.append(f"- Kind: {item.kind.value}")
+        lines.append(f"- Kind: {item.kind.value.replace('_', ' ')}")
         lines.append(f"- Expected to be discussed: {'yes' if item.expected_discussion else 'no'}")
         if item.rationale.strip():
             lines.append(f"- Why: {_flat(item.rationale)}")
         if item.evidence:
             lines.append("- Evidence:")
             lines.extend(f"  - {_evidence_line(ref, cited)}" for ref in item.evidence)
-    lines.extend(("", f"_Rendered by {PREP_RENDER_RULE}._", ""))
+    lines.extend(("", "_Written by My PA from the items of this prep._", ""))
     return "\n".join(lines)

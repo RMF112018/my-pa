@@ -424,11 +424,6 @@ _TASK_IDENTITY: Final = frozenset({"task_id", "created_at", "updated_at"})
 _COMMITMENT_IDENTITY: Final = frozenset({"commitment_id", "created_at", "updated_at", "opened_at"})
 
 
-def _human(cited: str) -> str:
-    """A citation's human part: what is left once the record's own id is removed."""
-    return cited.split(" | ", 1)[1]
-
-
 def test_a_composite_native_row_reads_like_a_v1_create(runtime: S2Runtime) -> None:
     issue = runtime.issue("v1")
     fields: dict[str, object] = {
@@ -454,12 +449,13 @@ def test_a_composite_native_row_reads_like_a_v1_create(runtime: S2Runtime) -> No
     composite_view = runtime.ok(ReadTask(task_id=composite))["task"]
     v1_view = runtime.ok(ReadTask(task_id=v1))["task"]
     assert set(composite_view) == set(v1_view)
-    # WP-CITE: each read cites its task as `[<task_id> | <human part>]`; the id
-    # is identity, and the human part must match exactly like every other field.
+    # WP-CITE: each read cites its task in words, which must match exactly like every other
+    # field, and in the tag that carries its id, which is identity.
     for view, task_id in ((composite_view, composite), (v1_view, v1)):
-        assert view["citation"].startswith(f"[{task_id} | ")
-    assert _human(composite_view["citation"]) == _human(v1_view["citation"])
-    identity = _TASK_IDENTITY | {"opened_at", "citation"}
+        assert view["citation"].startswith("Task ") and task_id not in view["citation"]
+        assert view["citation_tag"] == f"[{task_id} | {view['citation']}]"
+    assert composite_view["citation"] == v1_view["citation"]
+    identity = _TASK_IDENTITY | {"opened_at", "citation_tag"}
     differing = {key for key in composite_view if composite_view[key] != v1_view[key]}
     assert differing <= identity
     assert _without(composite_view, identity) == _without(v1_view, identity)

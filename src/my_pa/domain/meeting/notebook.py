@@ -41,10 +41,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
-from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-from my_pa.domain.common.citation import citation
+from my_pa.domain.common.citation import (
+    FILE_TAG,
+    escape_field,
+    human_readable,
+    shown_file_tags,
+    shown_words,
+    unescape_field,
+    without_plain_citations,
+)
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.meeting.prep import RUN_FOOTER_START
 
@@ -89,6 +96,7 @@ __all__ = [
     "standup_file_name",
     "strip_source_tags",
     "time_label",
+    "without_sources",
 ]
 
 # --- section 4: the page, the content box, the colours ---------------------------------
@@ -262,11 +270,9 @@ def standup_file_name(meeting: NotebookMeeting) -> str:
 
 
 def _subject(meeting: NotebookMeeting) -> str:
-    """The document subject; WP-CITE: the Meeting as its citation, never a bare id."""
+    """The document subject; WP-CITE: the Meeting as its citation, without its id."""
     start = _local(meeting.start_at, meeting.timezone_name)
-    cited = citation(
-        IdKind.MEETING, meeting.meeting_id, {"title": meeting.title, "start_at": meeting.start_at}
-    )
+    cited = human_readable(IdKind.MEETING, {"title": meeting.title, "start_at": meeting.start_at})
     return f"Meeting notebook {start.isoformat()} {cited}"
 
 
@@ -316,30 +322,28 @@ def date_label(meeting: NotebookMeeting) -> str:
 #: suffix (`task_elevation` is a word), or the looser `cmsg_`/`mtg_` forms.
 _KINDS: Final = "|".join(sorted((re.escape(kind.value) for kind in IdKind), key=len, reverse=True))
 _TAG_ID: Final = (
-    rf"(?:(?:{_KINDS})_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{8,64}}|(?:cmsg|mtg)_[A-Za-z0-9\u2026]*)"
+    # Atomic: an id that can be read by both parts would double the work with each id of a list.
+    rf"(?>(?:cmsg|mtg)_[A-Za-z0-9\u2026]*|(?:{_KINDS})_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{8,64}})"
 )
+#: The blanks before a tag are taken from their start only: a long run of them costs nothing.
 #: `[id | label]`, `[id, label]`, `[id; id | label]` or `[id]`; the label may hold `\]`.
 _ID_TAG: Final = re.compile(
-    rf"([ \t]*)\[{_TAG_ID}(?:\s*[,;]\s*{_TAG_ID})*(?![A-Za-z0-9_])"
+    rf"(?<![ \t])([ \t]*)\[[ \t]*{_TAG_ID}(?:\s*[,;]\s*{_TAG_ID})*(?![A-Za-z0-9_])"
     r"\s*(?:\\?\||[,;:\u2013\u2014-])?\s*((?:\\.|[^\\\]\n])*)\]"
 )
-_BRACKETED_TAG: Final = re.compile(r"[ \t]*\[(?:notes|PULSE)[^\]\n]*\]")
-_EMPTY_TAG: Final = re.compile(r"[ \t]*\[(?:notes|PULSE)[\s:]*\]")
+_BRACKETED_TAG: Final = re.compile(r"(?<![ \t])[ \t]*\[(?:notes|PULSE)[^\]\n]*\]")
+_EMPTY_TAG: Final = re.compile(r"(?<![ \t])[ \t]*\[(?:notes|PULSE)[\s:]*\]")
 #: Section 8.2 says "8 or more hex characters"; my-pa identifiers are
 #: `[A-Za-z0-9]{8,64}`, so the bare form admits the whole alphabet (a hex-only
 #: pattern would strip a prefix and leave the identifier's tail behind). The
 #: other kinds are matched as issued (24 or more hex characters).
 _BARE_ID: Final = re.compile(
-    rf"[ \t]*\b(?:(?:cmsg|mtg)_[A-Za-z0-9]{{8,}}|(?:{_KINDS})_[0-9a-f]{{24,64}})\b"
+    rf"(?<![ \t])[ \t]*\b(?:(?:cmsg|mtg)_[A-Za-z0-9]{{8,}}|(?:{_KINDS})_[0-9a-f]{{24,64}})\b"
 )
 #: `[text](https://...)`: paper shows the text, never the raw address.
 _LINK: Final = re.compile(
     r"\[((?:\\.|[^\[\]\\\n])+)\]\(<?[A-Za-z][A-Za-z0-9+.-]*:[^\s)]+"
     r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)"
-)
-#: `[file: url]` or `[file: url | label]` (WP-CITE).
-_FILE_TAG: Final = re.compile(
-    r"([ \t]*)\[file:\s*([^\s|\]]+?)\s*(?:\\?\|\s*((?:\\.|[^\\\]\n])*))?\]"
 )
 
 
@@ -348,33 +352,35 @@ TAG_OPEN: Final = "\ue000"
 TAG_CLOSE: Final = "\ue001"
 
 
-def _file_label(match: re.Match[str]) -> str:
-    """The label, else the file name in the address, else only that it was a file."""
-    label = (match.group(3) or "").strip()
-    name = unquote(urlsplit(match.group(2)).path).rstrip("/").rsplit("/", 1)[-1]
-    name = re.sub(r"([|\[\]])", r"\\\1", name)
-    return f"{match.group(1)}[{label or (f'file: {name}' if '.' in name else 'file')}]"
-
-
 def strip_source_tags(markdown: str) -> str:
     """Section 8.2: drop every source tag, label and all, and every bare id (the rail)."""
-    text = _FILE_TAG.sub("", _LINK.sub(r"\1", markdown))
+    text = FILE_TAG.sub("", _LINK.sub(r"\1", markdown))
     return _BARE_ID.sub("", _BRACKETED_TAG.sub("", _ID_TAG.sub("", text)))
+
+
+def without_sources(markdown: str) -> str:
+    """Page 1: neither a source tag nor a citation written as a plain sentence."""
+    return without_plain_citations(strip_source_tags(markdown))
 
 
 def readable_source_tags(markdown: str) -> str:
     """Section 8.2 for the detail pages: a tag keeps its readable label and loses its id.
 
-    `[cmsg_... | email_Crane_Alice_12/22/26]` is `[email_Crane_Alice_12/22/26]`; a tag
-    with no label, and a bare id, name nothing a reader can use and are dropped.
+    `[cmsg_... | Email from Alice ...]` is `[Email from Alice ...]`, and words of before
+    2026-12-31 are said in the new form (`citation.shown_words`); a tag with no
+    label, and a bare id, name nothing a reader can use and are dropped.
     """
 
     def label(match: re.Match[str]) -> str:
         text = _BARE_ID.sub("", match.group(2)).strip()
+        if text:
+            first = re.search(_TAG_ID, match.group(0))
+            assert first is not None  # noqa: S101 - `_ID_TAG` begins with one
+            text = escape_field(shown_words(first.group(0), unescape_field(text)))
         return f"{match.group(1)}[{text}]" if text else ""
 
     text = _EMPTY_TAG.sub("", _ID_TAG.sub(label, _LINK.sub(r"\1", markdown)))
-    text = _FILE_TAG.sub(_file_label, text)
+    text = shown_file_tags(text)
     return _BARE_ID.sub("", text)
 
 
@@ -389,7 +395,7 @@ def marked_source_tags(markdown: str) -> str:
         return f"{gap}{TAG_OPEN}{shown[1:-1]}{TAG_CLOSE}" if shown.startswith("[") else ""
 
     text = _EMPTY_TAG.sub("", _LINK.sub(r"\1", markdown))
-    for pattern in (_ID_TAG, _FILE_TAG, _BRACKETED_TAG):
+    for pattern in (_ID_TAG, FILE_TAG, _BRACKETED_TAG):
         text = pattern.sub(mark, text)
     return _BARE_ID.sub("", text)
 
@@ -477,7 +483,7 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
     document's title (a `#` line before anything else) is not content; a later
     `#` line starts a section like `##`.
     """
-    clean = readable_source_tags if citations else strip_source_tags
+    clean = readable_source_tags if citations else without_sources
     lines = clean(markdown.replace("\r\n", "\n").replace("\r", "\n")).split("\n")
     sections: list[PrepSection] = []
     title: str | None = None

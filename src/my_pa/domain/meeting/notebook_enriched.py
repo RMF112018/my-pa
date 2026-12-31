@@ -308,7 +308,7 @@ def _checked_lines(body: str) -> list[str]:
         # As in every notebook: page 1 has no source tags, and the detail keeps their labels.
         # A tag may hold a `|`, so this comes before the tables are read.
         plain = on_page_one or line.startswith("## ")
-        line = (nb.strip_source_tags if plain else nb.readable_source_tags)(line).rstrip()
+        line = (nb.without_sources if plain else nb.readable_source_tags)(line).rstrip()
         if line.strip(" >") in ("", "-", "*", "+"):  # an empty quote line, or only a tag
             line = ""
         if _TAG.search(_CODE_SPAN.sub("", line)):

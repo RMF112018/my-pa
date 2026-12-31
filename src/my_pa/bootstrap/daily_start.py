@@ -78,10 +78,12 @@ def daily_start(
             research_root=settings.daily_start_research_root,
             first_day=settings.daily_start_first_day,
             window=settings.daily_start_window(),
+            without=settings.daily_start_families_without(),
         ),
         pending=_pending(settings, engine, stores),
         clock=clock,
         tell=tell_somebody(engine, clock),
+        last_meeting_entry=SqlOpenWork(engine, local_principal().principal_id).last_meeting_entry,
     )
 
 

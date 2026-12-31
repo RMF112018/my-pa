@@ -788,6 +788,7 @@ def next_day(
     absent: Collection[str] = (),
     undated: Mapping[str, str] | None = None,
     set_aside: int = 0,
+    unchecked: Sequence[str] = (),
     earlier: object = None,
     cutoff: datetime | None = None,
 ) -> tuple[Register, Plan]:
@@ -796,7 +797,8 @@ def next_day(
     `prior` is the previous register's own document, `feedback` the files of every notebook
     that the worker has read, `earlier` the candidate ledger of an earlier day, `limitations`
     those of the day's own decision, `absent` its lanes that gave nothing, `undated` what it
-    uses of unknown arrival and `set_aside` how many the synthesis left out. The refusals are
+    uses of unknown arrival, `set_aside` how many the synthesis left out and `unchecked` the
+    notes of the day's `START.json`. The refusals are
     `AccountabilityError`'s and `ProjectionError`'s.
     """
     if not isinstance(said, dict) or said.get("schema") != ACCOUNTABILITY_SCHEMA:
@@ -866,5 +868,6 @@ def next_day(
         fits=fits,
         undated=undated,
         set_aside=set_aside,
+        unchecked=unchecked,
     )
     return register, made

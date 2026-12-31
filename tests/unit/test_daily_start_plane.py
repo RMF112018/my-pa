@@ -55,6 +55,10 @@ def test_it_is_off_by_default_and_does_not_need_the_preparation_s_switch() -> No
     assert on.daily_start_window() == Window(time(3, 0), time(4, 0))
     moved = _settings(DAILY_START_EARLIEST="03:15", DAILY_START_LATEST="04:30")
     assert moved.daily_start_window() == Window(time(3, 15), time(4, 30))
+    # Nothing may be left out unless the owner says so, and never the mail.
+    assert on.daily_start_families_without() == frozenset()
+    without = _settings(DAILY_START_WITHOUT="calendar, measures")
+    assert without.daily_start_families_without() == {"calendar", "measures"}
     assert not on.prep_wake_enabled
     assert "example" not in repr(on)
 
@@ -67,6 +71,9 @@ def test_it_is_off_by_default_and_does_not_need_the_preparation_s_switch() -> No
         ("DAILY_START_EARLIEST", ""),
         ("DAILY_START_EARLIEST", "03:00,03:10"),
         ("DAILY_START_EARLIEST", "04:00"),
+        ("DAILY_START_WITHOUT", "mail"),
+        ("DAILY_START_WITHOUT", "calendar,"),
+        ("DAILY_START_WITHOUT", "calendars"),
         ("DAILY_START_ATTACHMENTS_ROOT", "../elsewhere"),
         ("DAILY_START_RESEARCH_ROOT", "/srv/research"),
         ("REPORT_NOTEBOOKS_DAYS_ROOT", "a/../b"),
@@ -268,9 +275,17 @@ def test_the_check_says_what_is_missing_and_there_is_no_command_that_sends(
     monkeypatch.setattr(composition, "utc_now", lambda: now)
     for through, code in ((now - timedelta(minutes=65), 0), (now - timedelta(hours=9), 1)):
         mail = SourceState("mail", seen, through=through, noted=3)
-        monkeypatch.setattr(DailyStart, "sources", lambda *_, found=mail: (found,))
+        others = [SourceState(name, None, excluded=True) for name in ("calendar", "measures")]
+        found = (mail, *others)
+        monkeypatch.setattr(DailyStart, "sources", lambda *_, found=found: found)
         capsys.readouterr()
         assert composition.main(["check"]) == code
         said = json.loads(capsys.readouterr().out)
         assert (len(said["not_current"]), said["start"] is None) == (code, bool(code))
         assert said["noted"] == {"mail": 3}
+
+
+def test_the_step_knows_what_the_owner_leaves_out() -> None:
+    engine = create_engine("postgresql+psycopg://nobody@db.invalid/x")
+    step = composition.daily_start(_settings(DAILY_START_WITHOUT="calendar"), engine)
+    assert step._settings.without == {"calendar"}

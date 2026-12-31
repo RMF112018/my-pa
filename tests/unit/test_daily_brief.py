@@ -603,6 +603,17 @@ def _quiet(projection: dict[str, Any]) -> None:
                 block["text"] = "All six lanes were read."
 
 
+NOT_CHECKED = "The calendar was not checked: meetings are as entered in My PA."
+
+
+def _silent(projection: dict[str, Any]) -> None:
+    """The coverage page forgets what nobody looked at."""
+    for section in projection["sections"]:
+        for block in section["blocks"]:
+            if block.get("text") == NOT_CHECKED:
+                block["text"] = "The calendar was read."
+
+
 @pytest.mark.parametrize(
     ("limited", "begun"), [(False, ""), (True, ""), (False, "early"), (True, "late")]
 )
@@ -647,7 +658,8 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
         # My PA started the day itself: when all was in, or at 4:00 without its mail.
         late = begun == "late"
         cutoff = datetime(2027, 2, 9, 9 if late else 8, 0 if late else 12, tzinfo=UTC)
-        start = Start(DAY, cutoff, not late, ("E-mail: late.",) if late else ())
+        said_late = ("E-mail: late.",) if late else ()
+        start = Start(DAY, cutoff, not late, said_late, notes=(NOT_CHECKED,))
         (tmp_path / "START.json").write_bytes(canonical(start_document(start, [])))
         began = ["--start", "START.json"]
         # It came after 2:45 and before this day's own cutoff: it is used today.
@@ -693,7 +705,10 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
         cutoff=cutoff,
         absent=["DOCUMENTS"] if limited else [],
         set_aside=1,
+        unchecked=(NOT_CHECKED,) if begun else (),
     )
+    # Said at the end, no gap of the day: a confirmed one stays without limitations.
+    assert raw.count(NOT_CHECKED.encode()) == bool(begun)
     assert b"The synthesis itself left out 1 finding" in raw
     assert raw == canonical(here[1].projection)
     assert len(json.loads((out / "PLAN.json").read_bytes())["numbers"]) == len(EXPECTED)
@@ -722,8 +737,10 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
         (_say("Nothing owed."), "all_clear"),
         (_measure_said("77"), "measure_not_shown:TBRG.labor_hours"),
         (_quiet, "limitation_not_said"),
+        (_silent, "start_note_not_said"),
     ):
-        if not limited and refused != "measure_not_shown:TBRG.labor_hours":
+        always = refused == "measure_not_shown:TBRG.labor_hours"
+        if not (begun if change is _silent else limited or always):
             continue
         wrong = json.loads(raw)
         change(wrong)

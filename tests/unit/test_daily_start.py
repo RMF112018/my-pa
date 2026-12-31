@@ -16,6 +16,7 @@ from my_pa.domain.reports.daily_start import (
     Stage,
     Start,
     Window,
+    check_noted,
     check_started,
     clear,
     decide_start,
@@ -175,7 +176,7 @@ def test_a_day_without_a_mail_source_is_never_confirmed() -> None:
     assert _decide(NOW, (CALENDAR, MEASURES)) is None
     late = _decide(LATEST, (CALENDAR, MEASURES))
     assert late is not None and late.limitations == (
-        "E-mail: My PA has no e-mail source switched on.",
+        "E-mail: My PA has no source for it switched on.",
     )
 
 
@@ -314,3 +315,68 @@ def test_only_an_operating_day_can_end_without_a_notebook() -> None:
     assert not is_over(date(2027, 2, 9), end - timedelta(seconds=1), WINDOW)
     for day in (date(2027, 2, 13), date(2027, 2, 14), date(2027, 1, 1)):
         assert not is_over(day, datetime(2027, 3, 1, tzinfo=UTC), WINDOW)
+
+
+NO_CALENDAR = SourceState("calendar", None, through=SYNC - timedelta(hours=18), excluded=True)
+NOT_CHECKED = (
+    "The calendar was not checked: meetings are as entered in My PA. "
+    "The last new one was entered on February 8 at 8:00 a.m."
+)
+
+
+@pytest.mark.parametrize(
+    ("there", "missing"),
+    [
+        ((MAIL, MEASURES), "The calendar: My PA has no source for it switched on."),
+        ((MAIL, CALENDAR), "The project reports: My PA has no source for it switched on."),
+    ],
+)
+def test_a_family_that_nobody_can_look_at_is_missing(
+    there: tuple[SourceState, ...], missing: str
+) -> None:
+    assert not clear(DAY, there)
+    at = SYNC + timedelta(minutes=70)
+    assert decide_start(DAY, at, there, WINDOW, clear_before=True) is None
+    late = decide_start(DAY, SYNC + timedelta(hours=2), there, WINDOW, clear_before=True)
+    assert late is not None and late.limitations == (missing,)
+
+
+def test_what_the_owner_leaves_out_is_no_gap_and_is_said() -> None:
+    sources = (MAIL, NO_CALENDAR, MEASURES)
+    at = SYNC + timedelta(minutes=70)
+    start = decide_start(DAY, at, sources, WINDOW, clear_before=True)
+    assert start is not None and start.confirmed and start.limitations == ()
+    assert start.notes == (NOT_CHECKED,)
+    assert read_start(canonical(start_document(start, sources)), DAY) == start
+    check_noted(start, ["Another text", NOT_CHECKED])
+    with pytest.raises(DailyBriefHold, match=r"^start_note_not_said$"):
+        check_noted(start, ["Another text"])
+    # Late, the note stands beside what is missing.
+    late = decide_start(
+        DAY, SYNC + timedelta(hours=2), (MAIL, NO_CALENDAR), WINDOW, clear_before=False
+    )
+    assert late is not None and (len(late.limitations), late.notes) == (1, (NOT_CHECKED,))
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        (
+            SourceState("calendar", None, excluded=True),
+            "The calendar was not checked: meetings are as entered in My PA. "
+            "None has been entered.",
+        ),
+        (
+            SourceState("calendar", None, completed=False, excluded=True),
+            "The calendar was not checked: meetings are as entered in My PA. "
+            "When the last new one was entered could not be read.",
+        ),
+        (
+            SourceState("measures", None, excluded=True),
+            "The project reports were not checked: My PA receives none.",
+        ),
+    ],
+)
+def test_the_note_says_why_it_gives_no_time(source: SourceState, said: str) -> None:
+    late = decide_start(DAY, SYNC + timedelta(hours=2), (MAIL, source), WINDOW, clear_before=False)
+    assert late is not None and late.notes == (said,)

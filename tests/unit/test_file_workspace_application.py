@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,7 @@ from my_pa.application.commands import (
     PreviewFile,
     RenameFile,
     RestoreFile,
+    SearchFiles,
     StatFile,
     TrashFile,
     WriteFileText,
@@ -48,7 +50,7 @@ from my_pa.application.errors import (
     SafeDetail,
     UnsupportedError,
 )
-from my_pa.application.file_workspace import FileWorkspaceApplication
+from my_pa.application.file_workspace import FileWorkspaceApplication, entry_shape
 from my_pa.contracts.ports import (
     FileHistoryPage,
     FileReceiptRecord,
@@ -57,6 +59,7 @@ from my_pa.contracts.ports import (
     FileTransferState,
     FileTrashRecord,
     FileVersionRecord,
+    FileWorkspaceEntry,
 )
 from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.files.transfer import ticket_token_digest
@@ -382,6 +385,49 @@ def test_a_reader_without_a_write_grant_is_told_the_workspace_is_not_writable(
     grants = frozenset({(Capability.FILES_WORKSPACES_LIST, Purpose.FILE_WORKSPACE_READ)})
     answer = world.run(ListFileWorkspaces(), grants=grants, client="synthetic-client")
     assert answer["workspaces"][0]["writable"] is False
+
+
+def test_a_copy_with_an_old_date_still_says_when_it_was_stored(world: _World) -> None:
+    before = time.time_ns()
+    path = world.root / "copied.pdf"
+    path.write_bytes(b"synthetic")
+    os.utime(path, ns=(10**18, 10**18))  # as a sync or an archive tool does: Sept. 9, 2001
+    stored = path.stat().st_ctime_ns
+    assert stored > before - 10**9
+    first = world.run(StatFile(workspace_id=WORKSPACE, path="copied.pdf"))
+    (listed,) = world.run(ListFiles(workspace_id=WORKSPACE, path=""))["entries"]
+    (found,) = world.run(SearchFiles(workspace_id=WORKSPACE, path="", query="copied"))["entries"]
+    assert first["modified_at"].startswith("2001-09-09T01:46:40")
+    assert first["changed_at"] == listed["changed_at"] == found["changed_at"]
+    # Never earlier than the change itself, and less than a millisecond later.
+    said = datetime.fromisoformat(first["changed_at"]) - datetime(1970, 1, 1, tzinfo=UTC)
+    assert 0 <= said // timedelta(microseconds=1) * 1000 - stored < 1_000_000
+
+    # The bytes of an equal size and the old date again: a new version, and a later time.
+    time.sleep(0.01)
+    path.write_bytes(b"SYNTHETIC")
+    os.utime(path, ns=(10**18, 10**18))
+    second = world.run(StatFile(workspace_id=WORKSPACE, path="copied.pdf"))
+    assert (second["size"], second["modified_at"]) == (first["size"], first["modified_at"])
+    assert second["version"] != first["version"]
+    assert second["changed_at"] > first["changed_at"]
+
+
+@pytest.mark.parametrize(
+    ("ctime_ns", "said"),
+    [
+        (0, "1970-01-01T00:00:00Z"),
+        (1, "1970-01-01T00:00:00.001Z"),
+        (1_000_000, "1970-01-01T00:00:00.001Z"),
+        (999_000_001, "1970-01-01T00:00:01Z"),
+    ],
+)
+def test_the_time_of_a_change_is_never_rounded_to_before_it(ctime_ns: int, said: str) -> None:
+    entry = FileWorkspaceEntry(
+        path="a", name="a", kind=EntryKind.FILE, size=0, mtime_ns=0, ctime_ns=ctime_ns, version="v"
+    )
+    shaped = entry_shape(WORKSPACE, entry)
+    assert datetime.fromisoformat(shaped["changed_at"]) == datetime.fromisoformat(said)
 
 
 def test_an_unknown_alias_is_not_found(world: _World) -> None:

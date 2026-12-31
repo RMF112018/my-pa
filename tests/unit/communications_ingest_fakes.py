@@ -1768,6 +1768,7 @@ class FakeStore(FileWorkspaceStore):
             kind=EntryKind.FILE,
             size=len(file.data),
             mtime_ns=file.generation,
+            ctime_ns=file.generation,
             version=self.version_of(path),
         )
 
@@ -1803,6 +1804,7 @@ class FakeStore(FileWorkspaceStore):
                         kind=EntryKind.DIRECTORY,
                         size=None,
                         mtime_ns=0,
+                        ctime_ns=0,
                         version="fv1_dir",
                     )
                 )

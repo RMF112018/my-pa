@@ -327,6 +327,31 @@ def test_a_started_day_is_sent_until_its_own_end_and_not_after_it(world: World) 
     assert world.run().outcome == "delivered"
 
 
+@pytest.mark.parametrize("said", [False, True])
+def test_what_nobody_looked_at_must_be_said_also_on_a_confirmed_day(
+    world: World, said: bool
+) -> None:
+    note = "The calendar was not checked: meetings are as entered in My PA."
+    early = CUTOFF + timedelta(minutes=27)
+
+    def change(value: dict[str, Any]) -> None:
+        if said:
+            value["sections"][-1]["blocks"].append({"type": "text", "text": note})
+
+    world.day(cutoff=early, change=change)
+    start = Start(DAY, early, True, (), notes=(note,))
+    world.write(START_NAME, canonical(start_document(start, [])))
+    run = world.run()
+    assert (run.outcome, run.reason) == (
+        ("delivered", None) if said else ("held", "start_note_not_said")
+    )
+    if said:
+        # Not only in the report's text: it stands on a page of the notebook on the tablet.
+        pages = pdfium.PdfDocument(world.file(f"NOTEBOOK/{NAME}.pdf").read_bytes())
+        words = " ".join(text.text for page in pages for text in page_texts(page))
+        assert note in " ".join(words.split())
+
+
 def _files_down(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuses(self: object, path: str, **_: object) -> None:
         raise FilesRefusal("Path", FilesReason.VERSION_CONFLICT)

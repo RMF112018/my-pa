@@ -108,6 +108,8 @@ class DailyStartSettings:
     #: The first day of this start; `None`: no day is.
     first_day: date | None
     window: Window = WINDOW
+    #: Source families that My PA may have no source for; the notebook then says so.
+    without: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +139,7 @@ class DailyStart:
         clock: Callable[[], datetime],
         code: Callable[[], str] = lambda: secrets.token_urlsafe(24),
         tell: Tell = lambda day, what, stage, reason: None,
+        last_meeting_entry: Callable[[], datetime | None] = lambda: None,
     ) -> None:
         if set(senders) != set(Stage):
             raise ValueError("every stage has a sender of its own")
@@ -148,6 +151,7 @@ class DailyStart:
         self._clock = clock
         self._code = code
         self._tell = tell
+        self._last_meeting_entry = last_meeting_entry
         self._told: set[tuple[date, str, str | None, str | None]] = set()
         #: When this process last gave a stage's message to its sender.
         self._asked: dict[tuple[date, Stage], datetime] = {}
@@ -249,6 +253,9 @@ class DailyStart:
                 one = self._source(principal_id, day, since, family, consumer, through)
             except Exception:
                 one = SourceState(family, None, completed=False)
+            if one is None and family in self._settings.without:
+                one = self._instead(family)
+            # Without either, the day is not confirmed: nobody could look.
             if one is not None:
                 found.append(one)
         try:
@@ -256,6 +263,14 @@ class DailyStart:
         except Exception:
             pending = (SourceState("work", None, completed=False),)
         return (*found, *pending)
+
+    def _instead(self, family: str) -> SourceState:
+        if family != "calendar":
+            return SourceState(family, None, excluded=True)
+        try:
+            return SourceState(family, None, through=self._last_meeting_entry(), excluded=True)
+        except Exception:
+            return SourceState(family, None, completed=False, excluded=True)
 
     def _source(
         self,

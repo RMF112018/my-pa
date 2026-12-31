@@ -18,6 +18,7 @@ from my_pa.infrastructure.persistence.tables import (
     file_workspace_transfers,
     ingest_snapshots,
     jobs,
+    meeting_history,
     meeting_notebook_reads,
     meeting_transcripts,
     schedule_jobs,
@@ -172,6 +173,26 @@ class Rows:
                 first_snapshot_id=snapshot,
             )
 
+    def entry(
+        self, at: datetime, *, action: str = "create", outcome: str = "applied", key: str = ""
+    ) -> None:
+        first = action == "create"
+        after = 1 if first or outcome == "no_op" else 2
+        self.put(
+            meeting_history,
+            history_id=self.name("mhst"),
+            meeting_id=self.name("mtg"),
+            action=action,
+            actor="principal",
+            outcome=outcome,
+            before_version=0 if first else 1,
+            after_version=after,
+            idempotency_key=key or self.name("seed"),
+            request_digest=SHA,
+            occurred_at=at,
+            recorded_at=at,
+        )
+
     def transcript(self) -> None:
         self.put(
             meeting_transcripts,
@@ -236,6 +257,20 @@ def test_handwriting_that_nobody_has_read(rows: Rows) -> None:
     work = _work(rows)
     assert work.unread_ink(SINCE, ["meeting"]) == (1, 1)
     assert work.unread_ink(SINCE, ["daily_report"]) == (0, 0)
+
+
+def test_only_a_new_meeting_moves_the_time_of_the_last_entry(rows: Rows) -> None:
+    assert _work(rows).last_meeting_entry() is None
+    for minutes in (90, 30, 60):
+        rows.entry(NOW - timedelta(minutes=minutes))
+    # Later: a prep or a note, which are updates; an update without a change.
+    rows.entry(NOW - timedelta(minutes=20), key="prep.run.submit:prun_1", action="update")
+    rows.entry(NOW - timedelta(minutes=19), action="update")
+    rows.entry(NOW - timedelta(minutes=18), action="update", outcome="no_op")
+    assert _work(rows).last_meeting_entry() == NOW - timedelta(minutes=30)
+    assert SqlOpenWork(rows.engine, "prn_" + "0" * 32).last_meeting_entry() is None
+    rows.entry(NOW - timedelta(minutes=1))
+    assert _work(rows).last_meeting_entry() == NOW - timedelta(minutes=1)
 
 
 def test_transcripts_that_a_meeting_holds(rows: Rows) -> None:

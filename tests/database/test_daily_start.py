@@ -87,6 +87,9 @@ class Night:
     count: int = 0
     open: tuple[SourceState, ...] = ()
     step: DailyStart | None = None
+    #: Most of these nights have the mail alone.
+    without: frozenset[str] = frozenset({"calendar", "measures"})
+    entered: datetime | None = None
     told: list[tuple[str, str | None, str | None]] = field(default_factory=list)
 
     def tell(self, day: date, what: str, stage: str | None, reason: str | None) -> None:
@@ -102,10 +105,11 @@ class Night:
                 unit_of_work=unit_of_work, stores=lambda _name: store, workspace_id="mcp"
             ),
             senders=self.senders,
-            settings=DailyStartSettings("Days", "Research", DAY),
+            settings=DailyStartSettings("Days", "Research", DAY, without=self.without),
             pending=self.pending,
             clock=lambda: self.now,
             tell=self.tell,
+            last_meeting_entry=lambda: self.entered,
         )
 
     def tick(self, minutes: float = 0) -> DailyStartRun:
@@ -787,3 +791,44 @@ def test_a_private_file_is_written_under_the_workspace_s_lock(night: Night) -> N
         assert not done.wait(1)
         assert not (night.root / "Days" / "two.json").exists()
     assert done.wait(10)
+
+
+def test_a_day_without_a_calendar_says_so_one_way_or_the_other(night: Night) -> None:
+    """My PA receives no calendar: nobody may read that everything was checked."""
+    _mail(night)
+    night.without = frozenset({"measures"})
+    assert _late(night) == ["The calendar: My PA has no source for it switched on."]
+
+
+def test_left_out_by_the_owner_it_is_a_note_with_the_last_entry(night: Night) -> None:
+    _mail(night)
+    night.entered = SYNC - timedelta(hours=18)
+    night.begin()
+    said = night.file("START.json")
+    assert (said["state"], said["limitations"]) == ("CONFIRMED", [])
+    assert said["notes"] == [
+        "The calendar was not checked: meetings are as entered in My PA. "
+        "The last new one was entered on February 8 at 8:00 a.m.",
+        "The project reports were not checked: My PA receives none.",
+    ]
+
+
+def test_a_last_entry_that_cannot_be_read_is_said_and_stops_nothing(night: Night) -> None:
+    def fails() -> datetime:
+        raise RuntimeError("statement timeout")
+
+    _mail(night)
+    night.step = night.service()
+    night.step._last_meeting_entry = fails
+    night.begin()
+    said = night.file("START.json")
+    assert (said["state"], said["limitations"]) == ("CONFIRMED", [])
+    assert said["notes"][0].endswith("When the last new one was entered could not be read.")
+
+
+def test_a_source_that_is_there_is_checked_though_a_day_may_do_without(night: Night) -> None:
+    _mail(night)
+    night.source(IngestConsumer.MEETING_SYNC_V1, "calendar")
+    assert _late(night) == [
+        "The calendar: My PA had not looked for new files since the 2:00 a.m. sync."
+    ]

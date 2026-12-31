@@ -27,8 +27,15 @@ From 3:00 a.m. on an operating day, every minute, from My PA's own records.
 | Handwriting (`handwriting`) | Every notebook whose new handwriting was fetched has been read |
 | My PA's own work (`work`) | No look for new files is running or hangs without a later one that ended, and no source, capture or schedule job waits or runs |
 
-Only what is switched on is asked. A source or feature that is off is not reported as missing,
-except e-mail. The document features (extraction, classification, enrichment, relations) are never
+**E-mail, the calendar and the project reports are expected.** One of them that My PA has no source
+for is named as missing, and the day is `NOT_CONFIRMED`. `MY_PA_DAILY_START_WITHOUT` lets a day be
+confirmed without the calendar or the project reports, never without e-mail. The notebook's coverage
+then says that it was not checked (`notes` in `START.json`), for the calendar with the time when the
+last new meeting was entered. A changed meeting does not count: the history does not tell a new time
+from a new prep or note. Without that line neither the producer nor the worker lets the notebook
+through. A source that is there is checked in any case.
+
+Of the work, only what is switched on is asked. The document features (extraction, classification, enrichment, relations) are never
 asked: they work on the whole archive, not on one night.
 
 New means: since the previous operating day's 2:00 a.m. sync. **Older unfinished work is stuck.** It
@@ -118,6 +125,7 @@ Somebody has to look: the inbox tells nobody by itself. When the database is awa
 | `MY_PA_DAILY_START_ENABLED` | `false` | The step |
 | `MY_PA_DAILY_START_FIRST_DAY` | unset | No earlier day is started; required when on |
 | `MY_PA_DAILY_START_EARLIEST` | `03:00` | From when on the day may start (New York) |
+| `MY_PA_DAILY_START_WITHOUT` | empty | `calendar`, `measures` or both, with a comma: the owner's choice what a day may be confirmed without (section 1) |
 | `MY_PA_DAILY_START_LATEST` | `04:00` | When it starts in any case; at most `05:00` |
 | `MY_PA_DAILY_START_ATTACHMENTS_ROOT` | `My PA/Daily Intelligence/communications/attachments` | One folder for each message with attachments, in the notebooks' workspace. Empty: not asked |
 | `MY_PA_DAILY_START_RESEARCH_ROOT` | the briefing's `RESEARCH/DAYS` | Where the stages' results are |
@@ -129,12 +137,19 @@ The plane logs `daily_start.run` when something happened: `started`, `offered`, 
 
 ## 5. Before it is switched on
 
-1. **When do the collectors run?** It is not in this repository, so it is a question for the owner:
-   at which New York time each night the e-mail, calendar and project report files are written, and
-   whether that also happens on Saturday and Sunday. The mail must reach from the previous operating
-   day's 2:00 a.m. to this one's without a gap. Without a capture of the weekend's mail no Monday
-   can be confirmed: it always starts at 4:00, as a limited day. A calendar that is written before
-   midnight can never confirm a night.
+1. **When the sources come in**, measured on the production database for the nights of December 11
+   to 31, 2026 (New York time, weekends included):
+   - E-mail: each night's file reaches to 2:00 a.m. The poll at 3:00 has it in use at 3:01 to 3:08.
+     The weekend's mail has no gap, so a Monday can be confirmed.
+   - Project reports: the poll at 3:30 has them in use at 3:31 to 3:33. A normal night can so be
+     confirmed at about 3:35, if My PA's other work is done by then.
+   - Calendar: My PA has no source for it. Meetings are entered at irregular hours. Decided
+     on 2026-12-31: the briefing uses the meetings as entered and says when the last new one was entered,
+     so `MY_PA_DAILY_START_WITHOUT=calendar` at the switch-on.
+   - On December 22 nothing came in before 9:27. That would have been a start at 4:00.
+   - A file that misses its slot waits for the next one: noon for the mail, the next night for the
+     reports. Slots before 4:00 catch it: 3:15 and 3:45 for the mail, 3:45 for the
+     reports, set at the switch-on.
 2. The mail poll must have a slot right after the sync. With slots only at other hours no night
    can be confirmed (`MY_PA_COMMUNICATIONS_INGEST_POLL_AT`, `communications-ingestion.md`).
 3. Run `python -m my_pa.bootstrap.daily_start check` in the worker's container between 3:00 and

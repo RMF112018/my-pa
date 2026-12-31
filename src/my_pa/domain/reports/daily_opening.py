@@ -285,8 +285,9 @@ class _Day:
         works: Callable[[date], bool],
         undated: Mapping[str, str],
         set_aside: int,
+        unchecked: Sequence[str],
     ) -> None:
-        self.undated, self.set_aside = undated, set_aside
+        self.undated, self.set_aside, self.unchecked = undated, set_aside, unchecked
         self.day = day = date.fromisoformat(register.day)
         self.first = all(item.change == "new" for item in register.items)
         if self.first:  # nothing is new when everything is
@@ -722,6 +723,7 @@ class _Day:
         blocks: list[dict[str, Any]] = [{"type": "text", "text": gap} for gap in gaps]
         if not gaps:
             blocks.append({"type": "text", "text": "No gap that changes an answer above."})
+        blocks += [{"type": "text", "text": note} for note in self.unchecked]
         if many := self.set_aside:
             noun = "finding" if many == 1 else "findings"
             said = f"The synthesis itself left out {many} {noun}, each with its reason on file."
@@ -865,11 +867,13 @@ def plan(
     fits: Fits,
     undated: Mapping[str, str] | None = None,
     set_aside: int = 0,
+    unchecked: Sequence[str] = (),
 ) -> Plan:
     """The projection of `register`; `sections` are the lanes' other findings, in order.
 
     `undated` names what is used though nobody knows when it arrived, each with its title, and
-    `set_aside` counts what the synthesis itself left out.
+    `set_aside` counts what the synthesis itself left out. `unchecked` says what was not checked by
+    the owner's choice.
 
     `fits` draws a projection: the pages of its opening, or the section that is too long.
     """
@@ -882,6 +886,7 @@ def plan(
         works=works,
         undated=undated or {},
         set_aside=set_aside,
+        unchecked=unchecked,
     )
     topics = made.topics()
 

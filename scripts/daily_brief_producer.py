@@ -115,6 +115,7 @@ from my_pa.domain.reports.daily_qualification import (  # noqa: E402
 )
 from my_pa.domain.reports.daily_start import (  # noqa: E402
     Start,
+    check_noted,
     check_started,
     read_start,
 )
@@ -171,6 +172,7 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         cutoff=_cutoff(args),
         undated=decision.undated,
         set_aside=decision.set_aside,
+        unchecked=() if (start := _start(args)) is None else start.notes,
         earlier=None
         if args.ledger is None
         else strict_json(args.ledger.read_bytes(), "ledger_unreadable"),
@@ -232,6 +234,8 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
     placed = len(composed.placements)
     check_notebook(decision, case, projection, composed.texts)
     check_placed(composed, drawn, limitations=limitations, placed=placed)
+    if (start := _start(args)) is not None:
+        check_noted(start, composed.texts)
     pdf, pages = renderer.render(drawn.layout), len(drawn.layout.pages)
     size = (PAGE_WIDTH, PAGE_HEIGHT)
     if renderer.check(drawn.layout, pdf, pdf, expected_pages=pages, page_size=size, regular=True):

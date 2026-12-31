@@ -73,7 +73,13 @@ from my_pa.domain.reports.daily_brief_markdown import ProjectionError, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256, missing_words
 from my_pa.domain.reports.daily_feedback import ANCHORS_NAME, anchors_document
 from my_pa.domain.reports.daily_qualification import check_record
-from my_pa.domain.reports.daily_start import START_NAME, Start, check_started, read_start
+from my_pa.domain.reports.daily_start import (
+    START_NAME,
+    Start,
+    check_noted,
+    check_started,
+    read_start,
+)
 from my_pa.domain.reports.errors import ReportValidationError
 from my_pa.domain.reports.records import StoredReportVersion
 from my_pa.domain.reports.vocabulary import ContentFormat, LifecycleState
@@ -326,6 +332,8 @@ class ReportNotebookDelivery:
         if digest != admitted.preflight.layout_sha256 or pages != admitted.preflight.pages:
             raise DailyBriefHold("not_the_preflight")
         check_placed(composed, drawn, limitations=admitted.limitations, placed=admitted.placed)
+        if start is not None:
+            check_noted(start, composed.texts)
         texts = [op.text for page in layout.pages for op in page.operations if hasattr(op, "text")]
         if missing_words(drawn.brief, texts):
             raise DailyBriefHold("text_missing")

@@ -12,6 +12,7 @@ from typing import Final
 
 from sqlalchemy import ColumnElement, Engine, and_, func, select
 
+from my_pa.domain.meeting.model import MeetingHistoryAction
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     partition_criterion,
@@ -27,6 +28,7 @@ from my_pa.infrastructure.persistence.tables import (
     ingest_snapshots,
     ingest_sources,
     jobs,
+    meeting_history,
     meeting_notebook_reads,
     meeting_transcripts,
     schedule_jobs,
@@ -99,6 +101,22 @@ class SqlOpenWork:
             new += self._count(left, table.c.created_at >= since)
             old += self._count(left, table.c.created_at < since)
         return new, old
+
+    def last_meeting_entry(self) -> datetime | None:
+        """When the last new Meeting was entered.
+
+        Never a change of one: a prep, a note and an attachment are updates too, and the history
+        does not say what an update changed. So this is rather too old than too new.
+        """
+        table = meeting_history
+        with self._engine.connect() as connection:
+            last: datetime | None = connection.execute(
+                select(func.max(table.c.occurred_at)).where(
+                    partition_criterion(table, self._context),
+                    table.c.action == MeetingHistoryAction.CREATE.value,
+                )
+            ).scalar_one()
+        return last
 
     def unread_ink(self, since: datetime, kinds: Collection[str]) -> tuple[int, int]:
         """Notebooks whose new handwriting was fetched and that nobody has read yet."""

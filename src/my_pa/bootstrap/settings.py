@@ -111,7 +111,7 @@ from my_pa.domain.project_documents.quiet_windows import (
     DEFAULT_QUIET_WINDOWS,
     QuietWindows,
 )
-from my_pa.domain.reports.daily_start import Window
+from my_pa.domain.reports.daily_start import MAY_BE_MISSING, Window
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -1159,6 +1159,10 @@ class Settings(StrictModel):
     #: start, and when it starts in any case, with what is missing on page 1.
     daily_start_earliest: str = "03:00"
     daily_start_latest: str = "04:00"
+    #: `MY_PA_DAILY_START_WITHOUT`, comma-separated, of `calendar` and `measures`: a day may be
+    #: confirmed although My PA has no source for it; the notebook says that it was not checked.
+    #: A source that is there is checked in any case.
+    daily_start_without: str = ""
     #: `MY_PA_DAILY_START_ATTACHMENTS_ROOT`: the folder of the mail's workspace with one folder
     #: for each message that has attachments. Empty: attachments are not looked at.
     daily_start_attachments_root: str = "My PA/Daily Intelligence/communications/attachments"
@@ -2150,6 +2154,8 @@ class Settings(StrictModel):
             self.daily_start_window()
         except ValueError as error:
             raise SettingsError(f"MY_PA_DAILY_START_EARLIEST, _LATEST: {error}") from None
+        if not self.daily_start_families_without() <= MAY_BE_MISSING:
+            raise SettingsError("MY_PA_DAILY_START_WITHOUT names only: calendar, measures")
         for env, path in (
             ("MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT", self.report_notebooks_days_root),
             ("MY_PA_DAILY_START_RESEARCH_ROOT", self.daily_start_research_root),
@@ -2167,6 +2173,10 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
+
+    def daily_start_families_without(self) -> frozenset[str]:
+        said = self.daily_start_without
+        return frozenset(one.strip() for one in said.split(",")) if said.strip() else frozenset()
 
     def daily_start_window(self) -> Window:
         """`ValueError`: these are no two times at which a day can start."""

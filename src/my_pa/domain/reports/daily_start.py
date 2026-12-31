@@ -45,6 +45,7 @@ from my_pa.domain.reports.daily_brief import (
 
 __all__ = [
     "CAPTURE_SLACK",
+    "MAY_BE_MISSING",
     "START_NAME",
     "WINDOW",
     "SourceState",
@@ -52,6 +53,7 @@ __all__ = [
     "Start",
     "Wake",
     "Window",
+    "check_noted",
     "check_started",
     "clear",
     "decide_start",
@@ -73,7 +75,7 @@ __all__ = [
 ]
 
 START_NAME: Final = "START.json"
-START_SCHEMA: Final = "tbr-daily-start/1.1"
+START_SCHEMA: Final = "tbr-daily-start/1.2"
 WAKE_SCHEMA: Final = "tbr-daily-wake/1.0"
 
 _SYNC: Final = time(2, 0)
@@ -85,7 +87,7 @@ _CODE: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _FIELDS: Final = frozenset(
     [
         *("schema", "operating_date", "state", "earliest", "latest"),
-        *("cutoff_at", "sources", "limitations"),
+        *("cutoff_at", "sources", "limitations", "notes"),
     ]
 )
 _WAKE_FIELDS: Final = frozenset(
@@ -161,7 +163,14 @@ class SourceState:
     #: Files that came since the previous operating day's sync and that My PA could not take:
     #: refused and not replaced since, or too large.
     refused: int = 0
+    #: My PA has no source for it, and the owner lets days be confirmed without it. For the
+    #: calendar `through` is then when the last new meeting was entered, and `completed` whether
+    #: that could be read.
+    excluded: bool = False
 
+
+#: What the owner may let a day be confirmed without. Never the mail.
+MAY_BE_MISSING: Final = frozenset({"calendar", "measures"})
 
 _NAMES: Final = {"mail": "E-mail", "calendar": "The calendar", "measures": "The project reports"}
 #: For what has arrived: its name, and what is said of one or of more that are not done.
@@ -186,6 +195,8 @@ _OPEN: Final = {
 
 def unmet(source: SourceState, day: date) -> str | None:
     """Why this source is not current yet, as a sentence for the owner; `None` when it is."""
+    if source.excluded:
+        return None
     if source.family in _OPEN:
         name, one, more, state = _OPEN[source.family]
         if not source.completed:
@@ -219,6 +230,32 @@ def unmet(source: SourceState, day: date) -> str | None:
     return None
 
 
+def _missing(day: date, sources: Sequence[SourceState]) -> list[str]:
+    """What is not current, and every source family that nobody could look at."""
+    there = {one.family for one in sources}
+    none = [
+        f"{name}: My PA has no source for it switched on."
+        for family, name in _NAMES.items()
+        if family not in there
+    ]
+    return none + [text for one in sources if (text := unmet(one, day)) is not None]
+
+
+def _note(source: SourceState) -> str:
+    """What stands instead of a check, for the notebook's coverage."""
+    if source.family != "calendar":
+        return f"{_NAMES[source.family]} were not checked: My PA receives none."
+    said = "The calendar was not checked: meetings are as entered in My PA."
+    if not source.completed:
+        return f"{said} When the last new one was entered could not be read."
+    if source.through is None:
+        return f"{said} None has been entered."
+    at = source.through.astimezone(ZONE)
+    half = "a.m." if at.hour < 12 else "p.m."
+    clock = f"{at.hour % 12 or 12}:{at:%M} {half}"
+    return f"{said} The last new one was entered on {at:%B} {at.day} at {clock}"
+
+
 @dataclass(frozen=True, slots=True)
 class Start:
     day: date
@@ -226,6 +263,8 @@ class Start:
     confirmed: bool
     limitations: tuple[str, ...]
     window: Window = WINDOW
+    #: What was not checked by the owner's choice: said in the notebook, and no limitation.
+    notes: tuple[str, ...] = ()
 
     @property
     def times(self) -> DayTimes:
@@ -254,9 +293,7 @@ def is_over(day: date, now: datetime, window: Window) -> bool:
 
 def clear(day: date, sources: Sequence[SourceState]) -> bool:
     """Whether nothing is missing or pending, as far as one look can tell."""
-    return any(one.family == "mail" for one in sources) and all(
-        unmet(one, day) is None for one in sources
-    )
+    return not _missing(day, sources)
 
 
 def decide_start(
@@ -275,17 +312,16 @@ def decide_start(
     if not may_start(day, now, window) or now >= last_call(day, window):
         return None
     latest = _at(day, window.latest)
-    left = [text for one in sources if (text := unmet(one, day)) is not None]
-    if not any(one.family == "mail" for one in sources):
-        left.insert(0, "E-mail: My PA has no e-mail source switched on.")
+    left = _missing(day, sources)
+    notes = tuple(_note(one) for one in sources if one.excluded)
     if now < latest:
         if left or not clear_before:
             return None
-        return Start(day, min(_whole_second_after(now), latest), True, (), window)
+        return Start(day, min(_whole_second_after(now), latest), True, (), window, notes)
     # Late is late, even when all is current by now: later evidence is never let in.
     hour = f"{window.latest.hour}:{window.latest:%M} a.m."
     said = tuple(left) or (f"My PA confirmed its sources only after {hour}",)
-    return Start(day, latest, False, said, window)
+    return Start(day, latest, False, said, window, notes)
 
 
 def start_document(start: Start, sources: Sequence[SourceState]) -> dict[str, Any]:
@@ -301,6 +337,7 @@ def start_document(start: Start, sources: Sequence[SourceState]) -> dict[str, An
         "cutoff_at": start.cutoff.isoformat(),
         "sources": [{k: shown(v) for k, v in asdict(one).items()} for one in sources],
         "limitations": list(start.limitations),
+        "notes": list(start.notes),
     }
 
 
@@ -338,21 +375,28 @@ def read_start(data: bytes, day: date) -> Start:
         _hold("start_of_another_day")
     window, cutoff = _window(said), _moment(said["cutoff_at"], "start_cutoff")
     latest = _at(day, window.latest)
-    limits = said["limitations"]
-    if not isinstance(limits, list) or not all(isinstance(t, str) and t.strip() for t in limits):
-        _hold("start_limitations")
+    limits, notes = said["limitations"], said["notes"]
+    for texts in (limits, notes):
+        if not isinstance(texts, list) or not all(isinstance(t, str) and t.strip() for t in texts):
+            _hold("start_limitations")
     confirmed = said["state"] == "CONFIRMED"
     if said["state"] not in ("CONFIRMED", "NOT_CONFIRMED") or confirmed == bool(limits):
         _hold("start_limitations")
     if not _at(day, window.earliest) < cutoff <= latest or (not confirmed and cutoff != latest):
         _hold("start_cutoff")
-    return Start(day, cutoff, confirmed, tuple(limits), window)
+    return Start(day, cutoff, confirmed, tuple(limits), window, tuple(notes))
 
 
 def check_started(start: Start, limitations: Collection[str]) -> None:
     """A briefing of a day that was not confirmed says so, in the start's own words."""
     if not set(start.limitations) <= set(limitations):
         _hold("start_not_said")
+
+
+def check_noted(start: Start, texts: Collection[str]) -> None:
+    """The notebook says what was not checked, also on a day that was confirmed."""
+    if not {" ".join(note.split()) for note in start.notes} <= set(texts):
+        _hold("start_note_not_said")
 
 
 # --- the stages -----------------------------------------------------------------------------

@@ -38,6 +38,7 @@ from my_pa.domain.reports.daily_feedback import (
 
 __all__ = [
     "ANSWERS",
+    "EARLIER_LIST",
     "KINDS",
     "OPEN_STATES",
     "PERSONAL",
@@ -57,6 +58,7 @@ __all__ = [
     "cutoff_of",
     "due_said",
     "firm",
+    "last_day",
     "obligation_of",
     "read_register",
     "register_document",
@@ -79,6 +81,9 @@ _FIRM: Final = ("committed", "requested", "contractual", "owner_directed")
 _DUE_KINDS: Final = (*_FIRM, "target", "conditional", "suggested")
 _PRECISIONS: Final = ("time", "day", "week", "month")
 _BASES: Final = ("record", "corroborated", "owner_reported", "owner_directed", "suggested")
+#: The basis and the proof of what the action list before contract R06 said, and did not say
+#: more of. Only `daily_carry_over` writes it; a day's own findings may not.
+EARLIER_LIST: Final = "earlier_list"
 _OWNERS: Final = ("verified", "unverified", "unknown")
 #: What may close an obligation, and what each can prove closed.
 _PROOFS: Final = (
@@ -304,7 +309,7 @@ def _check(item: Obligation) -> None:
         if value not in known:
             _refuse(code, where)
     if not item.evidence or any(
-        one.basis not in _BASES or not one.text.strip() for one in item.evidence
+        one.basis not in (*_BASES, EARLIER_LIST) or not one.text.strip() for one in item.evidence
     ):
         _refuse("no_evidence", where)
     if (item.accountable is None) != (item.owner_basis == "unknown"):
@@ -325,7 +330,7 @@ def _check(item: Obligation) -> None:
     if (item.state == "closed") != (item.closure is not None):
         _refuse("closed_without_proof", where)
     if item.closure is not None:
-        if item.closure.proof not in _PROOFS or not item.closure.evidence.strip():
+        if item.closure.proof not in (*_PROOFS, EARLIER_LIST) or not item.closure.evidence.strip():
             _refuse("closed_without_proof", where)
         if item.controlling_record and item.closure.proof not in _RECORD_PROOFS:
             _refuse("record_not_closed_by_this", where)
@@ -375,9 +380,12 @@ def working_days_after(day: date, count: int, works: Callable[[date], bool]) -> 
 
 
 def _last_day(due: Due) -> date | None:
-    """The last day of a firm date: of its week or month, when no day is given."""
-    if due.kind not in _FIRM:
-        return None
+    """The last day of a firm date."""
+    return last_day(due) if due.kind in _FIRM else None
+
+
+def last_day(due: Due) -> date:
+    """The last day of a date: of its week or month, when no day is given."""
     day = date.fromisoformat(due.day)
     if due.precision == "week":
         return day + timedelta(days=6 - day.weekday())
@@ -469,18 +477,24 @@ def _by_note(item: Obligation) -> bool:
     return item.state in ("owner_reported_done", "withdrawn") or (item.state == "blocked" and wrote)
 
 
-def _reopens(before: Obligation, item: Obligation) -> bool:
-    """Whether anything speaks for opening it again that was not there when it was closed."""
+def _new_since(before: Obligation, item: Obligation) -> tuple[bool, bool]:
+    """Whether anything speaks for opening it again that was not there when it was closed, and
+    whether that is known to have come later. The same record is not new because the time of
+    one of the two copies is not known."""
     last = _latest(before.evidence).available_at
-    return any(
-        one not in before.evidence
-        and (
-            last is None
-            or one.available_at is None
-            or _moment(one.available_at, item.id) > _moment(last, before.id)
-        )
+    new = [
+        one.available_at
         for one in item.evidence
+        if not any(
+            (one.text, one.lane, one.basis) == (old.text, old.lane, old.basis)
+            and (None in (one.available_at, old.available_at) or one == old)
+            for old in before.evidence
+        )
+    ]
+    later = last is not None and any(
+        came is not None and _moment(came, item.id) > _moment(last, before.id) for came in new
     )
+    return later or any(last is None or came is None for came in new), later
 
 
 def _changed(before: Obligation, after: Obligation) -> tuple[str, str]:
@@ -488,7 +502,9 @@ def _changed(before: Obligation, after: Obligation) -> tuple[str, str]:
         if after.state == "closed" and after.closure is not None:
             return "closed", f"Closed: {after.closure.evidence}"
         if not before.is_open and after.is_open:
-            return "reopened", "Open again on later evidence."
+            if _new_since(before, after)[1]:
+                return "reopened", "Open again on later evidence."
+            return "reopened", "Open again; when this evidence came is not known."
         return "updated", f"Now {after.state.replace('_', ' ')}."
     if before.accountable != after.accountable:
         return "reassigned", f"Now with {after.accountable or 'no confirmed owner'}."
@@ -542,6 +558,9 @@ def _researched(
             _refuse("history_is_not_proposed", item.id)
         if item.state in ("owner_reported_done", "withdrawn"):
             _refuse("only_a_note_says_this", item.id)
+        proofs = [one.basis for one in item.evidence] + [item.closure.proof if item.closure else ""]
+        if EARLIER_LIST in proofs:
+            _refuse("earlier_list_is_no_finding", item.id)
         if _late(item.evidence, cutoff, item.id):
             late.append(item.id)
             continue
@@ -549,7 +568,7 @@ def _researched(
         if before is None:
             items[item.id] = replace(item, change="new", change_said="New.")
             continue
-        if before.state == "closed" and item.is_open and not _reopens(before, item):
+        if before.state == "closed" and item.is_open and not _new_since(before, item)[0]:
             # An older record repeated: what closed it came after that.
             items[item.id] = replace(before, change="unchanged", change_said="")
             continue

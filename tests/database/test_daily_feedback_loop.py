@@ -141,7 +141,6 @@ class Loop:
             "prior": self.data,
             "feedback": self.feedback(),
             "measure": measure,
-            "limited": False,
         }
         register, plan = next_day(day, found, **arguments)
         assert next_day(day, found, **arguments) == (register, plan)

@@ -1,6 +1,6 @@
 """The candidates of each lane from day to day, at a real day's scale; all of it fictional.
 
-478 threads (311 relevant, 129 excluded, 38 not settled), 692 meeting items, 60 tracker rows
+499 threads (327 relevant, 134 excluded, 38 not settled), 692 meeting items, 60 tracker rows
 and 36 earlier actions.
 """
 
@@ -45,13 +45,13 @@ D1: Final = date(2027, 2, 9)
 CUTOFF: Final = datetime(2027, 2, 9, 9, tzinfo=UTC)
 EARLY: Final = (CUTOFF - timedelta(hours=9)).isoformat()
 MAIL, MEETINGS, CONTROLS = "CORRESPONDENCE", "MEETINGS", "PROJECT_CONTROLS"
-#: The five classes of the 311 relevant threads.
+#: The five classes of the 327 relevant threads.
 CLASSES: Final = {
     "action owed by me": 3,
     "reply owed by me": 2,
-    "unclear": 245,
-    "waiting on someone else": 22,
-    "resolved": 39,
+    "unclear": 242,
+    "waiting on someone else": 34,
+    "resolved": 46,
 }
 EMPTY: Final = Ledger("2027-02-08")
 
@@ -78,7 +78,7 @@ def _world() -> tuple[list[Seen], list[Finding]]:
                 one = Finding(thread, "new", owed, thread_class=name)
             found.append(one)
             n += 1
-    for k in range(129):
+    for k in range(134):
         seen.append(_seen(f"other-{k:04}", MAIL))
         found.append(Finding(f"other-{k:04}", "irrelevant", (), "Another job."))
     for k in range(38):
@@ -120,15 +120,15 @@ def _refused(code: str) -> Any:  # noqa: ANN401
 
 def test_every_known_candidate_stands_somewhere() -> None:
     ledger, seen = _first_day()
-    assert len(ledger.lines) == len(seen) == 478 + 692 + 60 + 36
+    assert len(ledger.lines) == len(seen) == 499 + 692 + 60 + 36
     assert thread_counts(ledger) == CLASSES
-    assert sum(CLASSES.values()) == 311
+    assert sum(CLASSES.values()) == 327
     mail = counts(ledger)[MAIL]
-    assert mail == {"held": 245 + 38, "irrelevant": 129, "new": 27, "resolved": 39}
-    assert sum(mail.values()) == 478
+    assert mail == {"held": 242 + 38, "irrelevant": 134, "new": 39, "resolved": 46}
+    assert sum(mail.values()) == 499
     # A thread with two obligations keeps both, each under its own name.
     placed = Counter(name for line in ledger.lines for name in line.obligations)
-    assert sum(len(line.obligations) == 2 for line in ledger.lines) == 6
+    assert sum(len(line.obligations) == 2 for line in ledger.lines) == 8
     assert {name for name, many in placed.items() if many > 1} == {
         f"OB-meeting-{k:04}" for k in range(1, 60, 2)
     }
@@ -138,14 +138,14 @@ def test_every_known_candidate_stands_somewhere() -> None:
 def test_an_unchanged_day_reads_only_what_was_never_settled() -> None:
     ledger, seen = _first_day()
     work = _plan(ledger, seen, days=1)
-    assert Counter(work.read.values()) == {"unresolved": 245 + 38}
-    assert len(work.carried) == len(seen) - 283
+    assert Counter(work.read.values()) == {"unresolved": 242 + 38}
+    assert len(work.carried) == len(seen) - 280
     # New, changed and overlap come on top, and nothing else does.
     seen[300] = replace(seen[300], version="v2")
     seen.append(_seen("thread-new", MAIL))
     work = _plan(ledger, seen, days=1, overlap={"meeting-0001", "meeting-0002"})
     assert Counter(work.read.values()) == {
-        "unresolved": 283,
+        "unresolved": 280,
         "changed": 1,
         "new": 1,
         "overlap": 2,
@@ -285,12 +285,12 @@ def test_a_changed_candidate_that_nobody_read_is_not_settled() -> None:
     for name, stands in ((closed, "unclear"), ("other-0001", None)):
         line = lines[name]
         assert (line.disposition, line.reason, line.thread_class) == ("waiting", "", stands)
-    assert (thread_counts(after)["resolved"], thread_counts(after)["unclear"]) == (38, 246)
+    assert (thread_counts(after)["resolved"], thread_counts(after)["unclear"]) == (45, 243)
     before = {line.candidate: line for line in ledger.lines}
     assert all(lines[name] == before[name] for name in ("meeting-0001", "other-0002"))
     reasons = {one["candidate"]: one["reason"] for one in inventory(after)}
     assert reasons[closed] == "Seen and not read, days waited: 1."
-    assert unsettled(after) == {MAIL: 245 + 38 + 2}
+    assert unsettled(after) == {MAIL: 242 + 38 + 2}
     follows(ledger, after)
 
 

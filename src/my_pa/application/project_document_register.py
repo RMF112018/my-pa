@@ -947,9 +947,11 @@ def _ordinals(record: StoredEnrichment, notes: Sequence[NotesRecord]) -> list[in
     return sorted(found)
 
 
-def _cite(locators: Mapping[int, str], ordinal: int | None, drive: str, path: str) -> str | None:
+def _cite(
+    locators: Mapping[int, str], ordinal: int | None, drive: str, path: str
+) -> dict[str, object]:
     locator = None if ordinal is None else locators.get(ordinal)
-    return None if locator is None else native_passage_citation(drive, path, locator)
+    return native_passage_citation(drive, path, locator)
 
 
 def _section(
@@ -969,7 +971,7 @@ def _section(
                 "label": label,
                 "passage": (ordinal := parse_label(label)),
                 "locator": None if ordinal is None else locators.get(ordinal),
-                "citation": _cite(locators, ordinal, drive, path),
+                **_cite(locators, ordinal, drive, path),
             }
             for label in item.labels
         ],
@@ -990,7 +992,7 @@ def _summary_citations(
                 "first_ordinal": start,
                 "last_ordinal": last if type(last) is int else None,
                 "locator": None if start is None else locators.get(start),
-                "citation": _cite(locators, start, drive, path),
+                **_cite(locators, start, drive, path),
             }
         )
     return out

@@ -350,9 +350,13 @@ def _citations(value: Any) -> list[tuple[Any, str]]:  # noqa: ANN401 - any JSON 
     return found
 
 
+#: What a cited answer has more: the words to show, and the tag to hand in.
+CITED: Final = ("citation", "citation_tag")
+
+
 def _strip(value: Any) -> Any:  # noqa: ANN401 - any JSON value
     if isinstance(value, Mapping):
-        return {key: _strip(item) for key, item in value.items() if key != "citation"}
+        return {key: _strip(item) for key, item in value.items() if key not in CITED}
     if isinstance(value, list):
         return [_strip(item) for item in value]
     return value
@@ -362,8 +366,9 @@ def _uncited(by_gateway: Mapping[str, Any], by_facade: Mapping[str, Any]) -> Any
     """The facade answer without its citations, once each is checked well-formed."""
     assert _citations(by_gateway) == [], "an operator surface is answered uncited"
     for owner, cited in _citations(by_facade):
-        assert cited.startswith(f"[{owner['report_id']} | "), cited
-        assert cited.endswith("]") and len(cited) > len(owner["report_id"]) + 4, cited
+        assert cited.startswith("Report "), cited
+        assert owner["report_id"] not in cited
+        assert owner["citation_tag"] == f"[{owner['report_id']} | {cited}]"
     return _strip(by_facade)
 
 

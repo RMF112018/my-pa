@@ -285,12 +285,12 @@ def test_a_mixed_folder_serves_valid_documents_and_labels_the_external_one(
     assert external["association_class"] == "external_reference"
     assert external["evidence_role"] == "reference"
     assert external["label"] == "external_reference_reference_only"
-    assert "external_reference_reference_only" in found["P-1"]["citation"]
+    assert "(external reference reference only)" in found["P-1"]["citation"]
     assert found["E-1"]["association"]["defaulted"] is True
     passages = _by_item(_content(scene, "switchgear"))
     assert passages["P-1"]["association"]["label"] == "external_reference_reference_only"
-    assert passages["P-1"]["citation"].endswith(" | page:1]")
-    assert "external_reference" in passages["P-1"]["citation"]
+    assert passages["P-1"]["citation"].endswith(", page 1")
+    assert "external reference" in passages["P-1"]["citation"]
     assert passages["E-1"]["association"]["label"] is None
     read = _read(scene, "P-1", locators=["page:1"])
     assert read["item"]["association"]["label"] == "external_reference_reference_only"
@@ -415,7 +415,7 @@ def test_related_and_family_drop_unrelated_endpoints_and_label_the_rest(
     _decide(scene, "SAME", A.RELATED, U.REFERENCE_ONLY, drive=SHARED)
     (row,) = _call(scene, "related", request)["related"]
     assert row["other"]["association"]["label"] == "related_reference_only"
-    assert "related_reference_only" in row["other"]["citation"]
+    assert "(related reference only)" in row["other"]["citation"]
     _decide(scene, "SAME", A.UNRELATED, U.NONE, drive=SHARED)
     answer = _call(scene, "related", request)
     assert answer["related"] == [] and answer["association_policy"]["excluded_unrelated"] == 1
@@ -453,7 +453,7 @@ def test_read_never_serves_an_unrelated_old_version(scene: Scene) -> None:
     assert {row["source_etag"] for row in read["history"]} == {"etag-e1b"}
     assert all(row["association"]["association_class"] == "primary" for row in read["history"])
     assert [v["source_etag"] for v in read["content"]["variants"]] == []
-    assert "E-1-v2" in read["item"]["citation"]
+    assert "E-1-v2" in read["item"]["citation_tag"]
     served = json.dumps(read)
     assert "Electrical bid leveling" not in served and '"etag-e1"' not in served
     assert old_key not in served
@@ -475,7 +475,7 @@ def test_read_never_cites_an_item_by_an_unrelated_current_version(scene: Scene) 
     assert read["version"]["source_etag"] == "etag-e1"
     assert {row["source_etag"] for row in read["history"]} == {"etag-e1"}
     assert {v["source_etag"] for v in read["content"]["variants"]} == {"etag-e1"}
-    assert read["item"]["citation"].endswith("/E-1]")  # the served old version's URL
+    assert "/E-1 | " in read["item"]["citation_tag"]  # the served old version's URL
     served = json.dumps(read)
     for leaked in ("E-1-v2", "Electrical leveling v2", "etag-e1b"):
         assert leaked not in served, leaked

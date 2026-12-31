@@ -362,17 +362,17 @@ def _joined(prep: str) -> str:
 @pytest.mark.parametrize(
     "fact",
     [
-        "Alice Example owns the crane release decision [email_Crane release_Alice Example_12/22/26_09:15].",  # noqa: E501
+        "Alice Example owns the crane release decision [Email from Alice Example at 9:15 AM on 12/22/2026 with subject Crane release].",  # noqa: E501
         "Bob Sample proposed the sequence [Coordination meeting, 12/21/26, 14:05].",
         "The [In Person] walk stays [notes: Dana Placeholder, 12/20/26] and [PULSE: schedule 12/19/26].",  # noqa: E501
         "Follow the leveling workbook.",
         "Bidder: Contractor A; Stated: $870,000; Owner: Cara Demo; "
-        "Note: lines total $860,000 [report_Leveling | rev 2_12/18/26]",
+        "Note: lines total $860,000 [Report Leveling | rev 2 of 12/18/2026]",
         "Bidder: Contractor B; Stated: $905,500; Owner: —; Note: excludes hoist",
         "names Evi Fictional and the unresolved level seven waterproofing scope confirmation",
         "names Frank Invented and the outstanding structural steel shop drawing resubmission date",
         "Second part",
-        "Constraints Log, worksheet Open, row A12, 12/23/26 [constraint_P000_Crane_pad]",
+        "Constraints Log, worksheet Open, row A12, 12/23/26 [Constraint P000 Crane pad]",
     ],
 )
 def test_n09_every_fact_name_table_row_and_citation_is_on_the_detail_pages(fact: str) -> None:
@@ -391,7 +391,7 @@ def test_n09_a_file_citation_shows_its_name_not_its_address() -> None:
         "## A\n- One [file: https://h.invalid/s/Crane%20Plan.pdf?d=w1]\n"
         "- Two [file: https://h.invalid/s/q | Leveling, p. 3]\n"
     )
-    assert "One [file: Crane Plan.pdf]" in shown and "Two [Leveling, p. 3]" in shown
+    assert "One [File Crane Plan.pdf]" in shown and "Two [File Leveling, p. 3]" in shown
     assert "h.invalid" not in shown
 
 
@@ -405,7 +405,10 @@ def test_n09_thirty_two_topics_all_survive() -> None:
     shown = _joined(topics)
     for n in range(1, 33):
         assert f"Person{n} Fictional decides item {n} by" in shown
-        assert f"[email_Topic {n}_Person{n} Fictional_12/01/26_08:00]" in shown
+        assert (
+            f"[Email from Person{n} Fictional at 8:00 AM on 12/01/2026 with subject Topic {n}]"
+            in shown
+        )
         assert f"end{n}." in shown
 
 
@@ -414,7 +417,7 @@ def test_n09_the_rail_stays_a_summary_without_citations() -> None:
     rail = rail_sections(sections, notebook_pdf().measure)
     shown = " ".join(line for section in rail for item in section.items for line in item)
     assert "Alice Example owns the crane release decision" in shown
-    assert "email_Crane" not in shown and "0123456789" not in shown
+    assert "Email from" not in shown and "0123456789" not in shown
 
 
 # ---- independent review R01: F1, F4 and F5 ---------------------------------------------------

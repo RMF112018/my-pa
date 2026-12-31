@@ -60,8 +60,8 @@ def big_prep(*, changed: bool = False) -> str:
         "| Curtain wall mockup report | Evan Bode | 01/19/27 |",
         "",
         "## History",
-        "- 12/14/26: the group agreed to split package B [cmsg_0000aaaa | notes_Weekly_12/14/26]",
-        "- 12/21/26: package B was awarded to Bode [cmsg_0000bbbb | notes_Weekly_12/21/26]",
+        "- 12/14/26: the group agreed to split package B [mtg_0000aaaa | notes_Weekly_12/14/26]",
+        "- 12/21/26: package B was awarded to Bode [mtg_0000bbbb | notes_Weekly_12/21/26]",
     ]
     if changed:
         study = "[file: https://example.com/h.pdf | Hoist study.pdf]"
@@ -122,12 +122,13 @@ def test_n09_every_item_and_citation_of_a_long_prep_can_be_read() -> None:
     text = squeezed(" ".join(pages(pdf)[2:]))
     for n in range(1, 33):
         assert f"Owner{n:02d}confirmspackageP{n:02d}" in text
-        assert f"[email_Owner{n:02d}_Pat_01/{1 + n % 9:02d}/27]" in text
+        said = f"[Email from Pat on 01/{1 + n % 9:02d}/2027 with subject Owner{n:02d}]"
+        assert squeezed(said) in text
     for section in parse_prep(prep, citations=True):
         for item in section.items:
             for part in plain_text(item.text).split(" | "):
                 assert squeezed(part) in text, part
-    assert "[notes_Weekly_12/14/26]" in text
+    assert squeezed("[Notes from the meeting Weekly on 12/14/2026]") in text
     assert not _KEY.search(" ".join(pages(pdf)))
 
 
@@ -145,11 +146,12 @@ def test_n09_every_changed_item_can_be_read_with_both_values() -> None:
             assert (
                 squeezed(
                     f"{word} Topic {n}: Owner{n:02d} confirms package P{n:02d} at ${amount + n}k by"
-                    f" 01/{day + n % 15:02d}/27 [email_Owner{n:02d}_Pat_01/{1 + n % 9:02d}/27]"
+                    f" 01/{day + n % 15:02d}/27"
+                    f" [Email from Pat on 01/{1 + n % 9:02d}/2027 with subject Owner{n:02d}]"
                 )
                 in text
             )
-    assert squeezed("Crane asked for a second hoist [Hoist study.pdf]") in text
+    assert squeezed("Crane asked for a second hoist [File Hoist study.pdf]") in text
     for word, day in (("Now:", 22), ("Was:", 15)):
         row = f"{word} Item: Hoist certificate; Owner: Alice Crane; Due: 01/{day}/27"
         assert squeezed(row) in text

@@ -208,7 +208,7 @@ def test_a_bare_record_id_entry_cannot_carry_free_form_content(
     record_id: str, cited: str | None
 ) -> None:
     with pytest.raises(ValidationError):
-        BareRecordId(record_id=record_id, citation=cited)
+        BareRecordId(record_id=record_id, citation_tag=cited)
 
 
 @pytest.mark.parametrize(

@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 
-from my_pa.domain.common.citation import CITATION_FORMATS, citation, find_bare_ids
+from my_pa.domain.common.citation import CITATION_FORMATS, citation_tag, find_bare_ids
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.lineage.canonical import canonical_json
 from my_pa.domain.sci.receipt import CalculationReceipt, CalculationStatus, CanonicalResult
@@ -182,7 +182,7 @@ class EvidenceHandle:
     """One cited record: its typed id and its server-built WP-CITE citation.
 
     Build it with `EvidenceHandle.build`, which renders the citation with
-    `my_pa.domain.common.citation.citation` from the resolved display values.
+    `my_pa.domain.common.citation.citation_tag` from the resolved display values.
     Construction refuses a kind WP-CITE never cites and a citation that is not
     the ``[id | human]`` form for this record.
     """
@@ -229,7 +229,7 @@ class EvidenceHandle:
         """The handle with its citation rendered by WP-CITE from resolved `values`."""
         if type(kind) is not IdKind or kind not in CITATION_FORMATS:
             raise _refuse(DossierRefusal.KIND_NOT_CITABLE, "the kind has no WP-CITE citation")
-        return cls(kind, record_id, citation(kind, record_id, values), disclosure, family)
+        return cls(kind, record_id, citation_tag(kind, record_id, values), disclosure, family)
 
     @property
     def is_native_source(self) -> bool:

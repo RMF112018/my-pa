@@ -131,7 +131,7 @@ def _full() -> list[dict[str, Any]]:
             impact="The mockup crew is released at noon without an answer.",
             evidence=[
                 {
-                    "text": "Mail from Lee Arden, Feb. 8, 4:10 p.m.",
+                    "text": "Email from Lee Arden at 4:10 PM on 02/08/2027 with subject Gate",
                     "lane": "CORRESPONDENCE",
                     "basis": "record",
                     "available_at": _BEFORE,

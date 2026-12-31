@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import type { EvidenceAnchorView } from "@/lib/api/decode/capabilities/records.lineage";
 import type { MeetingNoteVersion } from "@/lib/api/decode/capabilities/meetings.notes.read_version";
 import { fetchMeeting, fetchNoteVersion } from "@/lib/api/work-client";
+import { withoutRecordIds } from "@/lib/content/source-tags";
 
 type Cited =
   | { readonly kind: "closed" }
@@ -91,11 +92,11 @@ export function NoteVersionDrilldown({ anchor }: { readonly anchor: EvidenceAnch
             {passage !== null ? (
               <figure className="mb-2 mt-1">
                 <figcaption className="text-xs text-muted">Cited passage</figcaption>
-                <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-moss-slate/30 pl-2">{passage}</blockquote>
+                <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-moss-slate/30 pl-2">{withoutRecordIds(passage)}</blockquote>
               </figure>
             ) : null}
             <p className="text-xs text-muted">Cited note version text</p>
-            <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{note.body_markdown}</pre>
+            <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{withoutRecordIds(note.body_markdown)}</pre>
             {note.is_current ? null : (
               <div className="mt-2">
                 {current.kind === "idle" || current.kind === "failed" ? (
@@ -109,7 +110,7 @@ export function NoteVersionDrilldown({ anchor }: { readonly anchor: EvidenceAnch
                   {current.kind === "open" ? (
                     <section aria-label="Current note">
                       <p className="text-xs text-muted">Current note, version {current.versionNumber}</p>
-                      <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{current.body}</pre>
+                      <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{withoutRecordIds(current.body)}</pre>
                     </section>
                   ) : null}
                 </div>

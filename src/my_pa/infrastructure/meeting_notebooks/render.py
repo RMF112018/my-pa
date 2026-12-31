@@ -44,6 +44,7 @@ from reportlab.pdfbase import pdfmetrics  # type: ignore[import-untyped]
 from reportlab.pdfbase.ttfonts import TTFont  # type: ignore[import-untyped]
 from reportlab.pdfgen import canvas  # type: ignore[import-untyped]
 
+from my_pa.domain.common import citation
 from my_pa.domain.meeting import notebook, notebook_enriched
 from my_pa.domain.meeting.notebook import (
     DETAIL_BOTTOM,
@@ -198,6 +199,7 @@ def layout_identity(fonts: FontFiles) -> LayoutIdentity:
         template_sha256=digest(source(notebook)),
         renderer_sha256=digest(
             source(notebook_enriched),
+            source(citation),  # the words of every source
             Path(__file__).read_bytes(),
             fonts.regular.read_bytes(),
             fonts.bold.read_bytes(),

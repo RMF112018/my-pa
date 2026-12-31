@@ -23,14 +23,15 @@ Every identifier, name, address and text here is invented.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import count
 from types import MappingProxyType
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Connection, Engine, func, insert, select, text
+from sqlalchemy import Connection, Engine, func, insert, select, text, update
 
 from my_pa.adapters.normalization import normalize
 from my_pa.application.errors import InvalidRequestError
@@ -46,10 +47,13 @@ from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence import citations as citation_lookup
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
+from my_pa.infrastructure.persistence.citations import _fact, _in_words
 from my_pa.infrastructure.persistence.tables import (
     METADATA,
     audit_events,
     entities,
+    entity_communication_methods,
+    meeting_attendees,
     meetings,
     source_entity_links,
 )
@@ -216,20 +220,19 @@ def test_records_cite_answers_each_own_record_and_nothing_else(world: World) -> 
     by_id = {entry["record_id"]: entry for entry in result["citations"]}
     assert [entry["record_id"] for entry in result["citations"]] == asked
     assert by_id[seeded["mail"]]["citation"] == (
-        f"[{seeded['mail']} | email_Steel \\| shop \\[drawings\\]_Jo Sample_12/03/26_10:45]"
+        "Email from Jo Sample sent at 10:45 AM on 12/03/2026 with subject Steel | shop [drawings]"
     )
     assert by_id[seeded["meeting"]]["citation"] == (
-        f"[{seeded['meeting']} | notes_Synthetic OAC_12/04/26_08:00]"
+        "Notes from the meeting Synthetic OAC at 8:00 AM on 12/04/2026"
     )
-    assert by_id[seeded["task"]]["citation"] == (
-        f"[{seeded['task']} | task_Send the synthetic RFI log]"
-    )
-    assert by_id[seeded["jo"]]["citation"] == f"[{seeded['jo']} | entity_Jo Sample_person]"
+    assert by_id[seeded["task"]]["citation"] == ("Task Send the synthetic RFI log")
+    assert by_id[seeded["jo"]]["citation"] == "Person Jo Sample"
     # Another Principal's, a missing and an internal-only id: the same neutral answer.
     for record_id in (foreign, missing, internal):
         assert by_id[record_id] == {
             "record_id": record_id,
             "citation": None,
+            "citation_tag": None,
             "status": "unavailable",
         }
     with world.engine.connect() as connection:
@@ -246,8 +249,13 @@ def test_a_remote_caller_is_cited_only_the_kinds_it_may_read(world: World) -> No
     grants = frozenset({_grant(Capability.RECORDS_CITE), _grant(Capability.TASKS_READ)})
     result = world.ok(CITE, {"record_ids": [seeded["task"], seeded["meeting"]]}, grants=grants)
     first, second = result["citations"]
-    assert first["citation"] == f"[{seeded['task']} | task_Send the synthetic RFI log]"
-    assert second == {"record_id": seeded["meeting"], "citation": None, "status": "unavailable"}
+    assert first["citation"] == "Task Send the synthetic RFI log"
+    assert second == {
+        "record_id": seeded["meeting"],
+        "citation": None,
+        "citation_tag": None,
+        "status": "unavailable",
+    }
 
 
 def test_a_remote_caller_without_the_grant_is_refused(world: World) -> None:
@@ -270,9 +278,12 @@ def test_a_cited_read_answers_the_citation_beside_the_record_id(world: World) ->
     result = world.ok("tasks.read", {"task_id": seeded["task"]})
     task = result["task"]
     assert task["task_id"] == seeded["task"]
-    assert task["citation"] == f"[{seeded['task']} | task_Send the synthetic RFI log]"
+    assert task["citation"] == "Task Send the synthetic RFI log"
     meeting = world.ok("meetings.read", {"meeting_id": seeded["meeting"]})
-    assert f"[{seeded['meeting']} | notes_Synthetic OAC_12/04/26_08:00]" in str(meeting)
+    assert (
+        f"[{seeded['meeting']} | Notes from the meeting Synthetic OAC at 8:00 AM on 12/04/2026]"
+        in str(meeting)
+    )
 
 
 #: A connected client's grants for the enforcement tests (corrective cycle 1, L1:
@@ -321,7 +332,7 @@ def _row_counts(engine: Engine) -> dict[str, int]:
 def test_enforcement_warns_by_default_refuses_when_set_and_is_off_when_off(world: World) -> None:
     seeded = _seed(world)
     task = seeded["task"]
-    cited_task = f"[{task} | task_Send the synthetic RFI log]"
+    cited_task = f"[{task} | Task Send the synthetic RFI log]"
     meeting = seeded["meeting"]
 
     # A citation is not a bare id: accepted without a warning.
@@ -331,7 +342,7 @@ def test_enforcement_warns_by_default_refuses_when_set_and_is_off_when_off(world
     warned = _result(_notes(world, meeting, f"Follow up on {task}.", grants=WRITER))
     assert warned["citation_warning"] == {
         "code": "bare_record_id",
-        "bare_record_ids": [{"record_id": task, "citation": cited_task}],
+        "bare_record_ids": [{"record_id": task, "citation_tag": cited_task}],
         "truncated": False,
     }
 
@@ -349,7 +360,7 @@ def test_enforcement_warns_by_default_refuses_when_set_and_is_off_when_off(world
     problem = refused.error.model_dump(mode="json")
     assert problem["code"] == "invalid_request"
     assert problem["safe_details"] == ["bare_record_id"]
-    assert problem["bare_record_ids"] == [{"record_id": task, "citation": cited_task}]
+    assert problem["bare_record_ids"] == [{"record_id": task, "citation_tag": cited_task}]
     assert _row_counts(world.engine) == before
 
     off = _result(
@@ -406,13 +417,106 @@ def test_a_failed_lookup_answers_the_read_uncited(
     before = version()
     warned = _result(_notes(world, seeded["meeting"], f"See {seeded['task']}.", grants=WRITER))
     assert warned["citation_warning"]["bare_record_ids"] == [
-        {"record_id": seeded["task"], "citation": None}
+        {"record_id": seeded["task"], "citation_tag": None}
     ]
     assert version() == before + 1
 
 
-def test_a_message_without_a_sent_time_cites_its_stored_time(world: World) -> None:
-    """L5: a `received` basis keeps the format and shows the stored time."""
+def _attendee(
+    world: World, meeting: str, name: str | None, address: str, *, owner: str | None = None
+) -> None:
+    with world.engine.begin() as connection:
+        connection.execute(
+            insert(meeting_attendees).values(
+                attendee_id=issue_identifier(IdKind.MEETING_ATTENDEE),
+                principal_id=owner or world.mine,
+                meeting_id=meeting,
+                display_name=name,
+                email_normalized=address,
+                added_at=NOW,
+            )
+        )
+
+
+def _contact(
+    world: World, name: str, address: str, *, state: str = "active", owner: str | None = None
+) -> str:
+    entity = _entity(world.engine, owner or world.mine, name)
+    with world.engine.begin() as connection:
+        connection.execute(
+            insert(entity_communication_methods).values(
+                communication_method_id=issue_identifier(IdKind.ENTITY_COMMUNICATION_METHOD),
+                entity_id=entity,
+                principal_id=owner or world.mine,
+                method_type_code="email",
+                usage_context_code="office",
+                normalized_value=address,
+                display_value=address,
+                state=state,
+            )
+        )
+    return entity
+
+
+def test_a_sender_has_the_one_name_that_my_pa_knows_else_the_address(world: World) -> None:
+    address = "jo@example.invalid"
+    mail = MailWorld(world.engine, principal_id=world.mine, tag="named").message(
+        1,
+        subject="Crane",
+        text="Synthetic body.",
+        when=datetime(2026, 12, 3, 15, 45, tzinfo=UTC),
+        participants=(("from", address),),
+        time_basis="received",
+    )
+    meeting, other = (_meeting(world.engine, world.mine, one) for one in ("A", "B"))
+
+    def sender() -> str:
+        (one,) = world.ok(CITE, {"record_ids": [mail]})["citations"]
+        assert one["citation_tag"] == f"[{mail} | {one['citation']}]"
+        said = str(one["citation"]).removeprefix("Email from ")
+        name, rest = said.split(" at ", 1)
+        assert rest == "10:45 AM on 12/03/2026 with subject Crane"
+        return name
+
+    # An address that stands where a name should be is no name.
+    _attendee(world, meeting, address, address)
+    assert sender() == address
+    _attendee(world, other, "Jo From The Meeting", address)
+    assert sender() == "Jo From The Meeting"
+    _attendee(world, _meeting(world.engine, world.mine, "C"), "Somebody Else", address)
+    assert sender() == address  # two names: nobody knows which
+    _contact(world, "Jo Sample", address)
+    assert sender() == "Jo Sample"  # the contact counts more than a meeting's word
+    _contact(world, "Jo Double", address)
+    assert sender() == address
+
+
+def test_a_stored_prep_keeps_its_tags_and_comes_with_a_text_to_show(world: World) -> None:
+    seeded = _seed(world)
+    task, meeting = seeded["task"], seeded["meeting"]
+    current = world.ok("meetings.read", {"meeting_id": meeting})["meeting"]["version"]
+    stored = f"# Prep\n\nOpen: [{task} | task_An older title].\n"
+    world.ok(
+        "meetings.update",
+        {
+            "meeting_id": meeting,
+            "expected_version": current,
+            "prep_markdown": stored,
+            "idempotency_key": "prep-reading-0001",
+        },
+    )
+    grants = frozenset({_grant(Capability.MEETINGS_READ), _grant(Capability.TASKS_READ)})
+    prep = world.ok("meetings.read", {"meeting_id": meeting}, grants=grants)["meeting"]["prep"]
+    assert prep["body_markdown"] == stored
+    # The record as it is now, not the title that the tag remembers.
+    assert prep["body_for_reading"] == "# Prep\n\nOpen: [Task Send the synthetic RFI log].\n"
+    # A reader who may not read the task is told what the tag itself says, and no more.
+    grants = frozenset({_grant(Capability.MEETINGS_READ)})
+    prep = world.ok("meetings.read", {"meeting_id": meeting}, grants=grants)["meeting"]["prep"]
+    assert prep["body_for_reading"] == "# Prep\n\nOpen: [Task An older title].\n"
+
+
+def test_a_received_time_is_said_as_the_time_of_the_email(world: World) -> None:
     received = MailWorld(world.engine, principal_id=world.mine, tag="recv").message(
         1,
         subject="Synthetic received",
@@ -424,5 +528,126 @@ def test_a_message_without_a_sent_time_cites_its_stored_time(world: World) -> No
     )
     result = world.ok(CITE, {"record_ids": [received]})
     assert result["citations"][0]["citation"] == (
-        f"[{received} | email_Synthetic received_jo@example.invalid_12/03/26_10:45]"
+        "Email from jo@example.invalid at 10:45 AM on 12/03/2026 with subject Synthetic received"
     )
+
+
+def _mails(world: World) -> Callable[..., str]:
+    """A maker of mails of the owner, one after the other."""
+    mails, number = MailWorld(world.engine, principal_id=world.mine, tag="named"), count(1)
+
+    def mail(address: str, *senders: str, basis: str = "received") -> str:
+        return mails.message(
+            next(number),
+            subject="S",
+            text="Synthetic body.",
+            when=datetime(2026, 12, 3, 15, 45, tzinfo=UTC),
+            participants=(("from", address), *(("sender", one) for one in senders)),
+            time_basis=basis,
+        )
+
+    return mail
+
+
+def _sender(world: World, mail: str) -> str:
+    (one,) = world.ok(CITE, {"record_ids": [mail]})["citations"]
+    return str(one["citation"]).removeprefix("Email from ").split(" at ", 1)[0]
+
+
+def _link(world: World, mail: str, entity: str) -> None:
+    with world.engine.begin() as connection:
+        connection.execute(
+            insert(source_entity_links).values(
+                principal_id=world.mine,
+                source_kind="communication_message",
+                source_id=mail,
+                entity_id=entity,
+                role="sender",
+                method="email_exact",
+                created_at=NOW,
+            )
+        )
+
+
+def _set(world: World, entity: str, **values: object) -> None:
+    with world.engine.begin() as connection:
+        connection.execute(update(entities).where(entities.c.entity_id == entity).values(**values))
+
+
+def test_the_sender_is_the_one_of_the_from_line(world: World) -> None:
+    """A mail sent on behalf of a shared mailbox has two sender links, in no order."""
+    box, clerk = "box@example.invalid", "clerk@example.invalid"
+    mail = _mails(world)(box, clerk)
+    _link(world, mail, _contact(world, "Clerk Example", clerk))
+    # Only the Sender line is known: that is not who the From line names.
+    assert _sender(world, mail) == box
+    shared = _contact(world, "Site Office", box)
+    _link(world, mail, shared)
+    assert _sender(world, mail) == "Site Office"
+    # A merged contact has the name of the one it was merged into, also through two steps.
+    last, middle = (_entity(world.engine, world.mine, one) for one in ("Tower Office", "Middle"))
+    _set(world, middle, status="merged_redirect", superseded_by_entity_id=last)
+    _set(world, shared, status="merged_redirect", superseded_by_entity_id=middle)
+    assert _sender(world, mail) == "Tower Office"
+
+
+def test_a_link_names_the_sender_when_no_contact_has_the_address(world: World) -> None:
+    mail = _mails(world)("old@example.invalid")
+    old = _entity(world.engine, world.mine, "Old Name")
+    _link(world, mail, old)
+    assert _sender(world, mail) == "Old Name"
+    now = _entity(world.engine, world.mine, "New Name")
+    _set(world, old, status="merged_redirect", superseded_by_entity_id=now)
+    assert _sender(world, mail) == "New Name"
+    _link(world, mail, _entity(world.engine, world.mine, "Second Name"))
+    assert _sender(world, mail) == "old@example.invalid"
+
+
+def test_only_a_present_contact_of_the_owner_gives_a_name(world: World) -> None:
+    other = _principal(world.engine)
+    theirs = _meeting(world.engine, other, "Theirs")
+    _contact(world, "Foreign Contact", "foreign@example.invalid", owner=other)
+    _attendee(world, theirs, "Foreign Attendee", "guest@example.invalid", owner=other)
+    _contact(world, "Retired Address", "retired@example.invalid", state="retired")
+    _set(world, _contact(world, "Gone", "gone@example.invalid"), status="inactive")
+    mail = _mails(world)
+    for name in ("foreign", "guest", "retired", "gone"):
+        address = f"{name}@example.invalid"
+        assert _sender(world, mail(address)) == address
+
+
+def test_contacts_that_disagree_are_not_settled_by_a_meeting(world: World) -> None:
+    address = "both@example.invalid"
+    _contact(world, "One", address)
+    _contact(world, "Two", address)
+    _attendee(world, _meeting(world.engine, world.mine, "A"), "Three", address)
+    assert _sender(world, _mails(world)(address)) == address
+
+
+def test_a_time_of_unknown_meaning_is_not_called_received(world: World) -> None:
+    mail = _mails(world)
+    mails = [mail("jo@example.invalid", basis=one) for one in ("selected_fallback", "sent")]
+    said = [one["citation"] for one in world.ok(CITE, {"record_ids": mails})["citations"]]
+    assert said == [
+        "Email from jo@example.invalid dated 12/03/2026 with subject S",
+        "Email from jo@example.invalid sent at 10:45 AM on 12/03/2026 with subject S",
+    ]
+
+
+def test_a_recorded_fact_is_said_in_words_and_new_york_time() -> None:
+    assert _in_words("project.critical_date") == "project critical date"
+    # 02:30 UTC is the evening before in New York.
+    assert _fact(None, datetime(2026, 12, 31, 2, 30, tzinfo=UTC)) == "9:30 PM on 12/30/2026"
+    assert _fact("on_hold", None) == "on hold"
+    assert _fact("Prefers a_b.pdf", None) == "Prefers a_b.pdf" and _fact(None, None) == ""
+
+
+def test_a_refusal_lists_a_title_full_of_brackets(world: World) -> None:
+    task = seed_task(world.engine, world.mine, "[" * 300)
+    meeting = _meeting(world.engine, world.mine, "M")
+    answer = _notes(
+        world, meeting, f"see {task}", grants=WRITER, enforcement=CitationEnforcement.REFUSE
+    )
+    assert answer.error is not None and answer.error.code.value == "invalid_request"
+    (listed,) = answer.error.bare_record_ids or ()
+    assert listed.citation_tag is not None and len(listed.citation_tag) <= 512

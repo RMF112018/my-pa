@@ -1,0 +1,18 @@
+{
+ "plain": {
+  "prep": "## Decisions\n\n- Pour on 12/07/26 [cmsg_a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4 | email_Crane plan_Alice Example_12/03/26_09:15]\n\n## Open questions\n\n- When does the crane arrive? [cmsg_a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4 | email_Crane plan_Alice Example_12/03/26_09:15]\n",
+  "brief_sha256": null,
+  "input_sha256": "804df091c151b9536b4ce7b3379b2c7ed0044a38ef53ca4616d254b621c78060",
+  "pdf_sha256": "e9ff40c73cb88be807d6e7acc9a1074a6373d71c26e2362c22d2b5c02b7d071c",
+  "remote_path": "/TBR/TBR Meetings/20261204-0945-Synthetic meeting",
+  "pages": 5
+ },
+ "coded": {
+  "prep": "<!-- notebook:document {\"version\":\"1.0\"} -->\n# Fictional review\n\n## Key topics\n\n### First thing\nDecide the first thing.\n\nDetail: The first thing\n\n## The first thing\n\nSomething to read. [cmsg_a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4 | email_Crane plan_Alice Example_12/03/26_09:15]\n\n\n_Prep run: 14 items, 9 expected to be discussed (prep_render_v3)._",
+  "brief_sha256": "02abb864d721aaebc98e4440802141c0d3b3e0b67dda18406ef25ebc7b3d0ca6",
+  "input_sha256": "22451367da8fb1593fe0c542104c11b52667670631772862e6d582d87481e34d",
+  "pdf_sha256": "3ae54afa88f68ec1d9e1ba5d3f169409026e3a612675c348e98e1d4742e75a38",
+  "remote_path": "/TBR/TBR Meetings/20261204-0945-Synthetic meeting",
+  "pages": 5
+ }
+}

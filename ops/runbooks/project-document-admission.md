@@ -224,12 +224,13 @@ the caller's own scope.
 **Citations.** Every hit and record carries native ids and the PDI-PLAT-14
 fields (`evidence_kind`, `index_publication_id`, `enrichment_publication_id`,
 `content_publication_id`, `source_etag`, `version_key`, `locator`, the variant,
-`coverage`, `current_eligibility`, a safe `web_url`) and a user-facing
-`citation` (operator ruling 2026-12-11): `[file: {webUrl}]`, or
-`[{drive_id}/{item_id} | file_{name}]` without a safe webUrl; a passage adds
-` | {locator}`. `\`, `|`, `[` and `]` are escaped with `\`
-(`domain.project_documents.citation`). No citation or label carries a date, so
-the ruling's America/New_York `mm/dd/yy_hh:mm` format has no current use. The
+`coverage`, `current_eligibility`, a safe `web_url`) and two
+forms of its citation (owner, 2026-12-31; `record-citations.md`). `citation` is
+what a person reads: `File {name}`, and for a passage the place, `File {name},
+page 4`; no address, drive or folder. `citation_tag` is only for text handed in to
+My PA: `[file: {webUrl} | File {name}]`, or `[{drive_id}/{item_id} | File {name}]`
+without a safe webUrl, with `\`, `|`, `[` and `]` escaped by `\`
+(`domain.project_documents.citation`). The
 safe `web_url` is `https` with no credentials; its fragment is dropped, and so
 is every query parameter except the standard SharePoint `Doc.aspx` viewer
 parameters (`sourcedoc`, `file`, `action`, `mobileredirect`, copied exactly);
@@ -281,7 +282,8 @@ history, including counts and changes; `read` of one answers `item: null`,
            "index_publication_id": "idx_...", "enrichment_publication_id": "enr_...",
            "content_publication_id": "cnt_...",
            "coverage": {"enrichment": "current_content", "content": "complete_for_profile"},
-           "citation": "[b!synthetic-team-drive/E-1 | file_Electrical bid leveling.pdf]",
+           "citation": "File Electrical bid leveling.pdf",
+           "citation_tag": "[b!synthetic-team-drive/E-1 | File Electrical bid leveling.pdf]",
            "original_mirror": {"status": "mirror_not_registered", "binding_status": null,
                                "is_live_source_read": false},
            "authority": "not_an_approval"}],
@@ -296,7 +298,7 @@ history, including counts and changes; `read` of one answers `item: null`,
 
 A hit carries `excerpt` (an exact substring, `excerpt_start`/`excerpt_end` in
 the stored passage), `locator` (`page:1`), `version_key`, `retrieval: lexical`
-and `citation: "[b!synthetic-team-drive/E-1 | file_Electrical bid leveling.pdf | page:1]"`.
+and `citation: "File Electrical bid leveling.pdf, page 1"`.
 
 ### Grants (`chatllm-data-v35`)
 
@@ -2895,9 +2897,9 @@ only through those reads (`tests/architecture/test_pdi_association_policy_point.
   itself registered and holds the document, with that project's authority.
 - Every hit carries an `association` block (class, authority, qualifier,
   evidence role, label, `defaulted`, decider, record id, scope). The top-level
-  `authority: not_an_approval` is unchanged. A non-default label goes in the
-  citation's human part only (`[file: url | label]`); a default hit's citation
-  is byte-identical to before.
+  `authority: not_an_approval` is unchanged. A non-default label is
+  said after the file's name, in words: `File R.pdf (external reference reference
+  only)`.
 - Ranking hook: within one score, `controlling` < `supporting` <
   `reference_only` < `none`, and reference classes after subject ones.
   Since WP-PDI-16 (section 16) this is an exact-tie break after relevance in

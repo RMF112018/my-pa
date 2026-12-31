@@ -345,10 +345,8 @@ def test_nested_locators_survive_staging_and_citation(tmp_path: Path) -> None:
     result = run(tmp_path, "m.msg", msg_bytes(attachments=[("bundle.zip", inner)]))
     nested = "attachment:1:bundle.zip#zip:dir/notes.txt#line 1"
     assert nested in locators(result)
-    cited = passage_citation(
-        web_url=None, drive_id="drv_x", item_id="itm_x", name="m.msg", locator=nested
-    )
-    assert cited.endswith(f" | {nested}]")
+    cited = passage_citation(web_url=None, name="m.msg", locator=nested)
+    assert cited == "File m.msg, attachment 1 bundle.zip, zip dir/notes.txt, line 1"
 
 
 # --- macro-enabled OOXML -----------------------------------------------------------------

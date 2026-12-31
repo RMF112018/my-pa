@@ -123,7 +123,7 @@ def test_page_one_is_the_key_topics_with_the_page_each_detail_starts_on() -> Non
         ]
         assert topic.target in heads
     assert first.count("See Page") == 9
-    assert "Questions" not in first and "Meeting Prep" not in first and "email_" not in first
+    assert "Questions" not in first and "Meeting Prep" not in first and "Email from" not in first
     assert "Notes" in first and "My To-Do & Action Items" in first
     smallest = min(
         op.size for op in layout.pages[0].operations if isinstance(op, Text) and 30 < op.y < 600
@@ -140,7 +140,7 @@ def test_every_row_and_value_is_in_the_detail() -> None:
     assert "Closeout tracker (continued)" in shown
     for value in ("1475.5", "2 to 4.5", "-75", "41.95 million USD", "$1,250,000", "not received"):
         assert value in shown
-    assert "email_Reed_Dana_12/21/26" in shown
+    assert "Email from Dana on 12/21/2026 with subject Reed" in shown
     assert "Decision: Who closes the two conditions" in shown
 
 
@@ -277,7 +277,7 @@ TAG: Final = "[cmsg_abcdef0123456789 | email_Reed_Dana_12/21/26]"
 def test_only_a_section_name_loses_its_source_label() -> None:
     lines = f"### Part {TAG}\n\n#12 is open {TAG}\n\n| A | B |\n|---|---|\n#2 | Ann {TAG}\n"
     layout = _layout(SMALL.replace("## The first thing", f"## The first thing {TAG}") + lines)
-    assert _words(layout, 3).count("[email_Reed_Dana_12/21/26]") == 3
+    assert _words(layout, 3).count("[Email from Dana on 12/21/2026 with subject Reed]") == 3
 
 
 def test_a_comparison_is_not_a_quote() -> None:

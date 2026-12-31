@@ -257,6 +257,7 @@ def test_a_current_block_has_the_designed_shape_and_label() -> None:
         "reading_status",
         "citations",
         "citation",
+        "citation_tag",
     }
     assert block["evidence"] == []
 
@@ -273,10 +274,8 @@ def test_the_served_summary_is_bounded() -> None:
 
 def test_a_fact_cites_its_passage_in_the_platform_form() -> None:
     payload = fact_payload(_fact(4, locator="page 7"), drive_id=DRIVE, path=PATH)
-    expected = (
-        "[nas_synthetic_root/Specs/03 30 00 Cast-in-Place Concrete.pdf | "
-        "file_03 30 00 Cast-in-Place Concrete.pdf | page 7]"
-    )
+    expected = "File 03 30 00 Cast-in-Place Concrete.pdf, page 7"
+    tag = f"[nas_synthetic_root/Specs/03 30 00 Cast-in-Place Concrete.pdf | {expected}]"
     assert payload["citation"] == expected
     assert payload["citations"] == [
         {
@@ -284,13 +283,18 @@ def test_a_fact_cites_its_passage_in_the_platform_form() -> None:
             "quote": "Contract sum $1,250,000",
             "passage": 4,
             "citation": expected,
+            "citation_tag": tag,
         }
     ]
+    assert payload["citation_tag"] == tag
 
 
 def test_citation_delimiters_in_a_path_or_locator_are_escaped() -> None:
     cited = native_passage_citation("nas_x", "A|B/[draft].pdf", "Sheet|1!A1")
-    assert cited == "[nas_x/A\\|B/\\[draft\\].pdf | file_\\[draft\\].pdf | Sheet\\|1!A1]"
+    assert cited == {
+        "citation": "File [draft].pdf, Sheet|1!A1",
+        "citation_tag": "[nas_x/A\\|B/\\[draft\\].pdf | File \\[draft\\].pdf, Sheet\\|1!A1]",
+    }
 
 
 # --- ranking ---------------------------------------------------------------------------
@@ -758,7 +762,8 @@ def test_the_facts_read_ranks_the_exact_identifier_first_and_serves_file_identit
     assert item["file"]["drive_id"] == DRIVE and item["file"]["path"] == PATH
     assert item["file"]["sha256"] == SHA and item["file"]["version"] == "v1"
     assert item["enrichment"]["currentness"] == "current"
-    assert item["citation"].startswith("[nas_synthetic_root/")
+    assert item["citation"].startswith("File ")
+    assert item["citation_tag"].startswith("[nas_synthetic_root/")
 
 
 def test_the_facts_read_serves_nothing_of_a_stale_enrichment() -> None:
@@ -812,7 +817,7 @@ def test_the_document_read_serves_notes_citations_conflicts_and_pages_facts() ->
     section = enrichment["sections"][0]
     assert section["first_locator"] == "page 1" and section["last_locator"] == "page 40"
     assert [c["passage"] for c in section["citations"]] == [3, 7]
-    assert section["citations"][1]["citation"].endswith(" | page 7]")
+    assert section["citations"][1]["citation"].endswith(", page 7")
     assert enrichment["summary_citations"][0]["locator"] == "page 1"
     assert enrichment["gaps"]["unread_chunks"] == 2
     assert enrichment["gaps"]["unread_passages"] == 60
@@ -920,7 +925,15 @@ def test_a_number_matches_whatever_its_thousands_separators() -> None:
 #: The EIX-1c defaults: identifiers and dates of every family structured; no summary.
 DEFAULTS: Final = ServingPolicy.parse()
 #: An evidence item's keys: the document's text and where it stands, the kind a hint.
-EVIDENCE_KEYS: Final = {"fact_id", "kind", "quote", "locator", "citation", "citations"}
+EVIDENCE_KEYS: Final = {
+    "fact_id",
+    "kind",
+    "quote",
+    "locator",
+    "citation",
+    "citation_tag",
+    "citations",
+}
 #: The model's fields of a fact (served only structured, or on request).
 READING_KEYS: Final = {
     "subject",
@@ -1016,13 +1029,14 @@ def test_an_evidence_item_is_document_text_with_its_location_and_no_model_field(
     amount = evidence[0]
     assert amount["kind"] == "amount" and amount["quote"] == "Contract sum $1,250,000"
     assert amount["locator"] == "page 2"
-    assert amount["citation"] == native_passage_citation(DRIVE, PATH, "page 2")
+    assert amount["citation"] == native_passage_citation(DRIVE, PATH, "page 2")["citation"]
     assert amount["citations"] == [
         {
             "locator": "page 2",
             "quote": "Contract sum $1,250,000",
             "passage": 1,
             "citation": amount["citation"],
+            "citation_tag": amount["citation_tag"],
         }
     ]
     # The document's own text only: no subject, value or condition anywhere in it.

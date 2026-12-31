@@ -139,9 +139,11 @@ from my_pa.application.citations import (
     cite_payload,
     cite_records_payload,
     enforcement_payload,
+    old_tags_in,
     own_record_ids,
     resolve_citations,
     submitted_texts,
+    tag_of,
 )
 from my_pa.application.commands import (
     DEFAULT_ISSUE_PAGE_SIZE,
@@ -6272,21 +6274,23 @@ class ApplicationService:
             return None
         if authorization.operator_surface is not None or not knowledge_is_remote(authorization):
             return None
-        bare = bare_ids_in(texts())
-        if not bare:
+        submitted = tuple(texts())
+        bare, old = bare_ids_in(submitted), old_tags_in(submitted)
+        if not bare and not old:
             return None
-        resolved = self._resolve_citations(unit_of_work, authorization, bare) or {}
+        resolved = self._resolve_citations(unit_of_work, authorization, (*bare, *old)) or {}
         _CITATION_LOGGER.warning(
             "bare record ids in submitted content",
             extra={
                 "capability": capability.value,
                 "bare_record_ids": len(bare),
+                "old_citation_tags": len(old),
                 "enforcement": self._citation_enforcement.value,
             },
         )
-        if self._citation_enforcement is CitationEnforcement.REFUSE:
-            raise BareRecordIdError([(record_id, resolved.get(record_id)) for record_id in bare])
-        return enforcement_payload(bare, resolved)
+        if self._citation_enforcement is CitationEnforcement.REFUSE and bare:
+            raise BareRecordIdError([(one, tag_of(one, resolved)) for one in bare])
+        return enforcement_payload(bare, resolved, old)
 
     def _records_cite(
         self,

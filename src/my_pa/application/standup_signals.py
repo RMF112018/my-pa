@@ -115,7 +115,7 @@ from my_pa.contracts.local_model import (
     LocalModelUnavailable,
 )
 from my_pa.contracts.ports import FileWorkspaceEntry, FileWorkspaceStore
-from my_pa.domain.common.citation import citation
+from my_pa.domain.common.citation import human_readable
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesRefusal
@@ -426,10 +426,8 @@ type Sessions = Callable[[], AbstractContextManager[SignalSession]]
 
 
 def _meeting_citation(meeting: _Meeting) -> str:
-    """WP-CITE: the standup Meeting as its citation in a row's `source`, never a bare id."""
-    return citation(
-        IdKind.MEETING, meeting.meeting_id, {"title": meeting.title, "start_at": meeting.start_at}
-    )
+    """WP-CITE: the standup Meeting as its citation in a row's `source`, without its id."""
+    return human_readable(IdKind.MEETING, {"title": meeting.title, "start_at": meeting.start_at})
 
 
 @dataclass(frozen=True, slots=True)

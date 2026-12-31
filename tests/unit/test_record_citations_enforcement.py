@@ -75,7 +75,9 @@ def _publish(rig: Rig, content: dict[str, Any], key: str, client: str | None) ->
 def _warning(*record_ids: str) -> dict[str, Any]:
     return {
         "code": "bare_record_id",
-        "bare_record_ids": [{"record_id": record_id, "citation": None} for record_id in record_ids],
+        "bare_record_ids": [
+            {"record_id": record_id, "citation_tag": None} for record_id in record_ids
+        ],
         "truncated": False,
     }
 
@@ -105,7 +107,7 @@ def test_a_refused_transfer_is_not_finalized(scene: Scene, tmp_path: Path) -> No
     assert error is not None and answer["result"] is None
     assert error["code"] == "invalid_request"
     assert error["safe_details"] == ["bare_record_id"]
-    assert error["bare_record_ids"] == [{"record_id": TASK, "citation": None}]
+    assert error["bare_record_ids"] == [{"record_id": TASK, "citation_tag": None}]
     assert _snapshot(rig) == before
     assert rig.scene.world.report_transfer_sessions[session_id].state is TransferState.OPEN
 
@@ -161,7 +163,10 @@ def test_a_failed_lookup_answers_the_read_uncited(
     if isinstance(lookup, _Failing):
         assert cited == []
     else:
-        assert cited and all(str(value).startswith("[grpt_") for value in cited)
+        assert cited and all("Synthetic report" in str(value) for value in cited)
+        assert not any("grpt_" in str(value) for value in cited)
+        tags = _values(read, "citation_tag")
+        assert tags and all(str(value).startswith("[grpt_") for value in tags)
 
 
 def _values(value: object, key: str) -> list[object]:

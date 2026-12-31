@@ -13,19 +13,26 @@ citation could show yet) answers nothing, so every id of it is `unavailable`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final, NamedTuple
 
-from sqlalchemy import Table, select
+from sqlalchemy import Table, func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import ColumnElement
 
 from my_pa.contracts.ports import CitationLookupRepository
 from my_pa.domain.capture.lifecycle import CaptureLifecycleState
+from my_pa.domain.common.citation import eastern_date, eastern_time
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.project_reports.labels import filename_labels
+from my_pa.domain.relationship.entity import (
+    CommunicationMethodTypeCode,
+    EntityCommunicationMethodState,
+    EntityStatus,
+)
 from my_pa.infrastructure.persistence.capture import current_display_label
 from my_pa.infrastructure.persistence.capture_lifecycle import capture_lifecycle_states
 from my_pa.infrastructure.persistence.principal_scope import (
@@ -38,14 +45,17 @@ from my_pa.infrastructure.persistence.tables import (
     captures,
     commitments,
     communication_messages,
+    communication_participants,
     constraint_signals,
     entities,
+    entity_communication_methods,
     ingest_snapshot_paths,
     ingest_snapshots,
     intelligence_artifacts,
     knowledge_assertions,
     managed_document_versions,
     managed_documents,
+    meeting_attendees,
     meeting_notebook_reads,
     meeting_prep_versions,
     meeting_series,
@@ -114,41 +124,158 @@ def _messages(connection: Connection, context: PrincipalContext, ids: list[str])
                 communication_messages.c.subject,
                 communication_messages.c.sender_address,
                 communication_messages.c.message_time,
+                communication_messages.c.message_time_basis,
             ).where(
                 _mine(communication_messages, context),
                 communication_messages.c.message_id.in_(ids),
             )
         )
     )
-    # The sender is the canonical entity the derived links name as the sender
-    # (an organization's display name for a shared organizational mailbox).
-    senders: dict[str, str] = {}
-    links = source_entity_links
+    contacts, attendees = _names_of(
+        connection,
+        context,
+        sorted({row.sender_address.lower() for row in rows if row.sender_address}),
+    )
+    linked = _linked_senders(connection, context, ids)
+    values: Values = {}
+    for row in rows:
+        address = (row.sender_address or "").lower()
+        values[row.message_id] = {
+            "subject": row.subject,
+            # Whose address the From line has; a link only where that says nothing.
+            "sender": contacts[address] or row.sender_address
+            if address in contacts
+            else linked.get(row.message_id) or attendees.get(address) or row.sender_address,
+            # What the stored time is of: a citation never calls a sent time a received one.
+            _TIME_OF.get(row.message_time_basis, "dated"): row.message_time,
+        }
+    return values
+
+
+def _linked_senders(
+    connection: Connection, context: PrincipalContext, ids: list[str]
+) -> dict[str, str]:
+    """The one contact that the derived links name as the sender of a mail.
+
+    The links make no difference between the From line and the Sender line (a mail sent on behalf
+    of somebody, a shared mailbox). With a second address there is no telling, so there is none."""
+    links, seen, mails = source_entity_links, communication_participants, communication_messages
+    apart = set(
+        connection.scalars(
+            select(seen.c.message_id)
+            .join(
+                mails,
+                (mails.c.message_id == seen.c.message_id)
+                & matching_partition_criterion(mails, seen),
+            )
+            .where(
+                _mine(seen, context),
+                _mine(mails, context),
+                seen.c.message_id.in_(ids),
+                seen.c.field.in_(("from", "sender")),
+                func.lower(seen.c.address) != func.lower(mails.c.sender_address),
+            )
+        )
+    )
+    found: dict[str, set[str]] = {}
     for link in connection.execute(
-        select(links.c.source_id, entities.c.display_name)
-        .join(entities, entities.c.entity_id == links.c.entity_id)
-        .where(
+        select(links.c.source_id, links.c.entity_id).where(
             _mine(links, context),
-            _mine(entities, context),
             links.c.source_kind == "communication_message",
             links.c.role == "sender",
             links.c.source_id.in_(ids),
         )
-        .order_by(links.c.source_id, entities.c.entity_id)
     ):
-        senders.setdefault(link.source_id, link.display_name)
-    return {
-        row.message_id: {
-            "subject": row.subject,
-            "sender": senders.get(row.message_id) or row.sender_address,
-            # Corrective cycle 1 (L5): the sent time when `message_time_basis`
-            # is `sent`; otherwise (`received`, `selected_fallback`) the stored
-            # message time, in the same `email_..._mm/dd/yy_hh:mm` format -- the
-            # citation does not say which basis the time has.
-            "sent_at": row.message_time,
-        }
-        for row in rows
-    }
+        if link.source_id not in apart:
+            found.setdefault(link.source_id, set()).add(link.entity_id)
+    today = _present(connection, context, {one for some in found.values() for one in some})
+    named = {mail: {today[one] for one in some if one in today} for mail, some in found.items()}
+    return {mail: next(iter(some)).name for mail, some in named.items() if len(some) == 1}
+
+
+class _Contact(NamedTuple):
+    entity_id: str
+    name: str
+    active: bool
+
+
+def _present(
+    connection: Connection, context: PrincipalContext, ids: set[str]
+) -> dict[str, _Contact]:
+    """Each contact as it is today: one that was merged is the one it was merged into."""
+    known: dict[str, Any] = {}
+    asked = set(ids)
+    while asked:
+        for row in connection.execute(
+            select(
+                entities.c.entity_id,
+                entities.c.display_name,
+                entities.c.status,
+                entities.c.superseded_by_entity_id,
+            ).where(_mine(entities, context), entities.c.entity_id.in_(sorted(asked)))
+        ):
+            known[row.entity_id] = row
+        asked = (
+            {row.superseded_by_entity_id for row in known.values() if row.superseded_by_entity_id}
+            - known.keys()
+            - asked
+        )
+    today: dict[str, _Contact] = {}
+    for one in ids & known.keys():
+        row, passed = known[one], {one}
+        while (after := row.superseded_by_entity_id) in known and after not in passed:
+            row = known[after]
+            passed.add(after)
+        today[one] = _Contact(
+            row.entity_id,
+            " ".join(row.display_name.split()),
+            row.status == EntityStatus.ACTIVE.value,
+        )
+    return today
+
+
+_TIME_OF: Final[Mapping[str, str]] = MappingProxyType(
+    {"received": "received_at", "sent": "sent_at"}  # `MessageTimeBasis`, as it is stored
+)
+
+
+def _names_of(
+    connection: Connection, context: PrincipalContext, addresses: list[str]
+) -> tuple[dict[str, str | None], dict[str, str]]:
+    """Whose address it is: the one contact that has it (`None` when several do), and the one name
+    that Meetings gave it. Where that is not clear, the address itself is shown."""
+    if not addresses:
+        return {}, {}
+    way, seen = entity_communication_methods, meeting_attendees
+    address = func.lower(way.c.normalized_value)
+    owners = connection.execute(
+        select(address.label("address"), way.c.entity_id).where(
+            _mine(way, context),
+            address.in_(addresses),
+            way.c.method_type_code == CommunicationMethodTypeCode.EMAIL.value,
+            way.c.state == EntityCommunicationMethodState.ACTIVE.value,
+        )
+    ).all()
+    today = _present(connection, context, {row.entity_id for row in owners})
+    contacts: dict[str, set[str]] = {}
+    for row in owners:
+        held = today.get(row.entity_id)
+        if held is not None and held.active and held.name and "@" not in held.name:
+            contacts.setdefault(row.address, set()).add(held.name)
+    attendees: dict[str, set[str]] = {}
+    for row in connection.execute(
+        select(
+            func.lower(seen.c.email_normalized).label("address"),
+            seen.c.display_name.label("name"),
+        ).where(_mine(seen, context), func.lower(seen.c.email_normalized).in_(addresses))
+    ):
+        name = " ".join((row.name or "").split())
+        if name and "@" not in name:
+            attendees.setdefault(row.address, set()).add(name)
+    return (
+        {one: min(said) if len(said) == 1 else None for one, said in contacts.items()},
+        {one: min(said) for one, said in attendees.items() if len(said) == 1},
+    )
 
 
 def _meetings(connection: Connection, context: PrincipalContext, ids: list[str]) -> Values:
@@ -222,7 +349,10 @@ def _entities(connection: Connection, context: PrincipalContext, ids: list[str])
         )
     )
     return {
-        row.entity_id: {"display_name": row.display_name, "entity_type": row.entity_type}
+        row.entity_id: {
+            "display_name": row.display_name,
+            "entity_type": row.entity_type.replace("_", " ").capitalize(),
+        }
         for row in rows
     }
 
@@ -294,13 +424,27 @@ def _assertions(connection: Connection, context: PrincipalContext, ids: list[str
             knowledge_assertions.c.assertion_id.in_(ids),
         )
     )
-    values: Values = {}
-    for row in rows:
-        value = row.value_text
-        if value is None and row.value_datetime is not None:
-            value = row.value_datetime.isoformat()
-        values[row.assertion_id] = {"statement": f"{row.predicate_code}: {value or ''}".strip()}
-    return values
+    return {
+        row.assertion_id: {
+            "statement": f"{_in_words(row.predicate_code)}: "
+            f"{_fact(row.value_text, row.value_datetime)}".removesuffix(": ")
+        }
+        for row in rows
+    }
+
+
+def _in_words(code: str) -> str:
+    """``project critical date`` for ``project.critical_date``."""
+    return code.replace(".", " ").replace("_", " ")
+
+
+def _fact(text: str | None, moment: datetime | None) -> str:
+    if text is not None:
+        return _in_words(text) if _A_CODE.fullmatch(text) else text
+    return "" if moment is None else f"{eastern_time(moment)} on {eastern_date(moment)}"
+
+
+_A_CODE: Final = re.compile(r"[a-z0-9]+(?:[._][a-z0-9]+)*_[a-z0-9]+(?:[._][a-z0-9]+)*")
 
 
 def _reports(connection: Connection, context: PrincipalContext, ids: list[str]) -> Values:
@@ -498,7 +642,7 @@ def _pulse_snapshots(connection: Connection, context: PrincipalContext, ids: lis
 def _captures(connection: Connection, context: PrincipalContext, ids: list[str]) -> Values:
     # Named by its list-safe display label, never by capture text: `capture.list`
     # and `capture.search` must not carry the content (an unlabelled capture
-    # cites `unknown`). An archived root is withdrawn and resolves `unavailable`,
+    # is cited "without a title"). An archived root is withdrawn and resolves `unavailable`,
     # as an absent one does.
     states = capture_lifecycle_states(connection, ids, context=context)
     ids = [key for key in ids if states.get(key) is CaptureLifecycleState.ACTIVE]

@@ -299,9 +299,9 @@ match on the subject, value, condition and quote as before and rank alike.
   extraction's own gaps and truncation), method, model and prompt.
 
 Each fact carries `citations` (locator, quote, passage ordinal and citation)
-and `citation`, the platform's WP-CITE form. A native register file has no Graph
-item or web URL, so its identity form is `[{drive_id}/{path} | file_{name} |
-{locator}]`.
+and `citation`, what a person reads (`File {name}, page 4`), with its
+`citation_tag`. A native register file has no Graph item or web URL, so its tag is
+`[{drive_id}/{path} | File {name}, page 4]`.
 
 **Labelling.** Every served enrichment carries `label`: "cited document
 passages; model readings are unverified, verify against the quote", and each

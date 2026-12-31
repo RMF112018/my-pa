@@ -140,7 +140,7 @@ def test_sci_dossier_is_pure() -> None:
 def test_the_dossier_reuses_wp_cite_and_does_not_redefine_it() -> None:
     sources = {path.name: path.read_text(encoding="utf-8") for path in MODULES}
     assert "from my_pa.domain.common.citation import" in sources["document.py"]
-    assert "citation(kind, record_id, values)" in sources["document.py"]
+    assert "citation_tag(kind, record_id, values)" in sources["document.py"]
     assert "find_bare_ids" in sources["analysis.py"]
     for name, source in sources.items():
         tree = ast.parse(source, filename=name)
@@ -192,7 +192,7 @@ def test_the_guard_sees_each_forbidden_form() -> None:
         "import hashlib\n"
         "from decimal import Decimal\n"
         "from my_pa.domain.lineage.canonical import canonical_json\n"
-        "from my_pa.domain.common.citation import citation\n"
+        "from my_pa.domain.common.citation import citation_tag\n"
         "from my_pa.domain.sci_dossier.document import Dossier\n"
         "x = 7 // 2\n"
     )

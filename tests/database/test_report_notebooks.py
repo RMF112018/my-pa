@@ -44,7 +44,7 @@ from my_pa.domain.reports.daily_brief import (
     report_data,
     report_title,
 )
-from my_pa.domain.reports.daily_brief_markdown import compose
+from my_pa.domain.reports.daily_brief_markdown import OWN_WORDING, compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256
 from my_pa.domain.reports.daily_qualification import RECORD_NAME
 from my_pa.domain.reports.daily_start import START_NAME, Start, start_document
@@ -350,6 +350,19 @@ def test_what_nobody_looked_at_must_be_said_also_on_a_confirmed_day(
         pages = pdfium.PdfDocument(world.file(f"NOTEBOOK/{NAME}.pdf").read_bytes())
         words = " ".join(text.text for page in pages for text in page_texts(page))
         assert note in " ".join(words.split())
+
+
+def test_a_day_with_an_email_in_other_words_is_delivered_and_marked(world: World) -> None:
+    said = "Email from Lee, 02/03/27"
+
+    def change(value: dict[str, Any]) -> None:
+        value["sections"][-1]["blocks"].append({"type": "source", "text": said})
+
+    world.day(change=change)
+    assert world.run().outcome == "delivered"
+    pages = pdfium.PdfDocument(world.file(f"NOTEBOOK/{NAME}.pdf").read_bytes())
+    words = " ".join(" ".join(t.text for page in pages for t in page_texts(page)).split())
+    assert f"{said} {OWN_WORDING}" in words
 
 
 def _files_down(monkeypatch: pytest.MonkeyPatch) -> None:

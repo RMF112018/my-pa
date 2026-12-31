@@ -105,7 +105,7 @@ from my_pa.domain.project_documents.authority_scope import (
     request_scope,
 )
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
-from my_pa.domain.project_documents.citation import document_citation, passage_citation
+from my_pa.domain.project_documents.citation import cited_file
 from my_pa.domain.project_documents.classification import Method, NativeRecord
 from my_pa.domain.project_documents.classification_selection import LegacyFields, select
 from my_pa.domain.project_documents.content import HISTORICAL
@@ -902,10 +902,9 @@ def _document_citation(
     item_id: str,
     name: str | None,
     association: Effective = DEFAULT_ASSOCIATION,
-) -> str:
-    """The user-facing document citation (operator ruling 2026-12-11), with the
-    WP-PDI-14 association label in its human part."""
-    return document_citation(
+) -> dict[str, object]:
+    """How the document is cited: the words to show and the tag to hand in."""
+    return cited_file(
         web_url=safe_web_url(web_url),
         drive_id=drive_id,
         item_id=item_id,
@@ -921,9 +920,9 @@ def _passage_citation(
     name: str | None,
     locator: str,
     association: Effective = DEFAULT_ASSOCIATION,
-) -> str:
-    """The user-facing passage citation: the document citation plus its locator."""
-    return passage_citation(
+) -> dict[str, object]:
+    """How a passage is cited: the document and the place in it."""
+    return cited_file(
         web_url=safe_web_url(web_url),
         drive_id=drive_id,
         item_id=item_id,
@@ -1101,9 +1100,7 @@ def _item_payload(
         "enrichment": _enrichment(hit),
         "authority": AUTHORITY,
         **association_fields(association),
-        "citation": _document_citation(
-            hit.web_url, hit.drive_id, hit.item_id, hit.item_name, association
-        ),
+        **_document_citation(hit.web_url, hit.drive_id, hit.item_id, hit.item_name, association),
     }
 
 
@@ -1215,7 +1212,7 @@ def _passage_payload(
         ),
         "authority": AUTHORITY,
         **association_fields(association),
-        "citation": _passage_citation(
+        **_passage_citation(
             hit.web_url, hit.drive_id, hit.item_id, hit.item_name, hit.locator, association
         ),
     }
@@ -1260,7 +1257,7 @@ def _evidence_payload(
         "index_publication_id": passage.index_publication_id,
         "authority": AUTHORITY,
         **association_fields(association),
-        "citation": _passage_citation(
+        **_passage_citation(
             web_url, passage.drive_id, passage.item_id, name, passage.locator, association
         ),
     }
@@ -1272,7 +1269,7 @@ def _change_citation(
     before: ObservedItem | None,
     after: ObservedItem | None,
     association: Effective = DEFAULT_ASSOCIATION,
-) -> str:
+) -> dict[str, object]:
     """A change event's citation: the newer observation's file (the older if removed)."""
     shown = after if after is not None else before
     if shown is None:
@@ -1866,7 +1863,7 @@ class ProjectDocumentReads:
                     "path": seen.tree_path,
                     "web_url": safe_web_url(seen.web_url),
                     **association_fields(association),
-                    "citation": _document_citation(
+                    **_document_citation(
                         seen.web_url,
                         request.drive_id,
                         request.item_id,
@@ -1971,7 +1968,7 @@ class ProjectDocumentReads:
                 "item_kind": record.item_kind,
                 "presence": record.presence,
                 **association_fields(association),
-                "citation": _document_citation(
+                **_document_citation(
                     latest[0], record.drive_id, record.item_id, latest[1], association
                 ),
             },
@@ -2041,7 +2038,7 @@ class ProjectDocumentReads:
                         "path": row.tree_path,
                         "web_url": safe_web_url(row.web_url),
                         **association_fields(row_association),
-                        "citation": _document_citation(
+                        **_document_citation(
                             row.web_url,
                             request.drive_id,
                             request.item_id,
@@ -2970,7 +2967,7 @@ class ProjectDocumentReads:
         return {
             **document,
             **association_fields(association),
-            "citation": _document_citation(
+            **_document_citation(
                 web_url if isinstance(web_url, str) else None,
                 str(document.get("drive_id")),
                 str(document.get("item_id")),
@@ -3415,9 +3412,7 @@ class ProjectDocumentReads:
                     "after": _version(after),
                     "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
                     **association_fields(association),
-                    "citation": _change_citation(
-                        change.drive_id, change.item_id, before, after, association
-                    ),
+                    **_change_citation(change.drive_id, change.item_id, before, after, association),
                     **lineage,
                 }
                 for (change, before, after), association in kept

@@ -33,6 +33,7 @@ import {
   type ApiFailure,
   type RelatedIssuesFamily,
 } from "@/lib/api/work-client";
+import { withoutRecordIds } from "@/lib/content/source-tags";
 
 export const RELATED_ISSUES_EMPTY = "No related Issue is recorded for this record.";
 export const RELATED_ISSUES_PARTIAL = "Some related records could not be shown.";
@@ -171,11 +172,11 @@ function NoteAnchor({ anchor }: { readonly anchor: EvidenceAnchorView }) {
             {passage !== null ? (
               <figure className="mb-2">
                 <figcaption className="text-xs text-muted">Cited passage</figcaption>
-                <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-moss-slate/30 pl-2">{passage}</blockquote>
+                <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-moss-slate/30 pl-2">{withoutRecordIds(passage)}</blockquote>
               </figure>
             ) : null}
             <p className="text-xs text-muted">Note version text</p>
-            <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{note.body}</pre>
+            <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-md border border-moss-slate/15 p-2 font-sans text-sm">{withoutRecordIds(note.body)}</pre>
           </>
         ) : null}
       </div>

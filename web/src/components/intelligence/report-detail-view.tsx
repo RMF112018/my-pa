@@ -5,6 +5,7 @@ import { EpistemicLabel, type EpistemicRole } from "@/components/ui/epistemic-la
 import { RichContent } from "@/components/ui/rich-content";
 import { safeHref } from "@/lib/http/safe-href";
 import { markdownToRich } from "@/lib/content/markdown-to-rich";
+import { withoutRecordIds } from "@/lib/content/source-tags";
 import type { ReportsReadResult, ReportProvenanceRef } from "@/lib/api/decode/capabilities/reports.read";
 import { intelligenceHome, intelligenceReport } from "@/lib/routes/intelligence";
 
@@ -36,7 +37,7 @@ export function ReportDetailView({
   readonly diagnosticsEnabled?: boolean;
 }) {
   const bodyNodes =
-    report.body_markdown !== undefined ? markdownToRich(report.body_markdown) : [];
+    report.body_markdown !== undefined ? markdownToRich(withoutRecordIds(report.body_markdown)) : [];
   const structuredKeys = structuredContentKeys(report.structured_content);
   const hrefFor = (id: string) => intelligenceReport(id);
 

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -17,7 +18,8 @@ from my_pa.domain.reports.daily_accountability import (
     read_register,
     register_document,
 )
-from my_pa.domain.reports.daily_brief import canonical, next_day
+from my_pa.domain.reports.daily_brief import canonical, next_day, notebook_of
+from my_pa.domain.reports.daily_brief_markdown import OWN_WORDING, compose
 from my_pa.domain.reports.daily_carry_over import carry_over
 from my_pa.domain.reports.daily_notebook_check import check_findings
 from my_pa.domain.reports.daily_qualification import Disposition, decide
@@ -281,6 +283,14 @@ def test_the_forms_that_the_live_list_has() -> None:
         "sources: email, Mail from Lee Arden, second paragraph, of February 3, 2027"
     )
     assert [one["day"] for one in made["history"]] == ["2027-02-01", "2027-02-02", "2027-02-08"]
+
+
+def test_an_email_that_the_earlier_list_cites_well_keeps_its_words() -> None:
+    cited = "Email from Lee Arden at 10:00 AM on 02/03/2027 with subject Steel"
+    made, _ = one(latest_evidence=[source(reference=cited, locator=None)])
+    assert [each["text"] for each in made["evidence"]] == [
+        f"Earlier action list, February 8, 2027: {cited}"
+    ]
 
 
 def test_what_a_closing_covers_and_what_replaced_it() -> None:
@@ -560,6 +570,51 @@ def test_the_first_day_starts_from_it(monkeypatch: pytest.MonkeyPatch) -> None:
     # The register that this day saves is read again tomorrow.
     again = read_register(json.loads(canonical(register_document(after))))
     assert again.items == after.items
+
+
+def test_emails_of_the_earlier_list_are_printed_as_they_stand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live list names emails without a sender or a time, and stays open for weeks."""
+    monkeypatch.setattr(daily_qualification, "OVERLAY_SHA256", sha(OVERLAY))
+    monkeypatch.setattr(daily_qualification, "AMENDMENT_SHA256", sha(AMENDMENT))
+    names = ("RE: Slab", "Lee Park, RE: Slab", "Email from Lee, RE: Slab")
+    register, _ = over(
+        *(action(f"EB-00{n}",
+                 latest_evidence=[source(reference=name, locator=None, at="2026-12-26")])
+          for n, name in enumerate(names, 2))
+    )  # fmt: skip
+    found = full_day()
+    day = notebook_day(found, limited=False, known=())
+    day.earlier, day.prior = register["items"], ["EB-002", "EB-003", "EB-004"]
+    day.carried += [{"id": f"EB-00{n}", "state": "open_not_checked", "proof": None,
+                     "because": "Not reached."} for n in (2, 3, 4)]  # fmt: skip
+    made = decide(*day.build())
+    assert made.disposition is Disposition.LIMITED
+    after, planned = next_day(
+        DAY,
+        found,
+        prior=day.register(),
+        feedback=[],
+        measure=notebook_pdf().measure,
+        limitations=made.limitations,
+    )
+    # The next day stands on the register that this day saved.
+    saved = json.loads(canonical(register_document(after)))
+    later = DAY + timedelta(days=1)
+    again = full_day() | {"operating_date": later.isoformat(), "proposals": [], "inventory": []}
+    again |= {"answers": [], "rechecks": []}
+    _, second = next_day(later, again, prior=saved, feedback=[], measure=notebook_pdf().measure)
+    for day_, projection in ((DAY, planned.projection), (later, second.projection)):
+        composed = compose(projection, day=day_)
+        for name in names:
+            words = f"Earlier action list, February 8, 2027: email, {name}, of December 26, 2026"
+            assert words in composed.body
+        assert composed.own_wording == () and OWN_WORDING not in composed.body
+        drawn = notebook_of(day_, composed.body, notebook_pdf().measure, limited=True)
+        said = [op.text for page in drawn.layout.pages
+                for op in page.operations if hasattr(op, "text")]  # fmt: skip
+        assert "Slab" in " ".join(said)
 
 
 @pytest.mark.parametrize("where", ["evidence", "closure"])

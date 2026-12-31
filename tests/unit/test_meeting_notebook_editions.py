@@ -833,8 +833,8 @@ def test_n07_a_material_change_is_one_separate_update() -> None:
     assert (reading_role(world.edition()), reading_role(update)) == ("primary", "addendum_ink_only")
     text = _words(world.pdf.layouts[-1])
     for part in (
-        "Now: Budget is $870k for package A [email_Bode_Evan_01/07/27]",
-        "Was: Budget is $750k for package A [email_Bode_Evan_01/07/27]",
+        "Now: Budget is $870k for package A [Email from Evan on 01/07/2027 with subject Bode]",
+        "Was: Budget is $750k for package A [Email from Evan on 01/07/2027 with subject Bode]",
         "Crane owns the site access plan",
         "Synthetic scope review",
         first.name,

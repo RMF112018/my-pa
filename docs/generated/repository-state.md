@@ -48,7 +48,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 371 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 71 |
+| Acceptance ledger entries | 72 |
 
 ## Test tiers and corpora
 
@@ -63,10 +63,10 @@ The FAST skip count is not measurable at collection and is carried
 
 | Tier or corpus | Selection | Collected (floor) | Last measured execution |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 81,292 | 81,233 passed, 59 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 81,401 | 81,342 passed, 59 skipped |
 | Architecture | `pytest tests/architecture` | 14,932 | 14,932 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 10,619 | 10,619 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 10,631 | 10,631 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
 | mypy corpus | `mypy` (`[tool.mypy] files`) | 1,266 files | no issues found |
 | Source modules | `find src/my_pa -name "*.py"` | 993 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,552 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,554 |  |

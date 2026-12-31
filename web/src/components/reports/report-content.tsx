@@ -18,6 +18,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { RichContent } from "@/components/ui/rich-content";
 import { markdownToRich } from "@/lib/content/markdown-to-rich";
+import { withoutRecordIds } from "@/lib/content/source-tags";
 import type { StandaloneReportReadResult } from "@/lib/api/decode/capabilities/reports.standalone";
 import { contentFromDecoded, readFullContent, type ReportFormat } from "@/lib/reports/transfer-client";
 import { REPORT_MESSAGES, byteWords, refusalWords } from "./presentation";
@@ -35,9 +36,9 @@ export function RenderedReportContent({
   return (
     <div data-testid="report-content" data-format={format} className="grid gap-3">
       {format === "markdown" || format === "mixed" ? (
-        body !== undefined ? <RichContent nodes={markdownToRich(body)} /> : null
+        body !== undefined ? <RichContent nodes={markdownToRich(withoutRecordIds(body))} /> : null
       ) : null}
-      {format === "text" && body !== undefined ? <pre className={pre}>{body}</pre> : null}
+      {format === "text" && body !== undefined ? <pre className={pre}>{withoutRecordIds(body)}</pre> : null}
       {(format === "json" || format === "mixed") && data !== undefined ? (
         <pre className={pre} aria-label="Report data">{JSON.stringify(data, null, 2)}</pre>
       ) : null}

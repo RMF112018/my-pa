@@ -43,7 +43,12 @@ from my_pa.domain.reports.daily_brief import (
     report_title,
     strict_json,
 )
-from my_pa.domain.reports.daily_brief_markdown import PROJECTION_SCHEMA, ProjectionError, compose
+from my_pa.domain.reports.daily_brief_markdown import (
+    OWN_WORDING,
+    PROJECTION_SCHEMA,
+    ProjectionError,
+    compose,
+)
 from my_pa.domain.reports.daily_brief_notebook import (
     OPENING,
     PROFILE,
@@ -129,6 +134,31 @@ def test_the_body_is_the_projection_word_for_word_and_the_same_each_time() -> No
                 assert block["text"].strip() in first.body
 
 
+def test_an_email_in_other_words_is_marked_and_told_and_stops_no_report() -> None:
+    wrong = ("Email from Lee, 02/03/27", "Mail from Kim Park, Feb. 8, 4:10 p.m.")
+    right = "Email from Lee Arden at 4:10 PM on 02/08/2027 with subject Gate"
+    old = "Earlier action list, February 8, 2027: email, RE: Slab (not checked since)"
+    entry = {"type": "entry", "title": "T", "text": "x", "reference": wrong[1]}
+    given = [{"type": "source", "text": text} for text in (wrong[0], right, old)]
+    made = compose(_one(*given, entry), day=DAY)
+    lines = [line for line in made.body.splitlines() if line.startswith("Source: ")]
+    assert lines == [
+        f"Source: {wrong[0]} {OWN_WORDING}", f"Source: {right}", f"Source: {old}",
+        f"Source: {wrong[1]} {OWN_WORDING}",
+    ]  # fmt: skip
+    # Every one at once, with its place.
+    assert [text for _, text in made.own_wording] == list(wrong)
+    assert [where[-9:] for where, _ in made.own_wording] == ["blocks[0]", "blocks[3]"]
+    drawn = notebook_of(DAY, made.body, notebook_pdf().measure, limited=False)
+    assert changed_texts(drawn.brief, made.texts) == ()
+    # Ten of them are named in one answer, and an id is refused all the same.
+    ten = [{"type": "source", "text": f"Email from Lee, 02/{n:02}/27"} for n in range(1, 11)]
+    assert len(compose(_one(*ten), day=DAY).own_wording) == 10
+    hidden = {"type": "source", "text": "Email from Lee, cmsg_0123456789abcdef01"}
+    with pytest.raises(ProjectionError, match="machine_identifier"):
+        compose(_one(*ten, hidden), day=DAY)
+
+
 @pytest.mark.parametrize(
     ("block", "code"),
     [
@@ -182,6 +212,19 @@ def test_a_projection_is_of_one_day_and_places_an_item_once() -> None:
     lost["topics"][0]["section"] = "Nowhere"
     with pytest.raises(ProjectionError, match="not_the_opening"):
         compose(lost, day=DAY)
+
+
+def test_a_section_or_a_topic_in_the_words_of_a_citation_costs_no_day() -> None:
+    title = "Notes from the meeting OAC at 9:30 AM on 02/08/2027"
+    value = _one({"type": "text", "text": "The pour moves."})
+    value["sections"][-1]["title"] = title
+    for topic, words in zip(value["topics"], (title, f"The pour moves. {title}"), strict=False):
+        topic["summary"] = words
+    made = compose(value, day=DAY)
+    drawn = notebook_of(DAY, made.body, notebook_pdf().measure, limited=False)
+    assert changed_texts(drawn.brief, made.texts) == ()
+    assert f"\n## {title}\n" in made.body
+    assert [topic.summary for topic in drawn.brief.topics][:2] == [title, "The pour moves."]
 
 
 def test_nothing_comes_before_the_answers() -> None:
@@ -755,6 +798,26 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
         planned_ = ["--plan", "plan.json"]
         code, said = run("body", day, "--projection", "wrong.json", *planned_, *judged)
         assert (code, said) == (1, {"refused": refused})
+
+    # Emails in other words: all named at once, marked in the body, and the files are written.
+    other_words = json.loads(raw)
+    mails = [f"Email from Lee, 02/{n:02}/27" for n in range(1, 11)]
+    other_words["sections"][-1]["blocks"] += [{"type": "source", "text": one} for one in mails]
+    (tmp_path / "wrong.json").write_bytes(canonical(other_words))
+    plan_ = json.loads((out / "PLAN.json").read_bytes())
+    plan_["projection_sha256"] = hashlib.sha256(canonical(other_words)).hexdigest()
+    (tmp_path / "plan.json").write_text(json.dumps(plan_))
+    code, said = run("body", day, "--projection", "wrong.json", "--plan", "plan.json", *judged)
+    assert code == 3
+    told = said["emails_not_as_cited"]
+    assert ([one["text"] for one in told["lines"]], told["count"]) == (mails, 10)
+    assert all(one["where"] for one in told["lines"]) and "records.cite" in told["wanted"]
+    assert json.loads((out / "PREFLIGHT.json").read_bytes())["emails_not_as_cited"] == told
+    written = (out / "BODY.md").read_text()
+    assert written == compose(other_words, day=DAY).body
+    assert all(f"Source: {one} {OWN_WORDING}" in written for one in mails)
+    for name in ("BODY.md", "DATA.json", "NOTEBOOK.pdf", "PREFLIGHT.json"):
+        (out / name).unlink()
 
     asked = ["body", day, "--projection", "out/PROJECTION.json", "--plan", "out/PLAN.json"]
     code, said = run(*asked, *judged)

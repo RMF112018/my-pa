@@ -321,7 +321,9 @@ def test_a_v1_key_still_yields_the_byte_identical_v1_report(scene: Scene) -> Non
     `stored_authority`): again only `response_chars` and `tokens` moved. Its
     corrective cycle 2 regenerated them a fourth time (`possible_areas` in the
     request scope and the possible areas in each contextual basis): again only
-    `response_chars` and `tokens` moved.
+    `response_chars` and `tokens` moved. The table of citations of 2026-12-31
+    regenerated both a fifth time (`citation_tag` beside `citation`, and the words of the
+    table): again only `response_chars` and `tokens` moved, compared field by field.
     """
     _corpus(scene)
     key = load_key(EXPECTATIONS.read_bytes())

@@ -1571,10 +1571,10 @@ def _managed_content(value: bytes) -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class GetCapabilities:
-    """`capabilities.get`: what this build supports; cite records by `citation`, verbatim.
+    """`capabilities.get`: what this build supports. Name a record by its `citation`, word for word.
 
-    WP-CITE: the first line is the published tool description, so every client
-    reads the citation rule where it discovers the surface.
+    The first line is the published tool description, so every client reads the citation rule
+    where it discovers the surface; the whole rule is `application.citations.CLIENT_RULE`.
     """
 
     capability: ClassVar[Capability] = Capability.CAPABILITIES_GET
@@ -23670,14 +23670,14 @@ MAX_CITE_RECORD_IDS: Final = 50
 
 @dataclass(frozen=True, slots=True)
 class CiteRecords:
-    """The human-readable citation of each named record: show it, never a bare id.
+    """How to name each record to a person: show `citation`; put `citation_tag` in text you hand in.
 
-    Answers `citations`, one entry per requested id in request order, each
-    `{"record_id", "citation"}` where `citation` is `[{id} | {human-readable}]`
-    (for example `[cmsg_... | email_{subject}_{sender}_{mm/dd/yy}_{hh:mm}]`) or
-    `null` with `"status": "unavailable"` when the record is not yours, does not
-    exist, is of a kind that is never cited, or is of a kind you hold no read
-    grant for. Show `citation` verbatim wherever you would show the id.
+    Answers `citations`, one entry per requested id in request order. `citation` is the sentence a
+    person reads, word for word and without an id (`Email from Alice Smith at 9:14 AM on 12/30/2026
+    with subject Crane schedule`). `citation_tag` is `[{id} | {the same sentence}]`: use it only
+    inside text you submit to My PA, which keeps the id and never shows it. Both are `null` with
+    `"status": "unavailable"` when the record is not yours, does not exist, is of a kind that is
+    never cited, or is of a kind you hold no read grant for: then say what it is, without an id.
     """
 
     capability: ClassVar[Capability] = Capability.RECORDS_CITE
@@ -23692,7 +23692,7 @@ class CiteRecords:
                 "items": {"type": "string", "minLength": 1, "maxLength": 72},
                 "description": (
                     "1 to 50 my-pa record ids (`cmsg_`, `mtg_`, `tsk_`, ...) to cite. "
-                    "Use each answer's `citation` verbatim."
+                    "Show each answer's `citation`; write its `citation_tag` in text you hand in."
                 ),
             }
         }

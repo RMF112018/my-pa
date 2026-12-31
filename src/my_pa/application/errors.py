@@ -1328,7 +1328,7 @@ def problem_detail(error: ApplicationError, *, correlation_id: str) -> ProblemDe
         allowed_values=_allowed_values(error),
         bare_record_ids=(
             tuple(
-                BareRecordId(record_id=record_id, citation=cited)
+                BareRecordId(record_id=record_id, citation_tag=cited)
                 for record_id, cited in error.bare_record_ids
             )
             if isinstance(error, BareRecordIdError)

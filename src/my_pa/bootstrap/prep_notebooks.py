@@ -123,7 +123,7 @@ from my_pa.infrastructure.persistence.prep_watch import (
     SqlUploadAttempts,
 )
 from my_pa.infrastructure.persistence.prep_writes import SqlPrepCommitLock, SqlPrepReceipts
-from my_pa.infrastructure.prep_wake_mail import SmtpWakeEmitter
+from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, RefusedLogin, SmtpWakeEmitter
 
 __all__ = [
     "NOTEBOOK_NOTICES_LOCK_KEY",
@@ -422,9 +422,15 @@ def _nas(settings: Settings, engine: Engine) -> WorkspaceCopies:
     return WorkspaceCopies(files, locked)
 
 
-def wake_mail(settings: Settings) -> SmtpWakeEmitter:
-    """The sender that the settings describe. `ValueError`: no such account can wake anybody."""
-    return SmtpWakeEmitter(settings.prep_wake_account())
+def wake_mail(
+    settings: Settings, subject: str = WAKE_SUBJECT, refused: RefusedLogin | None = None
+) -> SmtpWakeEmitter:
+    """The sender that the settings describe. `ValueError`: no such account can wake anybody.
+
+    Senders that are given the same `refused` stop together after one refused login.
+    """
+    given = settings.prep_wake_account()
+    return SmtpWakeEmitter(given, subject=subject, refused=[] if refused is None else refused)
 
 
 def _wake_desk(settings: Settings, policy: PrepDispatchPolicy, log: Log) -> WakeDesk | None:

@@ -10,7 +10,7 @@ import copy
 import importlib.util
 import json
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,7 @@ from my_pa.domain.reports.daily_qualification import (
     check_record,
     decide,
 )
+from my_pa.domain.reports.daily_start import Start
 from tests.daily_accountability_fixtures import OWNER, full_day, said
 from tests.daily_accountability_fixtures import item as obligation
 from tests.daily_qualification_fixtures import (
@@ -966,6 +967,7 @@ def test_the_private_file_of_a_day_without_any_item_is_read() -> None:
         "run_id": record["run_id"],
         "lanes": lanes,
         "synthesis_sha256": record["synthesis"]["receipt"]["sha256"],
+        "cutoff": day_times(DAY).cutoff,
     }
     record["included"] = []
     limits = record["limitations"]
@@ -1540,6 +1542,7 @@ def test_n16_a_mere_remark_leaves_the_shared_packet_as_it_is() -> None:
             limitations=made.limitations,
             lanes=made.lanes,
             synthesis_sha256=kept["synthesis"]["receipt"]["sha256"],
+            cutoff=day_times(DAY).cutoff,
         )
         with pytest.raises(DailyBriefHold, match=r"^another_qualification$"):
             wrong = canonical(kept | {"ordinary": {"consumer_eligible": not flag(kept)}})
@@ -1550,6 +1553,7 @@ def test_n16_a_mere_remark_leaves_the_shared_packet_as_it_is() -> None:
                 limitations=made.limitations,
                 lanes=dict(made.lanes) | {"MEETINGS": "QUALIFIED"},
                 synthesis_sha256=kept["synthesis"]["receipt"]["sha256"],
+                cutoff=day_times(DAY).cutoff,
             )
         return kept
 
@@ -1733,6 +1737,33 @@ def test_r3_a_time_after_the_cutoff_still_waits_for_the_next_day() -> None:
     assert register.next_day == ("HB-RFI",)
 
 
+@pytest.mark.parametrize(("until", "waits"), [(None, True), (8, True), (9, False)])
+def test_the_starts_own_cutoff_says_what_waits_for_the_next_day(
+    until: int | None, waits: bool
+) -> None:
+    """3:30 a.m. is after 2:45 and after a start at 3:00, and before one at 4:00."""
+    found = full_day()
+    day = notebook_day(found, limited=False)
+    one = next(one for one in found["proposals"] if one["id"] == "HB-RFI")
+    one["evidence"][0]["available_at"] = "2027-02-09T08:30:00Z"
+    if waits:
+        found["inventory"] = [row for row in found["inventory"] if row["obligation"] != "HB-RFI"]
+    register, _ = next_day(
+        DAY,
+        found,
+        prior=day.register(),
+        feedback=[],
+        measure=notebook_pdf().measure,
+        limitations=("Something.",),
+        undated={"HB-RFI": "x"},
+        cutoff=None if until is None else datetime(2027, 2, 9, until, tzinfo=UTC),
+    )
+    assert register.next_day == (("HB-RFI",) if waits else ())
+    saved = [row for row in register.items if row.id == "HB-RFI"]
+    # What is used is marked: the time that the synthesis claims is not kept.
+    assert waits or {row.available_at for row in saved[0].evidence} == {None}
+
+
 @pytest.mark.parametrize(
     "wrong",
     [
@@ -1763,6 +1794,7 @@ def test_r4_the_worker_reads_what_is_of_unknown_arrival(wrong: object) -> None:
             limitations=limitations,
             lanes=made.lanes,
             synthesis_sha256=kept["synthesis"]["receipt"]["sha256"],
+            cutoff=day_times(DAY).cutoff,
         )
 
     read(made.limitations)
@@ -2008,6 +2040,7 @@ def _read_by_the_worker(made: Decision) -> None:
         limitations=made.limitations,
         lanes=made.lanes,
         synthesis_sha256=kept["synthesis"]["receipt"]["sha256"],
+        cutoff=day_times(DAY).cutoff,
     )
 
 
@@ -2064,3 +2097,65 @@ def test_z14_the_owners_own_words_keep_their_time() -> None:
     )
     saved = next(one for one in register.items if one.id == "HB-RFI")
     assert [told.available_at for told in saved.evidence] == [None, BEFORE]
+
+
+def test_page_one_names_what_is_missing_as_far_as_it_fits_and_counts_the_rest() -> None:
+    found = full_day()
+    day = notebook_day(found, limited=True)
+    gaps = [f"Source {n}: {'not current ' * 12}since the sync." for n in range(1, 9)]
+    _, plan = next_day(
+        DAY,
+        found,
+        prior=day.register(),
+        feedback=[],
+        measure=notebook_pdf().measure,
+        limitations=gaps,
+    )
+    text = plan.projection["sections"][0]["blocks"][0]["text"]
+    named = [gap for gap in gaps if gap in text]
+    assert named == gaps[: len(named)] and 3 <= len(named) < 8
+    rest = int(text.rsplit(" more in", 1)[0].rsplit(" ", 1)[1])
+    assert rest >= 8 - len(named)
+    assert len(text) < 1100
+
+
+@pytest.mark.parametrize("away", [False, True])
+@pytest.mark.parametrize("missing", [5, 6, 8, 18])
+def test_a_quiet_day_with_much_missing_still_has_its_page(missing: int, away: bool) -> None:
+    gaps = tuple(
+        f"Source {n}: My PA had not looked since the 2:00 a.m. sync." for n in range(missing)
+    )
+    start = Start(DAY, datetime(2027, 2, 9, 9, tzinfo=UTC), False, gaps)
+    found = full_day()
+    known = [one["id"] for one in found["proposals"]]
+    cutoff = start.cutoff.isoformat()
+    day = notebook_day(found, limited=True, known=known, cutoff=cutoff)
+    for one in day.items:
+        one["review"] = "unchanged"
+    used = {one["lane"] for one in day.items}
+    for lane in ("ENTITY_RELATIONSHIP", "MEETINGS", "CORRESPONDENCE", "PROJECT_CONTROLS"):
+        if away and lane not in used and lane not in day.absent:
+            day.without(lane)
+    day.case["decided_at"] = "2027-02-09T09:50:00Z"
+    made = decide(*day.build(), start)
+    _, plan = next_day(
+        DAY,
+        found,
+        prior=day.register(),
+        feedback=[],
+        measure=notebook_pdf().measure,
+        limitations=made.limitations,
+        absent=[lane for lane, state in made.lanes.items() if state == "ABSENT"],
+        undated=made.undated,
+        set_aside=made.set_aside,
+        cutoff=start.cutoff,
+    )
+    blocks = plan.projection["sections"][0]["blocks"]
+    assert blocks[0]["text"] == f"Not complete: {NOTHING_NEW}"
+    named = next(block["items"] for block in blocks if block["type"] == "list")
+    texts = [block["text"] for block in blocks if block["type"] == "text"]
+    rest = sum(int(text.split()[0]) for text in texts if " more in Coverage" in text)
+    # As many as fit, the most important first, and none is lost.
+    assert len(named) >= 3 and named == list(made.limitations[1 : len(named) + 1])
+    assert len(named) + rest == len(made.limitations) - 1
+    assert str(plan.projection).count(gaps[-1]) >= 1

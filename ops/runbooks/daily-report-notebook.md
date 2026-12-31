@@ -19,7 +19,9 @@ The step admits a day only when every one of these holds; anything else is a **h
 closed reason, and nothing is sent:
 
 * `READY.json` is `schema_version` `1.5`, `delivery_contract_revision` `R06`, of that day, and
-  published between 02:45 and 05:30 New York time. Contract R05 is refused.
+  published between 02:45 and 05:30 New York time. When My PA started
+  the day itself, the cutoff in its `START.json` and 06:45 stand for these two times, here and
+  below (`daily-briefing-start.md`). Contract R05 is refused.
 * The manifest has the exact digest READY names, accounts for all six research lanes, places
   every item, and states a limitation where a lane or the correspondence is not complete.
 * A day with a limitation names its private file, `DAILY_LIMITED_QUALIFICATION.json`

@@ -290,6 +290,19 @@ def test_nothing_in_the_product_composes_the_candidate_or_knows_the_simulation()
             used -= {"my_pa.bootstrap.prep_ownership"}
         if path.name == "unit_of_work.py":  # it offers every repository, and uses none itself
             used -= {"my_pa.infrastructure.persistence.prep_writes"}
+        if path == root / "src" / "my_pa" / "bootstrap" / "daily_start.py":
+            # The briefing's start shares the mail account and the notice inbox, and no more.
+            taken = {
+                (n.module, a.name)
+                for n in ast.walk(tree)
+                if isinstance(n, ast.ImportFrom) and n.module in parts
+                for a in n.names
+            }
+            if taken == {
+                ("my_pa.bootstrap.prep_notebooks", "wake_mail"),
+                ("my_pa.infrastructure.persistence.prep_watch", "SqlNoticeInbox"),
+            }:
+                used -= {module for module, _ in taken}
         if any(name.startswith("tests") for name in names) or (used and path not in own):
             found.append(path.relative_to(root).as_posix())
     assert found == []

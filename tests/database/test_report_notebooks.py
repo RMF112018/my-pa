@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
+import pypdfium2 as pdfium
 import pytest
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +27,8 @@ from my_pa.application.report_notebook_delivery import (
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.contracts.ports import ReportNotebookBinding, ReportNotebookStatus
 from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.reports.content import INLINE_CONTENT_MAX_BYTES, content_of
 from my_pa.domain.reports.creator import CreatorKind, ReportCreator, derive_creator
 from my_pa.domain.reports.daily_brief import (
@@ -44,11 +47,13 @@ from my_pa.domain.reports.daily_brief import (
 from my_pa.domain.reports.daily_brief_markdown import compose
 from my_pa.domain.reports.daily_brief_notebook import PROFILE, layout_sha256
 from my_pa.domain.reports.daily_qualification import RECORD_NAME
+from my_pa.domain.reports.daily_start import START_NAME, Start, start_document
 from my_pa.domain.reports.publication import PublicationRequest, PublicationResult
 from my_pa.domain.reports.revision import ReportPatch, UpdateRequest
 from my_pa.domain.reports.vocabulary import ContentFormat
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
+from my_pa.infrastructure.meeting_notebooks.render import page_texts
 from my_pa.infrastructure.persistence.meeting_notebook_reads import SqlNotebookReadStore
 from my_pa.infrastructure.persistence.tables import (
     meeting_notebook_deliveries,
@@ -80,6 +85,8 @@ class World:
     log: list[Any] = field(default_factory=list)
     folder_id: str = "folder-1"
     first_day: Any = DAY
+    #: When the producer's reports were stored; `None`: an hour after 2:45.
+    stored_at: datetime | None = None
     #: Set, reports above its few bytes are kept there and not in the row.
     large: FilesystemReportContentStore | None = None
 
@@ -128,7 +135,7 @@ class World:
                 principal_id=self.mine,
                 creator=self.creator,
                 idempotency_key=key,
-                recorded_at=day_times(day).cutoff + timedelta(minutes=60),
+                recorded_at=self.stored_at or day_times(day).cutoff + timedelta(minutes=60),
                 correlation_id=issue_identifier(IdKind.CORRELATION),
                 audit_id=issue_identifier(IdKind.AUDIT),
                 content_store=self.large,
@@ -162,6 +169,7 @@ class World:
         change: Callable[[dict[str, Any]], None] = lambda value: None,
         files: dict[str, Any] | None = None,
         ready: bool = True,
+        cutoff: datetime | None = None,
     ) -> None:
         """What the producer leaves: two registers, the report, the files, READY last."""
         value = projection()
@@ -185,7 +193,9 @@ class World:
             title or report_title(DAY), kind, said, data, key=client_intent_id(DAY)
         )
         content = content_of(ContentFormat.MIXED, body=said, data=data)
-        layout = notebook_of(DAY, composed.body, notebook_pdf().measure, limited=True).layout
+        layout = notebook_of(
+            DAY, composed.body, notebook_pdf().measure, limited=True, cutoff=cutoff
+        ).layout
         values: dict[str, Any] = {
             "report": ReportRef(
                 **asdict(_ref(report)),
@@ -197,12 +207,13 @@ class World:
             "preflight": Preflight(PROFILE, layout_sha256(layout), len(layout.pages)),
             "projection_bytes": raw,
             "placed": len(composed.placements),
+            "cutoff": cutoff,
         } | (files or {})
         assert values["report"].content_sha256 == content.decoded_sha256
         ready_bytes, manifest, _ = day_files(f"{DAYS}/{DAY.isoformat()}", **values)
         self.write(f"RUNS/{RUN}/PROJECTION.json", raw)
         self.write(f"RUNS/{RUN}/MANIFEST.json", manifest)
-        self.write(f"RUNS/{RUN}/{RECORD_NAME}", limited_record(LIMITS))
+        self.write(f"RUNS/{RUN}/{RECORD_NAME}", limited_record(LIMITS, cutoff=cutoff))
         if ready:
             self.write("READY.json", ready_bytes)
 
@@ -260,6 +271,88 @@ def test_one_day_one_notebook_read_back_and_never_again(world: World) -> None:
     world.file("DELIVERY.json").unlink()
     world.run()
     assert world.file("DELIVERY.json").read_bytes() == said
+
+
+def _began(world: World, cutoff: datetime, *limits: str) -> None:
+    start = Start(DAY, cutoff, not limits, limits)
+    world.write(START_NAME, canonical(start_document(start, [])))
+
+
+def test_a_day_that_my_pa_started_shows_its_own_cutoff(world: World) -> None:
+    early = CUTOFF + timedelta(minutes=27)
+    world.day(cutoff=early)
+    # Nothing vouches for another cutoff than 2:45 yet.
+    assert world.run().reason == "cutoff_time"
+    _began(world, early)
+    assert world.run(minutes=2).outcome == "delivered"
+    texts = page_texts(pdfium.PdfDocument(world.file(f"NOTEBOOK/{NAME}.pdf").read_bytes())[0])
+    assert any("Information before 3:12 a.m. ET" in one.text for one in texts)
+
+
+def test_a_day_that_was_not_confirmed_is_not_sent_without_saying_so(world: World) -> None:
+    latest = CUTOFF + timedelta(minutes=75)  # 4:00 a.m.
+    world.now = world.stored_at = latest + timedelta(minutes=1)
+    world.day(cutoff=latest, files={"ready_at": latest + timedelta(minutes=70)})
+    _began(world, latest, "E-mail: late.")
+    assert world.run(minutes=80).reason == "start_not_said"
+    _began(world, latest, LIMITS[0])
+    assert world.run(minutes=2).outcome == "delivered"
+
+
+def test_the_end_of_the_day_moves_with_its_start(world: World) -> None:
+    world.day(ready=False)
+    world.now = day_times(DAY).recovery_stops
+    assert world.run().outcome == "idle"
+    # My PA started the day: it ends at 6:45 instead of 5:30 a.m.
+    _began(world, CUTOFF + timedelta(minutes=27))
+    assert world.run().reason == "no_ready"
+    world.now = CUTOFF + timedelta(hours=4)
+    assert world.run().outcome == "idle"
+
+
+def test_a_started_day_is_sent_until_its_own_end_and_not_after_it(world: World) -> None:
+    """5:35 a.m. is after the old end and before the new one; 6:45 is after both."""
+    early = CUTOFF + timedelta(minutes=27)
+    world.day(cutoff=early)
+    _began(world, early)
+    end = CUTOFF + timedelta(hours=4)
+    times = iter([end - timedelta(seconds=1)])
+    service = world.service()
+    service._clock = lambda: next(times, end)
+    run = service.run_due(world.mine)
+    assert (run.outcome, run.reason, world.puts()) == ("held", "recovery_is_over", 0)
+    world.now = day_times(DAY).recovery_stops + timedelta(minutes=5)
+    with world.engine.begin() as link:
+        link.execute(report_notebook_deliveries.delete())
+    assert world.run().outcome == "delivered"
+
+
+def _files_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuses(self: object, path: str, **_: object) -> None:
+        raise FilesRefusal("Path", FilesReason.VERSION_CONFLICT)
+
+    monkeypatch.setattr(FilesystemFileWorkspaceStore, "stat", refuses)
+
+
+def test_an_upload_that_landed_is_confirmed_without_any_private_file(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.day()
+    world.cloud.flag("put_lands_then_fails")
+    assert world.run().outcome == "unconfirmed"
+    with monkeypatch.context() as down:
+        _files_down(down)
+        assert world.run(minutes=3).outcome == "delivered"
+
+
+def test_after_the_hours_nothing_is_held_because_the_files_are_away(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.day(ready=False)
+    world.now = day_times(DAY).recovery_stops + timedelta(hours=3)
+    _files_down(monkeypatch)
+    assert world.run().outcome == "idle"
+    assert world.row() is None
 
 
 def test_the_daily_notebook_is_not_one_of_a_meetings(world: World) -> None:

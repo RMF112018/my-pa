@@ -401,6 +401,7 @@ from my_pa.application.constraint_signals import (
     SignalSweepReport,
 )
 from my_pa.application.daily_cycle import DailyCycleRunner
+from my_pa.application.daily_start import DailyStart
 from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
 from my_pa.application.entity_links import EntityLinkPass
 from my_pa.application.entity_proposal_apply import ConstraintPartyApplyPass
@@ -442,6 +443,7 @@ from my_pa.bootstrap.communications_ingest import (
     ingestion_lifecycle,
     meeting_sync_applier,
 )
+from my_pa.bootstrap.daily_start import DAILY_START_LOCK_KEY, daily_start, tell_somebody
 from my_pa.bootstrap.entity_links import ENTITY_LINKS_LOCK_KEY, entity_link_pass
 from my_pa.bootstrap.entity_proposals import (
     ENTITY_PROPOSAL_APPLY_LOCK_KEY,
@@ -1599,6 +1601,45 @@ def _meeting_notebooks_step(service: MeetingNotebookDelivery, principal_id: str)
     )
 
 
+def _daily_start_disabled(engine: Engine, reason: str) -> None:
+    _log_line({"event": "daily_start.disabled", "reason": reason})
+    with suppress(Exception):  # the log has it in any case
+        tell_somebody(engine)(utc_now().date(), "disabled", None, reason)
+
+
+def daily_start_step(service: DailyStart, principal_id: str) -> IntervalStep:
+    """The start of the daily briefing, every tick, under its own lock; never fails the plane.
+
+    A tick that waits says nothing: the sources are looked at every minute from 3:00 a.m.
+    """
+
+    def run_once() -> bool:
+        try:
+            run = service.run_due(principal_id)
+        except Exception:
+            _log_line({"event": "daily_start.run", "outcome": "run_failed"})
+            return False
+        if run.outcome not in ("idle", "waiting"):
+            _log_line(
+                {
+                    "event": "daily_start.run",
+                    "outcome": run.outcome,
+                    "day": None if run.day is None else run.day.isoformat(),
+                    "stage": None if run.stage is None else run.stage.value,
+                    "reason": run.reason,
+                }
+            )
+        return True
+
+    return IntervalStep(
+        name="daily_start",
+        event="daily_start",
+        lock_key=DAILY_START_LOCK_KEY,
+        interval_seconds=DEFAULT_CYCLE_POLL_SECONDS,
+        run_once=run_once,
+    )
+
+
 def report_notebooks_step(service: ReportNotebookDelivery, principal_id: str) -> IntervalStep:
     """The daily report notebook, every tick, under the notebook lock; never fails the plane.
 
@@ -2144,6 +2185,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
         or settings.report_notebooks_enabled
+        or settings.daily_start_enabled
         or settings.notebook_reads_enabled
         or settings.report_notebook_reads_enabled
         or settings.notebook_append_enabled
@@ -2264,6 +2306,17 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
             if notebooks is not None:
                 steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
+        if settings.daily_start_enabled:
+            # Before the notebook's step, after the ingestion that it looks at.
+            try:
+                begins = daily_start(settings, engine, eager=True)
+            except FileWorkspaceRootError:
+                _daily_start_disabled(engine, "workspace_misconfigured")
+            except ValueError:
+                # The account's own words may hold an address: only this is logged.
+                _daily_start_disabled(engine, "account_refused")
+            else:
+                steps.append(daily_start_step(begins, local_principal().principal_id))
         if settings.report_notebooks_enabled:
             # A composition failure disables this step only, as for the Meetings' notebooks.
             try:

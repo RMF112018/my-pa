@@ -111,6 +111,7 @@ from my_pa.domain.project_documents.quiet_windows import (
     DEFAULT_QUIET_WINDOWS,
     QuietWindows,
 )
+from my_pa.domain.reports.daily_start import Window
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -1147,6 +1148,24 @@ class Settings(StrictModel):
     report_notebooks_days_root: str = (
         "SDCR/30-Features/Strategic Construction Intelligence/EXECUTIVE_BRIEFING/DAYS"
     )
+    #: `MY_PA_DAILY_START_ENABLED`: the step that starts the daily briefing once My PA has
+    #: confirmed its data after the 2:00 a.m. sync. Default off. On, the `cycles` plane writes
+    #: START.json into the day's folder and sends one wake email for each stage, with the
+    #: account of `MY_PA_PREP_WAKE_...`; that feature's own switch need not be on.
+    daily_start_enabled: bool = False
+    #: `MY_PA_DAILY_START_FIRST_DAY`, `YYYY-MM-DD`: no earlier day is started. Required when on.
+    daily_start_first_day: date | None = None
+    #: `MY_PA_DAILY_START_EARLIEST` and `_LATEST`, `HH:MM` in New York: from when on the day may
+    #: start, and when it starts in any case, with what is missing on page 1.
+    daily_start_earliest: str = "03:00"
+    daily_start_latest: str = "04:00"
+    #: `MY_PA_DAILY_START_ATTACHMENTS_ROOT`: the folder of the mail's workspace with one folder
+    #: for each message that has attachments. Empty: attachments are not looked at.
+    daily_start_attachments_root: str = "My PA/Daily Intelligence/communications/attachments"
+    #: `MY_PA_DAILY_START_RESEARCH_ROOT`: the folder with each day's research results.
+    daily_start_research_root: str = (
+        "SDCR/30-Features/Strategic Construction Intelligence/EXECUTIVE_BRIEFING/RESEARCH/DAYS"
+    )
     #: WP-RMNT-1: the notebook reads step, env `MY_PA_NOTEBOOK_READS_ENABLED`.
     #: Default off. On, the `cycles` plane pulls each notebook WP-RMNB delivered
     #: (15 minutes to 7 days after its Meeting ended) through rmapi, and stores a
@@ -2121,6 +2140,41 @@ class Settings(StrictModel):
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_daily_start(self) -> None:
+        """The step that starts the briefing: a first day and clean folders, or no start."""
+        if not self.daily_start_enabled:
+            return
+        if self.daily_start_first_day is None:
+            raise SettingsError("MY_PA_DAILY_START_FIRST_DAY is required when enabled")
+        try:
+            self.daily_start_window()
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_DAILY_START_EARLIEST, _LATEST: {error}") from None
+        for env, path in (
+            ("MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT", self.report_notebooks_days_root),
+            ("MY_PA_DAILY_START_RESEARCH_ROOT", self.daily_start_research_root),
+            # Empty is a choice: attachments are not looked at.
+            ("MY_PA_DAILY_START_ATTACHMENTS_ROOT", self.daily_start_attachments_root or "none"),
+        ):
+            if len(path) > 500 or any(
+                part in ("", ".", "..") or part != part.strip() or not part.isprintable()
+                for part in path.split("/")
+            ):
+                raise SettingsError(f"{env} must be a clean path when enabled")
+        if self.meeting_notebooks_workspace_id not in {
+            workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
+    def daily_start_window(self) -> Window:
+        """`ValueError`: these are no two times at which a day can start."""
+        said = [parse_poll_at(one) for one in (self.daily_start_earliest, self.daily_start_latest)]
+        if [len(one) for one in said] != [1, 1]:
+            raise ValueError("one time of day each, as HH:MM")
+        return Window(said[0][0], said[1][0])
+
     def _check_report_notebooks(self) -> None:
         """The daily report notebook step: everything it needs named, or it does not start."""
         if not self.report_notebooks_enabled:
@@ -2296,15 +2350,18 @@ class Settings(StrictModel):
             )
 
     def _check_prep_wake(self) -> None:
-        if not self.prep_wake_enabled:
+        if not (self.prep_wake_enabled or self.daily_start_enabled):
             return
+        switch = (
+            "MY_PA_PREP_WAKE_ENABLED" if self.prep_wake_enabled else "MY_PA_DAILY_START_ENABLED"
+        )
         for env, value in (
             ("MY_PA_PREP_WAKE_HOST", self.prep_wake_host),
             ("MY_PA_PREP_WAKE_SENDER", self.prep_wake_sender),
             ("MY_PA_PREP_WAKE_RECIPIENT", self.prep_wake_recipient),
         ):
             if not value.strip():
-                raise SettingsError(f"MY_PA_PREP_WAKE_ENABLED needs {env}")
+                raise SettingsError(f"{switch} needs {env}")
         if not self.prep_wake_password_file.startswith("/"):
             raise SettingsError("MY_PA_PREP_WAKE_PASSWORD_FILE must be an absolute path")
         try:
@@ -2702,6 +2759,7 @@ class Settings(StrictModel):
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
         self._check_report_notebooks()
+        self._check_daily_start()
         self._check_notebook_reads()
         self._check_notebook_writes()
         self._check_prep_dispatch_report()

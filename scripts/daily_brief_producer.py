@@ -41,6 +41,11 @@ first. It refuses a register that somebody changed since the day was decided, an
 register that was not saved as `plan` wrote it, and a QA result that is not PASS for this very
 notebook, page by page.
 
+A day that My PA started itself has a `START.json` in its folder. Then
+`qualify`, `plan`, `body` and `ready` take `--start START.json`: its cutoff replaces 2:45 a.m.,
+the later limits move with it, and what My PA could not confirm in the night is the first
+limitation.
+
 No step writes over an earlier file, and none leaves only some of its files.
 
 Exit `0` done, `1` refused or BLOCKED with closed codes, `2` usage.
@@ -108,6 +113,11 @@ from my_pa.domain.reports.daily_qualification import (  # noqa: E402
     Files,
     decide,
 )
+from my_pa.domain.reports.daily_start import (  # noqa: E402
+    Start,
+    check_started,
+    read_start,
+)
 from my_pa.infrastructure.meeting_notebooks.render import (  # noqa: E402
     NotebookPdf,
     locate_fonts,
@@ -135,6 +145,15 @@ def _renderer(args: argparse.Namespace) -> NotebookPdf:
     return NotebookPdf(fonts)
 
 
+def _start(args: argparse.Namespace) -> Start | None:
+    return None if args.start is None else read_start(args.start.read_bytes(), args.day)
+
+
+def _cutoff(args: argparse.Namespace) -> datetime | None:
+    start = _start(args)
+    return None if start is None else start.cutoff
+
+
 def plan(args: argparse.Namespace) -> dict[str, Any]:
     _, decision = _decided(args)
     if decision.disposition is Disposition.BLOCKED:
@@ -149,6 +168,7 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         measure=_renderer(args).measure,
         limitations=decision.limitations,
         absent=[name for name, state in decision.lanes.items() if state == "ABSENT"],
+        cutoff=_cutoff(args),
         undated=decision.undated,
         set_aside=decision.set_aside,
         earlier=None
@@ -202,7 +222,13 @@ def body(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(projection, dict):  # `compose` has refused it already
         raise DailyBriefHold("projection_unreadable")
     renderer = _renderer(args)
-    drawn = notebook_of(args.day, composed.body, renderer.measure, limited=bool(limitations))
+    drawn = notebook_of(
+        args.day,
+        composed.body,
+        renderer.measure,
+        limited=bool(limitations),
+        cutoff=_cutoff(args),
+    )
     placed = len(composed.placements)
     check_notebook(decision, case, projection, composed.texts)
     check_placed(composed, drawn, limitations=limitations, placed=placed)
@@ -322,6 +348,7 @@ def ready(args: argparse.Namespace) -> dict[str, Any]:
             limitations=tuple(facts["limitations"]),
             qualification=None if held is None else FileRef(**held),
             times=facts["times"],
+            cutoff=_cutoff(args),
         )
     except (AttributeError, KeyError, TypeError):
         raise DailyBriefHold("facts_fields") from None
@@ -331,7 +358,10 @@ def ready(args: argparse.Namespace) -> dict[str, Any]:
     said = canonical(
         ready_document(manifest, manifest_ref=FileRef(path, len(data), _sha256(data)), ready_at=now)
     )
-    admitted = admit(said, data, day=args.day, root=args.root, now=now)
+    start = _start(args)
+    admitted = admit(said, data, day=args.day, root=args.root, now=now, times=start and start.times)
+    if start is not None:
+        check_started(start, admitted.limitations)
     _write(args.out, {"MANIFEST.json": data, "READY.json": said})
     return {"status": admitted.status, "late": admitted.late, "manifest_path": path}
 
@@ -341,7 +371,7 @@ def _decided(args: argparse.Namespace) -> tuple[dict[str, Any], Decision]:
     if not isinstance(case, dict) or case.get("operating_date") != args.day.isoformat():
         raise DailyBriefHold("case_of_another_day")
     held = [path.read_bytes() for path in sorted(args.files.rglob("*")) if path.is_file()]
-    return case, decide(case, Files.of(held))
+    return case, decide(case, Files.of(held), _start(args))
 
 
 def qualify(args: argparse.Namespace) -> dict[str, Any]:
@@ -398,8 +428,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--files", type=Path, required=True, help="the files the case names")
     for command in (first, one, two, three, four):
         command.add_argument("day", type=date.fromisoformat)
-    for command in (first, one, two, three, four):
         command.add_argument("--out", type=Path, required=True)
+    for command in (first, one, two, three):
+        command.add_argument("--start", type=Path, help="the day's START.json, if it has one")
     args = parser.parse_args(argv)
     try:
         run = {

@@ -58,6 +58,7 @@ from my_pa.domain.reports.daily_qualification import (
     RECORD_NAME,
     check_record,
 )
+from my_pa.domain.reports.daily_start import Start, read_start, start_document
 from my_pa.domain.reports.vocabulary import ContentFormat
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
 from tests.daily_accountability_fixtures import EXPECTED, full_day
@@ -602,9 +603,11 @@ def _quiet(projection: dict[str, Any]) -> None:
                 block["text"] = "All six lanes were read."
 
 
-@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize(
+    ("limited", "begun"), [(False, ""), (True, ""), (False, "early"), (True, "late")]
+)
 def test_the_kit_alone_makes_the_one_notebook_of_the_day(
-    tmp_path: Path, limited: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, limited: bool, begun: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = Path(__file__).resolve().parents[2] / "scripts" / "build_daily_brief_kit.py"
     spec = importlib.util.spec_from_file_location("kit", script)
@@ -638,7 +641,20 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
     # The synthesis's own gap comes after what the decision says.
     gaps = ("Two attachments were not opened.",) if limited else ()
     day, found = DAY.isoformat(), full_day(gaps=gaps)
-    whole = notebook_day(found, limited=limited)
+    began: list[str] = []
+    cutoff = None
+    if begun:
+        # My PA started the day itself: when all was in, or at 4:00 without its mail.
+        late = begun == "late"
+        cutoff = datetime(2027, 2, 9, 9 if late else 8, 0 if late else 12, tzinfo=UTC)
+        start = Start(DAY, cutoff, not late, ("E-mail: late.",) if late else ())
+        (tmp_path / "START.json").write_bytes(canonical(start_document(start, [])))
+        began = ["--start", "START.json"]
+        # It came after 2:45 and before this day's own cutoff: it is used today.
+        found["proposals"][0]["evidence"][0]["available_at"] = "2027-02-09T07:50:00Z"
+    began_at = cutoff or day_times(DAY).cutoff
+    now = began_at + timedelta(minutes=80)
+    whole = notebook_day(found, limited=limited, cutoff=began_at.isoformat())
     # One that the synthesis left out itself: counted at the end, and no gap.
     aside = {"id": "HB-ASIDE", "title": "An old note", "use": "exclude", "reason": "Old."}
     whole.items.append(whole.items[0] | aside)
@@ -647,12 +663,15 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
     (tmp_path / "files").mkdir()
     for name, data in files.held.items():
         (tmp_path / "files" / name).write_bytes(data)
-    judged = ["--case", "case.json", "--files", "files"]
+    judged = ["--case", "case.json", "--files", "files", *began]
     code, said = run("qualify", day, *judged)
     assert (code, said["refused"]) == (0, [])
     decision = json.loads((out / "DECISION.json").read_bytes())
     limits = decision["limitations"]
-    assert (len(limits), (out / RECORD_NAME).exists()) == ((1, True) if limited else (0, False))
+    assert (len(limits), (out / RECORD_NAME).exists()) == (
+        (1 + (begun == "late"), True) if limited else (0, False)
+    )
+    assert (limits[:1] == ["E-mail: late."]) == (begun == "late")
 
     # The day's plan: the synthesis's findings on yesterday's register.
     (tmp_path / "found.json").write_text(json.dumps(found))
@@ -671,6 +690,7 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
         feedback=[],
         measure=notebook_pdf().measure,
         limitations=limits,
+        cutoff=cutoff,
         absent=["DOCUMENTS"] if limited else [],
         set_aside=1,
     )
@@ -679,7 +699,7 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
     assert len(json.loads((out / "PLAN.json").read_bytes())["numbers"]) == len(EXPECTED)
     first = planned["sections"][0]["blocks"][0]["text"]
     assert first == (
-        f"Not complete: {limits[0]} 1 more in Coverage and qualifications."
+        f"Not complete: {' '.join(limits)} Two attachments were not opened."
         if limited
         else "Checked: all six research lanes, complete."
     )
@@ -721,7 +741,16 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
 
     asked = ["body", day, "--projection", "out/PROJECTION.json", "--plan", "out/PLAN.json"]
     code, said = run(*asked, *judged)
-    drawn = _draw(planned, limited=limited).layout
+    drawn = notebook_of(
+        DAY,
+        compose(planned, day=DAY).body,
+        notebook_pdf().measure,
+        limited=limited,
+        cutoff=cutoff,
+    ).layout
+    texts = " ".join(op.text for op in drawn.pages[0].operations if hasattr(op, "text"))
+    until = {"early": "3:12", "late": "4:00"}.get(begun, "2:45")
+    assert f"Information before {until} a.m. ET" in texts
     assert (code, said["pages"]) == (0, len(drawn.pages))
     assert (out / "BODY.md").read_text() == compose(planned, day=DAY).body
     preflight = json.loads((out / "PREFLIGHT.json").read_bytes())
@@ -784,7 +813,7 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
     }
     asked = ["ready", day, "--facts", "facts.json", "--preflight", "out/PREFLIGHT.json"]
     asked += ["--qa", "qa.json"]
-    asked += ["--root", ROOT, "--now", NOW.isoformat()]
+    asked += ["--root", ROOT, "--now", now.isoformat(), *began]
 
     def made_ready(**changes: Any) -> tuple[int, dict[str, Any]]:  # noqa: ANN401
         (tmp_path / "facts.json").write_text(json.dumps(facts | changes))
@@ -818,9 +847,22 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
     part = asdict(file_ref(ROOT, "QA.json", short))
     assert made_ready(qa=part) == (1, {"refused": "qa_of_another_notebook"})
     (tmp_path / "qa.json").write_bytes(looked)
+    if begun:
+        # The day's own file asks for its own words.
+        other_start = Start(DAY, datetime(2027, 2, 9, 9, tzinfo=UTC), False, ("The calendar: x.",))
+        if begun == "late":
+            (tmp_path / "OTHER.json").write_bytes(canonical(start_document(other_start, [])))
+            real, asked[-1] = asked[-1], "OTHER.json"
+            assert made_ready() == (1, {"refused": "start_not_said"})
+            asked[-1] = real
     assert made_ready() == (0, {"status": status, "late": False, "manifest_path": path})
     ready, data = (out / "READY.json").read_bytes(), (out / "MANIFEST.json").read_bytes()
-    admitted = admit(ready, data, day=DAY, root=ROOT, now=NOW)
+    began_ = read_start((tmp_path / "START.json").read_bytes(), DAY) if begun else None
+    times = began_ and began_.times
+    admitted = admit(ready, data, day=DAY, root=ROOT, now=now, times=times)
+    if begun:
+        with pytest.raises(DailyBriefHold, match="cutoff_time"):
+            admit(ready, data, day=DAY, root=ROOT, now=now)
     assert admitted.status == status
     if limited:
         for name, stand_in in (("OVERLAY_SHA256", OVERLAY), ("AMENDMENT_SHA256", AMENDMENT)):
@@ -833,4 +875,5 @@ def test_the_kit_alone_makes_the_one_notebook_of_the_day(
             limitations=admitted.limitations,
             lanes=admitted.lanes,
             synthesis_sha256=admitted.synthesis.sha256,
+            cutoff=admitted.cutoff,
         )

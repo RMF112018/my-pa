@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import create_engine
 
 from my_pa.application import daily_start
+from my_pa.application.daily_calendar import CalendarSyncs
 from my_pa.application.daily_open_work import Folder
 from my_pa.application.daily_start import DailyStart, DailyStartRun
 from my_pa.application.prep_wake import WakeDesk
@@ -76,6 +77,8 @@ def test_it_is_off_by_default_and_does_not_need_the_preparation_s_switch() -> No
         ("DAILY_START_WITHOUT", "calendars"),
         ("DAILY_START_ATTACHMENTS_ROOT", "../elsewhere"),
         ("DAILY_START_RESEARCH_ROOT", "/srv/research"),
+        ("DAILY_START_CALENDAR_ROOT", ""),
+        ("DAILY_START_CALENDAR_ROOT", "../syncs"),
         ("REPORT_NOTEBOOKS_DAYS_ROOT", "a/../b"),
         ("MEETING_NOTEBOOKS_WORKSPACE_ID", "elsewhere"),
         ("PREP_WAKE_HOST", None),
@@ -289,3 +292,30 @@ def test_the_step_knows_what_the_owner_leaves_out() -> None:
     engine = create_engine("postgresql+psycopg://nobody@db.invalid/x")
     step = composition.daily_start(_settings(DAILY_START_WITHOUT="calendar"), engine)
     assert step._settings.without == {"calendar"}
+    # The record is looked for where the text for ChatLLM puts it.
+    asked = step._calendar
+    assert isinstance(asked, CalendarSyncs)
+    assert asked._folder == Folder("mcp", "My PA/Daily Intelligence/calendar-sync")
+
+
+@pytest.mark.parametrize("without", ["", "calendar"])
+def test_one_record_can_be_tried_at_any_hour_before_the_switch_on(
+    without: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Sunday, 3 p.m.
+    now = datetime(2027, 2, 7, 20, tzinfo=UTC)
+    good = SourceState("calendar", now, through=now, covers=("2027-02-07", "2027-02-14"))
+    bad = SourceState("calendar", now, through=now, problem="partial")
+    monkeypatch.setattr(
+        composition, "load_settings", lambda: _settings(DAILY_START_WITHOUT=without)
+    )
+    monkeypatch.setattr(composition, "utc_now", lambda: now)
+    for found, code, said in (
+        (good, 0, "good"),
+        (bad, 1, "The calendar: the last sync was not complete."),
+    ):
+        monkeypatch.setattr(CalendarSyncs, "__call__", lambda *_, found=found: found)
+        assert composition.main(["calendar"]) == code
+        out = json.loads(capsys.readouterr().out)
+        assert (out["day"], out["calendar"]) == ("2027-02-07", said)
+        assert (out["ended"] is None) == bool(code)

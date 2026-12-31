@@ -167,6 +167,10 @@ class SourceState:
     #: calendar `through` is then when the last new meeting was entered, and `completed` whether
     #: that could be read.
     excluded: bool = False
+    #: Calendar: why the sync's last record of this night does not show it current; and the
+    #: first and last day that a good one covers.
+    problem: str | None = None
+    covers: tuple[str, str] | None = None
 
 
 #: What the owner may let a day be confirmed without. Never the mail.
@@ -190,6 +194,17 @@ _OPEN: Final = {
     ),
     "handwriting": ("Handwriting", "notebook was", "notebooks were", "not yet read"),
     "work": ("My PA's own work", "job was", "jobs were", "not finished"),
+}
+
+
+#: What is wrong with the calendar sync's last record of the night (`daily_calendar_sync`).
+_SYNC_PROBLEMS: Final = {
+    "none": "no record of a sync of this night was received",
+    "unreadable": "the record of the last sync could not be read",
+    "times": "the times in the last sync's record are not of this night",
+    "partial": "the last sync was not complete",
+    "days": "the last sync did not cover this day",
+    "empty": "the last sync read no meeting at all",
 }
 
 
@@ -218,6 +233,8 @@ def unmet(source: SourceState, day: date) -> str | None:
         return f"{name}: {many} refused or too large and not used."
     if source.waiting:
         return f"{name}: an update was received and not yet applied."
+    if source.problem is not None:
+        return f"{name}: {_SYNC_PROBLEMS[source.problem]}."
     if source.family == "mail" and (
         source.through is None or source.through < sync - CAPTURE_SLACK
     ):
@@ -241,8 +258,21 @@ def _missing(day: date, sources: Sequence[SourceState]) -> list[str]:
     return none + [text for one in sources if (text := unmet(one, day)) is not None]
 
 
+def _said_at(moment: datetime) -> str:
+    at = moment.astimezone(ZONE)
+    half = "a.m." if at.hour < 12 else "p.m."
+    return f"{at:%B} {at.day}, {at.year} at {at.hour % 12 or 12}:{at:%M} {half}"
+
+
 def _note(source: SourceState) -> str:
-    """What stands instead of a check, for the notebook's coverage."""
+    """For the notebook's coverage: what stands instead of a check, or how far one reached."""
+    if source.covers is not None and source.through is not None:
+        first, last = (date.fromisoformat(one) for one in source.covers)
+        begins = f"{first:%B} {first.day}" + (f", {first.year}" * (first.year != last.year))
+        return (
+            f"The calendar was last synced on {_said_at(source.through)}, "
+            f"for {begins} to {last:%B} {last.day}, {last.year}."
+        )
     if source.family != "calendar":
         return f"{_NAMES[source.family]} were not checked: My PA receives none."
     said = "The calendar was not checked: meetings are as entered in My PA."
@@ -250,10 +280,7 @@ def _note(source: SourceState) -> str:
         return f"{said} When the last new one was entered could not be read."
     if source.through is None:
         return f"{said} None has been entered."
-    at = source.through.astimezone(ZONE)
-    half = "a.m." if at.hour < 12 else "p.m."
-    clock = f"{at.hour % 12 or 12}:{at:%M} {half}"
-    return f"{said} The last new one was entered on {at:%B} {at.day} at {clock}"
+    return f"{said} The last new one was entered on {_said_at(source.through)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +340,7 @@ def decide_start(
         return None
     latest = _at(day, window.latest)
     left = _missing(day, sources)
-    notes = tuple(_note(one) for one in sources if one.excluded)
+    notes = tuple(_note(one) for one in sources if one.excluded or one.covers)
     if now < latest:
         if left or not clear_before:
             return None

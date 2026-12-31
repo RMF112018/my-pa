@@ -320,7 +320,7 @@ def test_only_an_operating_day_can_end_without_a_notebook() -> None:
 NO_CALENDAR = SourceState("calendar", None, through=SYNC - timedelta(hours=18), excluded=True)
 NOT_CHECKED = (
     "The calendar was not checked: meetings are as entered in My PA. "
-    "The last new one was entered on February 8 at 8:00 a.m."
+    "The last new one was entered on February 8, 2027 at 8:00 a.m."
 )
 
 

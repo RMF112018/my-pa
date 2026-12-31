@@ -1159,6 +1159,8 @@ class Settings(StrictModel):
     #: start, and when it starts in any case, with what is missing on page 1.
     daily_start_earliest: str = "03:00"
     daily_start_latest: str = "04:00"
+    #: `MY_PA_DAILY_START_CALENDAR_ROOT`: where each calendar sync leaves its record.
+    daily_start_calendar_root: str = "My PA/Daily Intelligence/calendar-sync"
     #: `MY_PA_DAILY_START_WITHOUT`, comma-separated, of `calendar` and `measures`: a day may be
     #: confirmed although My PA has no source for it; the notebook says that it was not checked.
     #: A source that is there is checked in any case.
@@ -2159,6 +2161,7 @@ class Settings(StrictModel):
         for env, path in (
             ("MY_PA_REPORT_NOTEBOOKS_DAYS_ROOT", self.report_notebooks_days_root),
             ("MY_PA_DAILY_START_RESEARCH_ROOT", self.daily_start_research_root),
+            ("MY_PA_DAILY_START_CALENDAR_ROOT", self.daily_start_calendar_root),
             # Empty is a choice: attachments are not looked at.
             ("MY_PA_DAILY_START_ATTACHMENTS_ROOT", self.daily_start_attachments_root or "none"),
         ):

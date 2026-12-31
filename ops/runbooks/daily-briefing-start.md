@@ -16,7 +16,7 @@ From 3:00 a.m. on an operating day, every minute, from My PA's own records.
 | --- | --- |
 | All three below | A look that started after 2:00 a.m. ended `completed`, no file was still arriving, and none that came since the previous operating day's sync was too large or stands refused at its path |
 | E-mail | Also, each mailbox for itself: covered without a gap from the previous operating day's sync to 2:00 a.m. (10 minutes of slack for the capture), counting only batches proven to be stored |
-| Calendar | Also: the newest update was made after midnight, in New York, and every update is applied |
+| Calendar | My PA has no source for it: the last record of this night's sync is good (section 1a). With a source of its own, also: the newest update was made after midnight, in New York, and every update is applied |
 | Project reports | Nothing more: they come when their sender makes them, so their age is only recorded |
 
 | Work | Done when |
@@ -65,6 +65,83 @@ minutes before the end) a day whose research was not asked is not begun any more
 no `START.json` is made, and it is told (section 3a).
 
 A day without a `START.json` keeps 2:45, 3:25, 4:15 and 5:30.
+
+## 1a. The record of the calendar sync
+
+ChatLLM reads Outlook and enters the meetings in My PA. My PA cannot see whether it ran, so after
+**every** run, also one that changed nothing, it leaves one small file (`files.write_text`, which it
+may use already; no new right). Workspace: the notebooks' one. Folder:
+`MY_PA_DAILY_START_CALENDAR_ROOT`.
+
+**Step for the install:** a file write makes no parent folder. Before the first record, on the NAS,
+make the folder under the workspace's root with owner 10001 (`sudo install -d -o 10001 ...`), and
+check it with `files.list`.
+
+The start takes the **last** record that came after midnight, New York. When it came is the file's
+change time on My PA's own disk, never what the record says. (No client can choose that time, but
+renaming a file moves it to that moment; so the record's own times must be of this night as well.)
+The notebook gives the time when the sync ended, which can be earlier. It is good only when all of this holds;
+otherwise the start waits until 4:00, and page 1 names the reason:
+
+| Page 1 says | When |
+| --- | --- |
+| no record of a sync of this night was received | No file of this day came after midnight. The hourly runs of the day before never count |
+| the record of the last sync could not be read | Not exactly these fields, or no JSON |
+| the times in the last sync's record are not of this night | Begun before midnight, in a wrong order, or more than 5 minutes after My PA received it |
+| the last sync was not complete | `complete` is false, or something `failed` |
+| the last sync did not cover this day | The day is not between `first_day` and `last_day` |
+| the last sync read no meeting at all | `read` is 0: more likely a lost login than an empty calendar |
+
+A good one lets the day be `CONFIRMED`, and the coverage says when the calendar was last synced and
+for which days. **The record is ChatLLM's claim.** It does not prove that each meeting is right, and
+My PA does not compare the meetings with Outlook. `MY_PA_DAILY_START_WITHOUT=calendar` is the way
+back: the record is then not asked.
+
+A run is needed after midnight and well before 4:00 on every operating day, for this day and the next
+7: 2:30 a.m. New York. A run of that night for this day alone also counts for this day; a run of the
+day before never does, whatever it covers.
+
+The records stay: nobody has to remove them, and My PA never does. Only this day's names are looked
+at; with 20,000 files, some five years, one look took 0.1 seconds. Who tidies up may move old months
+away, never this day's.
+
+The text for the ChatLLM task (`tests/unit/test_daily_calendar.py` reads its example):
+
+<!-- calendar-sync-text -->
+```text
+AFTER EVERY RUN: LEAVE ONE RECORD IN MY PA
+
+Do this as the last step of every calendar sync run, also when nothing changed, and also when
+the run failed or stopped early. One run, one record.
+
+Call My PA's files.write_text once, with:
+- workspace_id: mcp
+- path: My PA/Daily Intelligence/calendar-sync/SYNC-<date>-<time>.json
+  <date> and <time> are the New York date and time at the end of the run, as YYYY-MM-DD and HHMMSS.
+- text: only the JSON below, with this run's own values. No code marks, no other words.
+Do not send expected_version or append_to_version. Never change or delete an earlier record.
+If the answer is "exists", use the time one second later.
+
+Example, for the path My PA/Daily Intelligence/calendar-sync/SYNC-2027-01-05-023412.json:
+{"schema":"tbr-calendar-sync/1.0","started_at":"2027-01-05T07:30:05Z","finished_at":"2027-01-05T07:34:12Z","first_day":"2027-01-05","last_day":"2027-01-12","read":23,"added":2,"changed":1,"cancelled":0,"failed":0,"complete":true}
+
+The values:
+- started_at, finished_at: when this run began and ended, in UTC, with Z at the end. Take them from
+  the clock; do not work them out yourself. 2:30 a.m. in New York is 07:30 UTC in winter and
+  06:30 UTC in summer. Real times, never planned ones, and never those of the example.
+- first_day, last_day: the first and the last day whose Outlook events this run read completely,
+  as New York dates. If it read none: both are the New York date of the run, and complete is false.
+- read: how many Outlook events it read for these days.
+- added, changed, cancelled: how many meetings it saved in My PA in each way. 0 when none.
+- failed: how many events it could not read, or could not save in My PA. 0 when none.
+- complete: true only if every event of these days was read and every needed change was saved in
+  My PA. In every other case, or when you are not sure: false.
+
+Never put a title, a name, a place, an address or any other content of a meeting in the record.
+Never write a record for a run that did not take place, and never guess a number.
+If My PA refuses the record, or you cannot save it: report the refusal in your answer. Do not make
+a folder, and never save the record at another place.
+```
 
 ## 2. The wakes
 
@@ -125,6 +202,7 @@ Somebody has to look: the inbox tells nobody by itself. When the database is awa
 | `MY_PA_DAILY_START_ENABLED` | `false` | The step |
 | `MY_PA_DAILY_START_FIRST_DAY` | unset | No earlier day is started; required when on |
 | `MY_PA_DAILY_START_EARLIEST` | `03:00` | From when on the day may start (New York) |
+| `MY_PA_DAILY_START_CALENDAR_ROOT` | `My PA/Daily Intelligence/calendar-sync` | Where each calendar sync leaves its record, in the notebooks' workspace |
 | `MY_PA_DAILY_START_WITHOUT` | empty | `calendar`, `measures` or both, with a comma: the owner's choice what a day may be confirmed without (section 1) |
 | `MY_PA_DAILY_START_LATEST` | `04:00` | When it starts in any case; at most `05:00` |
 | `MY_PA_DAILY_START_ATTACHMENTS_ROOT` | `My PA/Daily Intelligence/communications/attachments` | One folder for each message with attachments, in the notebooks' workspace. Empty: not asked |
@@ -143,9 +221,18 @@ The plane logs `daily_start.run` when something happened: `started`, `offered`, 
      The weekend's mail has no gap, so a Monday can be confirmed.
    - Project reports: the poll at 3:30 has them in use at 3:31 to 3:33. A normal night can so be
      confirmed at about 3:35, if My PA's other work is done by then.
-   - Calendar: My PA has no source for it. Meetings are entered at irregular hours. Decided
-     on 2026-12-31: the briefing uses the meetings as entered and says when the last new one was entered,
-     so `MY_PA_DAILY_START_WITHOUT=calendar` at the switch-on.
+   - Calendar: ChatLLM enters the meetings; at that time it left no record. Before the switch-on:
+     make the folder of section 1a, put the text into the ChatLLM task, add a weekday run at
+     2:30 a.m., and test one record:
+
+     ```text
+     python -m my_pa.bootstrap.daily_start calendar
+     ```
+
+     It judges the last record of the present New York day, at any hour, on any day, and also while
+     `MY_PA_DAILY_START_WITHOUT=calendar` stands: `good`, or the reason. It writes and sends nothing.
+     Only then take `calendar` out of that setting. Until then the notebook says that the calendar
+     was not checked, and when the last new meeting was entered.
    - On December 22 nothing came in before 9:27. That would have been a start at 4:00.
    - A file that misses its slot waits for the next one: noon for the mail, the next night for the
      reports. Slots before 4:00 catch it: 3:15 and 3:45 for the mail, 3:45 for the

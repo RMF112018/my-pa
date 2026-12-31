@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,8 @@ from my_pa.contracts.ports import (
     IngestSourceRecord,
     MeetingSyncPublicationRecord,
 )
+from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
 from my_pa.domain.reports.daily_brief import DailyBriefHold
 from my_pa.domain.reports.daily_start import SourceState, Stage, results_of, roles_of, taken_name
@@ -90,6 +93,8 @@ class Night:
     #: Most of these nights have the mail alone.
     without: frozenset[str] = frozenset({"calendar", "measures"})
     entered: datetime | None = None
+    #: The night's last sync record, when somebody asks for it.
+    calendar: Callable[[date, datetime], SourceState] | None = None
     told: list[tuple[str, str | None, str | None]] = field(default_factory=list)
 
     def tell(self, day: date, what: str, stage: str | None, reason: str | None) -> None:
@@ -110,6 +115,7 @@ class Night:
             clock=lambda: self.now,
             tell=self.tell,
             last_meeting_entry=lambda: self.entered,
+            calendar=self.calendar,
         )
 
     def tick(self, minutes: float = 0) -> DailyStartRun:
@@ -808,7 +814,7 @@ def test_left_out_by_the_owner_it_is_a_note_with_the_last_entry(night: Night) ->
     assert (said["state"], said["limitations"]) == ("CONFIRMED", [])
     assert said["notes"] == [
         "The calendar was not checked: meetings are as entered in My PA. "
-        "The last new one was entered on February 8 at 8:00 a.m.",
+        "The last new one was entered on February 8, 2027 at 8:00 a.m.",
         "The project reports were not checked: My PA receives none.",
     ]
 
@@ -832,3 +838,78 @@ def test_a_source_that_is_there_is_checked_though_a_day_may_do_without(night: Ni
     assert _late(night) == [
         "The calendar: My PA had not looked for new files since the 2:00 a.m. sync."
     ]
+
+
+def _synced(day: date, now: datetime) -> SourceState:
+    covers = ("2027-02-09", "2027-02-16")
+    return SourceState("calendar", now, through=SYNC + timedelta(minutes=34), covers=covers)
+
+
+def test_a_good_record_of_the_calendar_sync_confirms_the_day_and_is_said(night: Night) -> None:
+    _mail(night)
+    night.without, night.calendar = frozenset({"measures"}), _synced
+    night.begin()
+    said = night.file("START.json")
+    assert (said["state"], said["limitations"]) == ("CONFIRMED", [])
+    assert said["notes"][0] == (
+        "The calendar was last synced on February 9, 2027 at 2:34 a.m., "
+        "for February 9 to February 16, 2027."
+    )
+    assert len(said["notes"]) == 2
+
+
+def test_a_record_that_broke_in_the_last_moment_holds_the_day(night: Night) -> None:
+    """Good at both looks, and a later run broke off while the rest was read."""
+    asked: list[datetime] = []
+
+    def calendar(day: date, now: datetime) -> SourceState:
+        asked.append(now)
+        if len(asked) == 3:
+            return SourceState("calendar", now, problem="partial")
+        return _synced(day, now)
+
+    _mail(night)
+    night.without, night.calendar = frozenset({"measures"}), calendar
+    assert night.tick().reason is None
+    assert night.tick(1) == DailyStartRun("waiting", DAY, reason="calendar")
+    assert night.file("START.json") is None
+    # Two good looks in a row are needed again.
+    assert [night.tick(1).outcome, night.tick(1).outcome] == ["waiting", "started"]
+
+
+def test_a_calendar_source_of_its_own_goes_before_the_record(night: Night) -> None:
+    def never(day: date, now: datetime) -> SourceState:
+        raise AssertionError("asked")
+
+    _mail(night)
+    night.without, night.calendar = frozenset({"measures"}), never
+    source = night.source(IngestConsumer.MEETING_SYNC_V1, "calendar")
+    night.poll(source, SYNC + timedelta(minutes=3), made=SYNC - timedelta(days=1))
+    night.applied()
+    assert _late(night) == ["The calendar: no update of this night was received."]
+
+
+def test_without_a_good_record_the_day_starts_late_and_says_why(night: Night) -> None:
+    _mail(night)
+    night.without = frozenset({"measures"})
+    night.calendar = lambda _day, now: SourceState("calendar", now, problem="partial")
+    assert _late(night) == ["The calendar: the last sync was not complete."]
+
+
+def test_a_sync_folder_that_is_away_never_keeps_the_day_from_starting(night: Night) -> None:
+    def fails(day: date, now: datetime) -> SourceState:
+        raise FilesRefusal("Path", FilesReason.VERSION_CONFLICT)
+
+    _mail(night)
+    night.without, night.calendar = frozenset({"measures"}), fails
+    assert _late(night) == ["The calendar: My PA could not look whether anything is missing."]
+
+
+def test_left_out_by_the_owner_the_record_is_not_asked(night: Night) -> None:
+    def never(day: date, now: datetime) -> SourceState:
+        raise AssertionError("asked")
+
+    _mail(night)
+    night.calendar = never
+    night.begin()
+    assert "was not checked" in night.file("START.json")["notes"][0]

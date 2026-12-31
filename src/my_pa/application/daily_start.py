@@ -140,6 +140,7 @@ class DailyStart:
         code: Callable[[], str] = lambda: secrets.token_urlsafe(24),
         tell: Tell = lambda day, what, stage, reason: None,
         last_meeting_entry: Callable[[], datetime | None] = lambda: None,
+        calendar: Callable[[date, datetime], SourceState] | None = None,
     ) -> None:
         if set(senders) != set(Stage):
             raise ValueError("every stage has a sender of its own")
@@ -152,6 +153,7 @@ class DailyStart:
         self._code = code
         self._tell = tell
         self._last_meeting_entry = last_meeting_entry
+        self._calendar = calendar
         self._told: set[tuple[date, str, str | None, str | None]] = set()
         #: When this process last gave a stage's message to its sender.
         self._asked: dict[tuple[date, Stage], datetime] = {}
@@ -229,6 +231,9 @@ class DailyStart:
         if start is None:
             left = [one.family for one in sources if unmet(one, day) is not None]
             return DailyStartRun("waiting", day, reason=",".join(left) or None)
+        if start.confirmed and self._broken_since(sources, day):
+            self._clear = None
+            return DailyStartRun("waiting", day, reason="calendar")
         self._files.keep(self._day_path(day, START_NAME), canonical(start_document(start, sources)))
         # The message goes to its sender at once: what comes now is after the cutoff anyway.
         self._wake(start, self._clock())
@@ -255,6 +260,8 @@ class DailyStart:
                 one = SourceState(family, None, completed=False)
             if one is None and family in self._settings.without:
                 one = self._instead(family)
+            elif one is None and family == "calendar" and self._calendar is not None:
+                one = self._synced(self._calendar, day)
             # Without either, the day is not confirmed: nobody could look.
             if one is not None:
                 found.append(one)
@@ -263,6 +270,19 @@ class DailyStart:
         except Exception:
             pending = (SourceState("work", None, completed=False),)
         return (*found, *pending)
+
+    def _broken_since(self, sources: Sequence[SourceState], day: date) -> bool:
+        """The calendar's record once more, right before the start is written: the other sources
+        took their time to read, and a later run may have broken off meanwhile."""
+        if self._calendar is None or not any(one.covers for one in sources):
+            return False
+        return unmet(self._synced(self._calendar, day), day) is not None
+
+    def _synced(self, calendar: Callable[[date, datetime], SourceState], day: date) -> SourceState:
+        try:
+            return calendar(day, self._clock())
+        except Exception:
+            return SourceState("calendar", None, completed=False)
 
     def _instead(self, family: str) -> SourceState:
         if family != "calendar":

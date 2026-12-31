@@ -2,12 +2,15 @@
 
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.daily_start check
+PYTHONPATH=src python -m my_pa.bootstrap.daily_start calendar
 ```
 
 An operator command, not a capability. `check` prints what My PA's own records say of the
 sources and of its unfinished work now, and whether the day would be confirmed: only between
 the two times of the start (3:00 to 4:00 a.m.) can it be. It writes no file and sends nothing;
-no command does. Exit `0` confirmed, `1` not (yet), `2` usage.
+no command does. `calendar` judges only the last record of the calendar sync of this New York day,
+at any hour and also while the owner lets days be confirmed without the calendar. Exit `0`
+confirmed (or a good record), `1` not (yet), `2` usage.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from typing import Final
 
 from sqlalchemy import Engine
 
+from my_pa.application.daily_calendar import CalendarSyncs
 from my_pa.application.daily_open_work import Folder, OpenWork
 from my_pa.application.daily_start import DailyStart, DailyStartSettings, Tell, WakeSender
 from my_pa.application.day_files import DayFiles
@@ -84,6 +88,7 @@ def daily_start(
         clock=clock,
         tell=tell_somebody(engine, clock),
         last_meeting_entry=SqlOpenWork(engine, local_principal().principal_id).last_meeting_entry,
+        calendar=_calendar(settings, stores),
     )
 
 
@@ -106,6 +111,13 @@ def tell_somebody(engine: Engine, clock: Callable[[], datetime] = utc_now) -> Te
         )
 
     return tell
+
+
+def _calendar(settings: Settings, stores: Callable[[str], FileWorkspaceStore]) -> CalendarSyncs:
+    root = settings.daily_start_calendar_root
+    return CalendarSyncs(
+        stores=stores, folder=Folder(settings.meeting_notebooks_workspace_id, root)
+    )
 
 
 def _pending(
@@ -146,12 +158,33 @@ class _Nobody:
         return {}
 
 
+def _said_of_the_calendar(settings: Settings, engine: Engine) -> int:
+    """Before the switch-on: is what the sync leaves a record that the start would take?"""
+    now = utc_now()
+    day = now.astimezone(ZONE).date()
+    found = _calendar(settings, ingest_workspace_stores(settings, engine))(day, now)
+    wrong = unmet(found, day)
+    said = {
+        "day": day.isoformat(),
+        "calendar": "good" if wrong is None else wrong,
+        "ended": found.through if wrong is None else None,
+        "covers": found.covers,
+    }
+    print(json.dumps(said, sort_keys=True, default=str), flush=True)
+    return 0 if wrong is None else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="daily_start", description=(__doc__ or "").split("\n")[0])
-    parser.add_argument("command", choices=("check",))
-    parser.parse_args(argv)
+    parser.add_argument("command", choices=("check", "calendar"))
+    command = parser.parse_args(argv).command
     settings = load_settings()
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
+    if command == "calendar":
+        try:
+            return _said_of_the_calendar(settings, engine)
+        finally:
+            engine.dispose()
     try:
         service = daily_start(settings, engine, senders={stage: _Nobody() for stage in Stage})
         now = utc_now()

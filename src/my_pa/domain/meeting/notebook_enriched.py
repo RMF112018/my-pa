@@ -308,13 +308,21 @@ def _checked_lines(body: str) -> list[str]:
         # As in every notebook: page 1 has no source tags, and the detail keeps their labels.
         # A tag may hold a `|`, so this comes before the tables are read.
         plain = on_page_one or line.startswith("## ")
+        tagless = nb.strip_source_tags(line).strip()
         line = (nb.without_sources if plain else nb.readable_source_tags)(line).rstrip()
+        if on_page_one and not line.strip(" .;,") and _is_topic(lines):
+            line = tagless  # all that the topic says: a topic without words would cost the notebook
         if line.strip(" >") in ("", "-", "*", "+"):  # an empty quote line, or only a tag
             line = ""
         if _TAG.search(_CODE_SPAN.sub("", line)):
             _hold("html")
         lines.append(line)
     return lines
+
+
+def _is_topic(lines: Sequence[str]) -> bool:
+    """Whether the last line with text is the name of a topic."""
+    return next((line for line in reversed(lines) if line.strip()), "").startswith("### ")
 
 
 def _topics(lines: Sequence[str], at: int, most: int) -> tuple[list[Topic], int]:

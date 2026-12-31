@@ -143,9 +143,10 @@ kind is neither citable nor internal-only.
   it hands in. **The link to the record is then lost for good**: My PA does not look for the record
   behind such a sentence, because two mails can have the same one. The text itself reads well, and
   page 1 of a notebook drops such a sentence where it can be told from the text: in brackets, after
-  "Source:", or at the end of an item that says something before it. Only the ones with a date in
-  their form are known (emails, meetings, transcripts, preps, handwritten notes). A heading is never
-  touched. A subject has no sign at its end, so an email whose subject holds a colon, a semicolon, a
+  "Source:", or at the end of an item, behind the full stop, bracket, comma, semicolon or dash that
+  ends what the item says. "Answer Email from ..." stays whole, also with a colon. Only the ones with
+  a date in their form are known (emails, meetings, transcripts, preps, handwritten notes). A heading
+  is never touched, and the text of a key topic that is nothing but a citation stays. A subject has no sign at its end, so an email whose subject holds a colon, a semicolon, a
   comma or a dash (after "RE:" or "FW:") stays: a line too much is better than a fact lost. Tags that
   they copy from older texts still work and get a warning.
 

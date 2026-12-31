@@ -44,9 +44,8 @@ const OLD_KINDS: Readonly<Record<string, string>> = {
   notebook: "Handwritten notes", memory: "Relationship note", standup_list: "Standup list",
 };
 
-const OF_MEETINGS: Readonly<Record<string, string>> = {
-  notes: "Notes from", transcript: "Transcript of", prep: "Prep for",
-};
+/** What stood in the old words for a field without a value. */
+const UNSAID: ReadonlySet<string> = new Set(["", "unknown"]);
 
 /** `at 9:14 AM on 12/30/2026` for the old `12/30/26` and `09:14`; `null` when it is no date. */
 function moment(day: string | undefined, time: string | undefined): string | null {
@@ -59,17 +58,45 @@ function moment(day: string | undefined, time: string | undefined): string | nul
   return `at ${hour % 12 || 12}:${clock[2]} ${hour < 12 ? "AM" : "PM"} ${on}`;
 }
 
-/** Old words in the new form, or `null` when a name with a "_" leaves a doubt. */
+/**
+ * The old forms and their new words: `0` is the first field, `1d` the second as a day, `1t` as a day
+ * with the time that may follow. The number of fields is that of the highest one.
+ */
+const FORMS: Readonly<Record<string, string>> = {
+  email: "Email from {1} {2t} with subject {0}",
+  notes: "Notes from the meeting {0} {1t}",
+  transcript: "Transcript of the meeting {0} {1t}",
+  prep: "Prep for the meeting {0} {1t}",
+  pul: "Report {1} of {2d} for project {0}",
+  report: "Report {0} of {1d}",
+  sch_act: "Schedule activity {1} {2}, project {0}",
+  sch_pub: "Schedule with data date {1d}, project {0}",
+  sig_constraint: "Signal of {1d} on the constraint {0}",
+  sig_standup: "Standup signal of {0d} on {1}",
+  capture: "Captured note {0} of {1d}",
+  notebook: "Handwritten notes in the notebook {0} of {1d}",
+  standup_list: "Standup list {0} of {1d}",
+};
+
+/** Old words in the new form, or `null` when a name with a "_" or a field left out is a doubt. */
 function sentence(kind: string, parts: readonly string[]): string | null {
-  const [first = "", second = "", third, fourth] = parts;
-  if (kind === "email" && (parts.length === 3 || parts.length === 4)) {
-    const when = moment(third, fourth);
-    return when && first && second ? `Email from ${second} ${when} with subject ${first}` : null;
+  const [first = "", second = ""] = parts;
+  if (kind === "entity" && parts.length === 2 && first !== "") {
+    const what = UNSAID.has(second) ? "contact" : second;
+    return `${what.charAt(0).toUpperCase()}${what.slice(1).toLowerCase()} ${first}`;
   }
-  const of = OF_MEETINGS[kind];
-  if (of === undefined || first === "" || (parts.length !== 2 && parts.length !== 3)) return null;
-  const when = moment(second, third);
-  return when && `${of} the meeting ${first} ${when}`;
+  const form = Object.hasOwn(FORMS, kind) ? FORMS[kind] : undefined;
+  if (form === undefined) return null;
+  const fields = Math.max(...Array.from(form.matchAll(/\{(\d)/g), (one) => Number(one[1]))) + 1;
+  if (parts.length !== fields && !(form.includes("t}") && parts.length === fields + 1)) return null;
+  let clear = true;
+  const said = form.replace(/\{(\d)([dt]?)\}/g, (_, at: string, as: string) => {
+    const part = (parts[Number(at)] ?? "").trim();
+    const value = as === "" ? part : moment(part, as === "t" ? parts[Number(at) + 1] : undefined);
+    if (value === null || UNSAID.has(value)) clear = false;
+    return as === "d" ? (value ?? "").replace(/^on /, "") : (value ?? "");
+  });
+  return clear ? said : null;
 }
 
 /** `page 4` for `page:4`, as extraction names a place in a file. */

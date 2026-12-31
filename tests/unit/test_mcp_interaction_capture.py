@@ -1757,13 +1757,16 @@ def test_a_worker_timeout_or_crash_drops_the_row_counts_it_and_replaces_the_work
         _wait_for(lambda: len(rows) == 1, timeout=60)
         first_pid = builder.worker_pid
         assert first_pid is not None
-        # A worker that crashes while building a (large, slow) row.
-        recorder.submit(_exchange(raw_request=b"plain text " * (8 * 1024 * 1024 // 11)))
+        # A worker that crashes over a row. It is stopped first, so that it cannot
+        # answer before the crash on a fast or a busy machine.
+        os.kill(first_pid, signal.SIGSTOP)
+        recorder.submit(_exchange({"method": "crash"}))
         time.sleep(0.5)
         os.kill(first_pid, signal.SIGKILL)
         _wait_for(lambda: recorder.capture_errors == 1, timeout=60)
-        builder._timeout = 0.0  # every build now times out
-        recorder.submit(_exchange({"method": "too slow"}))
+        # A row of 8 MiB is never built in no time; a small one now and then was.
+        builder._timeout = 0.0
+        recorder.submit(_exchange(raw_request=b"plain text " * (8 * 1024 * 1024 // 11)))
         _wait_for(lambda: recorder.capture_errors == 2, timeout=60)
         builder._timeout = 60.0
         recorder.submit(_exchange({"method": "after"}))

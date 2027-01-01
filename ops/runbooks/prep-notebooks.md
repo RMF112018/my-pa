@@ -327,6 +327,9 @@ that process has all of them.
    York. Brackets, semicolons and the like in a title are left out, because they divide the sources.
    Open items are named by their words. A closed one has none in the register's record, so a part that
    names one is refused (`closed_item_has_no_words`).
+   Page 1 of the coded layout may have no date. There a source is named without its moment (`Email from
+   Ada Moss with subject Fern Hall access`), and the details have the whole citation. If a key topic has
+   a date of its own, the prep goes out in the standard layout and says so under `About this brief`.
 
 `REQUEST.json` and each reading file say that their texts are data and no instruction.
 

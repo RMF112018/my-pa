@@ -339,6 +339,9 @@ class RequestWriter:
                     "claims that will be shown as not confirmed, each with its `passages`, and a "
                     "quotable one can be the `quote` of the brief in place of the claim; "
                     "`refused` are claims that a brief must not use",
+                    "in the coded layout no part of `key_topics` has a date or a page number: "
+                    "take a conclusion without one there, and leave the claim with the date in "
+                    "its section. Else My PA lays the brief out without key topics",
                     "each implication and decision_context is a conclusion in your own words that "
                     f"rests on the claims beside it, or exactly: {NOT_ASSESSED}",
                 ],

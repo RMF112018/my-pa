@@ -643,6 +643,48 @@ def test_the_update_keeps_the_mark_of_what_no_longer_stands(
     assert [one.says for one in gone] == [f"{mark}{words}"]
 
 
+@pytest.mark.parametrize("dated", [False, True])
+def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
+    cloned_database_url: str, tmp_path: Path, dated: bool
+) -> None:
+    """A source's name has a date in it since 2026-12-31, and page 1 may have none: every prep in
+    the coded layout whose page 1 rested on an email or a note was refused."""
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    short = own("C2", "The hinge comes soon.")
+    team.work({**SAY, "Gate B opening": [("DOCUMENTS", "Gate B will open soon.", GATE)]},
+              parts=(own("C4"),))  # fmt: skip
+    body = json.loads((team.folder / BRIEF).read_text())
+    document = body["document"]
+    document["layout"] = "coded"
+    sections = document["sections"]
+    sections[1]["parts"].append(short)
+    sections[3]["parts"].append({"kind": "table"})
+    front = [sections[0]["parts"][0], sections[1]["parts"][0] if dated else short,
+             {"kind": "count", "of": "open"}, sections[3]["parts"][0]]  # fmt: skip
+    document["key_topics"] = [
+        {"topic_id": one["topic_id"], "parts": [part]}
+        for one, part in zip(sections, front, strict=True)
+    ]
+    (team.folder / BRIEF).write_text(json.dumps(body))
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+    with stage.comp.engine.connect() as link:
+        brief = link.execute(
+            text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
+        ).scalar_one()
+    assert "The hinge comes soon." in brief and f"- {HINGE[:-1]} (" in brief
+    assert ("## Key topics" in brief, "Page 1 has no key topics of its own" in brief) == (
+        not dated, dated,
+    )  # fmt: skip
+    assert ("notebook:document" in brief) is not dated
+    page = brief.partition("## Key topics")[2].partition("\n## ")[0]
+    assert ("(From Email from other@example.com with subject Fern Hall access.)" in page) is (
+        not dated
+    )
+    assert "on 01/15/2027 with subject Fern Hall access" in brief
+
+
 def test_a_real_meeting_gets_no_request(cloned_database_url: str, tmp_path: Path) -> None:
     stage = prepared(cloned_database_url, tmp_path)
     stage.synthetic = False

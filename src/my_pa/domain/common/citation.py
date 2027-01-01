@@ -29,6 +29,9 @@ without doubt, and says them in the new one.
 longest, so long fields shrink evenly) and ends in ``…``; dates, times and the words of the
 sentence are never cut.
 
+**The short form.** `without_moment` says the same words without their time and date. It is only for
+page 1 of a notebook, which has no dates; the details of the same notebook have the full form.
+
 `find_bare_ids` finds every id in a text that is not in a tag, and `find_old_tags` every tag whose
 words are still of the replaced form. Pure and dependency-free.
 """
@@ -88,6 +91,7 @@ __all__ = [
     "unescape_field",
     "with_current_words",
     "with_place",
+    "without_moment",
     "without_plain_citations",
 ]
 
@@ -843,6 +847,18 @@ _ANSWER_SIGNS: Final = re.compile(r"(?:(?:re|fwd?|aw|wg):\s*)*", re.IGNORECASE)
 _MAY_BE_TEXT: Final = re.compile(r"[:;,]|\s[-\u2013\u2014]\s")
 #: Before the text of an item: its mark, or that of a quote.
 _ITEM_MARK: Final = re.compile(r"[\s>]*(?:[-*+\u2022]|\d+[.)])?\s*")
+
+
+#: What `FieldKind.MOMENT` and `FieldKind.DATE` print, with the word before it.
+_MOMENT: Final = re.compile(
+    r" (?:sent )?at \d{1,2}:\d\d [AP]M on \d\d/\d\d/\d{4}"
+    r"| (?:with data date|dated|sent on|of|on) \d\d/\d\d/\d{4}"
+)
+
+
+def without_moment(words: str) -> str:
+    """The short form of a citation: its own words without the time and the date."""
+    return _MOMENT.sub("", words)
 
 
 def without_plain_citations(text: str) -> str:

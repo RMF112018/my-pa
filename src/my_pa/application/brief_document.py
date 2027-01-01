@@ -58,6 +58,8 @@ from typing import TYPE_CHECKING, Any, Final
 from my_pa.application.brief_items import count_text, names_an_item, project_item, project_row
 from my_pa.application.open_items import OpenItem, OpenItems, day_of
 from my_pa.application.research_admission import Kept, Roster
+from my_pa.domain.common.citation import without_moment
+from my_pa.domain.meeting.notebook_enriched import _NOT_ON_PAGE_ONE as NOT_ON_PAGE_ONE
 from my_pa.domain.meeting.paragraphs import is_whole
 from my_pa.domain.meeting.prep import PrepItemInput, PrepItemKind
 from my_pa.domain.meeting.refresh_result import Delta, DeltaItem, DeltaKind
@@ -546,7 +548,7 @@ class _Maker:
             raise _RefusedError("claim_not_in_its_details")
         if not all(names.split("; ")):
             raise _RefusedError("source_without_a_name")
-        return f"{text[:-1]} (from {names})."
+        return f"{text[:-1]} (from {without_moment(names)})."
 
     def _passage(self, given: Mapping[str, Any]) -> tuple[str, str]:
         text = _own_subject(_plain(given["text"]))
@@ -612,7 +614,7 @@ class _Maker:
             names = sorted({self._named(*place[:2]) for place in rests})
             if not all(names):
                 raise _RefusedError("source_without_a_name")
-            said += f" (From {'; '.join(names)}.{self._in_part(claim_ids)})"
+            said += f" (From {without_moment('; '.join(names))}.{self._in_part(claim_ids)})"
         elif rests:
             said += f" (Rests on {self._all_cited(rests)}.{self._in_part(claim_ids)})"
         lines = [said]
@@ -804,6 +806,10 @@ def project(
             s["topic_id"] for s in sections if "topic_id" in s
         ]:
             reasons.append("page_one_is_not_all_topics")
+    # A claim, a title or a subject can have a date in it, which page 1 may not. The prep is not
+    # lost for that: it goes out in the standard layout, whose sections say all of it.
+    dated = any(NOT_ON_PAGE_ONE.search(line) for line in page[3:] if not line.startswith("Detail:"))
+    page = [] if dated else page
     if reasons:
         return Projection(None, tuple(dict.fromkeys(reasons)), document_sha256=sha)
     about = (
@@ -820,6 +826,8 @@ def project(
             " Each line that is marked Statement is what a researcher wrote. My PA did not find it "
             "word for word in the source that it names."
         )
+    if dated:
+        about += " Page 1 has no key topics of its own, because one of them would show a date."
     body = "\n".join([*page, *lines, "", f"## {_ABOUT}", "", about, ""])
     body = re.sub(r"\n{3,}", "\n\n", body).lstrip("\n")
     return Projection(body.encode(), (), heads, tuple(items), tuple(maker.bound), sha)

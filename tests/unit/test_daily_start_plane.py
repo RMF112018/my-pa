@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 
 from my_pa.application import daily_start
 from my_pa.application.daily_calendar import CalendarSyncs
@@ -19,12 +20,12 @@ from my_pa.application.daily_open_work import Folder
 from my_pa.application.daily_start import DailyStart, DailyStartRun
 from my_pa.application.prep_wake import WakeDesk
 from my_pa.bootstrap import daily_start as composition
-from my_pa.bootstrap.prep_notebooks import wake_mail
+from my_pa.bootstrap.prep_notebooks import PrepPorts, wake_mail
 from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.contracts.ports import FileWorkspaceRootError
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
 from my_pa.domain.reports.daily_start import SourceState, Stage, Window
-from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, SmtpWakeEmitter
+from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, RefusedLogin, SmtpWakeEmitter
 from tests.unit import test_meeting_notebook_plane as plane
 from tests.unit.test_prep_wake import finished
 from tests.unit.test_prep_wake_mail import PASSWORD, FakeMailServer, certificate, server
@@ -235,6 +236,89 @@ def test_the_step_alone_starts_the_plane_and_logs_only_what_happened(
     assert _run(monkeypatch, _Start(RuntimeError("never printed")))[0] == 0
     out = capsys.readouterr().out
     assert '"run_failed"' in out and "never printed" not in out
+
+
+def test_a_refused_login_is_shared_with_the_preparation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One account, one password file: the two kinds of work must not each try it."""
+    from apps import worker
+
+    given: list[object] = []
+
+    def daily(*_args: object, refused: object, **_kwargs: object) -> _Start:
+        given.append(refused)
+        return _Start(DailyStartRun("idle"))
+
+    def preparation(*args: object) -> list[object]:
+        assert isinstance(args[3], PrepPorts)
+        given.append(args[3].refused)
+        return []
+
+    monkeypatch.setattr(worker, "daily_start", daily)
+    monkeypatch.setattr(worker, "prep_notebook_steps", preparation)
+    assert plane._run(monkeypatch, _ON, plane._Service())[0] == 0
+    assert len(given) == 2 and given[0] is given[1]
+
+
+class _Sender:
+    def __init__(self) -> None:
+        self.codes: list[str] = []
+
+    def emit(self, nonce: str) -> None:
+        self.codes.append(nonce)
+
+    def outcomes(self) -> dict[str, int]:
+        return {"sent": len(self.codes)}
+
+    def unsent(self) -> dict[str, str]:
+        return {"other": "server_unreachable"}
+
+
+@pytest.mark.parametrize(
+    "wrong", [OperationalError("synthetic", {}, Exception()), ValueError("x"), OSError("x")]
+)
+def test_the_runs_of_a_stage_are_counted_and_no_count_holds_up_the_day(wrong: Exception) -> None:
+    assert [len(composition._ROLES[stage]) for stage in Stage] == [6, 1, 1]
+    now, counted = datetime(2027, 2, 9, 8, tzinfo=UTC), []
+    sender = _Sender()
+
+    def count(*said: object) -> None:
+        assert sender.codes == []  # before the message: rather one too many
+        counted.append(said)
+        raise wrong
+
+    one = composition._Counted(sender, composition._ROLES[Stage.BRIEFING], count, lambda: now)
+    one.emit(CODE)
+    assert (counted, sender.codes) == ([(CODE, (None,), now)], [CODE])
+    assert (one.outcomes(), one.unsent()) == ({"sent": 1}, {"other": "server_unreachable"})
+
+
+def test_each_sender_of_the_day_gets_the_list_that_it_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(composition, "ingest_workspace_stores", lambda *_, **__: None)
+    seen: list[object] = []
+    wake_mail = composition.wake_mail
+
+    def mail(settings: Settings, subject: str, refused: RefusedLogin) -> object:
+        seen.append(refused)
+        return wake_mail(settings, subject, refused)
+
+    monkeypatch.setattr(composition, "wake_mail", mail)
+    shared: RefusedLogin = []
+    given = _settings()
+    composition.daily_start(given, create_engine(given.parsed_database_url()), refused=shared)
+    assert len(seen) == len(Stage) and all(one is shared for one in seen)
+
+
+@pytest.mark.parametrize("exchange", [False, True])
+def test_the_daily_wakes_are_counted_only_with_the_exchange(
+    monkeypatch: pytest.MonkeyPatch, exchange: bool
+) -> None:
+    given = _settings().model_copy(update={"research_exchange_enabled": exchange})
+    monkeypatch.setattr(composition, "ingest_workspace_stores", lambda *_, **__: None)
+    made = composition.daily_start(given, create_engine(given.parsed_database_url()))
+    kind = composition._Counted if exchange else WakeDesk
+    assert {type(one) for one in made._senders.values()} == {kind}
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,8 @@ import argparse
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Final
 
@@ -35,12 +37,14 @@ from my_pa.bootstrap.prep_notebooks import wake_mail
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.contracts.ports import FileWorkspaceStore
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.research_exchange import Role
 from my_pa.domain.reports.daily_brief import ZONE
 from my_pa.domain.reports.daily_start import Stage, decide_start, start_document, unmet
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
 from my_pa.infrastructure.persistence.daily_open_work import SqlOpenWork
 from my_pa.infrastructure.persistence.prep_watch import SqlNoticeInbox
+from my_pa.infrastructure.persistence.research_exchange import SqlResearchExchange
 from my_pa.infrastructure.prep_wake_mail import RefusedLogin
 
 __all__ = ["DAILY_START_LOCK_KEY", "SUBJECTS", "daily_start", "main", "tell_somebody"]
@@ -52,6 +56,36 @@ SUBJECTS: Final[Mapping[Stage, str]] = {stage: f"MYPA-BRIEFING-{stage.value}" fo
 _TTL: Final = timedelta(minutes=5)
 
 
+#: Whom the one message of a stage starts. `None`: the task that makes the notebook.
+_ROLES: Final[Mapping[Stage, tuple[Role | None, ...]]] = {
+    Stage.RESEARCH: tuple(role for role in Role if role is not Role.SYNTHESIS),
+    Stage.SYNTHESIS: (Role.SYNTHESIS,),
+    Stage.BRIEFING: (None,),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Counted:
+    """A sender whose wakes the requests for Meetings know of: they share the hour's runs."""
+
+    sender: WakeSender
+    roles: tuple[Role | None, ...]
+    count: Callable[[str, Sequence[Role | None], datetime], None]
+    clock: Callable[[], datetime]
+
+    def emit(self, nonce: str) -> None:
+        # Before the message, and also for one that will not go out: rather one too many.
+        with suppress(Exception):  # the day does not wait for a count, whatever is wrong with it
+            self.count(nonce, self.roles, self.clock())
+        self.sender.emit(nonce)
+
+    def outcomes(self) -> Mapping[str, int]:
+        return self.sender.outcomes()
+
+    def unsent(self) -> Mapping[str, str]:
+        return self.sender.unsent()
+
+
 def daily_start(
     settings: Settings,
     engine: Engine,
@@ -59,12 +93,24 @@ def daily_start(
     clock: Callable[[], datetime] = utc_now,
     eager: bool = False,
     senders: Mapping[Stage, WakeSender] | None = None,
+    refused: RefusedLogin | None = None,
 ) -> DailyStart:
     """`ValueError`: the settings name no account that can wake anybody."""
     unit_of_work = ingest_unit_of_work(engine)
     stores = ingest_workspace_stores(settings, engine, eager=eager)
-    # One wrong password is one refused login, not one for each stage.
-    refused: RefusedLogin = []
+    me = local_principal().principal_id
+    # One wrong password is one refused login, not one for each stage and each kind of work.
+    refused = [] if refused is None else refused
+    senders = senders or {
+        stage: WakeDesk(wake_mail(settings, subject, refused), _TTL)
+        for stage, subject in SUBJECTS.items()
+    }
+    if settings.research_exchange_enabled:
+        count = SqlResearchExchange(engine, me).count_daily
+        senders = {
+            stage: _Counted(sender, _ROLES[stage], count, clock)
+            for stage, sender in senders.items()
+        }
     return DailyStart(
         unit_of_work=unit_of_work,
         files=DayFiles(
@@ -72,11 +118,7 @@ def daily_start(
             stores=stores,
             workspace_id=settings.meeting_notebooks_workspace_id,
         ),
-        senders=senders
-        or {
-            stage: WakeDesk(wake_mail(settings, subject, refused), _TTL)
-            for stage, subject in SUBJECTS.items()
-        },
+        senders=senders,
         settings=DailyStartSettings(
             days_root=settings.report_notebooks_days_root,
             research_root=settings.daily_start_research_root,
@@ -87,7 +129,7 @@ def daily_start(
         pending=_pending(settings, engine, stores),
         clock=clock,
         tell=tell_somebody(engine, clock),
-        last_meeting_entry=SqlOpenWork(engine, local_principal().principal_id).last_meeting_entry,
+        last_meeting_entry=SqlOpenWork(engine, me).last_meeting_entry,
         calendar=_calendar(settings, stores),
     )
 

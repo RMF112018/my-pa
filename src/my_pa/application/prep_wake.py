@@ -25,7 +25,7 @@ _MOST_WAITING: Final = 32
 
 
 class _Sender(Protocol):
-    def emit(self, nonce: str) -> None: ...
+    def emit(self, nonce: str, *subject: str) -> None: ...
 
 
 class WakeDesk:
@@ -40,13 +40,14 @@ class WakeDesk:
         most: int = _MOST_WAITING,
     ) -> None:
         self._sender, self._ttl, self._monotonic = sender, ttl.total_seconds(), monotonic
-        self._waiting: queue.Queue[tuple[str, float]] = queue.Queue(most)
+        self._waiting: queue.Queue[tuple[str, tuple[str, ...], float]] = queue.Queue(most)
         self._lock = threading.Lock()
         self._outcomes: Counter[str] = Counter()
         self._unsent: deque[tuple[str, str]] = deque(maxlen=most)
         self._thread: threading.Thread | None = None
 
-    def emit(self, nonce: str) -> None:
+    def emit(self, nonce: str, *subject: str) -> None:
+        """`subject`: whom the wake is for, where one sender wakes several."""
         with self._lock:
             if self._thread is None or not self._thread.is_alive():
                 # A daemon: a wake that is on its way never keeps the process from ending.
@@ -57,7 +58,7 @@ class WakeDesk:
                     raise WakeNotSentError("no_thread") from None  # the next wake tries again
                 self._thread = thread
         try:
-            self._waiting.put_nowait((nonce, self._monotonic()))
+            self._waiting.put_nowait((nonce, subject, self._monotonic()))
         except queue.Full:
             raise WakeNotSentError("too_many_waiting") from None
 
@@ -80,20 +81,20 @@ class WakeDesk:
 
     def _work(self) -> None:
         while True:
-            nonce, since = self._waiting.get()
-            outcome, maybe_sent = self._send(nonce, since)
+            nonce, subject, since = self._waiting.get()
+            outcome, maybe_sent = self._send(nonce, subject, since)
             with self._lock:
                 self._outcomes[outcome] += 1
                 if not maybe_sent:
                     self._unsent.append((nonce, outcome))
             self._waiting.task_done()
 
-    def _send(self, nonce: str, since: float) -> tuple[str, bool]:
+    def _send(self, nonce: str, subject: tuple[str, ...], since: float) -> tuple[str, bool]:
         """What became of it, and whether it went out or may have."""
         if self._monotonic() - since >= self._ttl:
             return "too_late", False  # its offer has lapsed, and the next one has a wake of its own
         try:
-            self._sender.emit(nonce)
+            self._sender.emit(nonce, *subject)
         except WakeNotSentError as error:
             return error.reason, error.maybe_sent
         except Exception:

@@ -137,6 +137,9 @@ IMPORTERS = {
     "application/meeting_notebook_delivery.py",
     # MPI-DDEP D3 R02B: the editions apply the same attendee rule the same way.
     "application/meeting_notebook_editions.py",
+    # MPI-DDEP 08: a mail of which only a part is stored is no whole source for the
+    # researchers; the reader of their list knows it by the slice's own flag.
+    "infrastructure/persistence/reading_sources.py",
     # WP-MS1: the operator aggregate counts signal rows by the contract's
     # last-verb names and the signal pass version.
     "infrastructure/persistence/communications.py",

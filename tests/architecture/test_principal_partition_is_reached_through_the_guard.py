@@ -301,6 +301,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         "infrastructure/persistence/prep_writes.py",
         "infrastructure/persistence/prep_service.py",
         "infrastructure/persistence/prep_watch.py",
+        # MPI-DDEP 08's requests and wakes: every SELECT composes `principal_scoped`, each
+        # UPDATE `partition_criterion`, each INSERT `principal_bound_values`. No DELETE.
+        "infrastructure/persistence/research_exchange.py",
+        # What a request leaves behind: every SELECT composes `principal_scoped`, each UPDATE and
+        # each DELETE `partition_criterion`. It inserts nothing.
+        "infrastructure/persistence/research_cleaning.py",
         # MPI-DDEP D3 R02B's notebook edition ledger and its Meeting read: every SELECT
         # composes `principal_scoped`, the UPDATE `partition_criterion`, the INSERT
         # `principal_bound_values`; so do the holds of older notebooks and the outbox of
@@ -503,6 +509,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # a statement rooted at one.
         "infrastructure/persistence/reveal.py",
         "infrastructure/persistence/review.py",
+        # MPI-DDEP 08: opens the sources of a Meeting's reading list. Every statement over a
+        # partitioned table is built through `principal_scoped`, its one join through
+        # `matching_partition_criterion`, and the documents through `_mine` of the document reads.
+        "infrastructure/persistence/reading_sources.py",
     }
 )
 
@@ -849,6 +859,17 @@ PER_MODULE_ONLY: Final = {
         "`partition_criterion`, each INSERT `principal_bound_values`. Per module because the "
         "predicate is composed by local helpers."
     ),
+    "infrastructure/persistence/research_exchange.py": (
+        "MPI-DDEP 08: every SELECT over the requests and the wakes composes `principal_scoped`, "
+        "each UPDATE `partition_criterion`, each INSERT `principal_bound_values`; it never "
+        "deletes. Another Principal is tested to see none of its rows "
+        "(`tests/database/test_research_exchange.py`)."
+    ),
+    "infrastructure/persistence/research_cleaning.py": (
+        "MPI-DDEP 08: each SELECT over the requests and the Meetings composes `principal_scoped`, "
+        "each UPDATE and DELETE `partition_criterion`. Another Principal is tested to erase "
+        "nothing (`tests/database/test_meeting_reading_list.py`)."
+    ),
     "infrastructure/persistence/meeting_notebook_editions.py": (
         "MPI-DDEP D3 R02B: every SELECT over the edition ledger, the holds, the notices, the "
         "older deliveries and the Meeting inputs composes `principal_scoped`, each "
@@ -931,6 +952,14 @@ PER_MODULE_ONLY: Final = {
         "`principal_scoped` where it is executed; its joins to prep runs, Constraints and "
         "entities compose `matching_partition_criterion`. Another Principal's register is "
         "tested to read as empty (`tests/database/test_prep_notebook_service.py`)."
+    ),
+    "infrastructure/persistence/reading_sources.py": (
+        "MPI-DDEP 08: SELECTs only. Each over Meetings, notes, transcripts, mail, prep jobs, "
+        "exchanges, attendees, contacts and current documents is scoped by `principal_scoped`; the "
+        "join of a note or transcript to its Meeting, and of an address to its contact, composes "
+        "`matching_partition_criterion`; a document's text is "
+        "the guarded select and `_mine` of `project_document_reads`. Another Principal is tested "
+        "to read nothing by any of its functions (`tests/database/test_meeting_reading_list.py`)."
     ),
     "infrastructure/persistence/prep_lessons.py": (
         "PREPLOOP WP5/WP6: every SELECT composes `principal_scoped` over the gap search, "

@@ -577,6 +577,9 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "prep_notice_inbox",
         "prep_enrollment_checks",
         "notebook_upload_attempts",
+        # MPI-DDEP 08 (`4d9b7e2c6a15`): the exchange with the researchers outside.
+        "research_exchanges",
+        "research_exchange_wakes",
         # WP-PDI-1 stacks the Project Document Intelligence admission catalog.
         "project_document_registrations",
         "project_document_kind_states",

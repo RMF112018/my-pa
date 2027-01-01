@@ -43,6 +43,12 @@ class AlertKind(StrEnum):
     WAKE_UNANSWERED = "wake_unanswered"
     #: Wakes did not go out at all: the mail server, the login or the password file.
     WAKE_NOT_SENT = "wake_not_sent"
+    #: Research for a Meeting came to an end without a result (`meeting.research_exchange`).
+    RESEARCH_ENDED = "research_ended_without_a_result"
+    #: A role outside did not take its work, did not finish it, or no wake to it goes out.
+    RESEARCH_SILENT = "research_role_silent"
+    #: Something of a request is still there that should be gone by the owner's rule.
+    RESEARCH_KEPT = "research_not_erased"
     #: The new step may not have the Meeting, and the older step is switched off.
     NO_OWNER = "no_owner"
 

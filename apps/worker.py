@@ -434,6 +434,7 @@ from my_pa.application.project_document_semantic import (
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.report_notebook_delivery import ReportNotebookDelivery
+from my_pa.application.research_cleaning import Cleaned
 from my_pa.application.service import ApplicationService
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
 from my_pa.application.standup_snapshots import StandupSnapshotIngest
@@ -486,11 +487,16 @@ from my_pa.bootstrap.prep_notebooks import (
     NOTEBOOK_NOTICES_LOCK_KEY,
     PREP_DISPATCH_LOCK_KEY,
     PREP_WORKER_LOCK_KEY,
+    RESEARCH_CLEANING_LOCK_KEY,
+    RESEARCH_CLEANING_SECONDS,
+    RESEARCH_EXCHANGE_LOCK_KEY,
     PrepNotebooks,
     PrepPorts,
+    clean_research,
     compose_prep_notebooks,
     dispatch_counts,
     edition_counts,
+    exchange_counts,
 )
 from my_pa.bootstrap.project_document_classification import (
     PDI_CLASSIFICATION_LOCK_KEY,
@@ -579,6 +585,7 @@ from my_pa.infrastructure.persistence.jobs import (
 from my_pa.infrastructure.persistence.tables import JobState, entity_reenrichment_work
 from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 from my_pa.infrastructure.persistence.worker_health import record_worker_heartbeat
+from my_pa.infrastructure.prep_wake_mail import RefusedLogin
 
 configure_processing_eligibility(always_eligible)
 
@@ -1179,6 +1186,29 @@ def _run_prep_workers(parts: PrepNotebooks) -> bool:
     return True
 
 
+def _run_research_exchange(parts: PrepNotebooks) -> bool:
+    try:
+        tick = parts.run_exchange()
+        if tick is not None:
+            _log_line({"event": "research_exchange.tick", **exchange_counts(tick)})
+        parts.beat("research_exchange")
+    except Exception:
+        _log_line({"event": "research_exchange.tick", "outcome": "run_failed"})
+    return True
+
+
+def _run_research_cleaning(clean: Callable[[], Cleaned]) -> bool:
+    """What a request of research leaves behind goes when its time is over."""
+    try:
+        cleaned = clean()
+        kept = {why: max(1, len(names)) for why, names in cleaned.kept.items()}
+        if cleaned.did or kept:
+            _log_line({"event": "research_cleaning.tick", "did": dict(cleaned.did), "kept": kept})
+    except Exception:
+        _log_line({"event": "research_cleaning.tick", "outcome": "run_failed"})
+    return True
+
+
 def _run_notebook_editions(parts: PrepNotebooks) -> bool:
     """The immutable notebooks, then the notices of what is held. Each fails by itself."""
     try:
@@ -1204,7 +1234,32 @@ def _run_notebook_notices(parts: PrepNotebooks) -> bool:
 def prep_notebook_steps(
     settings: Settings, engine: Engine, principal_id: str, ports: PrepPorts | None = None
 ) -> list[IntervalStep]:
-    """MPI-DDEP: the prep dispatcher, the immutable notebooks and their notices.
+    """MPI-DDEP: the preparation, and the erasing of what its research leaves behind.
+
+    The second hangs on `MY_PA_RESEARCH_EXCHANGE_FOLDER` alone: it goes on while the dispatcher
+    is off, and when its parts cannot be composed.
+    """
+    steps = _preparation_steps(settings, engine, principal_id, ports)
+    if settings.research_exchange_folder:
+        given = PrepPorts() if ports is None else ports
+        steps.append(
+            IntervalStep(
+                name="research_cleaning",
+                event="research_cleaning",
+                lock_key=RESEARCH_CLEANING_LOCK_KEY,
+                interval_seconds=RESEARCH_CLEANING_SECONDS,
+                run_once=lambda: _run_research_cleaning(
+                    lambda: clean_research(settings, engine, principal_id, given)
+                ),
+            )
+        )
+    return steps
+
+
+def _preparation_steps(
+    settings: Settings, engine: Engine, principal_id: str, ports: PrepPorts | None
+) -> list[IntervalStep]:
+    """The prep dispatcher, the immutable notebooks and their notices.
 
     With `MY_PA_PREP_DISPATCH_ENABLED` off there is no step, and nothing is composed, read or
     opened. The report-only step above does not depend on any of it. A failed composition
@@ -1244,6 +1299,16 @@ def prep_notebook_steps(
                 lock_key=PREP_WORKER_LOCK_KEY,
                 interval_seconds=seconds,
                 run_once=lambda: _run_prep_workers(parts),
+            )
+        )
+    if parts.exchange is not None:
+        steps.append(
+            IntervalStep(
+                name="research_exchange",
+                event="research_exchange",
+                lock_key=RESEARCH_EXCHANGE_LOCK_KEY,
+                interval_seconds=seconds,
+                run_once=lambda: _run_research_exchange(parts),
             )
         )
     if parts.editions is not None:
@@ -2291,7 +2356,13 @@ def _run_cycles(args: argparse.Namespace) -> int:
         steps.extend(prep_grading_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_lessons_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_dispatch_report_steps(settings, engine, local_principal().principal_id))
-        steps.extend(prep_notebook_steps(settings, engine, local_principal().principal_id))
+        # The preps and the daily start wake by one account: one refused login stops both.
+        refused: RefusedLogin = []
+        steps.extend(
+            prep_notebook_steps(
+                settings, engine, local_principal().principal_id, PrepPorts(refused=refused)
+            )
+        )
         if settings.meeting_notebooks_enabled:
             # Review round 1, finding 10: a notebook composition failure disables
             # this step only (one closed line); the rest of the plane runs.
@@ -2309,7 +2380,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         if settings.daily_start_enabled:
             # Before the notebook's step, after the ingestion that it looks at.
             try:
-                begins = daily_start(settings, engine, eager=True)
+                begins = daily_start(settings, engine, eager=True, refused=refused)
             except FileWorkspaceRootError:
                 _daily_start_disabled(engine, "workspace_misconfigured")
             except ValueError:

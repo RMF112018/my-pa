@@ -29,6 +29,7 @@ from cryptography.x509.oid import NameOID
 
 from my_pa.application.prep_dispatch import AlertCode
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
+from my_pa.domain.meeting.research_exchange import SUBJECTS
 from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, SmtpWakeEmitter, WakeMailAccount
 from tests.unit.test_prep_dispatch import MINUTE, MONDAY_8, World, codes, meeting
 
@@ -207,6 +208,28 @@ def test_one_wake_is_one_message_with_nothing_but_the_word(
     assert message["Message-ID"].endswith("@sender.example>")
     everything = text + "".join(line for _, line in server.said)
     assert socket.gethostname() not in everything
+
+
+def test_each_role_is_woken_by_its_own_subject_and_by_nothing_else(
+    server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    for subject in SUBJECTS.values():
+        emitter.emit(NONCE, subject)
+    found = [message_from_string(text) for text in server.mailbox]
+    assert [one["Subject"] for one in found] == list(SUBJECTS.values())
+    assert {one.get_payload().strip() for one in found} == {f"wake={NONCE}"}
+
+
+@pytest.mark.parametrize(
+    "subject", ["Gate B opens", "MYPA-X\r\nBcc: x@y.example", "MYPA-", "mypa-research", "MYPA-1"]
+)
+def test_a_subject_that_says_anything_is_not_sent(
+    subject: str, server: FakeMailServer, emitter: SmtpWakeEmitter
+) -> None:
+    with pytest.raises(WakeNotSentError, match="subject_refused") as caught:
+        emitter.emit(NONCE, subject)
+    assert not caught.value.maybe_sent
+    assert server.said == [] and server.mailbox == []
 
 
 def test_the_password_and_the_message_go_only_inside_tls(

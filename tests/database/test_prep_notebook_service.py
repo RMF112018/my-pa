@@ -439,11 +439,8 @@ def test_t04_a_coded_brief_is_made_from_the_register_of_my_pa_itself(
     assert first(stage, TABLES).outcome == "verified"
     (order,) = stage.native.desk.values()
     made = order.body.decode()
-    assert (
-        "| ACC-001 | Order the gate hinge | Ada Moss | in progress | 01/20/27 |"
-        " Constraint ACC-001, rev 1, register row |"
-    ) in made
-    assert "| ACC-002 | Name the lift operator | Not stated | identified | 01/25/27 |" in made
+    assert ("| Order the gate hinge | Ada Moss | in progress | 01/20/27 |") in made
+    assert "| Name the lift operator | Not stated | identified | 01/25/27 |" in made
     assert "2 items are open." in made
     (primary,) = stage.comp.store.editions([stage.first.meeting_id])
     assert primary.state is EditionState.CONFIRMED

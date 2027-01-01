@@ -1,4 +1,4 @@
-"""The six revisions of MPI-DDEP 07 as one chain, from the head of main and back.
+"""The revisions of MPI-DDEP 07 and 08 as one chain, from the head of main and back.
 
 The tests of each revision look at its own step. These look at what a release does: all of them
 over a database in use, all of them back while nothing is stored, and not back once one row is.
@@ -20,6 +20,7 @@ from tests.database.test_meeting_notebook_editions_migration import _catalog, _c
 from tests.database.test_meeting_notebook_editions_store import put
 from tests.database.test_prep_service_migration import store as store_service
 from tests.database.test_prep_watch_migration import store
+from tests.database.test_research_exchange_migration import store as store_exchange
 from tests.unit.test_meeting_notebook_editions import occurrence
 
 pytestmark = pytest.mark.database
@@ -27,6 +28,7 @@ pytestmark = pytest.mark.database
 MAIN: Final = "c7e2a94d1f36"
 CHAIN: Final = (
     "9ec464fbffaa", "a3d07c5e91b4", "d6f2b18e4a07", "e5a1c93d7f20", "f0b7d24c8e16", "1a6e9f3b5c48",
+    "4d9b7e2c6a15",
 )  # fmt: skip
 
 
@@ -65,18 +67,26 @@ def test_the_chain_has_one_way_and_goes_there_and_back_over_a_database_in_use(
         assert connection.execute(text("SELECT * FROM knowledge.meetings")).all() == meeting
 
 
-def test_one_stored_row_keeps_the_whole_chain(engine: Engine) -> None:
+@pytest.mark.parametrize(
+    ("table", "kept_at"),
+    [("research_exchanges", CHAIN[-1]), ("notebook_upload_attempts", "1a6e9f3b5c48")],
+)
+def test_one_stored_row_keeps_every_revision_below_it(
+    engine: Engine, table: str, kept_at: str
+) -> None:
+    """The empty revisions above it go back; its own and those under it stay."""
+    command.upgrade(_config(), kept_at)
+    before = _catalog(engine)
     command.upgrade(_config(), CHAIN[-1])
     with engine.begin() as connection:
         put(connection, occurrence(1))
-    store(engine, "notebook_upload_attempts")
-    before = _catalog(engine)
+    (store_exchange if table == "research_exchanges" else store)(engine, table)
     with pytest.raises(DBAPIError) as refused:
         command.downgrade(_config(), MAIN)
     assert getattr(refused.value.orig, "sqlstate", None) == "23001"
-    assert _catalog(engine) == before
+    assert (at(engine), _catalog(engine)) == (kept_at, before)
     with engine.connect() as connection:
-        kept = connection.scalar(text("SELECT count(*) FROM knowledge.notebook_upload_attempts"))
+        kept = connection.scalar(text(f"SELECT count(*) FROM knowledge.{table}"))  # noqa: S608
     assert kept == 1
 
 

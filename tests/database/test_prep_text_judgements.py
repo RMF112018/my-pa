@@ -114,7 +114,7 @@ def test_another_record_with_brackets_in_its_name_can_be_cited(
                  locator=note["locators"][0], text=says)  # fmt: skip
     said = first(stage, plain(other))
     assert said.outcome == "verified", said.reasons
-    assert f'Other record: "{says}" ({title}, 1, line 3).' in body_of(stage)
+    assert f'Other record: "{says}" ({title}).' in body_of(stage)
 
 
 # --------------------------------------------------- a judgement that ends before the write

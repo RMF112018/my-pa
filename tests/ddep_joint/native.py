@@ -74,6 +74,10 @@ def provision(url: str) -> dict[str, str]:
         link.exec_driver_sql(f'GRANT {rights} ON ALL TABLES IN SCHEMA knowledge TO "{WORKER}"')
         link.exec_driver_sql(f'REVOKE INSERT, UPDATE, DELETE ON {_OWN} FROM "{WORKER}"')
         link.exec_driver_sql(f'GRANT USAGE ON ALL SEQUENCES IN SCHEMA knowledge TO "{WORKER}"')
+        link.exec_driver_sql(
+            "GRANT EXECUTE ON FUNCTION knowledge.forget_research_records(text, timestamptz)"
+            f' TO "{WORKER}"'
+        )
     engine.dispose()
     base = make_url(url)
     return {
@@ -212,12 +216,8 @@ class NativeService(Service):
         judge(reader)
         for one in reader.kept:
             self.store(READER, "judgement", one.sha256, one.body, name, one.written_at)
-        body = return_bytes(
-            Research(made.plan, made.reports, made.synthesis, reads, document, None,
-                     made.set_aside or {})
-        )  # fmt: skip
-        handed_in = SqlResearchReturns(self.engines[WORKER], PRINCIPAL)
-        assert handed_in.hand_in(run.job_id, run.attempt, body)
+        self.hand_in(run, Research(made.plan, made.reports, made.synthesis, reads, document, None,
+                                   made.set_aside or {}))  # fmt: skip
         # The reader's own process makes the finished brief, and judges it before it says "done".
         (mine,) = [one for one in self.parts.workers if one.name == run.worker]
         finished, before = mine.to_read(), len(reader.kept)
@@ -230,6 +230,11 @@ class NativeService(Service):
             self.store(READER, "judgement", one.sha256, one.body, name, one.written_at)
         self.finish(run, name)
         return made, evidence
+
+    def hand_in(self, run: WorkerRun, research: Research) -> None:
+        assert run.job_id is not None and run.attempt is not None
+        handed_in = SqlResearchReturns(self.engines[WORKER], PRINCIPAL)
+        assert handed_in.hand_in(run.job_id, run.attempt, return_bytes(research))
 
     def finish(self, run: WorkerRun, request_id: str) -> None:
         """The reader says that it is done, with exactly what was handed in."""

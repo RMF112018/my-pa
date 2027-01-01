@@ -28,6 +28,7 @@ from my_pa.domain.common.citation import (
     find_bare_ids,
     find_old_tags,
     human_readable,
+    invitation_citation,
     misworded_email,
     shown_text,
     tag_ids,
@@ -381,3 +382,14 @@ def test_the_web_pages_know_every_kind_of_record() -> None:
     assert listed is not None
     kinds = "".join(re.findall(r'"([^"]*)"', listed[1])).split("|")
     assert kinds == sorted(kind.value for kind in IdKind)
+
+
+def test_an_invitation_is_named_like_every_other_source() -> None:
+    values = {"title": "OAC [x]", "start_at": WHEN}
+    said = invitation_citation(values)
+    assert said == human_readable(IdKind.MEETING, values).replace("Notes from", "Invitation to", 1)
+    assert said == "Invitation to the meeting OAC [x] at 9:14 AM on 12/30/2026"
+    assert without_plain_citations(f"Bring the log. ({said.replace(' [x]', '')})") == (
+        "Bring the log."
+    )
+    assert invitation_citation({}) == "Invitation to the meeting without a title at an unknown time"

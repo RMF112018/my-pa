@@ -15849,6 +15849,14 @@ class FileWorkspaceStore(ABC):
         """Move an entry (a directory as one item) into the control directory's trash."""
 
     @abstractmethod
+    def erase(self, path: str, *, expected_version: str | None = None) -> None:
+        """Remove one file, or one empty directory, for good: nothing is kept in the trash.
+
+        No capability of a client reaches this. It is for files that this program made or asked
+        for itself and that have an end (`application.research_cleaning`).
+        """
+
+    @abstractmethod
     def restore(
         self, trash_item_id: str, to_path: str, *, trashed_version: str
     ) -> FileWorkspaceEntry:

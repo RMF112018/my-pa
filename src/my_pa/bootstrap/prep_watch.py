@@ -87,6 +87,7 @@ def _parts(settings: Settings, *, worker: bool) -> tuple[str, ...]:
     return (
         "prep_dispatch",
         *(("prep_worker",) if worker else ()),
+        *(("research_exchange",) if worker and settings.research_exchange_enabled else ()),
         *(editions if settings.notebook_editions_enabled else ()),
     )
 

@@ -22,6 +22,7 @@ from apps.worker import prep_notebook_steps
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from my_pa.application.claim_check import check_report
 from my_pa.application.reading_list import SCOPE
 from my_pa.application.research_cleaning import Cleaned
 from my_pa.application.research_stores import EvidenceNotReadError
@@ -35,10 +36,15 @@ from my_pa.bootstrap.prep_notebooks import (
 from my_pa.domain.meeting.prep_dispatch import Phase
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
 from my_pa.domain.meeting.reading import SourceRef
-from my_pa.domain.meeting.research_exchange import BRIEF, CLOSED, Role
+from my_pa.domain.meeting.research_exchange import BRIEF, CLOSED, SYNTHESIS, Role, check
 from my_pa.domain.meeting.research_exchange import lane as lane_file
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.prep_service import role_faults
+from my_pa.infrastructure.persistence.prep_watch import (
+    SqlAlertStore,
+    SqlHeartbeats,
+    SqlNoticeInbox,
+)
 from my_pa.infrastructure.persistence.reading_sources import SqlReadingSources
 from my_pa.infrastructure.persistence.research_cleaning import SqlResearchCleaning
 from tests.database.communications_search_world import World
@@ -343,12 +349,10 @@ CUT: Mapping[str, Any] = {
 @pytest.mark.parametrize(
     ("say", "parts", "where"),
     [
-        (PARAPHRASE, (), "section-1.1"),
-        (CUT, (), "section-1.1"),
         (SAY, ({"kind": "proposal", "text": "Settle the gate date first."},), "section-4.2"),
         (SAY, ({"kind": "question", "text": "Who opens the gate?"},), "section-4.2"),
     ],
-    ids=["paraphrase", "part of a sentence", "own proposal", "own question"],
+    ids=["own proposal", "own question"],
 )
 def test_words_that_no_comparison_can_show_are_not_let_through(
     cloned_database_url: str,
@@ -364,6 +368,92 @@ def test_words_that_no_comparison_can_show_are_not_let_through(
     outcome, reasons = stage.result(run)
     assert (outcome, reasons) == ("brief", (f"text_not_judged:{where}",))
     assert written(stage)[2] == 0
+
+
+@pytest.mark.parametrize("say", [PARAPHRASE, CUT], ids=["paraphrase", "part of a sentence"])
+def test_a_claim_that_my_pa_cannot_confirm_is_marked_and_refuses_nothing(
+    cloned_database_url: str, tmp_path: Path, say: Mapping[str, Any]
+) -> None:
+    """P2 of the review of 5c4023ae4: one such sentence cost the whole prep."""
+    words = say["Gate B opening"][0][1]
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work(say)
+    # The synthesizer comes later: what cannot be confirmed is there before that.
+    held = {name: (team.folder / name).read_bytes() for name in (SYNTHESIS, BRIEF)}
+    for name in held:
+        (team.folder / name).unlink()
+    assert stage.turn()["checked"] == len(team.given["roles"])
+    said = json.loads((team.folder / check(Role.DOCUMENTS)).read_text())
+    ((one,), refused) = said["marked"], said["refused"]
+    assert (one["assertion"], one["reason"], refused) == (words, "not_confirmed", [])
+    assert [(row["text"], row["quotable"]) for row in one["passages"]] == [
+        (f"Gate log \u2022 {GATE}", True)
+    ]
+    for name, body in held.items():
+        (team.folder / name).write_bytes(body)
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+    with stage.comp.engine.connect() as link:
+        brief = link.execute(
+            text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
+        ).scalar_one()
+    marked = (
+        f"- Statement, not confirmed by My PA: {words.rstrip('.')} (File Gate log.pdf, page 1)."
+    )
+    assert marked in brief and brief.count("Statement, not confirmed by My PA: ") == 1
+    assert "did not find it word for word" in brief
+    assert f"- {HINGE[:-1]} (" in brief  # a confirmed one has no mark
+
+
+def test_a_passage_can_be_quoted_in_place_of_what_cannot_be_confirmed(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work(PARAPHRASE)
+    body = json.loads((team.folder / BRIEF).read_text())
+    said = json.loads(check_report(
+        Role.DOCUMENTS, (team.folder / lane_file(Role.DOCUMENTS)).read_bytes(),
+        (team.folder / team.given["reading"]["DOCUMENTS"]["file"]).read_bytes(),
+    ))  # fmt: skip
+    passage = said["marked"][0]["passages"][0]
+    assert passage.pop("quotable")
+    body["document"]["sections"][0]["parts"] = [{"kind": "quote", **passage}]
+    (team.folder / BRIEF).write_text(json.dumps(body))
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+
+
+@pytest.mark.parametrize(
+    ("words", "why"),
+    [("See mtg_synthetic0a01b.", "text_names_an_id"), ("They open it.", "subject_not_named")],
+)
+def test_an_unconfirmed_claim_that_names_an_id_or_no_subject_is_refused(
+    cloned_database_url: str, tmp_path: Path, words: str, why: str
+) -> None:
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work({**SAY, "Gate B opening": [("DOCUMENTS", words, GATE)]})
+    stage.turn()
+    assert stage.result(run) == ("brief", (f"{why}:section-1.1",))
+
+
+def test_a_claim_of_a_place_that_is_not_there_is_refused(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work(PARAPHRASE)
+
+    def elsewhere(report: dict[str, Any]) -> None:
+        for row in report["sources"]:
+            row["locator"] = "page:9, line 9"
+
+    changed_lane(team, "DOCUMENTS", elsewhere)
+    stage.turn()
+    outcome, reasons = stage.result(run)
+    assert outcome != "verified" and reasons and written(stage)[2] == 0
 
 
 OPINION = "The gate may open late, because the hinge comes only two days before."
@@ -403,7 +493,7 @@ def test_what_the_synthesizer_concludes_is_shown_as_its_own_word(
     assert change.means.startswith(f"Conclusion, not confirmed by My PA: {OPINION} (Rests on ")
 
 
-def test_a_conclusion_from_a_claim_that_does_not_stand_is_refused(
+def test_a_conclusion_may_rest_on_a_claim_that_is_marked_itself(
     cloned_database_url: str, tmp_path: Path
 ) -> None:
     stage = prepared(cloned_database_url, tmp_path)
@@ -413,10 +503,13 @@ def test_a_conclusion_from_a_claim_that_does_not_stand_is_refused(
     ]}  # fmt: skip
     team.work(wrong, parts=(own("C4"),))
     stage.turn()
-    assert stage.result(run) == (
-        "brief", ("text_not_judged:section-4.1", "text_not_judged:section-4.2"),
-    )  # fmt: skip
-    assert written(stage)[2] == 0
+    assert stage.result(run) == ("verified", ())
+    with stage.comp.engine.connect() as link:
+        brief = link.execute(
+            text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
+        ).scalar_one()
+    assert "- Statement, not confirmed by My PA: The old hinge is kept (" in brief
+    assert f"- Conclusion, not confirmed by My PA: {OPINION} (Rests on " in brief
 
 
 def test_a_real_meeting_gets_no_request(cloned_database_url: str, tmp_path: Path) -> None:
@@ -720,6 +813,12 @@ def test_switched_off_with_its_folder_the_research_is_still_erased(
     names = {step.name for step in stage.steps}
     assert "research_cleaning" in names and "research_exchange" not in names
     assert (names == {"research_cleaning"}) is (off == "prep_dispatch_enabled")
+    with stage.comp.engine.connect() as link:
+        lanes = link.execute(
+            text("SELECT lanes_due FROM knowledge.research_exchanges")
+        ).scalar_one()
+    mine = SqlResearchCleaning(stage.engines[WORKER], PRINCIPAL)
+    assert lanes < due and mine.ends([folder.name]) == {folder.name: due}
     assert cleaned(stage, due + timedelta(hours=23)) == {}
     assert cleaned(stage, due + timedelta(hours=24)).keys() == {"files"}
     assert {one.name[:6] for one in folder.iterdir()} <= {"REQUES", "TAKEN_"}
@@ -780,6 +879,56 @@ def test_what_may_not_be_erased_is_told_and_keeps_nothing_else(
         ]
     (kept,) = [one for one in said if one["kind"] == "research_not_erased"]
     assert (kept["reason"], kept["requests"]) == ("records:failed", 0)
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_each_reason_is_told_once_a_day_also_without_the_dispatcher(
+    cloned_database_url: str, tmp_path: Path, on: bool
+) -> None:
+    """P3 of the review of 5c4023ae4: with the dispatcher off nobody told the alert."""
+    stage = prepared(cloned_database_url, tmp_path)
+    stage.settings = stage.settings.model_copy(
+        update={"meeting_notebooks_workspace_id": "gone", "prep_dispatch_enabled": on}
+    )
+    day = stage.comp.clock.now
+
+    def unseen() -> list[str]:
+        found = SqlNoticeInbox(stage.comp.engine, PRINCIPAL).unseen()
+        return [str(one.content["reason"]) for one in found]
+
+    def stored() -> list[str]:
+        found = SqlAlertStore(stage.comp.engine, PRINCIPAL).all()
+        return sorted(str(one.content["reason"]) for one in found)
+
+    for after in (timedelta(0), timedelta(hours=1)):
+        clean(stage, day + after)
+    assert stored() == ["step:failed"]
+    clean(stage, day + timedelta(days=1))
+    assert stored() == ["step:failed"] * 2
+    # Another reason of the same day is an alert of its own.
+    stage.settings = stage.settings.model_copy(update={"meeting_notebooks_workspace_id": "mcp"})
+    stage.sql("ALTER TABLE knowledge.prep_research_returns RENAME TO away")
+    said = clean(stage, day + timedelta(days=1, hours=1))
+    assert said.kept == {"returns:failed": ()}
+    assert stored() == ["returns:failed", "step:failed", "step:failed"]
+    assert sorted(unseen()) == ([] if on else stored())
+    beats = SqlHeartbeats(stage.comp.engine, PRINCIPAL).last(["research_cleaning"])
+    assert beats["research_cleaning"] is not None
+
+
+def test_an_alert_that_cannot_be_stored_is_in_the_log(
+    cloned_database_url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stage = prepared(cloned_database_url, tmp_path)
+    stage.settings = stage.settings.model_copy(update={"meeting_notebooks_workspace_id": "gone"})
+    stage.steps = prep_notebook_steps(
+        stage.settings.model_copy(update={"prep_dispatch_enabled": False}),
+        stage.engines[WORKER], PRINCIPAL, stage.ports(),
+    )  # fmt: skip
+    stage.sql("ALTER TABLE knowledge.prep_service_alerts RENAME TO away")
+    stage.plane("research_cleaning")
+    (line,) = [one for one in capsys.readouterr().out.splitlines() if "research_cleaning" in one]
+    assert json.loads(line)["kept"] == {"alert:failed": 1, "step:failed": 1}
 
 
 def test_a_cleaning_that_cannot_be_composed_is_told(

@@ -20,6 +20,7 @@ from my_pa.domain.meeting.research_exchange import (
     SYNTHESIS,
     FolderError,
     Role,
+    check,
     lane,
     reading,
     suggest,
@@ -30,6 +31,7 @@ from tests.research_exchange_world import NOW, World, asked
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 OURS = "req_" + "a" * 32 + "-1"
 TEXTS = (reading(Role.MEETINGS, "0" * 64), lane(Role.MEETINGS), SYNTHESIS, BRIEF)
+assert check(Role.MEETINGS) not in KEPT_LONGER
 REST = (REQUEST, CLOSED, taken(Role.MEETINGS, 1), suggest(Role.MEETINGS))
 
 
@@ -197,6 +199,20 @@ def test_what_the_nas_puts_into_an_empty_folder_is_no_fault(world: World) -> Non
     (folder / "@eaDir").mkdir()
     assert clean(world, 14 * DAY, req_synthetic1=NOW) == {"requests": 2}
     assert [one.name for one in folder.iterdir()] == ["@eaDir"]
+
+
+@pytest.mark.parametrize("left", ["#recycle", "LANE\nDOCUMENTS.json"])
+def test_what_no_listing_shows_is_told(world: World, left: str) -> None:
+    """P4 of the review of 5c4023ae4: the folder stayed, and nobody was told."""
+    folder = put(world, "req_synthetic1", *TEXTS)
+    (folder / "@eaDir").mkdir()
+    (folder / left).mkdir()
+    assert clean(world, 23 * HOUR, req_synthetic1=NOW) == {"requests": 2}
+    for after, did in ((DAY, {"files": 4}), (14 * DAY, {})):
+        said = cleaned(world, after, req_synthetic1=NOW)
+        assert said.kept == {"folder:left_over": ("req_synthetic1",)}
+        assert said.did == {**did, "requests": 2}
+    assert (folder / left).exists()
 
 
 def test_what_is_kept_longer_is_what_holds_no_text() -> None:

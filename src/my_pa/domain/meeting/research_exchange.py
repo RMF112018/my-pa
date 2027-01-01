@@ -12,6 +12,7 @@ nothing else. A request is a folder, and every file in it is written once:
 | `TAKEN_<ROLE>_<N>.json` | the role | attempt N has begun; written before any work |
 | `AGAIN_<ROLE>_2.json` | My PA | the first attempt broke off, a second may begin |
 | `LANE_<ROLE>.json` | a researcher | its report |
+| `CHECK_<ROLE>.json` | My PA | which claims of that report it cannot confirm |
 | `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
 | `CLOSED.json` | My PA | nothing more is taken |
 
@@ -52,6 +53,7 @@ __all__ = [
     "Role",
     "Wake",
     "again",
+    "check",
     "lane",
     "may_wake",
     "plan",
@@ -99,6 +101,11 @@ def lane(role: Role) -> str:
 def suggest(role: Role) -> str:
     """What this role proposes to read next time. Nothing in this request depends on it."""
     return f"SUGGEST_{role.value}.json"
+
+
+def check(role: Role) -> str:
+    """What of this role's report My PA cannot confirm (`claim_check`)."""
+    return f"CHECK_{role.value}.json"
 
 
 def reading(role: Role, sha256: str) -> str:

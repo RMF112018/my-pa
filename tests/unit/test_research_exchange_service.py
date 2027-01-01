@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,7 +18,9 @@ from my_pa.domain.meeting.research_exchange import (
     FolderError,
     Role,
     again,
+    check,
     lane,
+    reading,
     taken,
 )
 from tests.research_exchange_world import MINUTE, TWO, World, asked
@@ -238,6 +241,43 @@ def test_other_files_in_the_folder_are_not_looked_at(world: World) -> None:
         world.folder.write_new(one.request_id, "../x", b"")
     with pytest.raises(FolderError, match="request_id_refused"):
         world.folder.files("../other")
+
+
+def test_each_report_is_checked_before_the_synthesizer_is_woken(world: World) -> None:
+    file = reading(Role.MEETINGS, "0" * 64)
+    one = asked(body=json.dumps({"reading": {"MEETINGS": {"file": file}}}).encode())
+    asked_of: list[tuple[Role, bytes, bytes]] = []
+
+    def checked(*of: Any) -> bytes:  # noqa: ANN401
+        asked_of.append(of)
+        return b'{"said":1}\n'
+
+    world.exchange.checked = checked
+    world.exchange.ask(one)
+    world.turn()
+    world.woken()
+    world.put(one, file, b"what is read")
+    world.put(one, lane(Role.MEETINGS), b"the report")
+    world.put(one, lane(Role.DOCUMENTS), b"its reading file is not there")
+    assert world.turn(6).did == {"checked": 1, "wake": 1}
+    assert world.woken() == [Role.SYNTHESIS]
+    assert asked_of == [(Role.MEETINGS, b"the report", b"what is read")]
+    assert world.path(one, check(Role.MEETINGS)).read_bytes() == b'{"said":1}\n'
+    assert not world.path(one, check(Role.DOCUMENTS)).exists()
+    world.turn(7)
+    assert len(asked_of) == 1
+
+
+def test_a_check_that_fails_holds_up_nobody(world: World) -> None:
+    def checked(*_: object) -> bytes:
+        raise RuntimeError("synthetic")
+
+    one = asked(body=b'{"reading": {"MEETINGS": {"file": "REQUEST.json"}}}')
+    world.exchange.checked = checked
+    world.exchange.ask(one)
+    world.research(one)
+    world.woken()
+    assert world.turn(2).did == {"wake": 1} and world.woken() == [Role.SYNTHESIS]
 
 
 def test_a_file_is_never_replaced(world: World) -> None:

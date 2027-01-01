@@ -9,11 +9,13 @@ import pytest
 from my_pa.domain.meeting.paragraphs import is_whole, paragraphs, stands_in
 
 
-def stands(words: str, text: str) -> bool:
+def stands(words: str, text: str | list[tuple[str, str]]) -> bool:
     """As a claim, at any place of the source."""
-    return any(stands_in(words, one) for one in paragraphs([("", text)]).values())
+    parts = [("", text)] if isinstance(text, str) else text
+    return any(stands_in(words, one) for one in paragraphs(parts).values())
 
 
+UNDER_TWO = "We do not accept:\n\nGate B:\n\nWe pay the cost.\n\nGate C:\n\nWe work on Sunday."
 OVER_TWO = "The change order was not\napproved by the owner on January 14.\n"
 
 
@@ -64,9 +66,37 @@ OVER_TWO = "The change order was not\napproved by the owner on January 14.\n"
         ("The gate opens.", "Wrong is \u2018It rained. The gate opens. Don\u2019t go.\u2019"),
         ("The gate opens.", "Wrong is \u00abIt rained. The gate opens. It rains.\u00bb"),
         ("The gate opens on January 2.", "Ada wrote:\n> The gate opens on January 2."),
+        # P1 of the review of 5c4023ae4: a numbered line, and a text with a colon under another.
+        ("We pay the extra cost.", "3. We do not accept the following:\n\nWe pay the extra cost."),
+        ("We pay the extra cost.", "b) Excluded:\n\nWe pay the extra cost."),
+        ("We pay the extra cost.", "- Excluded:\n\nWe pay the extra cost."),
+        ("We work.", "3. Excluded:\n\nWe pay.\n\nWe work."),
+        ("Glass", "3. Excluded:\n- Steel\n- Glass"),
+        ("The stone is approved.", "3. Not agreed\n\nThe stone is approved."),
+        ("Gate C: \u2022 We work on Sunday.", UNDER_TWO),
+        ("We work on Sunday.", UNDER_TWO),
+        ("We pay.", "We refuse:\n\n1. Steel\n2. Glass\n\nWe pay."),
+        ("We pay the cost.", [("page 1", "3. We refuse:"), ("page 2", "We pay the cost.")]),
+        (
+            "We refuse: \u2022 2. Glass \u2022 We pay.",
+            "We refuse:\n\n1. Steel\n2. Glass\n\nWe pay.",
+        ),
+        (
+            "Gate C: \u2022 We work on Sunday.",
+            "We do not accept:\n\nWe pay.\n\nGate C:\n\nWe work on Sunday.",
+        ),
+        ("We work.", [("page 1", "3. We refuse:"), ("page 2", "We pay.\n\nWe work.")]),
+        ("We refuse: \u2026 \u2022 We work.", "We refuse:\n\nWe pay.\n\nWe work. Ada left."),
+        # Whether the first text still holds for the second paragraph, nobody can say.
+        ("We refuse: \u2022 We work on Sunday.", "We refuse:\n\nWe pay.\n\nWe work on Sunday."),
+        ("We refuse: \u2026 \u2022 We work.", "We refuse:\n\nWe pay.\n\nWe work."),
+        ("We refuse: \u2022 Lift.", "We refuse:\n\nWe pay.\n\n- Lift.\n"),
+        ("Gate B opens.", "Here is the list of what is wrong:\n\nGate B opens."),
     ],
 )
-def test_a_part_that_can_say_the_opposite_does_not_stand(words: str, text: str) -> None:
+def test_a_part_that_can_say_the_opposite_does_not_stand(
+    words: str, text: str | list[tuple[str, str]]
+) -> None:
     assert not stands(words, text)
 
 
@@ -89,8 +119,17 @@ def test_a_part_that_can_say_the_opposite_does_not_stand(words: str, text: str) 
         ("Steel is bought. Bode ships it.", "# Notes\n- Steel is bought. Bode ships it."),
         ("Bode ships it.", "# Notes\nDecisions:\n- Steel is bought. Bode ships it."),
         ("The gate opens.", "Hi Ada,\nThe gate opens."),
-        ("We refuse: \u2022 We work on Sunday.",
-         "We refuse:\n\nWe pay.\n\nWe work on Sunday. Ada left."),
+        ("We refuse: \u2022 We pay.", "We refuse:\n\nWe pay. Ada left.\n\nWe work on Sunday."),
+        ("3. Excluded: \u2022 We pay.", "3. Excluded:\n\nWe pay.\n"),
+        ("3. Not agreed \u2022 The stone is here.",
+         "2. Budget\n\nIt is used up.\n\n3. Not agreed\n\nThe stone is here."),
+        ("It is late.", "3. Budget\n\nIt is used up.\n\nIt is late."),
+        ("Steel is here.", "3. Excluded:\n\nWe pay.\n\n4. Steel is here."),
+        ("Steel", "3. Excluded:\n- Glass\n4. Steel"),
+        ("3. Excluded: \u2022 b) Steel", "3. Excluded:\na) Glass\nb) Steel\n4. Doors"),
+        ("Cost: \u2022 We pay.", "Schedule:\n\nIt is late.\n\nCost:\n\nWe pay."),
+        ("Gate C opens.",
+         "Here is the update for this week:\n\nGate B opens.\n\nGate C opens."),
         ("Ada left.", "Bode denied that\n\nLee approved the pour.\n\nAda left."),
         ("Evan Bode: no", "Ada Moss: yes\n\nEvan Bode: no"),
         ("Gate B opens.", "Refused:\n\n- Steel\n\nGate B opens."),
@@ -143,12 +182,12 @@ def test_a_text_that_leads_to_what_follows_is_repeated_before_it() -> None:
     assert list(made.values()) == [
         "We refuse:",
         "We refuse: \u2022 We pay.",
-        "We refuse: \u2022 It rained.",
-        "We refuse: \u2022 We work on Sunday.",
-        "We refuse: \u2022 Accepted:",
+        "We refuse: \u2026 \u2022 It rained.",
+        "We refuse: \u2026 \u2022 We work on Sunday.",
+        "We refuse: \u2026 \u2022 Accepted:",
         "Accepted: \u2022 Gate B",
         "Accepted: \u2022 Gate B \u2022 It opens.",
-        "Accepted: \u2022 Ada left.",
+        "Accepted: \u2026 \u2022 Ada left.",
     ]
 
 
@@ -189,6 +228,7 @@ def test_the_check_of_a_long_line_takes_no_time() -> None:
     assert not stands_in("zz", line) and stands_in("Ab39999 opens.", line)
     assert time.process_time() - began < 2
     began = time.process_time()
-    for one in ("We refuse:\n\n", "Gate B\n\n", "We pay. It rains.\n\n", "We refuse:\n\nNo.\n\n"):
+    for one in ("We refuse:\n\n", "Gate B\n\n", "We pay. It rains.\n\n", "We refuse:\n\nNo.\n\n",
+                "3. We refuse:\n\nNo.\n\n", "We do refuse this:\n\nGate:\n\nNo.\n\n"):  # fmt: skip
         assert len(paragraphs([("", one * 20_000)])) >= 20_000
     assert time.process_time() - began < 8

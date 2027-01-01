@@ -281,6 +281,7 @@ def test_nothing_in_the_product_composes_the_candidate_or_knows_the_simulation()
         "my_pa.infrastructure.research_exchange_folder",
         "my_pa.infrastructure.persistence.research_exchange",
         "my_pa.application.reading_list",
+        "my_pa.application.claim_check",
         "my_pa.application.research_request",
         "my_pa.application.source_reader",
         "my_pa.infrastructure.persistence.reading_sources",

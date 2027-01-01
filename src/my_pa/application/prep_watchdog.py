@@ -79,6 +79,8 @@ class ServiceSeen:
     longest_pause: timedelta
     #: Why the attempts' folder cannot be used.
     volume_fault: str | None = None
+    #: The parts that are due more seldom, each with its own.
+    pauses: Mapping[str, timedelta] = field(default_factory=dict)
 
 
 def release_at(start_at: datetime, budget: PhaseBudget) -> datetime:
@@ -210,7 +212,7 @@ def _missed(
 def judge_service(seen: ServiceSeen, now: datetime) -> list[ServiceAlert]:
     found = []
     for part, at in sorted(seen.beats.items()):
-        if at is None or now - at > seen.longest_pause:
+        if at is None or now - at > seen.pauses.get(part, seen.longest_pause):
             last = None if at is None else at.isoformat()
             # One pause is one fact; the next pause of the same part is another.
             found.append(

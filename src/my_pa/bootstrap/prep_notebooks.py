@@ -49,6 +49,7 @@ from typing import Final
 
 from sqlalchemy import Engine, func, select
 
+from my_pa.application.claim_check import check_report
 from my_pa.application.meeting_context import MeetingContextReads, MeetingContextRequest
 from my_pa.application.meeting_notebook_delivery import NotebookPdfPort
 from my_pa.application.meeting_notebook_editions import (
@@ -515,6 +516,7 @@ def _exchange(
         policy=policy,
         daily_done=ports.daily_done,
         wanted=research.wanted,
+        checked=check_report,
     )
     return exchange, research, desk
 
@@ -687,7 +689,9 @@ def clean_research(
     """One turn of `application.research_cleaning`, which needs nothing of the preparation but the
     folder. It is composed anew each time, so that a fault of this is told like any other.
 
-    What is still there that should be gone is an alert: each reason once a day."""
+    What is still there that should be gone is an alert: each reason once a day. With the
+    dispatcher on, its watchdog tells it; with that off, this does. An alert that could not be
+    stored or told is in the answer, and so in the log."""
     now = ports.clock()
     try:
         folder = ports.exchange_folder
@@ -699,12 +703,22 @@ def clean_research(
     except Exception:
         cleaned = Cleaned({}, {"step:failed": ()})
     alerts = SqlAlertStore(engine, principal_id)
-    for why, names in cleaned.kept.items():
-        said = {"reason": why, "requests": len(names), "request_ids": list(names[:5])}
-        alerts.raise_alert(
-            ServiceAlert(AlertKind.RESEARCH_KEPT, of=f"{why}:{now:%Y-%m-%d}", said=said), now
-        )
-    return cleaned
+    kept = dict(cleaned.kept)
+    try:
+        for why, names in cleaned.kept.items():
+            said = {"reason": why, "requests": len(names), "request_ids": list(names[:5])}
+            alerts.raise_alert(
+                ServiceAlert(AlertKind.RESEARCH_KEPT, of=f"{why}:{now:%Y-%m-%d}", said=said), now
+            )
+        if not settings.prep_dispatch_enabled:
+            NotebookNotices(alerts, SqlNoticeInbox(engine, principal_id), ports.clock).run()
+    except Exception:
+        kept["alert:failed"] = ()
+    try:
+        SqlHeartbeats(engine, principal_id).beat("research_cleaning")
+    except Exception:
+        kept["heartbeat:failed"] = ()
+    return replace(cleaned, kept=kept)
 
 
 def _exchange_folder(settings: Settings, engine: Engine) -> WorkspaceExchange:

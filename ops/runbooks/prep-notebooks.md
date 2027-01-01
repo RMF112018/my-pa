@@ -225,6 +225,7 @@ With a prep worker, each request that it has frozen gets one folder for each att
 | `TAKEN_<ROLE>_<N>.json` | the role | attempt N has begun; its first act |
 | `AGAIN_<ROLE>_2.json` | My PA | the first attempt had half of its time and left nothing: once more |
 | `LANE_<ROLE>.json` | a researcher | its report |
+| `CHECK_<ROLE>.json` | My PA | which claims of that report it cannot confirm (section 7c) |
 | `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
 | `CLOSED.json` | My PA | how it ended; what comes later is not taken |
 
@@ -296,12 +297,21 @@ that process has all of them.
    text. It lets stand: whole sentences of the cited passage, word for word, and with what leads to
    them where there is something (`We do not accept the following: • We pay the extra cost.`; also a
    title without a full stop); titles and questions that the request's rule makes; the words of the invitation; and
-   `What this means for the Meeting is not assessed.` Everything else ends in `text_not_judged`.
+   `What this means for the Meeting is not assessed.` A proposal or question of the client's own ends
+   in `text_not_judged`.
+   **A claim that is not word for word in its source** refuses nothing. The notebook shows it as the
+   researcher wrote it, with its source, after `Statement, not confirmed by My PA:`. So does a claim under
+   a second paragraph of a text with a colon, where nobody can say whether that text still holds.
+   Refused is, as before, a claim whose source or place is not there, that names an id, or that
+   says `it` or `they` for its subject.
+   **`CHECK_<ROLE>.json`** names all of these as soon as the report is there, before the synthesizer is
+   woken: `marked` with the passages, and for each whether the brief can `quote` it in place of the
+   claim; `refused` with the reason. It is a help only; without it everything goes on.
 5. **Conclusions** (the owner, 2026-12-31). The research client may conclude and sum up in its own words:
    a part `{"kind": "conclusion", "text", "claim_ids", "item_ids"}` of the brief, and the
    `implication` and `decision_context` of the reports. The notebook shows `Conclusion, not confirmed
    by My PA:` before it and what it rests on behind it. The reader checks that this basis is there,
-   not that the conclusion is right. One that rests on nothing, or on a claim that does not stand,
+   not that the conclusion is right. One that rests on nothing, or on a claim whose place is not there,
    refuses the brief, and so does one that names an open item in its words (use `item_ids`).
 6. **How sources are named** (the owner, 2026-12-31). In the words of the shared table of citations
    (`record-citations.md`), by My PA from its own rows, with no id, version or line number: `Email from
@@ -345,10 +355,16 @@ ended when its synthesis was due. The step `research_cleaning` looks every 15 mi
   |---|---|
   | `folder:unsupported_entry` | somebody put a link into the folder; it is not followed: remove it by hand |
   | `folder:dated_in_the_future` | nobody asked for this folder and its dates are wrong: look, and erase it by hand |
+  | `folder:left_over` | something that no listing shows is in it, such as `#recycle` or a name with a line break: look, and erase it by hand |
   | `folder:<word>`, `folders:<word>` | the files workspace, or the database, did not answer |
   | `returns`, `copies`, `earlier`, `requests`, `runs` with `:failed` | the login has no right to that table (above) |
   | `records:failed` | the login has no `EXECUTE` on `knowledge.forget_research_records` |
   | `step:failed` | the workspace of the settings is not there |
+
+  With the dispatcher off the step itself puts these alerts into `inbox`. `alert:failed` and
+  `heartbeat:failed` under `kept` in the log line `research_cleaning.tick`: the login may not write them.
+  `watchdog` says `service_not_started` with the part `research_cleaning` after an hour without a
+  turn, also with the dispatcher off, as long as the folder is set.
 
 - The index that the NAS keeps in a folder (`@eaDir`) can leave the empty folder behind. It holds no text.
 

@@ -10,7 +10,10 @@ that lead to it. Mail and PDF text is broken into lines anywhere, so a line prov
   the heading, the text just above, or the point that it is under.
 * **So does a paragraph**, also over an empty line. What ends with a colon leads to each paragraph
   up to the next such text, a list or a heading (`We do not accept the following:`). What ends
-  without a final sign leads to the next one (`Bode denied that`).
+  without a final sign leads to the next one (`Bode denied that`). A point of a list does the same
+  if it ends with a colon, or has a number or a letter and no final sign (`3. Not agreed`).
+* **Whether such a text still holds for a second paragraph, nobody can say.** There it is repeated
+  with `\u2026` behind it, and no part of that passage stands, with it or without.
 * **`\u2026` marks a passage that may be cut off** at that end: at the turn of a page, or where
   what leads to it is too long to repeat.
 * **A sentence ends** (`stands_in`) only where the next one plainly begins: not after an
@@ -18,9 +21,9 @@ that lead to it. Mail and PDF text is broken into lines anywhere, so a line prov
   not before a small letter or a digit. When in doubt it goes on, and then a part of it does not
   stand.
 
-Not seen: a sentence that a later sentence takes back, a heading over running text, a last point of
-a list that the text after it goes on with, and what stands further above than the text that leads
-to a paragraph.
+Not seen: a sentence that a later sentence takes back, a heading over running text, a last point
+with a dash and no final sign that the text after it goes on with, and what stands further above
+than the text that leads to a paragraph.
 """
 
 from __future__ import annotations
@@ -35,6 +38,9 @@ __all__ = ["CUT", "POINT", "is_whole", "paragraphs", "stands_in"]
 CUT: Final = "\u2026"
 #: Before a point of a list that has words that lead to it.
 POINT: Final = "\u2022"
+#: Behind a text with a colon under which a whole paragraph stands already.
+_PERHAPS: Final = f" {CUT}"
+_UNSURE: Final = f"{CUT} {POINT}"
 #: More than this is not repeated before each point.
 _LEAD: Final = 300
 #: How far a heading and a paragraph are "set in": less than every point of a list.
@@ -77,7 +83,10 @@ _SHORT: Final = frozenset(_ABBREVIATIONS.split())
 #: What leads to a point and changes nothing of what it says.
 _NEUTRAL: Final = re.compile(
     r"(?:meeting |general |key )?(?:notes|minutes|summary|points|decisions|discussion|updates?|"
-    r"status|facts|actions?|action items|next steps|follow-ups?):?",
+    r"status|facts|actions?|action items|next steps|follow-ups?):?"
+    r"|(?:here|below) (?:is|are) (?:the|my|our|an?) (?:\w+ )?"
+    r"(?:updates?|notes|minutes|summary|status)"
+    r"(?: (?:for|from) (?:(?:this|last|next) (?:week|month)|today|yesterday|the meeting))?:",
     re.IGNORECASE,
 )
 #: Single quotation marks that begin and end a quotation, and are no apostrophe.
@@ -145,33 +154,34 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
     leads: list[tuple[int, str]] = [(_PLAIN, one) for one in above]
     held: list[str] = []  # the lines of the passage that is being read
     start, inset, item, blank, named = 0, 0, False, False, False
-    used = bool(above)  # a whole paragraph stands under the last text with a colon
 
     def close() -> None:
-        nonlocal held, used
+        nonlocal held
         if not held:
             return
         said = " ".join(held)
         held = []
         if item:
-            while leads and leads[-1][0] >= inset:
-                leads.pop()
             mark = _ITEM.match(said)
             assert mark is not None  # noqa: S101 - `item`
             words = said if mark[1][0].isalnum() else mark[2]
+            del leads[_beside(leads, inset, words) :]
             said = _led(leads, words) or said
             leads.append((inset, words))
         elif any(one.isalnum() for one in said):  # a line of dashes leads to nothing
-            if leads and leads[-1][0] >= 0:
-                del leads[_headings(leads) :]  # the list is over, and what led to it
-            words, said = said, _led(leads[_headings(leads) :], said) or said
+            words, once = said, _after_a_point(leads)
+            said = _led(leads[_headings(leads) :], said) or said
+            if once:
+                del leads[_headings(leads) :]
             if _leads_on(words):
-                leads[:] = [one for one in leads if one[0] == _HEAD or not used]
-                if sum(len(one) for _, one in leads) > 2 * _LEAD:  # more than is ever repeated
-                    leads[:] = [*leads[: _headings(leads)], (_PLAIN, f"{CUT}:")]
+                _leave(leads, words)
             else:
-                leads[:] = [one for one in leads if one[0] == _HEAD or _leads_on(one[1])]
-            used = not _leads_on(words)
+                over = _finished(words)  # a title is no paragraph that stands under it
+                leads[:] = [
+                    (depth, _perhaps(one) if over and depth != _HEAD else one)
+                    for depth, one in leads
+                    if depth == _HEAD or _leads_on(one)
+                ]
             if not _GREETS.fullmatch(words):
                 leads.append((_PLAIN, words))
         made.add(f"{name}, line {start}" if name else f"line:{start}", said)
@@ -209,13 +219,62 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
         item, named, blank = mark is not None, label, False
         inset = len(raw.expandtabs(4)) - len(raw.expandtabs(4).lstrip())
     close()
-    if leads and leads[-1][0] >= 0:
+    if leads and leads[-1][0] >= 0 and not _leads_on(leads[-1][1]):
         return []
-    return [words for depth, words in leads if depth == _PLAIN and _leads_on(words)]
+    return [words for depth, words in leads if depth != _HEAD and _leads_on(words)]
+
+
+def _rank(words: str) -> int:
+    """Numbers stand over letters, and letters over dashes."""
+    mark = _ITEM.match(words)
+    return 2 if mark is None or not mark[1][0].isalnum() else int(mark[1][0].isalpha())
+
+
+def _beside(leads: Sequence[tuple[int, str]], inset: int, words: str) -> int:
+    """From where on the texts no longer lead to this point: it stands beside them, not under."""
+    for n, (depth, one) in enumerate(leads):
+        under = _leads_on(one) and _rank(one) < _rank(words)
+        if depth >= max(inset, 0) and not under:
+            return n
+    return len(leads)
+
+
+def _after_a_point(leads: list[tuple[int, str]]) -> bool:
+    """A paragraph after a list, which is over unless its last point leads on. `True`: to this
+    one paragraph alone."""
+    if not leads or leads[-1][0] < 0 or _leads_on(leads[-1][1]):
+        return False
+    depth, last = leads[-1]
+    if _rank(last) == 2 or _finished(last):
+        del leads[_headings(leads) :]
+        return False
+    if any(at != _HEAD and _leads_on(one) for at, one in leads):
+        leads[-1] = depth, _perhaps(last)  # or the whole list is over
+    return True
+
+
+def _leave(leads: list[tuple[int, str]], words: str) -> None:
+    """What a further text with a colon ends: the one before it, if something stands under that
+    and it is no sentence over a mere name (`We do not accept:`, `Gate B:`)."""
+    leads[:] = [one for one in leads if one[0] == _HEAD or _leads_on(one[1])]
+    depth, last = leads[-1] if leads else (_HEAD, "")
+    beside = _is_name(last.removesuffix(_PERHAPS)) or not _is_name(words)
+    if depth == _PLAIN and last.endswith(_PERHAPS) and beside:
+        leads.pop()
+    if sum(len(one) for _, one in leads) > 2 * _LEAD:  # more than is ever repeated
+        leads[:] = [*leads[: _headings(leads)], (_PLAIN, f"{CUT}:")]
+
+
+def _is_name(text: str) -> bool:
+    return len(text.split()) <= 3
+
+
+def _perhaps(text: str) -> str:
+    return text if text.endswith(_PERHAPS) else text + _PERHAPS
 
 
 def _leads_on(text: str) -> bool:
-    return text.rstrip(_AROUND).endswith(":")
+    return text.removesuffix(_PERHAPS).rstrip(_AROUND).endswith(":")
 
 
 def _finished(text: str) -> bool:
@@ -229,7 +288,7 @@ def _finished(text: str) -> bool:
 
 def _led(leads: Sequence[tuple[int, str]], words: str) -> str | None:
     """The words with what leads to them. `None`: nothing does."""
-    over = [_end_of(one) for _, one in leads if not _NEUTRAL.fullmatch(one)]
+    over = [_end_of(one) for _, one in leads if not _NEUTRAL.fullmatch(one.removesuffix(_PERHAPS))]
     if not over:
         return None
     before = f" {POINT} ".join(over)
@@ -249,8 +308,8 @@ def _headings(leads: Sequence[tuple[int, str]]) -> int:
 
 
 def is_whole(passage: str) -> bool:
-    """Whether nothing says that the passage is cut off."""
-    return not (passage.startswith(CUT) or passage.endswith(CUT))
+    """Whether nothing says that the passage is cut off, or that what leads to it may not hold."""
+    return not (passage.startswith(CUT) or passage.endswith(CUT) or _UNSURE in passage)
 
 
 def stands_in(text: str, passage: str) -> bool:
@@ -260,7 +319,7 @@ def stands_in(text: str, passage: str) -> bool:
         said = mark[2]
     elif head := _HEADING.match(said):
         said = head[1]
-    if not text:
+    if not text or _UNSURE in said:
         return False
     if text == said:
         return is_whole(said)

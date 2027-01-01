@@ -26,13 +26,16 @@ from my_pa.domain.meeting.research_exchange import (
     SYNTHESIS,
     FolderError,
     Role,
+    check,
     lane,
 )
 
 __all__ = ["WorkspaceExchange"]
 
 _NAMES: Final = (
-    KEPT_LONGER | {SYNTHESIS, BRIEF} | {lane(role) for role in Role if role is not Role.SYNTHESIS}
+    KEPT_LONGER
+    | {SYNTHESIS, BRIEF}
+    | {of(role) for of in (lane, check) for role in Role if role is not Role.SYNTHESIS}
 )
 #: Of folders inside a request's folder. Nobody has a reason to make even one.
 _DEPTH: Final = 8
@@ -93,6 +96,14 @@ class WorkspaceExchange:
 
     def everything(self, request_id: str) -> Mapping[str, datetime]:
         return {one.name: _written(one) for one in self._entries(self._folder(request_id))}
+
+    def unlisted(self, request_id: str) -> bool:
+        try:
+            return self._store.holds_unlisted(self._folder(request_id))
+        except FilesRefusal as refusal:
+            raise FolderError(refusal.reason.value) from None
+        except FileWorkspaceUnavailableError:
+            raise FolderError("unavailable") from None
 
     def erase(self, request_id: str, name: str) -> None:
         self._erase(f"{self._folder(request_id)}/{name}", _DEPTH)

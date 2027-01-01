@@ -137,7 +137,9 @@ def test_the_body_is_the_projection_word_for_word_and_the_same_each_time() -> No
 def test_an_email_in_other_words_is_marked_and_told_and_stops_no_report() -> None:
     wrong = ("Email from Lee, 02/03/27", "Mail from Kim Park, Feb. 8, 4:10 p.m.")
     right = "Email from Lee Arden at 4:10 PM on 02/08/2027 with subject Gate"
-    old = "Earlier action list, February 8, 2027: email, RE: Slab (not checked since)"
+    old = (
+        "Earlier action list, February 8, 2027: email, Email from Lee, RE: Slab (not checked since)"
+    )
     entry = {"type": "entry", "title": "T", "text": "x", "reference": wrong[1]}
     given = [{"type": "source", "text": text} for text in (wrong[0], right, old)]
     made = compose(_one(*given, entry), day=DAY)
@@ -212,6 +214,43 @@ def test_a_projection_is_of_one_day_and_places_an_item_once() -> None:
     lost["topics"][0]["section"] = "Nowhere"
     with pytest.raises(ProjectionError, match="not_the_opening"):
         compose(lost, day=DAY)
+
+
+def test_an_email_in_other_words_is_marked_in_the_tables_too_and_told_once() -> None:
+    """The register on page 10 repeated, without the mark, what page 3 had marked."""
+    wrong, only_here = "Mail from Lee [HB], Feb. 8, 4:10 p.m.", "Email from Kim, 02/08/27"
+    right = "Email from Lee Arden at 4:10 PM on 02/08/2027 with subject Gate"
+    unknown = f"{right} (when it reached us is not known)"
+    line = {"type": "source", "text": f"{wrong} (record)"}
+    tables = [
+        {
+            "type": "table",
+            "headers": ["No.", "What is owed", column],
+            "rows": [
+                ["1", only_here, wrong],
+                ["2", "x", right],
+                ["3", "x", ""],
+                ["4", "x", unknown],
+                ["5", "x", only_here],
+            ],
+        }
+        for column in ("Latest evidence", "Evidence", "Basis and driver")
+    ]
+    made = compose(_one(line, *tables), day=DAY)
+    cells = [row.split(" | ")[1:] for row in made.body.splitlines() if re.match(r"\| \d \|", row)]
+    shown = wrong.replace("[", "\\[").replace("]", "\\]")
+    marked = [
+        [only_here, f"{shown} {OWN_WORDING} |"], ["x", f"{right} |"], ["x", " |"],
+        ["x", f"{unknown} |"], ["x", f"{only_here} {OWN_WORDING} |"],
+    ]  # fmt: skip
+    assert [[c.strip() for c in row] for row in cells[:10]] == [
+        [c.strip() for c in row] for row in marked * 2
+    ]
+    # Another column is a sentence of its own, and a title is the action's.
+    assert cells[10][1] == f"{shown} |"
+    assert [text for _, text in made.own_wording] == [f"{wrong} (record)", only_here]
+    drawn = notebook_of(DAY, made.body, notebook_pdf().measure, limited=False)
+    assert changed_texts(drawn.brief, made.texts) == ()
 
 
 def test_a_section_or_a_topic_in_the_words_of_a_citation_costs_no_day() -> None:

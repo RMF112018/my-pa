@@ -65,9 +65,11 @@ __all__ = [
 ]
 
 #: Names the text this module makes: raise it when the text changes.
-COMPOSER: Final = "tbr-daily-composer/3"
+COMPOSER: Final = "tbr-daily-composer/4"
 #: Behind an email that the producer worded itself. The report goes out all the same.
 OWN_WORDING: Final = "(source wording not checked)"
+#: The columns of the action tables that name a source.
+_SOURCE_COLUMNS: Final = frozenset({"Evidence", "Latest evidence"})
 PROJECTION_SCHEMA: Final = "tbr-daily-projection/2.0"
 
 _CHARTS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -82,6 +84,12 @@ _NUMBER: Final = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
 _BOLD: Final = re.compile(r"(?<!\w)\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\w)")
 #: Characters that print nothing, and would hide in a reader's text.
 _HIDDEN: Final = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+
+
+def _own_words(source: str) -> bool:
+    """Whether the producer named an email itself. What came from the earlier action list says
+    that it did; it has no sender, time and subject to cite, and nobody can put it right."""
+    return misworded_email(source) and not source.startswith("Earlier action list, ")
 
 
 class ProjectionError(ValueError):
@@ -282,11 +290,25 @@ class _Writer:
         to the producer, all of them at once; no day's report is lost for its wording."""
         text = self.said(value)
         said = _BOLD.sub(r"\1", _one_line(str(value)))
-        if misworded_email(said):
+        if _own_words(said):
             self.own_wording.append((self.where, said))
             text = f"{text} {OWN_WORDING}"
             self.texts[-1] = f"{self.texts[-1]} {OWN_WORDING}"  # as the page is read back
         self.add(text if text.startswith("Source: ") else f"Source: {text}")
+
+    def cell(self, value: object, column: str | None) -> str:
+        """One cell of a table. A source in it is judged like a source's own line, and told once:
+        the action's own line may already have said it."""
+        text = self.said(value, empty=True)
+        if not text or column not in _SOURCE_COLUMNS:
+            return text
+        said = self.texts[-1]
+        if not _own_words(said):
+            return text
+        if not any(f"{told} ".startswith(f"{said} ") for _, told in self.own_wording):
+            self.own_wording.append((self.where, said))
+        self.texts[-1] = f"{said} {OWN_WORDING}"  # as the page is read back
+        return f"{text} {OWN_WORDING}"
 
     def _source(self, value: dict[str, Any]) -> None:
         self.source_line(self.fields(value, ("text",))["text"])
@@ -305,8 +327,9 @@ class _Writer:
     def _table(self, value: dict[str, Any]) -> None:
         self.fields(value, ("headers", "rows"), ("right", "row_items"))
         headers = [self.heading_text(name) for name in self.items(value["headers"])]
+        named = dict(enumerate(headers))
         rows = [
-            [self.said(cell, empty=True) for cell in self.items(row)]
+            [self.cell(cell, named.get(at)) for at, cell in enumerate(self.items(row))]
             for row in self.items(value["rows"])
         ]
         if headers[-1] == DETAIL:

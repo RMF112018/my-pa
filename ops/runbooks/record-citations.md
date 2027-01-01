@@ -134,12 +134,13 @@ kind is neither citable nor internal-only.
   drawn before is not changed. One that was checked before the install is prepared once more: the
   composer has a new number (`tbr-daily-composer/3`).
   **An email that the producer worded itself never costs a day's report.** The line is printed with
-  `(source wording not checked)` behind it. The producer's `body` names all such lines at once under
-  `emails_not_as_cited`, in its answer and in `PREFLIGHT.json`, with the wanted wording. It then
-  ends with 3: its files are written and may be used, or the lines are put right and it is run again.
+  `(source wording not checked)` behind it, in the evidence columns of the action tables too (from
+  `tbr-daily-composer/4` on; `/3` marked only the source's own line). The producer's `body` names
+  all such lines at once under `emails_not_as_cited`, in its answer and in `PREFLIGHT.json`, with the
+  wanted wording. It then ends with 3: its files are written and may be used, or the lines are put
+  right and it is run again.
   What the earlier action list gave says so itself ("Earlier action list, DATE: ...") and is
-  printed as it stands, without the mark: that list has no sender, time and subject to cite. Only
-  one with ", email," inside its own words gets the mark all the same, which changes nothing else.
+  printed as it stands, without the mark: that list has no sender, time and subject to cite.
 * **The text of section 1.0 goes to the four assistants at the same time as the install.** Until
   one has it, it follows the old one and writes `citation`, the words without the id, in text that
   it hands in. **The link to the record is then lost for good**: My PA does not look for the record

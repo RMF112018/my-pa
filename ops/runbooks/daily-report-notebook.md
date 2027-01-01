@@ -59,7 +59,7 @@ smaller and nothing is left out.
 * Replace, move or delete a cloud document. The upload has no `--force`. A document of the
   same name that is not byte for byte ours is held, ink or no ink.
 * Make a folder.
-* Send a day before `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY`, a past day, or after 05:30.
+* Send a day before `MY_PA_REPORT_NOTEBOOKS_FIRST_DAY`, a past day, or after 05:30 (06:45 on a day with `START.json`).
 * Change a delivered notebook. If the report is revised later, `status` says so.
 
 rmapi has no atomic create-only upload. Between "the name is free" and the upload another

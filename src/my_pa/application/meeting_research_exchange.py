@@ -17,11 +17,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Protocol
 
+from my_pa.application.claim_check import check_report
 from my_pa.application.joint_research import LANES, MEETING_PIPELINE, Plan, moment, stored
+from my_pa.application.prep_dispatch import CommitOutcome
 from my_pa.application.prep_handover import Research
 from my_pa.application.prep_service import ResearchQueue, WorkerRuns, research_of
 from my_pa.application.research_codec import return_bytes
@@ -39,6 +42,8 @@ __all__ = ["BRIEF_SCHEMA", "REQUEST_SCHEMA", "MeetingResearch", "Returns"]
 REQUEST_SCHEMA: Final = "research-exchange-request-v1"
 _NOT_USABLE: Final = "return_not_usable"
 BRIEF_SCHEMA: Final = "research-exchange-brief-v1"
+RESULT_SCHEMA: Final = "research-exchange-result-v1"
+_ACCEPTED: Final = frozenset({CommitOutcome.VERIFIED.value, CommitOutcome.REVIEWED_UNCHANGED.value})
 _SAME: Final = (
     "request_id", "attempt_id", "topic_id", "lane", "scope_id", "reader", "read_from",
     "all_dates", "read_end", "started_at", "finished_at", "terminal",
@@ -147,6 +152,31 @@ class MeetingResearch:
             self.reader.look(plan, kept["reading"], said, reports, document, synthesis)
             return True
         return False
+
+    def check(self, asked: Asked, role: Role, report: bytes, reading: bytes) -> bytes:
+        """`CHECK_<ROLE>.json`, with the open items if they can be read now."""
+        items = None
+        if self.reader is not None:
+            with suppress(Exception):
+                items = self.reader.items(Plan.freeze(json.loads(asked.body)["request"]))
+        return check_report(role, report, reading, items)
+
+    def judged(self, asked: Asked) -> bytes | None:
+        """What the hand-over made of this answer: closed words and ids, and no text."""
+        runs = self.runs.of_job(asked.job_id) if asked.job_id else ()
+        for run in runs:
+            if run.attempt == asked.job_attempt and run.outcome is not None:
+                well = run.outcome in _ACCEPTED
+                return stored(
+                    {
+                        "schema": RESULT_SCHEMA,
+                        "request_id": asked.request_id,
+                        "result": "accepted" if well else "refused",
+                        "outcome": run.outcome,
+                        "reasons": list(run.reasons),
+                    }
+                )
+        return None
 
     def finish(self, workers: Sequence[Worker], ended: Callable[[str], str | None]) -> int:
         """What was handed in and is not read to the end yet: the finished brief of each.

@@ -80,6 +80,8 @@ _NOTHING: Final = timedelta(0)
 _MOMENT: Final = timedelta(seconds=1)
 WATCHDOG: Final = "watchdog"
 CLEANING: Final = "research_cleaning"
+#: When the watchdog first looked for a turn of it and found none.
+_EXPECTED: Final = "research_cleaning_expected"
 #: The step turns every 15 minutes.
 _CLEANING_PAUSE: Final = timedelta(hours=1)
 
@@ -173,12 +175,19 @@ def compose_watchdog(
     reading = _Reading(engine, principal_id)
 
     def look(now: datetime) -> tuple[ServiceSeen, list[WatchedMeeting]]:
+        seen = dict(beats.last((*cleaning, _EXPECTED))) if cleaning else {}
+        since = seen.pop(_EXPECTED, None)
+        if cleaning and seen[CLEANING] is None:
+            # It never ended a turn. That is a fault an hour after it was first looked for.
+            if since is None:
+                beats.beat(_EXPECTED)
+            seen = {} if since is None or now - since <= _CLEANING_PAUSE else seen
         if not settings.prep_dispatch_enabled:
-            return ServiceSeen(beats.last(cleaning), _NOTHING, pauses=cleaning), []
+            return ServiceSeen(seen, _NOTHING, pauses=cleaning), []
         owned = ownership(settings, engine, principal_id, now)
         parts = _parts(settings, worker=bool(owned.series or owned.begun))
         service = ServiceSeen(
-            beats.last((*parts, *cleaning)),
+            {**beats.last(parts), **seen},
             _longest_pause(settings),
             volume_fault(settings),
             pauses=cleaning,

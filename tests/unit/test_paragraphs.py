@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -87,6 +88,22 @@ OVER_TWO = "The change order was not\napproved by the owner on January 14.\n"
         ),
         ("We work.", [("page 1", "3. We refuse:"), ("page 2", "We pay.\n\nWe work.")]),
         ("We refuse: \u2026 \u2022 We work.", "We refuse:\n\nWe pay.\n\nWe work. Ada left."),
+        # R1 of the review of 2b309e58a: short words, and any word before a neutral one.
+        ("Gate C: \u2022 We work.", "Not accepted:\n\nWe pay.\n\nGate C:\n\nWe work."),
+        ("Gate C: \u2022 We work.", "3. Excluded:\n\nWe pay.\n\nGate C:\n\nWe work."),
+        ("Gate C: \u2022 We work.", "We refuse this:\n- Steel\n\nGate C:\n\nWe work."),
+        ("Gate C: \u2022 We work.", "Phase out:\n\nWe pay.\n\nGate C:\n\nWe work."),
+        ("Budget: \u2022 We work.", "Excluded:\n\nWe pay.\n\nBudget:\n\nWe work."),
+        ("We work.", "Excluded:\n\nWe pay.\n\nBudget:\n\nWe work."),
+        ("We work.", "Here is the wrong summary:\n\nWe work."),
+        ("We work.", "Below are the rejected minutes:\n\nWe work."),
+        ("We work.", "# Excluded\n\nWe work."),
+        ("We work.", "# Excluded\n\nWe pay.\n\nWe work."),
+        ("Budget \u2022 We work.", "# Excluded\n\n## Budget\n\nWe work."),
+        ("We work.", "# Excluded\n\n## Budget\n\nWe work."),
+        ("We work.", "3. Not agreed\n\nWe pay.\n\nWe work."),
+        ("Glass", "3. Excluded\n- Steel\n- Glass"),
+        ("We work.", "3. Not agreed\n- Steel\n\nWe work."),
         # Whether the first text still holds for the second paragraph, nobody can say.
         ("We refuse: \u2022 We work on Sunday.", "We refuse:\n\nWe pay.\n\nWe work on Sunday."),
         ("We refuse: \u2026 \u2022 We work.", "We refuse:\n\nWe pay.\n\nWe work."),
@@ -127,7 +144,14 @@ def test_a_part_that_can_say_the_opposite_does_not_stand(
         ("Steel is here.", "3. Excluded:\n\nWe pay.\n\n4. Steel is here."),
         ("Steel", "3. Excluded:\n- Glass\n4. Steel"),
         ("3. Excluded: \u2022 b) Steel", "3. Excluded:\na) Glass\nb) Steel\n4. Doors"),
-        ("Cost: \u2022 We pay.", "Schedule:\n\nIt is late.\n\nCost:\n\nWe pay."),
+        ("Gate C: \u2022 We pay.", "Gate B:\n\nIt is late.\n\nGate C:\n\nWe pay."),
+        ("We pay.", "Schedule:\n\nIt is late.\n\n**Cost:**\n\nIt rained.\n\nWe pay."),
+        ("We pay.", "# Notes\n\n## 3. Budget\n\nIt rained.\n\nWe pay."),
+        ("Excluded \u2022 We pay.", "# Excluded\n\nIt rained.\n\nWe pay."),
+        ("Excluded \u2022 We pay.", "# Excluded\n\n## Budget\n\nWe pay."),
+        ("We pay.", "# Excluded\n\nIt rained.\n\n# Budget\n\nWe pay."),
+        ("3. Excluded \u2022 Glass", "3. Excluded\n- Steel\n- Glass"),
+        ("We pay.", "Here is the weekly update for this week:\n\nWe pay."),
         ("Gate C opens.",
          "Here is the update for this week:\n\nGate B opens.\n\nGate C opens."),
         ("Ada left.", "Bode denied that\n\nLee approved the pour.\n\nAda left."),
@@ -185,9 +209,9 @@ def test_a_text_that_leads_to_what_follows_is_repeated_before_it() -> None:
         "We refuse: \u2026 \u2022 It rained.",
         "We refuse: \u2026 \u2022 We work on Sunday.",
         "We refuse: \u2026 \u2022 Accepted:",
-        "Accepted: \u2022 Gate B",
-        "Accepted: \u2022 Gate B \u2022 It opens.",
-        "Accepted: \u2026 \u2022 Ada left.",
+        "We refuse: \u2026 \u2022 Gate B",
+        "We refuse: \u2026 \u2022 Gate B \u2022 It opens.",
+        "We refuse: \u2026 \u2022 Ada left.",
     ]
 
 
@@ -222,13 +246,30 @@ def test_the_turn_of_a_page_is_not_the_end_of_a_sentence() -> None:
     assert list(made.values()) == ["Gate B", "open"]
 
 
-def test_the_check_of_a_long_line_takes_no_time() -> None:
-    line = " ".join(f"Ab{n} opens." for n in range(40_000))
-    began = time.process_time()
-    assert not stands_in("zz", line) and stands_in("Ab39999 opens.", line)
-    assert time.process_time() - began < 2
-    began = time.process_time()
-    for one in ("We refuse:\n\n", "Gate B\n\n", "We pay. It rains.\n\n", "We refuse:\n\nNo.\n\n",
-                "3. We refuse:\n\nNo.\n\n", "We do refuse this:\n\nGate:\n\nNo.\n\n"):  # fmt: skip
-        assert len(paragraphs([("", one * 20_000)])) >= 20_000
-    assert time.process_time() - began < 8
+def seconds(work: Callable[[], object]) -> float:
+    """Of the processor, and of the best of three: another job on the machine counts little."""
+    took = []
+    for _ in range(3):
+        began = time.process_time()
+        work()
+        took.append(time.process_time() - began)
+    return min(took)
+
+
+def test_twice_the_line_takes_about_twice_the_time() -> None:
+    short, long = (" ".join(f"Ab{n} opens." for n in range(many)) for many in (15_000, 30_000))
+    assert not stands_in("zz", long) and stands_in("Ab29999 opens.", long)
+    # Four times as long is what it would take if each sentence looked at all the others.
+    assert seconds(lambda: stands_in("zz", long)) < 3 * seconds(lambda: stands_in("zz", short))
+
+
+@pytest.mark.parametrize(
+    "one",
+    ["We refuse:\n\n", "Gate B\n\n", "We pay. It rains.\n\n", "We refuse:\n\nNo.\n\n",
+     "3. We refuse:\n\nNo.\n\n", "We do refuse this:\n\nGate:\n\nNo.\n\n",
+     "3. Not agreed\n\nNo.\n\n", "# Excluded\n\n## Budget\n\nNo.\n\n"],
+)  # fmt: skip
+def test_twice_the_text_takes_about_twice_the_time(one: str) -> None:
+    assert len(paragraphs([("", one * 10_000)])) >= 10_000
+    short, long = ([("", one * many)] for many in (5_000, 10_000))
+    assert seconds(lambda: paragraphs(long)) < 3 * seconds(lambda: paragraphs(short))

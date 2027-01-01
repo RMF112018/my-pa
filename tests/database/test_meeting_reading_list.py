@@ -36,7 +36,8 @@ from my_pa.bootstrap.prep_notebooks import (
 from my_pa.domain.meeting.prep_dispatch import Phase
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
 from my_pa.domain.meeting.reading import SourceRef
-from my_pa.domain.meeting.research_exchange import BRIEF, CLOSED, SYNTHESIS, Role, check
+from my_pa.domain.meeting.refresh_result import DeltaKind
+from my_pa.domain.meeting.research_exchange import BRIEF, CLOSED, RESULT, SYNTHESIS, Role, check
 from my_pa.domain.meeting.research_exchange import lane as lane_file
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.prep_service import role_faults
@@ -263,6 +264,10 @@ def test_a_prep_comes_from_a_list_that_my_pa_made_and_read_again(
         assert source in brief, brief
     assert not re.search(r"cmsg_|mnote_|mtg_|D-1|line \d|sha256|v1\b|@v", brief), brief
     assert json.loads((stage.asked_in(run) / CLOSED).read_text())["outcome"] == "handed_in"
+    assert stage.turn()["result_told"] == 1
+    told = json.loads((stage.asked_in(run) / RESULT).read_text())
+    assert (told["result"], told["outcome"], told["reasons"]) == ("accepted", "verified", [])
+    assert "result_told" not in stage.turn()
 
 
 def test_the_update_of_a_prep_is_asked_for_with_the_prep_that_it_follows(
@@ -387,9 +392,8 @@ def test_a_claim_that_my_pa_cannot_confirm_is_marked_and_refuses_nothing(
     said = json.loads((team.folder / check(Role.DOCUMENTS)).read_text())
     ((one,), refused) = said["marked"], said["refused"]
     assert (one["assertion"], one["reason"], refused) == (words, "not_confirmed", [])
-    assert [(row["text"], row["quotable"]) for row in one["passages"]] == [
-        (f"Gate log \u2022 {GATE}", True)
-    ]
+    there = [said["passages"][name] for name in one["passages"]]
+    assert [(row["text"], row["quotable"]) for row in there] == [(f"Gate log \u2022 {GATE}", True)]
     for name, body in held.items():
         (team.folder / name).write_bytes(body)
     stage.turn()
@@ -417,7 +421,7 @@ def test_a_passage_can_be_quoted_in_place_of_what_cannot_be_confirmed(
         Role.DOCUMENTS, (team.folder / lane_file(Role.DOCUMENTS)).read_bytes(),
         (team.folder / team.given["reading"]["DOCUMENTS"]["file"]).read_bytes(),
     ))  # fmt: skip
-    passage = said["marked"][0]["passages"][0]
+    passage = said["passages"][said["marked"][0]["passages"][0]]
     assert passage.pop("quotable")
     body["document"]["sections"][0]["parts"] = [{"kind": "quote", **passage}]
     (team.folder / BRIEF).write_text(json.dumps(body))
@@ -437,6 +441,30 @@ def test_an_unconfirmed_claim_that_names_an_id_or_no_subject_is_refused(
     team.work({**SAY, "Gate B opening": [("DOCUMENTS", words, GATE)]})
     stage.turn()
     assert stage.result(run) == ("brief", (f"{why}:section-1.1",))
+    # The next turn tells those outside: that it was handed in is not that it was taken.
+    stage.turn()
+    told = json.loads((team.folder / RESULT).read_text())
+    assert (told["result"], told["outcome"], told["reasons"]) == (
+        "refused", "brief", [f"{why}:section-1.1"],
+    )  # fmt: skip
+
+
+def test_what_the_register_would_refuse_is_foreseen(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    """R3 of the review of 2b309e58a: such a claim refused the prep, and nobody had said so."""
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work({**SAY, "Gate B opening": [("DOCUMENTS", "3 items are overdue.", GATE)]})
+    (team.folder / BRIEF).rename(tmp_path / "brief")
+    stage.turn()
+    (one,) = json.loads((team.folder / check(Role.DOCUMENTS)).read_text())["refused"]
+    (tmp_path / "brief").rename(team.folder / BRIEF)
+    stage.turn()
+    outcome, reasons = stage.result(run)
+    assert outcome == "refused_by_handoff" and one["reason"] == "open_item_sum_differs"
+    # The result says it, too, and not only that something was wrong with the items.
+    assert any(why.startswith(f"items:{one['reason']}:") for why in reasons), reasons
 
 
 def test_a_claim_of_a_place_that_is_not_there_is_refused(
@@ -509,7 +537,52 @@ def test_a_conclusion_may_rest_on_a_claim_that_is_marked_itself(
             text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
         ).scalar_one()
     assert "- Statement, not confirmed by My PA: The old hinge is kept (" in brief
-    assert f"- Conclusion, not confirmed by My PA: {OPINION} (Rests on " in brief
+    (line,) = [one for one in brief.splitlines() if OPINION in one]
+    assert line.startswith(f"- Conclusion, not confirmed by My PA: {OPINION} (Rests on ")
+    assert line.endswith(". Not all of this is confirmed.)")
+
+
+@pytest.mark.parametrize(
+    ("words", "why"),
+    [("See cmsg_srcha000001 on Gate B.", "text_names_an_id"),
+     ("Confirmed by My PA: Gate B is open.", "text_speaks_for_my_pa")],
+)  # fmt: skip
+def test_a_conclusion_names_no_id_and_does_not_speak_for_my_pa(
+    cloned_database_url: str, tmp_path: Path, words: str, why: str
+) -> None:
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work(SAY, parts=(own("C4", words),))
+    stage.turn()
+    outcome, reasons = stage.result(run)
+    assert outcome == "brief" and [one.partition(":")[0] for one in reasons] == [why]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_the_update_keeps_the_mark_of_what_no_longer_stands(
+    cloned_database_url: str, tmp_path: Path, marked: bool
+) -> None:
+    """R2 of the review of 2b309e58a."""
+    words = "The hinge never comes." if marked else HINGE
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work({**SAY, "Lift permit": [("CORRESPONDENCE", words, HINGE)]})
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+    stage.comp.clock.now = stage.first.entry().start_at - 80 * MINUTE
+    new = f"Hello,\n{LATER}\n"
+    stage.sql(
+        "UPDATE knowledge.communication_messages SET search_text = :t, search_text_sha256 = :s"
+        " WHERE message_id = 'cmsg_srcha000001'",
+        t=new, s=hashlib.sha256(new.encode()).hexdigest(),
+    )  # fmt: skip
+    again, second = stage.asked()
+    second.work({**SAY, "Lift permit": [("CORRESPONDENCE", LATER, LATER)]}, "material_delta")
+    stage.turn()
+    assert stage.result(again) == ("verified", ())
+    gone = [one for one in stage.job(Phase.REFRESH).delta.items if one.kind is DeltaKind.REMOVED]
+    mark = "Statement, not confirmed by My PA: " if marked else ""
+    assert [one.says for one in gone] == [f"{mark}{words}"]
 
 
 def test_a_real_meeting_gets_no_request(cloned_database_url: str, tmp_path: Path) -> None:
@@ -728,7 +801,7 @@ def test_what_research_leaves_is_erased_in_time(cloned_database_url: str, tmp_pa
     assert left_of(stage) == before
     did = cleaned(stage, end + timedelta(hours=25))
     assert (did["returns"], did["copies"]) == (1, 1) and did["files"] >= 4
-    assert {one.name[:6] for one in folder.iterdir()} <= {"REQUES", "CLOSED", "TAKEN_"}
+    assert {one.name[:6] for one in folder.iterdir()} <= {"REQUES", "CLOSED", "RESULT", "TAKEN_"}
     assert {name: n for name, n in left_of(stage).items() if name != "records"} == {
         "returns": 0, "earlier": 1, "basis": 0, "asked": 1, "runs": 1,
     }  # fmt: skip

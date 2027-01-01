@@ -28,6 +28,7 @@ from my_pa.domain.meeting.research_exchange import (
     BRIEF,
     CLOSED,
     REQUEST,
+    RESULT,
     SUBJECTS,
     SYNTHESIS,
     Act,
@@ -53,6 +54,8 @@ __all__ = [
     "RoleSender",
 ]
 
+#: Well before the folder's texts are erased, or it would be written again and again.
+_RESULT_IS_TOLD: Final = timedelta(hours=12)
 _HOUR: Final = timedelta(hours=1)
 #: An end that nobody has to be told of.
 _WELL: Final = frozenset({"handed_in", "not_wanted"})
@@ -96,6 +99,10 @@ class ExchangeStore(Protocol):
         ...
 
     def close(self, request_id: str, outcome: str, at: datetime) -> None: ...
+
+    def handed_in(self, since: datetime) -> Sequence[Asked]:
+        """Those that were closed since then because their answer was taken."""
+        ...
 
     def ended(self, request_id: str) -> str | None:
         """How it ended. `None`: it has not, or nobody asked."""
@@ -148,7 +155,9 @@ class ResearchExchange:
     #: Whether anybody still waits for this. A Meeting can be cancelled in the meantime.
     wanted: Callable[[Asked], bool] = lambda asked: True
     #: What `CHECK_<ROLE>.json` says of a report, from that and the role's reading file.
-    checked: Callable[[Role, bytes, bytes], bytes] | None = None
+    checked: Callable[[Asked, Role, bytes, bytes], bytes] | None = None
+    #: What became of an answer that was handed in, for `RESULT.json`. `None`: nobody knows yet.
+    judged: Callable[[Asked], bytes | None] = lambda asked: None
 
     def ask(self, asked: Asked) -> bool:
         """`False`: it was asked before, and nothing is asked twice."""
@@ -216,8 +225,19 @@ class ResearchExchange:
             with suppress(Exception):
                 name = json.loads(asked.body)["reading"][role.value]["file"]
                 report = self.folder.read(asked.request_id, lane(role))
-                said = self.checked(role, report, self.folder.read(asked.request_id, name))
+                said = self.checked(asked, role, report, self.folder.read(asked.request_id, name))
                 made += self.folder.write_new(asked.request_id, check(role), said)
+        return made
+
+    def tell_results(self) -> int:
+        """`CLOSED.json` says that an answer was taken, which is before anybody judged it."""
+        made = 0
+        for asked in self.store.handed_in(self.clock() - _RESULT_IS_TOLD):
+            with suppress(FolderError):
+                if RESULT in self.folder.files(asked.request_id):
+                    continue
+                if (said := self.judged(asked)) is not None:
+                    made += self.folder.write_new(asked.request_id, RESULT, said)
         return made
 
     def _request(self, asked: Asked) -> None:

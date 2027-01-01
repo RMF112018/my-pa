@@ -13,8 +13,10 @@ from my_pa.domain.meeting.research_exchange import (
     BRIEF,
     CLOSED,
     REQUEST,
+    RESULT,
     SYNTHESIS,
     ActKind,
+    Asked,
     FolderError,
     Role,
     again,
@@ -246,7 +248,7 @@ def test_other_files_in_the_folder_are_not_looked_at(world: World) -> None:
 def test_each_report_is_checked_before_the_synthesizer_is_woken(world: World) -> None:
     file = reading(Role.MEETINGS, "0" * 64)
     one = asked(body=json.dumps({"reading": {"MEETINGS": {"file": file}}}).encode())
-    asked_of: list[tuple[Role, bytes, bytes]] = []
+    asked_of: list[tuple[Asked, Role, bytes, bytes]] = []
 
     def checked(*of: Any) -> bytes:  # noqa: ANN401
         asked_of.append(of)
@@ -261,11 +263,25 @@ def test_each_report_is_checked_before_the_synthesizer_is_woken(world: World) ->
     world.put(one, lane(Role.DOCUMENTS), b"its reading file is not there")
     assert world.turn(6).did == {"checked": 1, "wake": 1}
     assert world.woken() == [Role.SYNTHESIS]
-    assert asked_of == [(Role.MEETINGS, b"the report", b"what is read")]
+    assert asked_of == [(one, Role.MEETINGS, b"the report", b"what is read")]
     assert world.path(one, check(Role.MEETINGS)).read_bytes() == b'{"said":1}\n'
     assert not world.path(one, check(Role.DOCUMENTS)).exists()
     world.turn(7)
     assert len(asked_of) == 1
+
+
+def test_what_became_of_an_answer_is_told_once_and_when_it_is_known(world: World) -> None:
+    one = asked()
+    world.answer = lambda returned: "handed_in"
+    world.exchange.ask(one)
+    world.research(one)
+    world.put(one, SYNTHESIS)
+    world.put(one, BRIEF)
+    assert world.turn(2).did == {"closed:handed_in": 1}
+    assert world.exchange.tell_results() == 0 and not world.path(one, RESULT).exists()
+    world.exchange.judged = lambda asked: b'{"result":"refused"}\n'
+    assert [world.exchange.tell_results() for _ in range(2)] == [1, 0]
+    assert world.path(one, RESULT).read_bytes() == b'{"result":"refused"}\n'
 
 
 def test_a_check_that_fails_holds_up_nobody(world: World) -> None:

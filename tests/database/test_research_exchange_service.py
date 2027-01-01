@@ -147,7 +147,7 @@ def test_a_prep_is_written_from_research_that_came_through_the_folder(
     assert written(stage)[:3] == (1, 1, 1)
     closed = json.loads((stage.asked_in(run) / CLOSED).read_text())
     assert closed["outcome"] == "handed_in"
-    assert stage.turn() == {}
+    assert [stage.turn() for _ in range(2)] == [{"result_told": 1}, {}]
 
 
 def test_nothing_is_handed_in_before_the_reader_has_opened_the_sources(

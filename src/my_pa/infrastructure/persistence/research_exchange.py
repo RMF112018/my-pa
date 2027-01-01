@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
+from typing import Any
 
-from sqlalchemy import Engine, func, or_, select
+from sqlalchemy import Engine, Row, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.domain.meeting.research_exchange import MEETINGS_ONLY, Asked, Role, Wake
@@ -61,20 +62,7 @@ class SqlResearchExchange:
                 .where(_asked.c.closed_at.is_(None), _asked.c.pipeline == MEETINGS_ONLY)
                 .order_by(_asked.c.lanes_due, _asked.c.request_id)
             ).all()
-        return tuple(
-            Asked(
-                row.request_id,
-                row.pipeline,
-                tuple(Role(name) for name in row.roles),
-                bytes(row.body),
-                row.opened_at,
-                row.lanes_due,
-                row.synthesis_due,
-                row.job_id,
-                row.job_attempt,
-            )
-            for row in rows
-        )
+        return _asked_of(rows)
 
     def close(self, request_id: str, outcome: str, at: datetime) -> None:
         """The first end stands."""
@@ -88,6 +76,19 @@ class SqlResearchExchange:
                 )
                 .values(closed_at=at, outcome=outcome)
             )
+
+    def handed_in(self, since: datetime) -> Sequence[Asked]:
+        with self._engine.connect() as link:
+            rows = link.execute(
+                principal_scoped(select(_asked), _asked, self._context)
+                .where(
+                    _asked.c.closed_at > since,
+                    _asked.c.outcome == "handed_in",
+                    _asked.c.pipeline == MEETINGS_ONLY,
+                )
+                .order_by(_asked.c.closed_at, _asked.c.request_id)
+            ).all()
+        return _asked_of(rows)
 
     def ended(self, request_id: str) -> str | None:
         with self._engine.connect() as link:
@@ -196,3 +197,20 @@ class SqlResearchExchange:
                 .where(partition_criterion(_wakes, self._context), _wakes.c.nonce == nonce)
                 .values(not_sent=reason)
             )
+
+
+def _asked_of(rows: Iterable[Row[Any]]) -> tuple[Asked, ...]:
+    return tuple(
+        Asked(
+            row.request_id,
+            row.pipeline,
+            tuple(Role(name) for name in row.roles),
+            bytes(row.body),
+            row.opened_at,
+            row.lanes_due,
+            row.synthesis_due,
+            row.job_id,
+            row.job_attempt,
+        )
+        for row in rows
+    )

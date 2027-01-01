@@ -227,7 +227,8 @@ With a prep worker, each request that it has frozen gets one folder for each att
 | `LANE_<ROLE>.json` | a researcher | its report |
 | `CHECK_<ROLE>.json` | My PA | which claims of that report it cannot confirm (section 7c) |
 | `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
-| `CLOSED.json` | My PA | how it ended; what comes later is not taken |
+| `CLOSED.json` | My PA | how it ended; what comes later is not taken. `handed_in` says that an answer was taken, and not that it was good |
+| `RESULT.json` | My PA | some turns later: whether that answer was `accepted` or `refused`, with every reason as a closed word and its place |
 
 **Subjects.** `MYPA-RESEARCH-DOCUMENTS`, `-CORRESPONDENCE`, `-MEETINGS`, `-CONTROLS`, `-KNOWLEDGE`,
 `-ENTITIES`, and `MYPA-SYNTHESIS`. The dispatcher's own `MYPA-PREP-WAKE` is not sent while the
@@ -301,17 +302,23 @@ that process has all of them.
    in `text_not_judged`.
    **A claim that is not word for word in its source** refuses nothing. The notebook shows it as the
    researcher wrote it, with its source, after `Statement, not confirmed by My PA:`. So does a claim under
-   a second paragraph of a text with a colon, where nobody can say whether that text still holds.
-   Refused is, as before, a claim whose source or place is not there, that names an id, or that
-   says `it` or `they` for its subject.
+   a second paragraph of a text with a colon or of a numbered title, where nobody can say whether that
+   text still holds. The update of a prep keeps the mark where it tells that a statement no longer stands.
+   Refused is, as before, a claim whose source or place is not there, or that says `it` or `they`
+   for its subject. A client's own words, also in a conclusion, have no id, path or web address
+   (`text_names_an_id`), and nothing that only My PA says: that something is confirmed, its marks and its
+   citations (`text_speaks_for_my_pa`).
    **`CHECK_<ROLE>.json`** names all of these as soon as the report is there, before the synthesizer is
-   woken: `marked` with the passages, and for each whether the brief can `quote` it in place of the
-   claim; `refused` with the reason. It is a help only; without it everything goes on.
+   woken: `marked` with the names of its passages; `refused` with the reason, also where a claim says
+   something else of the open items than the register; and under `passages` each passage once, and whether
+   the brief can `quote` it in place of the claim. Above 1 MB the texts are left out, and the
+   reading file has them. It is a help only; without it everything goes on.
 5. **Conclusions** (the owner, 2026-12-31). The research client may conclude and sum up in its own words:
    a part `{"kind": "conclusion", "text", "claim_ids", "item_ids"}` of the brief, and the
    `implication` and `decision_context` of the reports. The notebook shows `Conclusion, not confirmed
    by My PA:` before it and what it rests on behind it. The reader checks that this basis is there,
-   not that the conclusion is right. One that rests on nothing, or on a claim whose place is not there,
+   not that the conclusion is right. `Not all of this is confirmed.` stands at its end if it rests on a
+   statement that is marked itself. One that rests on nothing, or on a claim whose place is not there,
    refuses the brief, and so does one that names an open item in its words (use `item_ids`).
 6. **How sources are named** (the owner, 2026-12-31). In the words of the shared table of citations
    (`record-citations.md`), by My PA from its own rows, with no id, version or line number: `Email from
@@ -332,7 +339,7 @@ ended when its synthesis was due. The step `research_cleaning` looks every 15 mi
 
 | When | Files | Rows |
 |---|---|---|
-| 24 hours after the end | everything but `REQUEST`, `CLOSED`, `TAKEN_*`, `AGAIN_*`, `SUGGEST_*` | `prep_research_returns`; `basis` in `prep_write_orders`; `prep_research_earlier`, but not before the Meeting begins, because its update is compared with it |
+| 24 hours after the end | everything but `REQUEST`, `CLOSED`, `RESULT`, `TAKEN_*`, `AGAIN_*`, `SUGGEST_*` | `prep_research_returns`; `basis` in `prep_write_orders`; `prep_research_earlier`, but not before the Meeting begins, because its update is compared with it |
 | 14 days after the end | the whole folder | the bytes in `research_exchanges`; `request` in `prep_worker_runs`; the request's `research_records` |
 
 - The folders are listed. A file that comes later goes, too, and so does what was written for a

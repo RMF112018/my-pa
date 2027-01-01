@@ -73,6 +73,19 @@ def test_the_first_end_stands(engine: Engine) -> None:
     assert [row.outcome for row in found] == ["accepted"]
 
 
+def test_answers_that_were_taken_a_short_time_ago_are_found_for_their_result(
+    engine: Engine,
+) -> None:
+    rows = SqlResearchExchange(engine, ME)
+    for n, (outcome, at) in enumerate([("handed_in", NOW), ("handed_in", NOW - 9 * MINUTE),
+                                       ("malformed", NOW), ("", NOW)], 1):  # fmt: skip
+        rows.add(asked(f"req_synthetic{n}"))
+        if outcome:
+            rows.close(f"req_synthetic{n}", outcome, at)
+    assert rows.handed_in(NOW - 5 * MINUTE) == (asked("req_synthetic1"),)
+    assert SqlResearchExchange(engine, OTHER).handed_in(NOW - 5 * MINUTE) == ()
+
+
 def test_wakes_are_those_of_the_hour_and_of_every_open_request(engine: Engine) -> None:
     rows = SqlResearchExchange(engine, ME)
     for name in ("req_synthetic1", "req_synthetic2"):

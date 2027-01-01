@@ -37,10 +37,13 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Final, Protocol
+from zoneinfo import ZoneInfo
 
 from my_pa.application.brief_document import JUDGEMENT, READING, text_sha256
 from my_pa.application.brief_reading import ToRead
-from my_pa.application.joint_research import Enumeration, Evidence, Plan, Window
+from my_pa.application.claim_check import Items
+from my_pa.application.joint_research import Enumeration, Evidence, Plan, Window, moment
+from my_pa.application.open_items import admitted_items
 from my_pa.application.reading_list import (
     CONTROLS,
     SCOPE,
@@ -54,7 +57,7 @@ from my_pa.application.research_admission import CAPTURE
 from my_pa.application.research_basis import evidence_bytes
 from my_pa.application.research_request import NOT_ASSESSED, STANDING, agenda, question_of
 from my_pa.domain.meeting.paragraphs import stands_in
-from my_pa.domain.meeting.prep_sources import SourceReceipt
+from my_pa.domain.meeting.prep_sources import OpenItemsError, SourceReceipt
 from my_pa.domain.meeting.reading import SourceRef
 
 __all__ = ["Record", "SourceReader", "Worker"]
@@ -86,6 +89,21 @@ class SourceReader:
     #: All records of one call in one transaction, or none.
     store: Callable[[str, Sequence[Record]], None]
     clock: Callable[[], datetime]
+
+    def items(self, plan: Plan) -> Items | None:
+        """The open items as they are now, for a check in advance. `None`: they are not read."""
+        binding = plan.request["binding"]
+        found = self.register.for_meeting(binding["occurrence_id"], binding["project_id"])
+        evidence = Evidence(plan.chain[0], found.receipts, ())
+        try:
+            admitted = admitted_items(
+                found.record, found.source_id, found.version, evidence, plan.cutoff, found.passages
+            )
+        except OpenItemsError:
+            return None
+        zone = binding["zone"]
+        day = moment(binding["start_at"]).astimezone(ZoneInfo(zone)).date()
+        return Items(admitted, evidence, zone, day)
 
     def look(
         self,

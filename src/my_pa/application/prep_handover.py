@@ -455,7 +455,13 @@ class PrepHandover:
         if isinstance(answer, NoWrite):
             return said(answer.kind, (answer.reason, *reasons))
         if isinstance(answer, Refused):
-            return said("refused_by_handoff", answer.reasons)
+            exact = [
+                f"{name}:{why}"
+                for name, one in (("items", checked), ("layout", layout))
+                if name in answer.reasons and one is not None
+                for why in one.reasons
+            ]
+            return said("refused_by_handoff", (*answer.reasons, *exact))
         draft = answer.draft
         proof, reports = reasons.proof or "", tuple(research.reports)
         if bridged.body is None:

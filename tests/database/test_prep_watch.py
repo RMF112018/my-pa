@@ -461,6 +461,28 @@ def test_the_erasing_of_research_is_watched_also_without_the_dispatcher(
         dog(stage, prep_dispatch_enabled=False)
 
 
+@pytest.mark.parametrize("dispatcher", [False, True])
+def test_a_cleaning_that_never_ran_is_told_after_an_hour_and_not_at_once(
+    cloned_database_url: str, tmp_path: Path, dispatcher: bool
+) -> None:
+    """R8 of the review of 2b309e58a: the watchdog may well turn before the first cleaning."""
+    stage = service(cloned_database_url, tmp_path)
+    on = {"prep_dispatch_enabled": dispatcher, "research_exchange_folder": "Synthetic/Exchange"}
+
+    def missed() -> list[str]:
+        dog(stage, **on).run()
+        told = SqlNoticeInbox(stage.comp.engine, PRINCIPAL).unseen()
+        return [one.content["part"] for one in told
+                if one.content.get("part") == "research_cleaning"]  # fmt: skip
+
+    stage.comp.clock.now = utc_now()
+    assert missed() == []
+    stage.comp.clock.now += 50 * MINUTE
+    assert missed() == []
+    stage.comp.clock.now += 15 * MINUTE
+    assert missed() == ["research_cleaning"]
+
+
 def test_with_the_switch_off_the_commands_open_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -474,3 +496,9 @@ def test_with_the_switch_off_the_commands_open_nothing(
     for command in ("watchdog", "check"):
         assert prep_watch.main([command]) == 0
         assert json.loads(capsys.readouterr().out) == {"off": True}
+    # With a folder alone something has to be cleaned, and the watchdog looks after that.
+    folder = off.model_copy(update={"research_exchange_folder": "Synthetic/Exchange"})
+    monkeypatch.setattr(prep_watch, "load_settings", lambda: folder)
+    with pytest.raises(AssertionError, match="nothing is opened"):
+        prep_watch.main(["watchdog"])
+    assert prep_watch.main(["check"]) == 0

@@ -15,6 +15,7 @@ nothing else. A request is a folder, and every file in it is written once:
 | `CHECK_<ROLE>.json` | My PA | which claims of that report it cannot confirm |
 | `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
 | `CLOSED.json` | My PA | nothing more is taken |
+| `RESULT.json` | My PA | what became of a result that was handed in, with every reason |
 
 `plan` is pure: it is given the requests, the names in their folders with their times, and the
 wakes so far, and says what to do now. A wake is only a hint. One too many starts a run that finds
@@ -42,6 +43,7 @@ __all__ = [
     "KEPT_LONGER",
     "MEETINGS_ONLY",
     "REQUEST",
+    "RESULT",
     "SUBJECTS",
     "SYNTHESIS",
     "Act",
@@ -88,6 +90,7 @@ REQUEST: Final = "REQUEST.json"
 SYNTHESIS: Final = "SYNTHESIS.json"
 BRIEF: Final = "BRIEF.json"
 CLOSED: Final = "CLOSED.json"
+RESULT: Final = "RESULT.json"
 ATTEMPTS: Final = 2
 #: The pipeline whose requests are planned here (`joint_research.MEETING_PIPELINE`).
 MEETINGS_ONLY: Final = "MPI-DDEP"
@@ -123,7 +126,7 @@ def again(role: Role, attempt: int) -> str:
 
 #: What holds no text of a source: ids, times and what was asked (`research_cleaning`).
 KEPT_LONGER: Final = frozenset(
-    {REQUEST, CLOSED}
+    {REQUEST, CLOSED, RESULT}
     | {suggest(role) for role in Role if role is not Role.SYNTHESIS}
     | {of(role, n) for of in (taken, again) for role in Role for n in range(1, ATTEMPTS + 1)}
 )

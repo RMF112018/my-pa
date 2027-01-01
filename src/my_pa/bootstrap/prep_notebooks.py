@@ -49,7 +49,6 @@ from typing import Final
 
 from sqlalchemy import Engine, func, select
 
-from my_pa.application.claim_check import check_report
 from my_pa.application.meeting_context import MeetingContextReads, MeetingContextRequest
 from my_pa.application.meeting_notebook_delivery import NotebookPdfPort
 from my_pa.application.meeting_notebook_editions import (
@@ -294,6 +293,8 @@ class PrepNotebooks:
         did = dict(tick.did)
         if read := self.research.finish(self.workers, self.exchange.store.ended):
             did["read_to_the_end"] = read
+        if told := self.exchange.tell_results():
+            did["result_told"] = told
         if self.writer is not None:
             did |= {f"request:{word}": n for word, n in self.writer.write().items()}
         if self.alerts is not None:
@@ -517,7 +518,8 @@ def _exchange(
         policy=policy,
         daily_done=ports.daily_done,
         wanted=research.wanted,
-        checked=check_report,
+        checked=research.check,
+        judged=research.judged,
     )
     return exchange, research, desk
 

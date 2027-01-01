@@ -98,6 +98,8 @@ _FIELDS: Final = ("asks", "owner", "status", "due", "source")
 CONCLUSION: Final = "Conclusion, not confirmed by My PA: "
 #: The mark of a researcher's claim that is not word for word in the source it names.
 STATEMENT: Final = "Statement, not confirmed by My PA: "
+#: Behind a conclusion, of what it rests on.
+_IN_PART: Final = " Not all of this is confirmed."
 #: What the reader may say a text is.
 _KINDS: Final = frozenset(
     {"claim", "unconfirmed", "question", "proposal", "unknown", "title", "invitation",
@@ -148,6 +150,21 @@ _SUBJECT: Final = re.compile(
 _ID: Final = re.compile(
     r"(?:\b|_)(?=[0-9]*[a-f])[0-9a-f]{12,}\b"
     r"|\b[a-z]{2,12}_(?=[A-Za-z0-9]{8,}\b)[A-Za-z]*[0-9]+[A-Za-z]"
+)
+#: The same in a client's own words, where no source can be meant: also the ids of a mail
+#: program, long numbers, paths and addresses of the web.
+_ANY_ID: Final = re.compile(
+    _ID.pattern + r"|\b[a-z]{2,12}_(?=\w*\d)[A-Za-z0-9]{5,}"
+    r"|(?<!\w)(?=\w*[a-z])(?=\w*[A-Z])(?=\w*\d)\w{16,}"
+    r"|\b[A-Za-z]{26,}\b|\b\d{12,}\b|\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
+    r"|(?<!\w)/[\w.@-]+/[\w.@-]+|\b(?:[\w@-]+/)+[\w@-]+\.[a-z]{2,4}\b|://|\bwww\."
+)
+#: What only My PA says: that something is confirmed, and its citations.
+_MY_PA_SAYS: Final = re.compile(
+    r"(?i:confirmed by my pa\b)"
+    r"|\((?:From |Rests on )?(?:Email from|Notes from the meeting|Transcript of the meeting"
+    r"|Prep for the meeting|Invitation to the meeting|Handwritten notes in the notebook"
+    r"|File [^()]{1,120}\.[a-z]{2,4}\b)"
 )
 _SHA: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_TEXT: Final = 2_000
@@ -337,7 +354,14 @@ def claim_fault(text: object, *, confirmed: bool) -> str | None:
     except _RefusedError as why:
         return why.reason
     # In the words of a source such a sign is the source's own.
-    return "text_names_an_id" if not confirmed and _ID.search(said) else None
+    return None if confirmed else _own_words_fault(said)
+
+
+def _own_words_fault(text: str) -> str | None:
+    """What a client's own words never have."""
+    if _ANY_ID.search(text):
+        return "text_names_an_id"
+    return "text_speaks_for_my_pa" if _MY_PA_SAYS.search(text) else None
 
 
 def quote_fault(text: str) -> str | None:
@@ -472,6 +496,14 @@ class _Maker:
             reason = "claim_judged_at_another_place"
         raise _RefusedError(reason)
 
+    def _in_part(self, claim_ids: Iterable[str]) -> str:
+        """That a conclusion rests on something that is not confirmed."""
+        kinds = {
+            self._judged_claim(self.claims[name][1]["assertion"], self._places(name))[0]
+            for name in claim_ids
+        }
+        return _IN_PART if "unconfirmed" in kinds else ""
+
     def _named(self, source_id: str, version: str) -> str:
         """The name of a source as people know it. No id, and nothing that page 1 never has."""
         found = self.judged.found(source_id, version)
@@ -543,6 +575,8 @@ class _Maker:
         text, topic = _plain(given["text"]), self.topic
         # A later sentence may speak of an earlier one: they stand in one line.
         _own_subject(_SENTENCE.split(text)[0])
+        if why := _own_words_fault(text):
+            raise _RefusedError(why)
         claim_ids, item_ids = given["claim_ids"], given["item_ids"]
         for names in (claim_ids, item_ids):
             if not isinstance(names, list) or len(set(map(str, names))) != len(names):
@@ -567,9 +601,9 @@ class _Maker:
             names = sorted({self._named(*place[:2]) for place in rests})
             if not all(names):
                 raise _RefusedError("source_without_a_name")
-            said += f" (From {'; '.join(names)}.)"
+            said += f" (From {'; '.join(names)}.{self._in_part(claim_ids)})"
         elif rests:
-            said += f" (Rests on {self._all_cited(rests)}.)"
+            said += f" (Rests on {self._all_cited(rests)}.{self._in_part(claim_ids)})"
         lines = [said]
         if items:
             # A line of its own: one that names an item has only the register's own fields.
@@ -590,9 +624,18 @@ class _Maker:
         _own_subject(_SENTENCE.split(_plain(text))[0])
         body, _ = self.judged.of(text, "conclusion")
         places = {(s["source_id"], s["version"], s["locator"]) for s in body["sources"]}
+        if why := _own_words_fault(text):
+            raise _RefusedError(why)
         if not places:
             raise _RefusedError("conclusion_that_rests_on_nothing")
-        return f"{CONCLUSION}{_ended(text)} (Rests on {self._all_cited(places)}.)"
+        # The record has the places and not the claims: each claim of this topic that fits counts.
+        claims = [
+            name
+            for name, (_, one) in self.claims.items()
+            if one["topic_id"] == self.topic and self._places(name) <= places
+        ]
+        rests = f"{self._all_cited(places)}.{self._in_part(claims)}"
+        return f"{CONCLUSION}{_ended(text)} (Rests on {rests})"
 
     def _invitation(self, given: Mapping[str, Any], first_page: bool) -> str:
         text = _plain(given["text"])
@@ -815,10 +858,14 @@ def project_delta(
     for item in delta.items:
         try:
             if item.kind is DeltaKind.REMOVED:
-                if _plain(item.says).rstrip(".?!") not in standing.decode():
+                there, bare = standing.decode(), _plain(item.says).rstrip(".?!")
+                if bare not in there:
                     raise _RefusedError("not_in_the_earlier_brief")
+                # It had a mark there, in one place at least: then it has it here, too.
+                marked = f"{STATEMENT}{bare}" in there
+                says = f"{STATEMENT}{item.says}" if marked else item.says
                 # What it once meant is not told again: it is no longer there.
-                made.append(replace(item, means="", ask="", options=(), citations=()))
+                made.append(replace(item, says=says, means="", ask="", options=(), citations=()))
                 continue
             # The same words can be a claim of another topic, which is another claim.
             maker.topic = titles[item.topic]["topic_id"]

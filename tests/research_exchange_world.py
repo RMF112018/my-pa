@@ -54,6 +54,9 @@ class Rows:
     def close(self, request_id: str, outcome: str, at: datetime) -> None:
         self.over.setdefault(request_id, outcome)
 
+    def handed_in(self, since: datetime) -> Sequence[Asked]:
+        return [self.rows[name] for name, how in self.over.items() if how == "handed_in"]
+
     def ended(self, request_id: str) -> str | None:
         return self.over.get(request_id)
 

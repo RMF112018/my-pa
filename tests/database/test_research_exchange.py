@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import Engine
 
+from my_pa.bootstrap.daily_start import _ToRole
 from my_pa.domain.meeting.research_exchange import (
     BRIEF,
     SYNTHESIS,
@@ -33,6 +34,20 @@ def engine(cloned_database_url: str) -> Iterator[Engine]:
         yield built
     finally:
         built.dispose()
+
+
+class _Silent:
+    def __init__(self) -> None:
+        self.codes: list[str] = []
+
+    def emit(self, nonce: str) -> None:
+        self.codes.append(nonce)
+
+    def outcomes(self) -> dict[str, int]:
+        return {}
+
+    def unsent(self) -> dict[str, str]:
+        return {}
 
 
 def test_a_request_is_kept_as_it_was_asked_and_once(engine: Engine) -> None:
@@ -101,6 +116,17 @@ def test_the_daily_start_leaves_its_runs_for_the_hour(engine: Engine) -> None:
     later = NOW + 61 * MINUTE
     assert room(rows.wakes(later - 60 * MINUTE), later, ExchangePolicy()) == most - 7
     assert (rows.open(), other.wakes(NOW - MINUTE)) == ((), ())
+
+
+def test_six_messages_with_one_code_in_one_second_are_six_runs(engine: Engine) -> None:
+    rows, sent = SqlResearchExchange(engine, ME), _Silent()
+    researchers = [role for role in Role if role is not Role.SYNTHESIS]
+    for role in (*researchers, "BRIEFING"):
+        _ToRole(sent, str(role), lambda _now: None, lambda: NOW, rows.count_daily).emit("synthetic")
+    assert sorted(str(wake.role) for wake in rows.wakes(NOW - MINUTE)) == sorted(
+        [*map(str, researchers), "None"]
+    )
+    assert (rows.open(), sent.codes) == ((), ["synthetic"] * 7)
 
 
 def test_a_principal_sees_and_changes_only_its_own(engine: Engine) -> None:

@@ -41,6 +41,7 @@ from my_pa.domain.reports.daily_brief import (
 )
 from my_pa.domain.reports.daily_start import (
     CAPTURE_SLACK,
+    ROLES,
     START_NAME,
     WINDOW,
     SourceState,
@@ -59,6 +60,7 @@ from my_pa.domain.reports.daily_start import (
     read_wake,
     results_of,
     roles_of,
+    sent_name,
     stage_ready,
     start_document,
     taken_name,
@@ -125,6 +127,8 @@ class DailyStartRun:
 
 _IDLE: Final = DailyStartRun("idle")
 _TOLD: Final = frozenset({"held", "not_sent", "too_late", "unconfirmed"})
+#: What the tick says of a stage whose tasks stand differently: the last of these.
+_WEIGHT: Final = ("too_late", "waiting", "offered", "sent", "unconfirmed", "not_sent")
 
 
 class DailyStart:
@@ -133,7 +137,7 @@ class DailyStart:
         *,
         unit_of_work: Callable[[], UnitOfWork],
         files: DayFiles,
-        senders: Mapping[Stage, WakeSender],
+        senders: Mapping[str, WakeSender],
         settings: DailyStartSettings,
         pending: PendingWork,
         clock: Callable[[], datetime],
@@ -142,8 +146,8 @@ class DailyStart:
         last_meeting_entry: Callable[[], datetime | None] = lambda: None,
         calendar: Callable[[date, datetime], SourceState] | None = None,
     ) -> None:
-        if set(senders) != set(Stage):
-            raise ValueError("every stage has a sender of its own")
+        if set(senders) != set(ROLES):
+            raise ValueError("every task has a sender of its own")
         self._unit_of_work = unit_of_work
         self._files = files
         self._senders = senders
@@ -155,8 +159,8 @@ class DailyStart:
         self._last_meeting_entry = last_meeting_entry
         self._calendar = calendar
         self._told: set[tuple[date, str, str | None, str | None]] = set()
-        #: When this process last gave a stage's message to its sender.
-        self._asked: dict[tuple[date, Stage], datetime] = {}
+        #: When this process last gave a task's message to its sender.
+        self._asked: dict[tuple[date, str], datetime] = {}
         #: The day whose last look found nothing missing. A new process looks twice again.
         self._clear: date | None = None
 
@@ -166,10 +170,13 @@ class DailyStart:
         except Exception:
             self._say(self._clock().astimezone(ZONE).date(), "run_failed", None, None)
             raise
+        self._tell_of(run)
+        return run
+
+    def _tell_of(self, run: DailyStartRun) -> None:
         if run.day is not None and run.outcome in _TOLD:
             stage = None if run.stage is None else run.stage.value
             self._say(run.day, run.outcome, stage, run.reason)
-        return run
 
     def _say(self, day: date, what: str, stage: str | None, reason: str | None) -> None:
         fact = (day, what, stage, reason)
@@ -210,7 +217,9 @@ class DailyStart:
             return _IDLE
         if self._files.read(self._day_path(day, START_NAME)) is None:
             run = DailyStartRun("too_late", day, reason="not_started")
-        elif self._files.read(self._sent_path(day, Stage.RESEARCH, 1)) is None:
+        elif not any(
+            self._files.there(self._sent_path(day, role, 1)) for role in roles_of(Stage.RESEARCH)
+        ):
             run = DailyStartRun("too_late", day, Stage.RESEARCH, "nobody_was_asked")
         else:
             made = set(results_of(Stage.SYNTHESIS)) <= found
@@ -328,8 +337,7 @@ class DailyStart:
 
     def _wake(self, start: Start, now: datetime) -> DailyStartRun:
         """The latest stage that may start; an earlier one is no longer called."""
-        found, sent = self._results(start.day), self._sent_path(start.day, Stage.RESEARCH, 1)
-        asked = None if (data := self._files.read(sent)) is None else _asked_at(data)
+        found, asked = self._results(start.day), self._research_asked(start.day)
         stage = Stage.RESEARCH
         for one in Stage:
             if stage_ready(one, start, now, found, asked):
@@ -346,17 +354,29 @@ class DailyStart:
         return self._send(start, read_wake(said, start, stage), now)
 
     def _send(self, start: Start, wake: Wake, now: datetime) -> DailyStartRun:
-        day, stage, sender = start.day, wake.stage, self._senders[wake.stage]
-        first, second = (self._sent_path(day, stage, number) for number in (1, 2))
+        """Each task of the stage by itself: what becomes of one message says nothing of another."""
+        runs = [self._call(start, wake, role, now) for role in roles_of(wake.stage)]
+        for run in runs:
+            # A single task that nobody could ask in time is missing in the briefing, and named
+            # there. Only when it is so for all of them is it the stage's own outcome.
+            if run.outcome != "too_late":
+                self._tell_of(run)
+        # `begun` is said of the stage only when all of its tasks have begun.
+        return max(runs, key=lambda run: (_WEIGHT.index(run.outcome), run.reason != "begun"))
+
+    def _call(self, start: Start, wake: Wake, role: str, now: datetime) -> DailyStartRun:
+        day, stage, sender = start.day, wake.stage, self._senders[role]
+        first, second = (self._sent_path(day, role, number) for number in (1, 2))
         sent = self._files.read(first)
         outcomes, unsent = sender.outcomes(), sender.unsent()
-        asked = self._asked.get((day, stage))
+        asked = self._asked.get((day, role))
         if asked is not None and outcomes and (outcomes.get("sent") or wake.code not in unsent):
-            return self._went_out(first if sent is None else second, day, wake, asked, outcomes)
-        if self._all_taken(day, stage):
+            path = first if sent is None else second
+            return self._went_out(path, day, wake, role, asked, outcomes)
+        if self._files.there(self._day_path(day, taken_name(role))):
             if sent is None:
-                # Whatever became of the message: everybody works, and their time runs.
-                self._keep_sent(first, wake, wake.offered_at, "begun")
+                # Whatever became of the message: the task works, and its time runs.
+                self._keep_sent(first, wake, role, wake.offered_at, "begun")
             return DailyStartRun("waiting", day, stage, "begun")
         if sent is not None and (now - _asked_at(sent) < _REPEAT or self._files.there(second)):
             return DailyStartRun("waiting", day, stage, "sent")
@@ -366,7 +386,7 @@ class DailyStart:
             return DailyStartRun("waiting", day, stage, "on_its_way")
         if stage is Stage.RESEARCH and sent is None and now >= last_call(day, start.window):
             return DailyStartRun("too_late", day, stage, "nobody_was_asked")
-        self._asked[(day, stage)] = now
+        self._asked[(day, role)] = now
         try:
             sender.emit(wake.code)
         except Exception as error:
@@ -374,29 +394,44 @@ class DailyStart:
             reason = getattr(error, "reason", None) or "failed"
             if getattr(error, "maybe_sent", True):
                 path = first if sent is None else second
-                return self._went_out(path, day, wake, now, {reason: 1})
+                return self._went_out(path, day, wake, role, now, {reason: 1})
             return DailyStartRun("not_sent", day, stage, reason)
         return DailyStartRun("offered", day, stage)
 
     def _went_out(
-        self, path: str, day: date, wake: Wake, asked: datetime, outcomes: Mapping[str, int]
+        self,
+        path: str,
+        day: date,
+        wake: Wake,
+        role: str,
+        asked: datetime,
+        outcomes: Mapping[str, int],
     ) -> DailyStartRun:
-        """It was sent, or may have been: counted as one of the two that a stage gets."""
+        """It was sent, or may have been: counted as one of the two that a task gets."""
         sure = bool(outcomes.get("sent"))
         reason = None if sure else ",".join(sorted(outcomes))
         # Dated by the asking: the message left between that and now.
-        self._keep_sent(path, wake, asked, "sent" if reason is None else reason)
-        del self._asked[(day, wake.stage)]
+        self._keep_sent(path, wake, role, asked, "sent" if reason is None else reason)
+        del self._asked[(day, role)]
         return DailyStartRun("sent" if sure else "unconfirmed", day, wake.stage, reason)
 
-    def _keep_sent(self, path: str, wake: Wake, asked: datetime, result: str) -> None:
-        said = {"stage": wake.stage.value, "code": wake.code, "asked_at": asked.isoformat()}
-        self._files.keep(path, canonical(said | {"result": result}))
+    def _keep_sent(self, path: str, wake: Wake, role: str, asked: datetime, result: str) -> None:
+        said = {"stage": wake.stage.value, "role": role, "code": wake.code}
+        self._files.keep(path, canonical(said | {"asked_at": asked.isoformat(), "result": result}))
 
-    def _all_taken(self, day: date, stage: Stage) -> bool:
-        return all(
-            self._files.there(self._day_path(day, taken_name(role))) for role in roles_of(stage)
-        )
+    def _research_asked(self, day: date) -> datetime | None:
+        """When the first lane was asked: from then on the lanes' time runs."""
+        found = [self._files.read(self._sent_path(day, r, 1)) for r in roles_of(Stage.RESEARCH)]
+        return min((_asked_at(data) for data in found if data is not None), default=None)
+
+    def research_done(self) -> bool:
+        """Whether today's synthesis is there, and the researchers are free for other work.
+        What cannot be read is not done."""
+        try:
+            day = self._clock().astimezone(ZONE).date()
+            return set(results_of(Stage.SYNTHESIS)) <= self._results(day)
+        except Exception:
+            return False
 
     def _results(self, day: date) -> set[str]:
         research = f"{self._settings.research_root}/{day.isoformat()}"
@@ -412,8 +447,8 @@ class DailyStart:
     def _day_path(self, day: date, name: str) -> str:
         return f"{self._settings.days_root}/{day.isoformat()}/{name}"
 
-    def _sent_path(self, day: date, stage: Stage, number: int) -> str:
-        return self._day_path(day, f"WAKES/{stage.value}.SENT-{number}.json")
+    def _sent_path(self, day: date, role: str, number: int) -> str:
+        return self._day_path(day, sent_name(role, number))
 
 
 def _asked_at(sent: bytes) -> datetime:

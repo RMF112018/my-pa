@@ -6,8 +6,11 @@ are absent (`tests.meeting_notebook_fixtures.notebook_fonts`).
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import replace
 
 import pypdfium2 as pdfium
@@ -24,11 +27,13 @@ from my_pa.domain.meeting.notebook import (
     build_standup_prep,
 )
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
+from my_pa.infrastructure.meeting_notebooks.typed_pages import TypedPages
 from tests.meeting_notebook_fixtures import (
     LONG_PREP,
     MEETING,
     SHORT_PREP,
     field_notes_pdf,
+    notebook_fonts,
     notebook_pdf,
 )
 
@@ -303,3 +308,56 @@ def test_an_empty_or_unreadable_field_notes_file_is_refused() -> None:
         pdf.field_notes_info(b"")
     with pytest.raises(Exception):  # noqa: B017 - pdfium's own error type
         pdf.field_notes_info(b"%PDF-1.4 not really")
+
+
+def test_every_page_is_closed_where_it_is_used_and_by_no_collector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pdfium is not safe for threads, and a page that is left open is closed by the garbage
+    collector in whatever thread it runs: a crash of the process that draws notebooks."""
+    real, closed_in = pdfium.PdfPage._close_impl, []
+
+    def close(*given: object, **more: object) -> None:
+        closed_in.append(threading.get_ident())
+        real(*given, **more)
+
+    original = field_notes_pdf()
+    data, layout = _standup(original)
+    gc.collect()
+    opened: list[int] = []
+    take, shut = pdfium.PdfDocument.get_page, pdfium.PdfDocument.close
+
+    def collect_elsewhere() -> None:
+        collector = threading.Thread(target=gc.collect)
+        collector.start()
+        collector.join()
+
+    def get_page(document: pdfium.PdfDocument, index: int) -> pdfium.PdfPage:
+        collect_elsewhere()
+        opened.append(index)
+        return take(document, index)
+
+    def close_document(document: pdfium.PdfDocument, **more: object) -> bool:
+        # It closes the pages that are still there: the danger is before it.
+        collect_elsewhere()
+        return bool(shut(document, **more))
+
+    monkeypatch.setattr(pdfium.PdfPage, "_close_impl", staticmethod(close))
+    monkeypatch.setattr(pdfium.PdfDocument, "get_page", get_page)
+    monkeypatch.setattr(pdfium.PdfDocument, "__getitem__", get_page)
+    monkeypatch.setattr(pdfium.PdfDocument, "close", close_document)
+    uses: tuple[Callable[[], object], ...] = (
+        lambda: notebook_pdf().field_notes_info(original),
+        lambda: _check(layout, data),
+        lambda: TypedPages(notebook_fonts()).page_size(original, 0),
+    )
+    gc.disable()
+    try:
+        for use in uses:
+            opened.clear()
+            closed_in.clear()
+            use()
+            assert opened and len(closed_in) == len(opened)
+            assert set(closed_in) == {threading.get_ident()}
+    finally:
+        gc.enable()

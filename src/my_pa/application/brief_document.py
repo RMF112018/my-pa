@@ -159,7 +159,11 @@ _ANY_ID: Final = re.compile(
     r"|\b[A-Za-z]{26,}\b|\b\d{12,}\b|\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
     r"|(?<!\w)/[\w.@-]+/[\w.@-]+|\b(?:[\w@-]+/)+[\w@-]+\.[a-z]{2,4}\b"
 )
-_ADDRESS: Final = re.compile(r"\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+", re.IGNORECASE)
+_ADDRESS: Final = re.compile(
+    r"\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+?(?=[.,;:!?)\]]*(?:\s|$))", re.IGNORECASE
+)
+#: What stands for an address in a claim with a mark. An address can have an id in it.
+_AN_ADDRESS: Final = "(web address)"
 #: What only My PA says: that something is confirmed, and its citations.
 _MY_PA_SAYS: Final = re.compile(
     r"(?i:\b(?:confirmed|verified|checked|proven) by my ?pa\b"
@@ -356,8 +360,12 @@ def claim_fault(text: object, *, confirmed: bool) -> str | None:
     except _RefusedError as why:
         return why.reason
     # In the words of a source such a sign is the source's own.
-    # A mail is full of addresses: a claim that has one is shown with its mark.
+    # A mail is full of addresses: a claim that has one is shown, but without it.
     return None if confirmed else _own_words_fault(_ADDRESS.sub("", said))
+
+
+def _marked(text: str) -> str:
+    return f"{STATEMENT}{_ADDRESS.sub(_AN_ADDRESS, text)}"
 
 
 def _own_words_fault(text: str) -> str | None:
@@ -478,7 +486,7 @@ class _Maker:
         if kind == "unconfirmed":
             if why := claim_fault(text, confirmed=False):
                 raise _RefusedError(why)
-            self.unconfirmed, text = True, f"{STATEMENT}{text}"
+            self.unconfirmed, text = True, _marked(text)
         self.bind(kind, claim_id=claim_id, judgement=sha, places=sorted(map(list, rests)))
         cited = self._all_cited(rests)
         names = "; ".join(sorted({self._named(*place[:2]) for place in rests}))
@@ -862,11 +870,11 @@ def project_delta(
         try:
             if item.kind is DeltaKind.REMOVED:
                 there, bare = standing.decode(), _plain(item.says).rstrip(".?!")
-                if bare not in there:
-                    raise _RefusedError("not_in_the_earlier_brief")
                 # It had a mark there, in one place at least: then it has it here, too.
-                marked = f"{STATEMENT}{bare}" in there
-                says = f"{STATEMENT}{item.says}" if marked else item.says
+                marked = _marked(bare) in there
+                if bare not in there and not marked:
+                    raise _RefusedError("not_in_the_earlier_brief")
+                says = _marked(item.says) if marked else item.says
                 # What it once meant is not told again: it is no longer there.
                 made.append(replace(item, says=says, means="", ask="", options=(), citations=()))
                 continue

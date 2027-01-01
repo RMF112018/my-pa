@@ -26,9 +26,13 @@ that lead to it. Mail and PDF text is broken into lines anywhere, so a line prov
   not before a small letter or a digit. When in doubt it goes on, and then a part of it does not
   stand.
 
-Not seen: a sentence that a later sentence takes back, a list of several points with dashes where
-the last one is the title of what follows (`- Not agreed`), a list with a colon text over it where a
-paragraph follows, and a heading of the page before over the next smaller heading.
+Not seen: a sentence that a later sentence or a later mail takes back, a list of several points with
+dashes where the last one is the title of what follows (`- Not agreed`), a list with a colon text
+over it where a paragraph follows, a heading of the page before over the next smaller heading, and a
+title in the last line of a page over the second paragraph of the next one. A title that is smaller
+but looks the same takes the place of the one before (`EXCLUSIONS`, `NIGHT WORK`). A title with a
+full stop, with more than ten words, in brackets or in small letters, and `Status: rejected` are
+taken for text.
 """
 
 from __future__ import annotations
@@ -110,6 +114,7 @@ _PLACE_NAME: Final = re.compile(
 _UNDER: Final = re.compile(r"=+|-{3,}")
 _BOLD: Final = re.compile(r"(\*\*|__)(?:(?!\1).)+\1")
 _TITLE_WORDS: Final = 10
+_SHORT_TITLE: Final = 3
 #: With such a word at its end a point goes on in the text after the list.
 _OPENS: Final = re.compile(
     r"\b(?:that|to|of|the|an?|and|or|nor|for|with|by|if|when|unless|because|not|no|never|is|are|"
@@ -252,6 +257,11 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
             blank = named = False
             continue
         if mark is None and held:
+            if not blank and len(held) == 1 and not item and _stands_over(held[0], line):
+                close()
+                held, start, item, named = [line], n, False, label
+                inset = len(raw.expandtabs(4)) - len(raw.expandtabs(4).lstrip())
+                continue
             goes_on = unfinished and _GOES_ON.match(line) is not None
             greeted = len(held) == 1 and _GREETS.fullmatch(held[0]) is not None
             if not greeted and ((not blank and not (label and named)) or (blank and goes_on)):
@@ -317,6 +327,20 @@ def _look(text: str) -> str:
     if _BOLD.fullmatch(said):
         return "bold"
     return "capitals" if said.isupper() else ""
+
+
+def _stands_over(title: str, line: str) -> bool:
+    """A title with its text in the next line, and no empty line between them. Between a short
+    first line of a paragraph and a title nobody can tell."""
+    look = _look(title)
+    short = look != "" or len(title.split()) <= _SHORT_TITLE
+    return (
+        short
+        and _is_caption(title)
+        and not _leads_on(title)
+        and _look(line) != (look or "capitals")
+        and line.strip(_AROUND)[:1].isupper()
+    )
 
 
 def _as_used(title: str) -> str:

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -51,7 +50,6 @@ __all__ = [
 ]
 
 REQUEST: Final = "prep-research-request-v1"
-_ID_LENGTH: Final = 100
 
 
 class WorkerRuns(Protocol):
@@ -273,18 +271,8 @@ class PrepWorker:
         if keeper is not None:
             keeper.leave(outcome)
         self._keepers.pop(run.run_id, None)
-        self._move(run, WorkerStage.ENDED, outcome=outcome, reasons=tuple(map(_told, why)))
+        self._move(run, WorkerStage.ENDED, outcome=outcome, reasons=tuple(why))
         return outcome
-
-
-def _told(why: str) -> str:
-    """A reason can name an id that a client chose, and that may be a sentence of a source. Such a
-    one is told by its digest, because a reason stays longer than a source's words may."""
-    return ":".join(
-        part if len(part) <= _ID_LENGTH and not re.search(r"\s", part)
-        else f"text-{hashlib.sha256(part.encode('utf-8', 'replace')).hexdigest()[:12]}"
-        for part in why.split(":")
-    )  # fmt: skip
 
 
 def _roster_receipt(job: PrepJob, entry: RosterEntry) -> str:

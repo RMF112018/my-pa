@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 
 from my_pa.application.meeting_research_exchange import MeetingResearch
-from my_pa.application.prep_service import _told  # the rule for every reason of a run
 from my_pa.domain.meeting.prep_dispatch import JobState
 
 
@@ -40,10 +39,3 @@ def test_any_other_end_is_told_as_refused(outcome: str) -> None:
 
 def test_nothing_is_told_before_it_is_known_or_of_another_attempt() -> None:
     assert result(None) is None and result("verified", attempt=2) is None
-
-
-def test_a_reason_has_no_sentence_in_it() -> None:
-    assert _told("text_names_an_id:section-1.1") == "text_names_an_id:section-1.1"
-    code, _, name = _told("no_source:The crane is late.").partition(":")
-    assert code == "no_source" and name.startswith("text-") and len(name) == 17
-    assert "x" not in _told("no_source:" + "x" * 101).removeprefix("no_source:text-")

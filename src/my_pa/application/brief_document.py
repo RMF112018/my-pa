@@ -792,8 +792,9 @@ def project(
             s["topic_id"] for s in sections if "topic_id" in s
         ]:
             reasons.append("page_one_is_not_all_topics")
-    # A claim, a title or a subject can have a date in it, which page 1 may not. The prep is not
-    # lost for that: it goes out in the standard layout, whose sections say all of it.
+    # A claim, a title or a subject can have a date in it, which the codes do not allow on page 1.
+    # The prep is not lost for that: it goes without them, and the notebook takes its key topics
+    # from the sections.
     dated = any(NOT_ON_PAGE_ONE.search(line) for line in page[3:] if not line.startswith("Detail:"))
     page = [] if dated else page
     if reasons:
@@ -812,8 +813,6 @@ def project(
             " Each line that is marked Statement is what a researcher wrote. My PA did not find it "
             "word for word in the source that it names."
         )
-    if dated:
-        about += " Page 1 has no key topics of its own, because one of them would show a date."
     body = "\n".join([*page, *lines, "", f"## {_ABOUT}", "", about, ""])
     body = re.sub(r"\n{3,}", "\n\n", body).lstrip("\n")
     return Projection(body.encode(), (), heads, tuple(items), tuple(maker.bound), sha)

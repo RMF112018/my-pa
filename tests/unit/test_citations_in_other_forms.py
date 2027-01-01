@@ -393,3 +393,74 @@ def test_an_invitation_is_named_like_every_other_source() -> None:
         "Bring the log."
     )
     assert invitation_citation({}) == "Invitation to the meeting without a title at an unknown time"
+
+
+_MAIL: Final = "Email from Ada Moss at 5:04 AM on 12/26/2026 with subject Gate"
+
+
+@pytest.mark.parametrize(
+    ("line", "left"),
+    [
+        ("- It opens (File Gate (old) log.pdf, page 1).", "- It opens."),
+        (f"- It opens (File a.pdf, page 1; {_MAIL} (x)).", "- It opens."),
+        (f"- It opens (File a.pdf, page 1; {_MAIL.replace('Gate', 'Re: gate (x)')}).",
+         "- It opens."),
+        ("- It opens. (Rests on File a.pdf.)", "- It opens."),
+        ("- It opens. (Rests on the project's list of open items. Not all of this is confirmed.)",
+         "- It opens. Not all of this is confirmed."),
+        ("- It opens [File a.pdf]", "- It opens"),
+        ("- It opens (source: File a.pdf)", "- It opens"),
+        ("- It opens. (Rests on File Letter to Ada.pdf.)", "- It opens."),
+        ("- It opens. Source: File a.pdf, page 2.", "- It opens."),
+        ("- It opens (File a.pdf, pages 1 to 3).", "- It opens."),
+        ("- It opens (File a.pdf, page 1). It is old.", "- It opens. It is old."),
+        ("| Order (File a.pdf) | Ada |", "| Order | Ada |"),
+        ("- It opens (File Gate log, page 4).", "- It opens."),
+        ("- It opens (File plan.dwg, sheet A-101).", "- It opens."),
+        ("- It opens (File mail.zip, file 2, page 4).", "- It opens."),
+    ],
+)  # fmt: skip
+def test_page_one_drops_what_holds_only_sources(line: str, left: str) -> None:
+    """The owner, 2027-01-01: no sources on page 1, only where their details are."""
+    assert without_plain_citations(line) == left
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- Ask for the permit (File it online at city.gov).",
+        "- Answer (File the answer by 5 p.m).",
+        "- Keep it (File the log v2.1).",
+        "- Hurry (File no later than 12.30).",
+        "- It opens (File a.pdf, unconfirmed yet).",
+        "- It opens (File a.pdf, superseded 12/30/2026).",
+        "- It opens (File a.pdf. It was withdrawn).",
+        f"- It opens ({_MAIL}. Not confirmed by Evan).",
+        f"- It opens ({_MAIL}, not confirmed).",
+        f"- It opens ({_MAIL} but Ada withdrew it later).",
+        f"- It opens ({_MAIL}. Evan says no).",
+        f"- It opens ({_MAIL}; only if the permit comes).",
+        f"- It opens ({_MAIL}, only if the permit comes).",
+        f"- It opens ({_MAIL}, if Ada agrees).",
+        f"- It opens ({_MAIL}; the permit is late).",
+        f"- It opens ({_MAIL} unless it rains).",
+        f"- It opens ({_MAIL} only if it rains).",
+        f"- It opens [{_MAIL}, until Friday].",
+        f"- It opens ({_MAIL}, to be confirmed).",
+        f"- It opens ({_MAIL}, this cannot be confirmed).",
+        "- Then (File RFI 12 in log.xlsx).",
+        "- Then (File RFI 12 with the city, part 2).",
+        "- See the plan (File it under gates).",
+        "- See the plan (File it under gates.pdf).",
+        "- See the plan (File the log, page 4).",
+        "(File a.pdf)",
+        "- (File a.pdf).",
+        "- They go (Ada; Evan).",
+        "- They go (Ada; File a.pdf).",
+        "## It opens (File a.pdf)",
+        "Detail: It opens (File a.pdf)",
+    ],
+)
+def test_what_is_not_surely_a_source_stays(line: str) -> None:
+    """A source too much on page 1 is better than a statement or a mark lost."""
+    assert without_plain_citations(line) == line

@@ -49,12 +49,14 @@ from my_pa.domain.common.identifiers import IdKind
 
 __all__ = [
     "BARE_ID",
+    "CHANGES_IT",
     "CITATION_FORMATS",
     "ELLIPSIS",
     "FILE_TAG",
     "INTERNAL_ONLY",
     "MAX_HUMAN_CHARS",
     "MISSING",
+    "OF_THE_ONE_BEFORE",
     "OPEN_ITEMS_CITATION",
     "TIME_ZONE",
     "CitationEnforcement",
@@ -852,7 +854,129 @@ def without_plain_citations(text: str) -> str:
     only where it can be told from the text: in brackets, after "Source:", or at the end of an
     item, behind the sign that ends what it says. A heading, and the name of one, is never
     touched. In doubt it stays: a line too much is better than a fact lost."""
-    return "\n".join(map(_without_plain, text.split("\n")))
+    return "\n".join(_without_plain(_without_lists(line)) for line in text.split("\n"))
+
+
+#: A word that takes something back. What has one is no mere source: it stays.
+_TAKES_BACK: Final = re.compile(
+    r"\b(?:(?:not|never)(?: \w+){0,2} (?:confirmed|verified|approved|checked)|unconfirmed"
+    r"|unverified|superseded|withdr[ae]wn?|revoked|disputed|retracted)\b",
+    re.IGNORECASE,
+)
+#: Words that can change what a statement says. A wide list on purpose: who finds one shows less
+#: or keeps more, and so says nothing false.
+CHANGES_IT: Final = re.compile(
+    r"\b(?:not?|never|none|nobody|nothing|neither|nor|without|cannot|\w+n['\u2019]t|unless|until|till"
+    r"|only|if|except|but|however|though|although|provided|subject to|on condition"
+    r"|withdr[ae]w\w*|supersed\w*|cancel\w*|reject\w*|refus\w*|declin\w*|den(?:y|ied|ies)|revok\w*"
+    r"|disput\w*|retract\w*|void\w*|dropped|exclud\w*|replaced|obsolete|outdated|wrong|incorrect|false"
+    r"|\w*confirm\w*|\w*verif\w*|\w*approv\w*|tb[cd]|pending|await\w*|open|unclear|unknown|assum\w*"
+    r"|doubt\w*|alleg\w*|claim\w*|rumou?rs?|may|might|could|would|should|perhaps|maybe|possibl[ey]"
+    r"|probabl[ey]|postponed|delayed|on hold|stopped|suspended|expired"
+    r"|likely|estimated?|proposed|draft)\b|\?",
+    re.IGNORECASE,
+)
+#: What begins so says something of what stands before it.
+OF_THE_ONE_BEFORE: Final = re.compile(
+    rf"[\W_]*(?:{_TAKES_BACK.pattern}|(?:not|never|only if|unless|except)\b)", re.IGNORECASE
+)
+#: The same in a source: there only as a condition, or behind a comma, for the subject of an email
+#: has such words of its own.
+_BUT: Final = re.compile(
+    r"\b(?:but|unless|only (?:if|when|after|once)|provided that|on condition)\b"
+    rf"|[;,]\s[^;,]{{0,200}}?(?:{CHANGES_IT.pattern})",
+    re.IGNORECASE,
+)
+#: Where in a file: of `place_words`, and as people write it.
+_A_PLACE: Final = (
+    r", (?:pages?|sheets?|lines?|rows?|slides?|parts?|files?) "
+    r"[A-Z]{0,4}-?\d[\w.-]{0,12}(?:(?: to |-|\u2013)[A-Z]{0,4}-?\d[\w.-]{0,12})?"
+)
+_EXTENSION: Final = (
+    r"pdf|docx?|docm|xlsx?|xlsm|xlsb|csv|pptx?|txt|md|rtf|msg|eml|html?|dwg|dxf|dgn|rvt|ifc|nw[cdf]"
+    r"|jpe?g|png|tiff?|gif|heic|bmp|zip|xer|xml|mpp|json|vsdx?|od[pst]"
+)
+#: One source in brackets, which say where it ends. Everything that is not surely one stays: a
+#: source too much is better than a statement lost. "File it at ..." is something to do.
+_ONE_SOURCE: Final = re.compile(
+    rf"Email from \S.{{0,240}}? (?:(?:sent )?{_WHEN}|dated \d\d/\d\d/\d{{4}}|at an unknown time) "
+    r"(?:without a subject|with subject (?:(?![.;] +[A-Z]).){1,240})"
+    r"|(?:Notes from|Transcript of|Prep for|Invitation to) the meeting \S.{0,240}? "
+    rf"(?:{_WHEN}|on \d\d/\d\d/\d{{4}}|at an unknown time)"
+    r"|Handwritten notes in the notebook \S.{0,240}? (?:of \d\d/\d\d/\d{4}|without a date)"
+    r"|File (?!(?:an?|the|this|that|these|those|it|them|all|any|each|every|no|your|our|his|her"
+    r"|their|my|one|by|in|at|on|to|with|under|as|for|and|or) )\S(?:(?![.;] +[A-Z]).){0,240}?"
+    rf"(?:\.(?i:{_EXTENSION})(?:{_A_PLACE}){{0,4}}|(?:{_A_PLACE}){{1,4}})"
+    rf"|{re.escape(OPEN_ITEMS_CITATION)}"
+)
+_RESTS_ON: Final = re.compile(
+    r"Rests on (?P<sources>.+?)\.(?P<more> Not all of this is confirmed\.)?"
+)
+_A_LABEL: Final = re.compile(r"[*_]{0,3}[Ss]ources?[*_]{0,3}:[*_]{0,3} ?")
+#: "Source: ..." at the end of a line.
+_LABELLED: Final = re.compile(rf"(?<![^\s(]){_A_LABEL.pattern}(?=\S)")
+_MOST_IN_BRACKETS: Final = 2_000
+
+
+#: "File RFI 12 with the city, part 2" can be something to do.
+_TO_DO: Final = re.compile(r"File .*?\s(?:in|with|at|by|for|to(?! [A-Z]{0,4}-?\d))\s")
+
+
+def _only_sources(text: str, *, named: bool) -> bool:
+    """`named`: words before it say that sources follow."""
+    if len(text) > _MOST_IN_BRACKETS or _TAKES_BACK.search(text) or _BUT.search(text):
+        return False
+    return all(
+        _ONE_SOURCE.fullmatch(one) and (named or not _TO_DO.match(one)) for one in text.split("; ")
+    )
+
+
+def _without_lists(line: str) -> str:
+    """`line` without each pair of brackets that holds nothing but sources, as My PA writes them
+    behind a statement of a prep, and without "Source: ..." of the same at its end."""
+    if line.lstrip().startswith(("#", "Detail:")) or ("(" not in line and "ource" not in line
+                                                      and "[" not in line):  # fmt: skip
+        return line
+    gone: list[tuple[int, int, str]] = []
+    opened: list[int] = []
+    for at, sign in enumerate(line):
+        if at and line[at - 1] == "\\":
+            continue  # a sign of the text itself; `_without_plain` knows those
+        if sign in "([":
+            opened.append(at)
+        elif sign in ")]" and opened:
+            begin = opened.pop()
+            if f"{line[begin]}{sign}" not in ("()", "[]"):
+                continue
+            inside = line[begin + 1 : at]
+            rests = _RESTS_ON.fullmatch(inside) if inside.startswith("Rests on ") else None
+            sources = rests["sources"] if rests else _A_LABEL.sub("", inside, count=1)
+            if _only_sources(sources, named=sources != inside):
+                more = (rests["more"] or "") if rests else ""
+                gone = [one for one in gone if one[0] < begin]  # those within it
+                gone.append((begin, at + 1, more))
+    left = line
+    for begin, end, more in reversed(gone):
+        # With the signs of bold or slanted text around the brackets.
+        signs = 0
+        while (
+            signs < 3
+            and left[begin - signs - 1 : begin - signs] in ("*", "_")
+            and (left[begin - signs - 1] == left[end + signs : end + signs + 1])
+        ):
+            signs += 1
+        before = left[: begin - signs].rstrip()
+        left = before + more + left[end + signs :] if before else left[end + signs :].lstrip()
+    if not _ITEM_MARK.sub("", left, count=1).strip(" .;,|-\u2013\u2014"):
+        left = line  # the line is nothing but its source
+    if (label := _LABELLED.search(left)) is not None:
+        said = left[label.end() :].rstrip()
+        # Without brackets nobody can tell where the subject of an email ends (`_without_plain`).
+        if "Email from" not in said and (
+            _only_sources(said, named=True) or _only_sources(said.removesuffix("."), named=True)
+        ):
+            left = left[: label.start()].rstrip()
+    return left
 
 
 def _without_plain(line: str) -> str:
@@ -861,14 +985,19 @@ def _without_plain(line: str) -> str:
     kept, at, found = [], 0, _A_BEGINNING.search(line)
     while found is not None:
         begin = end = found.start()
-        doubt = False
+        doubt = more_text = False
         while (one := _PLAIN.match(line, end)) is not None:
             subject = (one["subject"] or "").rstrip(" .;,")
+            more_text = more_text or "; " in subject
             doubt = doubt or bool(_MAY_BE_TEXT.search(_ANSWER_SIGNS.sub("", subject, count=1)))
             end = one.end()
             if (more := _AND_ANOTHER.match(line, end)) is None:
                 break
             end = more.end()
+        taken = line[begin:end]
+        # Behind "; " in a subject stands no other source, or the subject had ended there.
+        if more_text or _TAKES_BACK.search(taken) or _BUT.search(taken):
+            end = begin  # it stays, also in brackets
         if end > begin and (cut := _place(line, at, begin, end, doubt)) is not None:
             kept.append(line[at : cut[0]])
             at = end = cut[1]

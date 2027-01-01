@@ -680,9 +680,7 @@ def test_page_one_names_no_source_and_a_date_costs_no_prep(
             text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
         ).scalar_one()
     assert "The hinge comes soon." in brief and f"- {HINGE[:-1]} (" in brief
-    assert ("## Key topics" in brief, "Page 1 has no key topics of its own" in brief) == (
-        not dated, dated,
-    )  # fmt: skip
+    assert ("## Key topics" in brief) is not dated
     assert ("notebook:document" in brief) is not dated
     page = brief.partition("## Key topics")[2].partition("\n## ")[0]
     assert ("The hinge comes soon.\n" in page) is not dated

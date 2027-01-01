@@ -9,6 +9,7 @@ on a drawn line or rectangle of the layout -- never on pixels.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Final
@@ -16,17 +17,21 @@ from typing import Final
 import pypdfium2 as pdfium
 import pytest
 
+import my_pa.domain.meeting.notebook as notebook_module
 from my_pa.domain.meeting.notebook import (
     BAR,
+    BULLET,
     DARK,
     GRAY,
     INK,
     LIGHT,
     PAGE_HEIGHT,
     PAGE_WIDTH,
+    RAIL_X,
     DetailItem,
     Font,
     Line,
+    NotebookLayout,
     NotebookMeeting,
     PrepSection,
     Rect,
@@ -217,7 +222,7 @@ def test_rail_drops_sections_left_without_items() -> None:
 
 
 def test_the_drawn_rail_stays_within_its_budget_for_the_long_prep() -> None:
-    layout = build_regular_notebook(MEETING, LONG_PREP, fixed)
+    layout = build_standup_prep(MEETING, LONG_PREP, fixed, original_pages=0)
     rail = [
         op
         for op in layout.pages[0].operations
@@ -238,7 +243,7 @@ def _ops(layout_page: object, kind: type) -> list:  # type: ignore[type-arg]
 def test_page_order_and_count_follow_section_5(name: str) -> None:
     layout = build_regular_notebook(MEETING, PREPS[name], fixed)
     kinds = [page.kind for page in layout.pages]
-    assert kinds == ["rail", "notes"] + ["detail"] * layout.detail_pages + ["blank", "blank"]
+    assert kinds == ["topics", "notes"] + ["detail"] * layout.detail_pages + ["blank", "blank"]
     assert len(layout.pages) == 4 + layout.detail_pages
     assert layout.detail_pages >= 1
     if name == "long":
@@ -249,12 +254,13 @@ def test_page_one_lines_and_blocks_are_at_the_spec_coordinates() -> None:
     page = build_regular_notebook(MEETING, SHORT_PREP, fixed).pages[0]
     lines = _ops(page, Line)
     assert Line(24, 627.127, 465, 627.127, 0.67, DARK) in lines  # header rule
-    assert Line(278, 621.127, 278, 222.127, 0.45, DARK) in lines  # column divider
-    notes = [line for line in lines if line.x0 == 24 and line.x1 == 268]
+    # The column of the topics goes down to the footer, and there is no Questions block.
+    assert Line(278, 621.127, 278, 34.127, 0.45, DARK) in lines
+    notes = [line for line in lines if line.x0 == 24 and line.x1 == 268 and line.y0 > 223]
     assert [line.y0 for line in notes] == pytest.approx([593.127 - 17 * k for k in range(22)])
     assert all(line.width == 0.38 and line.gray == LIGHT for line in notes)
-    assert Line(24, 222.127, 465, 222.127, 0.65, DARK) in lines  # To-Do divider
-    assert Line(244, 222.127, 244, 34.127, 0.42, DARK) in lines
+    assert Line(24, 222.127, 268, 222.127, 0.65, DARK) in lines  # To-Do divider
+    assert "Questions" not in [op.text for op in _ops(page, Text)]
     boxes = _ops(page, Rect)
     assert [box.y for box in boxes] == pytest.approx([187.127 - 17 * k + 2 for k in range(10)])
     assert all((box.x, box.width, box.height, box.stroke_width) == (24, 6, 6, 0.5) for box in boxes)
@@ -350,7 +356,7 @@ def test_rendered_header_on_every_header_page(rendered: dict, name: str) -> None
         kind = layout.pages[index].kind  # type: ignore[attr-defined]
         if kind == "blank":
             continue
-        title = {"rail": "Meeting Notes", "notes": "Meeting Notes"}.get(
+        title = {"topics": "Meeting Notes", "notes": "Meeting Notes"}.get(
             kind,
             "Prep Detail" if layout.pages[index - 1].kind != "detail" else "Prep Detail (cont.)",  # type: ignore[attr-defined]
         )
@@ -382,26 +388,25 @@ def date_width(text: PdfText) -> float:
 def test_rendered_page_one(rendered: dict, name: str) -> None:  # type: ignore[type-arg]
     layout, pages = rendered[name]
     texts = pages[0]
-    notes, prep = _at(texts, "Notes"), _at(texts, "Meeting Prep")
+    notes, prep = _at(texts, "Notes"), _at(texts, "Key topics")
     assert (notes.x, prep.x, notes.size) == (24, 290, 11)
     assert notes.y == pytest.approx(610.127) == prep.y
-    pointer = _at(texts, "Full prep on page 3.")
-    assert (pointer.x, pointer.size) == (290, 7.4) and pointer.y == pytest.approx(232.127)
-    todo, questions = _at(texts, "My To-Do & Action Items"), _at(texts, "Questions")
-    assert (todo.x, questions.x, todo.size) == (24, 251, 9.5)
-    assert todo.y == pytest.approx(208.127) == questions.y
+    todo = _at(texts, "My To-Do & Action Items")
+    assert (todo.x, todo.size) == (24, 9.5) and todo.y == pytest.approx(208.127)
+    assert "Questions" not in [t.text for t in texts]
     total = len(layout.pages)  # type: ignore[attr-defined]
     number = _at(texts, f"1 / {total}")
     assert number.y == pytest.approx(11.127) and number.size == 7
-    footer = [t for t in texts if t.text.startswith("NOTES + PREP RAIL / ")]
+    footer = [t for t in texts if t.text.startswith("NOTES + KEY TOPICS / ")]
     assert footer and footer[0].x == 24 and footer[0].size == 7
-    rail = [t for t in texts if t.x >= 289.99 and 240 < t.y < 600]
-    assert rail[0].y == pytest.approx(588.127) and rail[0].size == 8.55
-    assert min(t.bottom for t in rail) > pointer.top
-    bullets = [t for t in rail if t.text == "•"]
-    assert all(b.x == 290 and b.size == 7.8 for b in bullets)
-    items = [t for t in rail if t.x == pytest.approx(298)]
-    assert all(t.size == 8.35 and t.right <= 465.5 for t in items)
+    rail = [t for t in texts if t.x >= 289.99 and 12 < t.y < 600]
+    assert rail[0].size == 9.5 and _font(rail[0]) == "DejaVuSans-Bold"
+    assert min(t.y for t in rail) >= 36 and all(t.right <= 465.5 for t in rail)
+    said = " ".join(t.text for t in rail).replace("\u00a0", " ")
+    topics = {"none": ["Meeting prep"], "short": ["Questions to raise", "Waiting on me"]}
+    assert all(title in said for title in topics.get(name, []))
+    numbers = [int(n) for n in re.findall(r"See Page (\d+)", said)]
+    assert numbers and all(layout.pages[n - 1].kind == "detail" for n in numbers)  # type: ignore[attr-defined]
     assert not any("source" in t.text.lower() for t in rail)
 
 
@@ -488,3 +493,237 @@ def test_wrapped_bold_lines_fit_as_drawn(width: float) -> None:
         for line in lines:
             drawn = sum(_wide_bold_space(text, font, 8.0) for text, font in line)
             assert drawn <= width + 1e-9
+
+
+def _page_one_text(layout: NotebookLayout) -> str:
+    ops = [
+        op
+        for op in layout.pages[0].operations
+        if isinstance(op, Text) and op.x >= RAIL_X and 12 < op.y < 620
+    ]
+    return " ".join("".join(f"{op.text} " for op in ops).replace("\u00a0", " ").split())
+
+
+def test_page_one_says_on_which_page_each_section_has_its_details() -> None:
+    long = "\n".join(f"- Point {n} is open (File Gate log.pdf, page {n})." for n in range(1, 120))
+    prep = f"## First\n\n{long}\n\n## Second\n\n- It opens (File Gate log.pdf, page 4).\n"
+    layout = build_regular_notebook(MEETING, prep, fixed)
+    last = layout.detail_pages + 2
+    assert last > 3 and layout.pages[0].kind == "topics"
+    assert _page_one_text(layout) == (
+        f"Key topics First {BULLET} Point 1 is open. {BULLET} Point 2 is open. See Page 3"
+        f" Second It opens. See Page {last}"
+    )
+    for number, title in ((3, "First"), (last, "Second")):
+        assert title in [op.text for op in layout.pages[number - 1].operations
+                         if isinstance(op, Text)]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("sections", "names", "more"), [(3, 3, False), (14, 14, False), (60, None, True)]
+)
+def test_page_one_says_less_where_there_is_no_room(
+    sections: int, names: int | None, more: bool
+) -> None:
+    prep = "\n\n".join(f"## Topic {n}\n\n- {'A long statement ' * 20}." for n in range(sections))
+    layout = build_regular_notebook(MEETING, prep, fixed)
+    said = _page_one_text(layout)
+    lowest = min(op.y for op in layout.pages[0].operations if isinstance(op, Text)
+                 and op.x >= RAIL_X and op.y > 12)  # fmt: skip
+    assert lowest >= 36
+    assert said.count("See Page ") == (names or said.count("Topic ") + 1)
+    assert ("More topics See Page " in said) is more
+
+
+@pytest.mark.parametrize("prep", [None, "No heading here.", "## Purpose\n\n- Only this.\n"])
+def test_page_one_always_points_to_the_prep(prep: str | None) -> None:
+    said = _page_one_text(build_regular_notebook(MEETING, prep, fixed))
+    assert said.startswith("Key topics Meeting prep") and said.endswith("See Page 3")
+
+
+def test_what_is_about_the_prep_itself_is_no_topic_of_page_one() -> None:
+    """Also the key topics of a prep whose codes cannot be followed: each has its own section."""
+    prep = (
+        "## Key topics\n\n### Gate\n\nIt opens soon.\n\nDetail: Gate\n\n## Gate\n\n- It opens.\n\n"
+        "## About this brief\n\nHow it was made.\n"
+    )
+    layout = build_regular_notebook(MEETING, prep, fixed)
+    assert _page_one_text(layout) == "Key topics Gate It opens. See Page 3"
+    # The check before an upload goes by these.
+    assert dict(layout.section_pages) == {"Key topics": 3, "Gate": 3, "About this brief": 3}
+
+
+def _many(n: int) -> str:
+    return "\n".join(f"- Point {k}" for k in range(n))
+
+
+def _said_of(prep: str) -> str:
+    return _page_one_text(build_regular_notebook(MEETING, prep, fixed)).removeprefix("Key topics ")
+
+
+@pytest.mark.parametrize(
+    "prep",
+    [
+        f"## Gate\n\n{_many(81)}\n\n## Crane\n\n{_many(81)}\n\n## Gate\n\n- The second one.\n",
+        f"## A\n\n{_many(90)}\n\n## Crane [cmsg_0123456789abcdef | Email from Ada Moss]\n\n- Up.\n",
+        f"## Sources\n\n{_many(90)}\n\n## Crane\n\n- It comes.\n",
+        f"## A\n\n{_many(90)}\n\n## [cmsg_0123456789abcdef | Email from Ada Moss]\n\n- Up.\n",
+    ],
+    ids=["two_with_one_title", "title_with_a_source", "after_the_sources", "title_only_a_source"],
+)
+def test_each_page_of_page_one_has_that_statement(prep: str) -> None:
+    layout = build_regular_notebook(MEETING, prep, fixed)
+    said = _page_one_text(layout)
+    last = prep.strip().rsplit("- ", 1)[1]
+    page = int(said.partition(last)[2].removeprefix(" See Page ").split()[0])
+    assert page > 3
+    words = [op.text for op in layout.pages[page - 1].operations if isinstance(op, Text)]
+    assert last in words
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["a", "## B [cmsg_0123456789abcdef | x]", "[File a.pdf]", "[mtg_0123456789abcdef]",
+     "Source: File a.pdf", "| a | b |", "", "[a](https://x.example)"],
+)  # fmt: skip
+def test_page_one_and_the_details_count_the_same_lines(line: str) -> None:
+    text = f"## A\n{line}\n\n{line}\n## C\n\n- D\n"
+    rail, detail = parse_prep(text), parse_prep(text, citations=True)
+    assert {one.line for one in rail} == {one.line for one in detail}
+
+
+UNDER: Final = "\u2013 "
+LONG: Final = "The crane leaves the site on Friday and " * 6
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        # A short statement is one, whatever it begins with.
+        ("- Withdrawn by Ada on Friday.", "Withdrawn by Ada on Friday."),
+        ("- Not approved.", "Not approved."),
+        ("- Superseded drawings go to Evan.\n- The crane leaves Friday.",
+         "\u2022 Superseded drawings go to Evan. \u2022 The crane leaves Friday."),
+        ("- The crane is gone.\n- Not confirmed by Ada.",
+         "\u2022 The crane is gone. \u2022 Not confirmed by Ada."),
+        # What is cut off could turn it round: title and page only.
+        (f"- {LONG}it stays away. Not confirmed.", ""),
+        (f"- {LONG}it stays away (superseded by Ada).", ""),
+        (f"- {LONG}so on. The old RFI 12 was withdrawn.", ""),
+        (f"- {LONG}so on. Ada asks why the lift plan is not approved.", ""),
+        (f"- {LONG}so on. This cannot be confirmed.", ""),
+        (f"- {LONG}so on. It isn\u2019t confirmed.", ""),
+        (f"- {LONG}so on. To be confirmed by Ada.", ""),
+        (f"- {LONG}so on, once the permit is there, unless it rains.", ""),
+        (f"- {LONG}so on. Not confirmed.\n- The gate opens.", "The gate opens."),
+        # Under a lead-in or a subheading that turns it round.
+        ("- Not confirmed:\n  - The crane is gone\n- The gate opens Friday",
+         f"{BULLET} Not confirmed: {UNDER}The crane is gone {BULLET} The gate opens Friday"),
+        ("- Will not come:\n  - Ada\n  - Evan",
+         f"{BULLET} Will not come: {UNDER}Ada {UNDER}Evan"),
+        ("- Not approved by the city:\n  - Lift plan\n- The crane leaves Friday.",
+         f"{BULLET} Not approved by the city: {UNDER}Lift plan {BULLET} The crane leaves Friday."),
+        ("Not confirmed:\n\n- The crane is gone\n\nThe gate opens Friday.",
+         f"{BULLET} Not confirmed: {UNDER}The crane is gone {BULLET} The gate opens Friday."),
+        ("- Ada is back.\n- The gate opens Friday.\n- Not confirmed.",
+         f"{BULLET} Ada is back. {BULLET} The gate opens Friday. {BULLET} Not confirmed."),
+        ("- Ada is back.\n- The gate opens Friday.\n  - Not confirmed by Ada",
+         f"{BULLET} Ada is back. {BULLET} The gate opens Friday. {UNDER}Not confirmed by Ada"),
+        (f"- Will not come:\n  - Ada\n  - Evan\n- {LONG}so on.", ""),
+        ("- Ada is back.\n- The gate opens Friday.\n  - Evan does not agree.",
+         f"{BULLET} Ada is back. {BULLET} The gate opens Friday. {UNDER}Evan does not agree."),
+        ("- The crane goes.\n  - By night.\n- It is blue.",
+         f"{BULLET} The crane goes. {BULLET} By night."),
+        ("- Not confirmed:\n- The crane is gone", "\u2022 Not confirmed: \u2022 The crane is gone"),
+        ("Not confirmed:\n\n- One\n- Two\n\nThree stands.",
+         f"{BULLET} Not confirmed: {UNDER}One {UNDER}Two {BULLET} Three stands."),
+        ("Not confirmed:\n\nThe crane is gone.\n\nThree stands.",
+         f"{BULLET} Not confirmed: {BULLET} The crane is gone. {BULLET} Three stands."),
+        ("**Not confirmed**\n\n- The crane is gone\n\n**Gate**\n\n- It opens", "It opens"),
+        ("### Not confirmed\n\n- The crane is gone", ""),
+        ("### Not confirmed\n\n#### Crane\n\n- It is gone\n\n### Gate\n\n- It opens", "It opens"),
+        (f"- Not confirmed, {LONG}says Evan, if at all:\n- The crane is gone", ""),
+        ("Options:\n\n- The crane goes", "The crane goes"),
+    ],
+)  # fmt: skip
+def test_page_one_says_a_thing_in_its_own_words_or_not_at_all(body: str, says: str) -> None:
+    said = _said_of(f"## Crane\n\n{body}\n\n## Gate\n\n- It is blue.\n")
+    assert said == " ".join(filter(None, ("Crane", says, "See Page 3 Gate It is blue. See Page 3")))
+
+
+def test_a_statement_that_loses_its_mark_is_not_said_where_there_is_little_room() -> None:
+    body = "The crane is gone and it stays away as somebody else has said in writing to all of us"
+    said = _said_of("\n\n".join(
+        f"## Topic {n}\n\n- {body}, in {n} copies (not confirmed by Ada)." for n in range(14)
+    ))  # fmt: skip
+    assert said.count("The crane") == said.count("not confirmed by Ada")
+    assert said.count("See Page") == 14
+
+
+def test_a_statement_that_cannot_be_cut_is_said_whole_where_there_is_room() -> None:
+    body = "The crane is gone and it stays away as somebody else has said in writing to all of us"
+    rest = "\n\n".join(f"## Topic {n}\n\n- Short {n}.\n- Two." for n in range(15))
+    said = _said_of(f"## Crane\n\n- {body}, in two copies (not confirmed by Ada).\n\n{rest}\n")
+    assert f"{body}, in two copies (not confirmed by Ada). See Page 3" in said
+
+
+def test_a_mark_in_the_next_line_stays_with_its_statement_where_there_is_little_room() -> None:
+    rest = "- Not confirmed by Ada, who asks the city for a letter about it first."
+    said = _said_of("\n\n".join(
+        f"## Topic {n}\n\n- The gate number {n} opens on Friday.\n{rest}" for n in range(16)
+    ))  # fmt: skip
+    assert 0 < said.count("opens on Friday") == said.count("about it first") < 16
+    assert said.count("See Page") == 16
+
+
+def test_a_heading_that_is_only_an_id_is_none_on_page_one_either() -> None:
+    """In the details its text stands in the section before; page 1 says the page of that."""
+    prep = f"## A\n\n{_many(90)}\n\n## B\n\n- One.\n\n## [cmsg_0123456789abcdef]\n\n- Two.\n"
+    layout = build_regular_notebook(MEETING, prep, fixed)
+    said, _, page = _page_one_text(layout).partition(f"B {BULLET} One. {BULLET} Two. See Page ")
+    words = [op.text for op in layout.pages[int(page.split()[0]) - 1].operations
+             if isinstance(op, Text)]  # fmt: skip
+    assert "Two." in words and int(page.split()[0]) > 3 and "without a title" not in said
+    alone = "## [cmsg_0123456789abcdef]\n\n- Two.\n"
+    assert _said_of(alone).endswith("Two. See Page 3")
+
+
+def test_the_key_topics_of_a_prep_without_codes_come_first() -> None:
+    prep = (
+        "## Background\n\n- It is old.\n\n## Key topics\n\n- Decide on the gate.\n\n"
+        "### Crane\n\nIt comes late.\n"
+    )
+    assert _said_of(prep) == (
+        "Overview Decide on the gate. See Page 3 Crane It comes late. See Page 3"
+        " Background It is old. See Page 3"
+    )
+
+
+def test_a_long_heading_takes_no_room_from_the_others() -> None:
+    said = _said_of(f"## {'Gate ' * 800}\n\n- It opens.\n\n## Crane\n\n- It comes.\n")
+    assert "It opens. See Page" in said and "Crane It comes. See Page" in said
+
+
+def test_one_topic_more_does_not_take_the_statements_of_all() -> None:
+    def prep(n: int) -> str:
+        return "\n\n".join(f"## Topic {k}\n\n- It is number {k}." for k in range(n))
+
+    counts = [_said_of(prep(n)).count("It is number") for n in range(8, 20)]
+    assert min(counts) >= 8
+
+
+def test_a_thousand_sections_cost_little(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tick has ninety seconds: page 1 measures sixty sections at most."""
+    wrapped: list[int] = []
+    wrap = notebook_module.wrap
+
+    def spent(n: int) -> int:
+        text = "\n\n".join(f"## Topic {k}\n\n- It is number {k}." for k in range(n))
+        sections = parse_prep(text)
+        pages: dict[int | str, int] = {one.line: 3 for one in sections}
+        wrapped.clear()
+        notebook_module._topics_of(sections, pages, fixed, first=3, item_max=105, most=2)
+        return len(wrapped)
+
+    monkeypatch.setattr(notebook_module, "wrap", lambda *args: (wrapped.append(1), wrap(*args))[1])
+    assert 0 < spent(1000) == spent(100) < 2_000

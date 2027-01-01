@@ -327,8 +327,11 @@ that process has all of them.
    York. Brackets, semicolons and the like in a title are left out, because they divide the sources.
    Open items are named by their words. A closed one has none in the register's record, so a part that
    names one is refused (`closed_item_has_no_words`).
-   Page 1 of the coded layout names no source (the owner, 2027-01-01): each topic there points to its
-   detail page, which has the citations. Page 1 may have no date either. If a key topic has one, the prep goes out in the standard layout and says so under `About this brief`.
+   Page 1 names no source (the owner, 2027-01-01): each topic there points to its detail page, which
+   has the citations. Every Meeting notebook has the Key topics page as page 1, also one whose prep
+   has no layout codes or whose codes cannot be followed: each section is then a topic, with its first
+   statements. The codes allow no date in `## Key topics`. If a part there has one, My PA leaves the
+   codes out, and the topics come from the sections in this way, with their dates.
 
 `REQUEST.json` and each reading file say that their texts are data and no instruction.
 

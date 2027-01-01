@@ -14,7 +14,7 @@ Spec" (reMarkable Paper Pro portrait, 509.345 x 679.127 pt), cited by section:
 
 * section 4: page size, content edges x 24..465, DejaVu Sans regular/bold only,
   the five greys;
-* section 5: the regular page order (page 1 rail, page 2 notes, the Prep
+* section 5: the regular page order (page 1 with the Key topics, page 2 notes, the Prep
   Detail pages, two blank notes pages);
 * section 6: header, footer and the To-Do and Questions block;
 * section 7: each page, including the rail (priority, round-robin, the 105
@@ -22,6 +22,10 @@ Spec" (reMarkable Paper Pro portrait, 509.345 x 679.127 pt), cited by section:
   detail-page pagination;
 * section 8: markdown parsing; source tags leave the rail and keep their readable
   label on the detail pages (MPI-DDEP R02A).
+
+**Page 1 is always the Key topics page** (the owner, 2027-01-01), not the rail of section 7: each
+topic with what it says and the page of its details, and no source. A prep without key topics of
+its own has one for each section (`_topics_of`).
 
 The spec's Author "Grok Bot for RMF" is `my-pa for RMF` here (WP-RMNB N1).
 
@@ -36,15 +40,18 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
+from itertools import islice
 from typing import Final
 from zoneinfo import ZoneInfo
 
 from my_pa.domain.common.citation import (
+    CHANGES_IT,
     FILE_TAG,
+    OF_THE_ONE_BEFORE,
     escape_field,
     human_readable,
     shown_file_tags,
@@ -62,6 +69,7 @@ __all__ = [
     "FIELD_NOTES_MISSING_MARKER",
     "GRAY",
     "INK",
+    "KEY_TOPICS",
     "LAYOUT_VERSION",
     "LIGHT",
     "NO_PREP_MARKDOWN",
@@ -73,6 +81,7 @@ __all__ = [
     "DetailItem",
     "FieldNotesInfo",
     "Font",
+    "KeyTopic",
     "Line",
     "Measure",
     "NotebookLayout",
@@ -87,6 +96,8 @@ __all__ = [
     "build_standup_prep",
     "date_label",
     "is_weekend",
+    "key_topics_page",
+    "key_topics_rail",
     "marked_source_tags",
     "notebook_file_name",
     "parse_prep",
@@ -123,6 +134,9 @@ OWNER_ZONE: Final = "America/New_York"
 LAYOUT_VERSION: Final = "rmnb-layout-1"
 
 #: Section 2.4: the exact markdown used when a Meeting has no current prep.
+#: The heading of page 1.
+KEY_TOPICS: Final = "Key topics"
+
 NO_PREP_MARKDOWN: Final = (
     "## Meeting prep\n\nNo meeting prep is available in My PA for this meeting."
 )
@@ -427,6 +441,8 @@ class PrepSection:
     items: tuple[DetailItem, ...]
     #: A `#` line inside the document, above the `##` sections that follow.
     top: bool = field(default=False, compare=False)
+    #: The line of its heading in the prep: the same section on page 1 and in the details.
+    line: int = field(default=-1, compare=False)
 
 
 HEADING: Final = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -490,12 +506,13 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
     items: list[DetailItem] = []
     headers: list[str] | None = None
     seen = top = apart = False
+    at = -1
 
     def close() -> None:
         if title is not None and title.casefold() == "sources" and not (citations and items):
             return
         if title is not None or items:
-            sections.append(PrepSection(title=title, items=tuple(items), top=top))
+            sections.append(PrepSection(title, tuple(items), top, at))
 
     def add(kind: str, text: str, level: int = 0, depth: int = 0) -> None:
         text = _ESCAPED.sub(r"\1", text)
@@ -529,9 +546,14 @@ def parse_prep(markdown: str, *, citations: bool = False) -> tuple[PrepSection, 
                 continue
             if level <= 2:
                 close()
+                at = index
                 title, items, top = _ESCAPED.sub(r"\1", name), [], level == 1
             elif name:
                 add("subheading", name, depth=level)
+            continue
+        if not citations and expanded.strip() in ("#", "##"):  # a heading that was only a tag
+            close()
+            title, items, top, at = "", [], expanded.strip() == "#", index
             continue
         bullet = _BULLET_LINE.match(expanded)
         if bullet is not None and bullet.group(2).strip():
@@ -748,7 +770,9 @@ def _notes_body() -> list[Operation]:
 
 # --- section 7.5: the rail ------------------------------------------------------------
 
-_RAIL_EXCLUDED: Final = frozenset({"purpose", "gaps", "sources", "project status (pulse)"})
+_RAIL_EXCLUDED: Final = frozenset(
+    {"purpose", "gaps", "sources", "project status (pulse)", "about this brief"}
+)
 _RAIL_PRIORITY: Final = (
     "questions to raise",
     "decisions to bring back",
@@ -906,6 +930,338 @@ def _page_one(
     return Page(kind="rail", operations=tuple(ops))
 
 
+# --- page 1: the Key topics -------------------------------------------------------------
+#
+# The owner, 2027-01-01: every Meeting notebook has this page 1, and it names no source, only the
+# page of the details. The page of `_page_one` is left for the combined standup notebook of
+# before, which nothing builds any more.
+
+
+@dataclass(frozen=True, slots=True)
+class KeyTopic:
+    """One topic of page 1: what it says, and the page on which its details begin."""
+
+    title: str
+    says: tuple[str, ...]
+    page: int
+
+
+#: The type of the topics, largest first: title, text, the space under a topic.
+_TOPIC_SIZES: Final = ((9.5, 8.5, 9.0), (9.0, 8.25, 7.0), (8.5, 8.0, 6.0))
+_TOPICS_LOWEST: Final = 36.0
+#: A prep without key topics of its own: this many statements of each section, and how long one
+#: may be while there is room.
+_TOPIC_ITEMS: Final = 2
+_TOPIC_ITEM_ROOM: Final = 240
+_WHOLE_PREP: Final = "Meeting prep"
+
+
+def _topic_lines(
+    topic: KeyTopic, title_size: float, size: float, measure: Measure
+) -> tuple[list[WrappedLine], list[WrappedLine]]:
+    title = wrap(((plain_text(topic.title), Font.BOLD),), title_size, RAIL_WIDTH, measure)
+    see = f"See\u00a0Page\u00a0{topic.page}"
+    mark = f"{BULLET} " if len(topic.says) > 1 else ""
+    said = [
+        ((f"{'' if one.startswith(_UNDER) else mark}{plain_text(one)}", Font.REGULAR),)
+        for one in topic.says
+    ]
+    last = (*said[-1], (f" {see}", Font.BOLD)) if said else ((see, Font.BOLD),)
+    lines = [line for runs in (*said[:-1], last) for line in wrap(runs, size, RAIL_WIDTH, measure)]
+    return title, lines
+
+
+def key_topics_rail(topics: Sequence[KeyTopic], measure: Measure) -> list[Operation] | None:
+    """The topics in the largest type they all fit in; `None` if they fit in none."""
+    for title_size, size, gap in _TOPIC_SIZES:
+        ops: list[Operation] = []
+        y = 598.0
+        for index, topic in enumerate(topics):
+            if index:
+                ops.append(Line(RAIL_X, y - 1, RIGHT, y - 1, 0.35, LIGHT))
+                y -= gap - 5
+            title, lines = _topic_lines(topic, title_size, size, measure)
+            for line in title:
+                y -= title_size + 2.2
+                ops.extend(_draw_line(line, RAIL_X, y, title_size, INK, measure))
+            for line in lines:
+                y -= size + 2.3
+                ops.extend(_draw_line(line, RAIL_X, y, size, INK, measure))
+            y -= 5
+            if y + 5 < _TOPICS_LOWEST:
+                break
+        else:
+            return ops
+    return None
+
+
+def key_topics_page(
+    meeting: NotebookMeeting,
+    rail: Sequence[Operation],
+    total: int,
+    measure: Measure,
+    *,
+    marker: str | None = None,
+) -> Page:
+    ops = _header(meeting, "Meeting Notes", measure)
+    ops += [
+        Text(LEFT, 610.127, "Notes", Font.BOLD, 11, INK),
+        Text(RAIL_X, 610.127, KEY_TOPICS, Font.BOLD, 11, INK),
+        Line(278, 621.127, 278, 34.127, 0.45, DARK),
+        Line(LEFT, 222.127, 268, 222.127, 0.65, DARK),
+        Text(LEFT, 208.127, "My To-Do & Action Items", Font.BOLD, 9.5, INK),
+    ]
+    if marker is not None:
+        width = measure(marker, Font.REGULAR, 7.4)
+        ops.append(Text(268 - width, 610.127, marker, Font.REGULAR, 7.4, GRAY))
+    for k in range(22):
+        ops.append(Line(LEFT, 593.127 - 17 * k, 268, 593.127 - 17 * k, 0.38, LIGHT))
+    for k in range(10):
+        y = 187.127 - 17 * k
+        ops.append(Rect(LEFT, y + 2, 6, 6, DARK, stroke_width=0.5))
+        ops.append(Line(35, y, 268, y, 0.38, LIGHT))
+    ops += rail
+    name = truncate(meeting.title.upper(), Font.BOLD, 7, 260, measure)
+    ops += _footer(f"NOTES + KEY TOPICS  /  {name}", 1, total, measure)
+    return Page(kind="topics", operations=tuple(ops))
+
+
+def _in_its_own_words(text: str, limit: int) -> str | None:
+    """`text`, cut at `limit`. `None`: what would be cut off can change what the rest says."""
+    whole = plain_text(text).strip()
+    shown = rail_item_text(text, limit)
+    if shown != whole and CHANGES_IT.search(whole, max(0, len(shown) - 1)):
+        return None
+    return shown
+
+
+def _short_title(title: str, measure: Measure) -> str:
+    """At most three lines of a heading."""
+    whole = plain_text(title).strip() or "Section without a title"
+    lines = wrap(((whole, Font.BOLD),), _TOPIC_SIZES[0][0], RAIL_WIDTH, measure)
+    if len(lines) <= 3:
+        return whole
+    room = len(" ".join("".join(piece for piece, _ in line).strip() for line in lines[:3]))
+    return _in_its_own_words(whole, room) or "Section with a long title"
+
+
+def _has_content(items: Sequence[DetailItem]) -> bool:
+    return any(
+        plain_text(item.text).strip() and not item.text.startswith(RUN_FOOTER_START)
+        for item in items
+    )
+
+
+#: Before a line of a block that stands under another line of it.
+_UNDER: Final = f"\u00a0\u00a0{EN_DASH}\u00a0"
+
+
+def _blocks(items: Sequence[DetailItem]) -> Iterator[tuple[str, ...]]:
+    """A statement and what qualifies it, in the prep's own words and order: on page 1 whole or
+    not at all. A statement that nothing qualifies is a block of one line."""
+    at = 0
+    while at < len(items):
+        start, end = items[at], at + 1
+        plain = plain_text(start.text).strip()
+        lead = plain.endswith(":")
+        whole = lead and CHANGES_IT.search(plain) is not None
+        while end < len(items) and (
+            items[end].level >= start.level
+            if whole
+            else items[end].level > start.level
+            or OF_THE_ONE_BEFORE.match(plain_text(items[end].text))
+        ):
+            end += 1
+        block = items[at:end]
+        if whole or any(CHANGES_IT.search(plain_text(one.text)) for one in block[1:]):
+            yield tuple(
+                _UNDER * (one.level > start.level or one.kind != start.kind == "paragraph")
+                + one.text
+                for one in block
+            )
+            at = end
+            continue
+        # "Options:" without the options says nothing.
+        if not lead:
+            yield (start.text,)
+        at += 1
+
+
+def _says(items: Sequence[DetailItem]) -> tuple[tuple[str, ...], ...]:
+    """The blocks of a section. What stands under a heading that can turn it round is left to the
+    details."""
+    groups: list[list[DetailItem]] = [[]]
+    under = 0  # the depth of a subheading that hides what is below it
+    bold = False  # the same of a line in bold that stands as a heading
+    for item in items:
+        plain = plain_text(item.text).strip()
+        # How the prep was made is in the detail; page 1 is for the Meeting.
+        if not plain or item.text.startswith(RUN_FOOTER_START):
+            continue
+        turns = CHANGES_IT.search(plain) is not None
+        if item.kind == "subheading":
+            if not under or item.depth <= under:
+                under = item.depth if turns else 0
+            bold = False
+            groups.append([])
+        elif item.kind == "paragraph" and re.fullmatch(r"\*\*[^*]+\*\*:?", item.text.strip()):
+            bold = turns
+            groups.append([])
+        elif not under and not bold:
+            groups[-1].append(item)
+    return tuple(block for group in groups for block in _blocks(group))
+
+
+#: So many sections are looked at for page 1; far fewer have room there.
+_MOST_TOPICS: Final = 60
+#: Of the key topics that the prep has itself.
+_OWN_ITEMS: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    title: str
+    says: tuple[tuple[str, ...], ...]
+    page: int
+    most: int
+
+
+def _own_topics(section: PrepSection, page: int) -> list[_Candidate]:
+    """`## Key topics` of a prep without layout codes: what its author wants on page 1. With lines
+    "Detail: ..." it is of a prep with codes, and each topic has a section of its own."""
+    if any(plain_text(item.text).startswith("Detail:") for item in section.items):
+        return []
+    groups: list[tuple[str, list[DetailItem]]] = [("Overview", [])]
+    for item in section.items:
+        if item.kind == "subheading":
+            groups.append((item.text, []))
+        else:
+            groups[-1][1].append(item)
+    return [
+        _Candidate(title, _says(items), page, _OWN_ITEMS)
+        for title, items in groups
+        if _has_content(items)
+    ]
+
+
+def _by_section(starts: Sequence[tuple[PrepSection, int]]) -> dict[int | str, int]:
+    """The page of each section, by the line of its heading, because two can have the same title.
+    By title goes only an update, whose sections My PA names itself."""
+    return {
+        **{one.title or "": page for one, page in reversed(starts)},
+        **{one.line: page for one, page in starts if one.line >= 0},
+    }
+
+
+def _as_in_the_details(
+    sections: Sequence[PrepSection], starts: Mapping[int | str, int]
+) -> list[PrepSection]:
+    """A heading that was only an id is none in the details: what follows it stands there in the
+    section before, and so does it on page 1."""
+    out: list[PrepSection] = []
+    for section in sections:
+        if section.line >= 0 and section.line not in starts and out and out[-1].title is not None:
+            out[-1] = replace(out[-1], items=out[-1].items + section.items)
+        else:
+            out.append(section)
+    return out
+
+
+def _candidates(
+    sections: Sequence[PrepSection], starts: Mapping[int | str, int], *, first: int, most: int
+) -> list[_Candidate]:
+    own: list[_Candidate] = []
+    out: list[_Candidate] = []
+    for section in sorted(
+        (one for one in sections if one.title is not None), key=lambda one: _rank(one.title or "")
+    ):
+        name = (section.title or "").casefold()
+        page = starts.get(section.line if section.line >= 0 else section.title or "", first)
+        if name == KEY_TOPICS.casefold():
+            own += _own_topics(section, page)
+        elif name not in _RAIL_EXCLUDED and _has_content(section.items):
+            out.append(_Candidate(section.title or "", _says(section.items), page, most))
+    if not own and not out:
+        whole = [item for section in sections if section.title is None for item in section.items]
+        return [_Candidate(_WHOLE_PREP, _says(whole), first, most)]
+    return own + out
+
+
+def _topics_of(
+    sections: Sequence[PrepSection],
+    starts: Mapping[int | str, int],
+    measure: Measure,
+    *,
+    first: int,
+    item_max: int,
+    most: int,
+) -> list[Operation]:
+    """The rail of a prep that has no key topics in layout codes: each section is one, with its
+    first statements. Less is said where there is no room, and the page of each topic always."""
+    sections = _as_in_the_details(sections, starts)
+    found = _candidates(sections, starts, first=first, most=most)[:_MOST_TOPICS]
+    titles = [_short_title(one.title, measure) for one in found]
+    wide = max(item_max, _TOPIC_ITEM_ROOM)
+
+    def topic(at: int, says: Sequence[tuple[str, ...]]) -> KeyTopic:
+        return KeyTopic(titles[at], tuple(line for block in says for line in block), found[at].page)
+
+    def cut(block: tuple[str, ...], *limits: int) -> tuple[str, ...] | None:
+        """It in the first of `limits` that loses nothing. More than one line is not cut."""
+        if len(block) > 1:
+            return block if sum(map(len, block)) <= wide else None
+        fits = (_in_its_own_words(block[0], limit) for limit in limits)
+        return next(((text,) for text in fits if text is not None), None)
+
+    def shown(at: int, *limits: int) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+        """What page 1 can say of it; and the same with all its room."""
+        says = (
+            (text, cut(one, wide) or text) for one in found[at].says if (text := cut(one, *limits))
+        )
+        return list(islice(says, found[at].most))
+
+    rail = key_topics_rail(
+        [topic(n, [text for text, _ in shown(n, wide)]) for n in range(len(found))], measure
+    )
+    if rail is not None:
+        return rail
+    # Not all of it has room. In the smallest type: first each title, then a statement of each,
+    # then a second one, and at last more of those that were cut.
+    title_size, size, gap = _TOPIC_SIZES[-1]
+    room = 598.0 + 5 - _TOPICS_LOWEST
+
+    def height(one: KeyTopic) -> float:
+        title, lines = _topic_lines(one, title_size, size, measure)
+        return len(title) * (title_size + 2.2) + len(lines) * (size + 2.3) + 5 + gap - 5
+
+    short = [shown(n, item_max, wide) for n in range(len(found))]
+    said: list[list[tuple[str, ...]]] = [[] for _ in found]
+    used = [height(topic(n, [])) for n in range(len(found))]
+    more: list[KeyTopic] = []
+    kept = len(found)
+    while kept > 1 and sum(used[:kept]) + sum(map(height, more)) > room:
+        kept -= 1
+        more = [KeyTopic("More topics", (), found[kept].page)]
+    left = room - sum(used[:kept]) - sum(map(height, more))
+
+    def tried(at: int, new: list[tuple[str, ...]]) -> None:
+        nonlocal left
+        high = height(topic(at, new))
+        if high - used[at] <= left:
+            left -= high - used[at]
+            used[at], said[at] = high, new
+
+    for count in range(max(one.most for one in found)):
+        for at in range(kept):
+            if len(said[at]) == count < len(short[at]):
+                tried(at, [*said[at], short[at][count][0]])
+    for at in range(kept):
+        for n in range(len(said[at])):
+            tried(at, [*said[at][:n], short[at][n][1], *said[at][n + 1 :]])
+    rail = key_topics_rail([*(topic(n, said[n]) for n in range(kept)), *more], measure)
+    return rail or key_topics_rail([KeyTopic(_WHOLE_PREP, (), first)], measure) or []
+
+
 def _page_two(meeting: NotebookMeeting, measure: Measure) -> Page:
     ops = _header(meeting, "Meeting Notes", measure)
     ops.extend(_notes_body())
@@ -1023,8 +1379,11 @@ def _detail_blocks(sections: Sequence[PrepSection], measure: Measure) -> list[_B
     return blocks
 
 
-def _paginate(blocks: list[_Block], measure: Measure) -> list[tuple[list[Operation], float]]:
-    """Section 7 detail pages, items 2-3: each page's operations and its last item's bottom."""
+def _paginate(
+    blocks: list[_Block], measure: Measure, bars: list[int] | None = None
+) -> list[tuple[list[Operation], float]]:
+    """Section 7 detail pages, items 2-3: each page's operations and its last item's bottom.
+    `bars` gets the page of each section's heading, in order."""
     pages: list[tuple[list[Operation], float]] = []
     ops: list[Operation] = []
     y = DETAIL_TOP
@@ -1072,6 +1431,8 @@ def _paginate(blocks: list[_Block], measure: Measure) -> list[tuple[list[Operati
                 new_page()
                 continue
         y -= gap
+        if block.kind == "bar" and bars is not None:
+            bars.append(len(pages))
         ops.extend(block.draw(y))
         y -= block.height
         first = False
@@ -1088,8 +1449,13 @@ def _detail_pages(
     total: Callable[[int], int],
     measure: Measure,
     meeting: NotebookMeeting,
+    starts: list[tuple[PrepSection, int]] | None = None,
 ) -> list[Page]:
-    laid = _paginate(_detail_blocks(sections, measure), measure)
+    bars: list[int] = []
+    laid = _paginate(_detail_blocks(sections, measure), measure, bars)
+    if starts is not None:
+        titled = [section for section in sections if section.title is not None]
+        starts += [(one, first_number + at) for one, at in zip(titled, bars, strict=True)]
     count = len(laid)
     pages: list[Page] = []
     for index, (body, bottom) in enumerate(laid):
@@ -1141,14 +1507,16 @@ def build_ordinary_notebook(
     measure: Measure,
     *,
     name: str,
-    pointer: str = "Full prep on page 3.",
     item_max: int = RAIL_ITEM_MAX,
+    most_items: int = _TOPIC_ITEMS,
     marker: str | None = None,
 ) -> NotebookLayout:
     """The ordinary notebook over parsed sections: `rail` on page 1, `detail` in full.
 
-    `item_max`: where an item of the rail is cut. An update has few items, each to be read.
+    `item_max`: where a statement on page 1 is cut if there is no room for more of it.
+    `most_items`: of each topic. An update has few, each to be read.
     """
+    starts: list[tuple[PrepSection, int]] = []
     details = _detail_pages(
         detail,
         notes_block=True,
@@ -1156,18 +1524,18 @@ def build_ordinary_notebook(
         total=lambda count: 4 + count,
         measure=measure,
         meeting=meeting,
+        starts=starts,
     )
     total = 4 + len(details)
     pages = (
-        _page_one(
+        key_topics_page(
             meeting,
-            rail,
-            pointer=pointer,
+            _topics_of(
+                rail, _by_section(starts), measure, first=3, item_max=item_max, most=most_items
+            ),
+            total,
+            measure,
             marker=marker,
-            number=1,
-            total=total,
-            measure=measure,
-            item_max=item_max,
         ),
         _page_two(meeting, measure),
         *details,
@@ -1181,6 +1549,7 @@ def build_ordinary_notebook(
         subject=_subject(meeting),
         pages=pages,
         detail_pages=len(details),
+        section_pages=tuple((one.title or "", page) for one, page in starts),
     )
 
 

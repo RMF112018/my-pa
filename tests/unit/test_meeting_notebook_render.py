@@ -210,24 +210,32 @@ def test_checks_catch_each_failure() -> None:
         ),
     )
     assert "page_two_content" in _check(leaked, pdf.render(leaked))
-    # A rail run into the pointer.
-    low = replace(
-        layout,
-        pages=(
-            Page(
-                "rail",
-                (*layout.pages[0].operations, Text(298, 241, "low", Font.REGULAR, 8.35, 0.09)),
+    # A topic below the lowest line, on the page of today and on that of the earlier standup one.
+    was = build_standup_prep(MEETING, SHORT_PREP, pdf.measure, original_pages=0)
+    for made, y in ((layout, 30), (was, 241)):
+        low = replace(
+            made,
+            pages=(
+                replace(
+                    made.pages[0],
+                    operations=(
+                        *made.pages[0].operations,
+                        Text(298, y, "low", Font.REGULAR, 8.35, 0.09),
+                    ),
+                ),
+                *made.pages[1:],
             ),
-            *layout.pages[1:],
-        ),
-    )
-    assert "rail_overrun" in _check(low, pdf.render(low))
+        )
+        assert "rail_overrun" in _check(low, pdf.render(low))
+    # A reference to a page that has no details.
+    lost = replace(layout, section_pages=(("Topic", 2),))
+    assert "pointer_missing" in _check(lost, good)
     # A header title running over the time string.
     over = replace(
         layout,
         pages=(
             Page(
-                "rail",
+                "topics",
                 tuple(
                     replace(op, text=op.text + " WWWWWWWWWWWWWWWWWWWWWWWWWW")
                     if isinstance(op, Text) and op.x == 105

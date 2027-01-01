@@ -339,7 +339,7 @@ def _reasons(world: World, event: str) -> list[object]:
     return [e["reason"] for e in world.logs if e["event"] == f"meeting_notebooks.{event}"]
 
 
-def test_a_broken_brief_goes_out_in_the_standard_layout_then_corrected(world: World) -> None:
+def test_a_broken_brief_goes_out_without_its_codes_then_corrected(world: World) -> None:
     broken = SMALL.replace("Detail: The first thing", "Detail: Another")
     meeting = replace(_meeting(prep=broken + FOOTER), prep_brief_sha256=_sha(broken))
     world.meetings[meeting.meeting_id] = meeting
@@ -348,7 +348,7 @@ def test_a_broken_brief_goes_out_in_the_standard_layout_then_corrected(world: Wo
     assert service.run_due(PRINCIPAL).counts == {"unchanged": 1}
     assert _reasons(world, "layout_fallback") == ["topic_without_its_section"]
     built = service.build(meeting)
-    assert built.failures == () and built.layout.pages[0].kind == "rail"
+    assert built.failures == () and built.layout.pages[0].kind == "topics"
     assert STANDARD_LAYOUT_MARKER in _words(built.layout, 1)
     fixed = replace(meeting, prep_version_number=2, prep_markdown=SMALL, prep_brief_sha256=None)
     world.meetings[meeting.meeting_id] = fixed
@@ -440,7 +440,7 @@ def test_a_damaged_code_is_never_printed_and_no_text_is_lost(line: str) -> None:
 def test_a_brief_without_codes_keeps_its_notebook_and_its_digest(world: World) -> None:
     plain = _meeting(start=NOW + timedelta(minutes=45))
     assert not has_codes(plain.prep_markdown)
-    assert world.service().build(plain).layout.pages[0].kind == "rail"
+    assert world.service().build(plain).layout.pages[0].kind == "topics"
     # The digest the installed release computes for the same inputs.
     assert input_digest(plain, NotebookDeliveryKind.REGULAR, "/Folder") == PLAIN_DIGEST
 

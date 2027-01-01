@@ -35,10 +35,11 @@ its own (`unconfirmed`), which says only that the places it names are there.
 anything, no version and no line number is shown; what a part is bound to is kept beside the brief.
 
 **Where a statement stands is part of what it says.** So a claim stands only under the topic that
-it was made for, on page 1 only if its own details have it too, and there with the name of its
-source. A statement that says "it" or "they" for its subject is refused: it would be read as
-being about whatever stands above it. And the reader judges the finished brief once more, as a
-whole (`research-brief-judgement-v1`, `brief_reading`).
+it was made for, and on page 1 only if its own details have it too. Page 1 names no source (the
+owner, 2027-01-01): its line `Detail:` says where the sources are. A statement that says "it" or
+"they" for its subject is refused: it would be read as being about whatever stands above it. And
+the reader judges the finished brief once more, as a whole (`research-brief-judgement-v1`,
+`brief_reading`).
 
 What this proves is where each statement comes from, and that somebody else judged it, alone and
 in its place. Whether the judgement was right is the reader's to answer for; nothing here reads
@@ -58,7 +59,6 @@ from typing import TYPE_CHECKING, Any, Final
 from my_pa.application.brief_items import count_text, names_an_item, project_item, project_row
 from my_pa.application.open_items import OpenItem, OpenItems, day_of
 from my_pa.application.research_admission import Kept, Roster
-from my_pa.domain.common.citation import without_moment
 from my_pa.domain.meeting.notebook_enriched import _NOT_ON_PAGE_ONE as NOT_ON_PAGE_ONE
 from my_pa.domain.meeting.paragraphs import is_whole
 from my_pa.domain.meeting.prep import PrepItemInput, PrepItemKind
@@ -473,9 +473,8 @@ class _Maker:
         self._of_register("count")
         return count_text(many[given["of"]], given["of"])
 
-    def claim_text(self, claim_id: object) -> tuple[str, str, str]:
-        """The words of a claim, the places that they rest on as a reader can find them, and
-        the names of its sources alone."""
+    def claim_text(self, claim_id: object) -> tuple[str, str]:
+        """The words of a claim, and the places that they rest on as a reader can find them."""
         found = self.claims.get(claim_id) if isinstance(claim_id, str) else None
         if found is None:
             raise _RefusedError("claim_not_in_a_report")
@@ -490,9 +489,7 @@ class _Maker:
                 raise _RefusedError(why)
             self.unconfirmed, text = True, _marked(text)
         self.bind(kind, claim_id=claim_id, judgement=sha, places=sorted(map(list, rests)))
-        cited = self._all_cited(rests)
-        names = "; ".join(sorted({self._named(*place[:2]) for place in rests}))
-        return _ended(text), cited, names
+        return _ended(text), self._all_cited(rests)
 
     def _judged_claim(self, text: str, rests: set[tuple[str, str, str]]) -> tuple[str, str]:
         """Two claims can have the same words: one judgement then names the places of both."""
@@ -517,19 +514,13 @@ class _Maker:
         }
         return _IN_PART if "unconfirmed" in kinds else ""
 
-    def _named(self, source_id: str, version: str) -> str:
-        """The name of a source as people know it. No id, and nothing that page 1 never has."""
-        found = self.judged.found(source_id, version)
-        name = "" if found is None else found.cited("")
-        if not name or _ID.search(name) or re.search(r"[\[\];]", name):
-            return ""
-        return _plain(name)
-
     def _cited(self, source_id: str, version: str, locator: str) -> str:
         found = self.judged.found(source_id, version)
         if found is None:
             raise _RefusedError("source_not_found")
-        if not (name := found.cited(locator)):
+        name = found.cited(locator)
+        # As people know it: no id, and none of the signs that divide the sources.
+        if not name or _ID.search(name) or re.search(r"[\[\];]", name):
             raise _RefusedError("source_without_a_name")
         return _plain(name)
 
@@ -538,7 +529,7 @@ class _Maker:
         return "; ".join(dict.fromkeys(self._cited(*place) for place in sorted(places)))
 
     def _claim(self, given: Mapping[str, Any], first_page: bool) -> str:
-        text, cited, names = self.claim_text(given["claim_id"])
+        text, cited = self.claim_text(given["claim_id"])
         assert self.topic is not None  # noqa: S101 - `claim_text` refused it
         there = self.detailed.setdefault(self.topic, set())
         if not first_page:
@@ -546,9 +537,7 @@ class _Maker:
             return f"- {text[:-1]} ({cited})."
         if given["claim_id"] not in there:
             raise _RefusedError("claim_not_in_its_details")
-        if not all(names.split("; ")):
-            raise _RefusedError("source_without_a_name")
-        return f"{text[:-1]} ({without_moment(names)})."
+        return text
 
     def _passage(self, given: Mapping[str, Any]) -> tuple[str, str]:
         text = _own_subject(_plain(given["text"]))
@@ -611,10 +600,7 @@ class _Maker:
                   claims=sorted(claim_ids), places=sorted(map(list, rests)))  # fmt: skip
         said = f"{CONCLUSION}{_ended(text)}"
         if rests and first_page:
-            names = sorted({self._named(*place[:2]) for place in rests})
-            if not all(names):
-                raise _RefusedError("source_without_a_name")
-            said += f" (Rests on {without_moment('; '.join(names))}.{self._in_part(claim_ids)})"
+            said += self._in_part(claim_ids)
         elif rests:
             said += f" (Rests on {self._all_cited(rests)}.{self._in_part(claim_ids)})"
         lines = [said]
@@ -893,7 +879,7 @@ def project_delta(
                  if c["assertion"] == item.says and c["topic_id"] == maker.topic),
                 None,
             )  # fmt: skip
-            says, place, _ = maker.claim_text(name)
+            says, place = maker.claim_text(name)
             made.append(
                 replace(
                     item,

@@ -13,7 +13,6 @@ import collections.abc
 import dataclasses
 import gzip
 import json
-import re
 import types
 import typing
 from collections.abc import Sequence
@@ -85,7 +84,6 @@ from my_pa.domain.common.citation import (
     tags_in,
     unescape_field,
     with_current_words,
-    without_moment,
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability
@@ -189,27 +187,6 @@ GOLDENS: Final[dict[IdKind, tuple[dict[str, Any], str]]] = {
         "Captured note " + "y" * 60 + ELLIPSIS + " of 07/14/2026",
     ),
 }
-
-
-@pytest.mark.parametrize("kind", sorted(GOLDENS, key=lambda k: k.value))
-def test_the_short_form_has_the_same_words_and_no_date(kind: IdKind) -> None:
-    full = GOLDENS[kind][1]
-    short = without_moment(full)
-    assert not re.search(r"\d\d/\d\d/\d{4}|\d:\d\d [AP]M", short), short
-    assert "  " not in short and not short.endswith((" at", " on", " of", " sent", " dated"))
-    left = iter(full.replace(",", "").split())
-    assert all(word in left for word in short.replace(",", "").split())
-
-
-def test_the_short_form_of_an_email_and_a_meeting() -> None:
-    about = "Email from Alice Smith{} with subject Crane schedule"
-    for moment in (" at 9:14 AM on 12/30/2026", " sent at 9:14 AM on 12/30/2026",
-                   " sent on 12/30/2026", " dated 12/30/2026"):  # fmt: skip
-        assert without_moment(about.format(moment)) == about.format("")
-    assert without_moment("File Gate log.pdf, page 4") == "File Gate log.pdf, page 4"
-    assert without_moment("Notes from the meeting OAC at 9:05 AM on 07/14/2026") == (
-        "Notes from the meeting OAC"
-    )
 
 
 def test_every_format_has_a_golden() -> None:

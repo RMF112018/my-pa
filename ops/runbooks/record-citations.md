@@ -47,9 +47,6 @@ ChatLLM, ChatGPT, Grok and Claude have this one text in their instructions, word
   that turn the direction of the text, are left out.
 * The time of an email is the time it was **received**. Where My PA has only the sent time it says
   "sent at"; where it does not know which one it has, "dated" and the day.
-* **The short form**: page 1 of a prep in the coded layout has no dates. There a source is named in
-  the same words without its time and date, `Email from Alice Smith with subject Crane schedule`, and
-  the details of the same notebook have the full form. `without_moment` makes it; nothing else does.
 * What is not known is said ("at an unknown time", "without a title"). Nothing is made up.
 * At most **240 characters**: the longest text is shortened and ends in `…`; a date and the words
   of the sentence never are.

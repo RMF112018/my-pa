@@ -647,7 +647,7 @@ def test_the_update_keeps_the_mark_of_what_no_longer_stands(
 
 
 @pytest.mark.parametrize("dated", [False, True])
-def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
+def test_page_one_names_no_source_and_a_date_costs_no_prep(
     cloned_database_url: str, tmp_path: Path, dated: bool
 ) -> None:
     """A source's name has a date in it since 2026-12-31, and page 1 may have none: every prep in
@@ -655,12 +655,14 @@ def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
     stage = prepared(cloned_database_url, tmp_path)
     run, team = stage.asked()
     short = own("C2", "The hinge comes soon.")
+    unsure = own("C1", "The gate may open soon.")
     team.work({**SAY, "Gate B opening": [("DOCUMENTS", "Gate B will open soon.", GATE)]},
               parts=(own("C4"),))  # fmt: skip
     body = json.loads((team.folder / BRIEF).read_text())
     document = body["document"]
     document["layout"] = "coded"
     sections = document["sections"]
+    sections[0]["parts"].append(unsure)
     sections[1]["parts"].append(short)
     sections[3]["parts"].append({"kind": "table"})
     front = [sections[0]["parts"][0], sections[1]["parts"][0] if dated else short,
@@ -669,6 +671,7 @@ def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
         {"topic_id": one["topic_id"], "parts": [part]}
         for one, part in zip(sections, front, strict=True)
     ]
+    document["key_topics"][0]["parts"].append(unsure)
     (team.folder / BRIEF).write_text(json.dumps(body))
     stage.turn()
     assert stage.result(run) == ("verified", ())
@@ -682,9 +685,10 @@ def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
     )  # fmt: skip
     assert ("notebook:document" in brief) is not dated
     page = brief.partition("## Key topics")[2].partition("\n## ")[0]
-    assert ("(Rests on Email from other@example.com with subject Fern Hall access.)" in page) is (
-        not dated
-    )
+    assert ("The hinge comes soon.\n" in page) is not dated
+    assert ("The gate may open soon. Not all of this is confirmed.\n" in page) is not dated
+    assert ("Detail: " in page) is not dated
+    assert not any(word in page for word in ("Email from", "File ", "Notes from", "Rests on"))
     assert "on 01/15/2027 with subject Fern Hall access" in brief
 
 

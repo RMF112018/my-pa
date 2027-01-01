@@ -91,14 +91,16 @@ def test_whose_it_is_may_be_said_where_the_sentence_names_it(
          "id_of_mixed_letters", "id_after_a_word", "square_brackets",
          "bare_digest", "id_that_ends_with_digits"],
 )  # fmt: skip
-def test_page_one_has_the_name_that_people_gave_the_source(
+def test_the_details_have_the_name_that_people_gave_the_source(
     cloned_database_url: str, tmp_path: Path, title: str, why: str | None
 ) -> None:
     stage = with_a_note(cloned_database_url, tmp_path, NAMED, title)
     said = stage.serve(stage.first, two_claims(stage, NAMED), changed(coded(), also_in_its_details))
     if why is None:
         assert said.outcome == "verified", said.reasons
-        assert f"{NAMED[:-1]} ({title})." in body_of(stage).splitlines()
+        page, _, details = body_of(stage).partition("## Key topics")[2].partition("\n## ")
+        assert NAMED in page.splitlines() and title not in page
+        assert f"- {NAMED[:-1]} ({title})." in details.splitlines()
         return
     assert any(one.startswith(why) for one in said.reasons), said
     nothing_done(stage)

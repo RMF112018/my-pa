@@ -450,14 +450,14 @@ def test_an_unconfirmed_claim_that_names_an_id_or_no_subject_is_refused(
 
 
 @pytest.mark.parametrize("where", ["claim_id", "record_id", "version"])
-def test_a_sentence_used_as_an_id_is_in_no_reason(
+def test_an_id_made_of_a_sentence_goes_with_the_full_texts(
     cloned_database_url: str, tmp_path: Path, where: str
 ) -> None:
-    """F2 of the review of 052f3411c: a reason stays longer than a source's words may."""
-    words = "The owner said that the crane may not work at night."
+    """F2 and G2 of the reviews of 052f3411c and ab4baae26: a reason names a client's ids."""
+    words = "The_crane_may_not_work_at_night"
     stage = prepared(cloned_database_url, tmp_path)
     run, team = stage.asked()
-    team.work(PARAPHRASE)
+    team.work({**SAY, "Gate B opening": [("DOCUMENTS", "They open it.", GATE)]})
 
     def told(report: dict[str, Any]) -> None:
         (report["claims"] if where == "claim_id" else report["sources"])[0][where] = words
@@ -465,9 +465,45 @@ def test_a_sentence_used_as_an_id_is_in_no_reason(
     changed_lane(team, "DOCUMENTS", told)
     stage.turn()
     outcome, reasons = stage.result(run)
-    assert outcome not in ("verified", None) and not any("crane" in why for why in reasons)
+    assert outcome not in ("verified", None) and any(words in why for why in reasons)
     stage.turn()
-    assert "crane" not in (team.folder / RESULT).read_text()
+    assert (team.folder / RESULT).exists()
+    end = stage.comp.clock.now
+    assert "reasons" not in cleaned(stage, end + timedelta(hours=23))
+    assert rows_of(stage, OTHER, end + timedelta(days=40))["reasons"] == 0
+    assert cleaned(stage, end + timedelta(hours=25))["reasons"] == 1
+    assert stage.result(run) == (outcome, tuple(why.partition(":")[0] for why in reasons))
+    assert not (team.folder / RESULT).exists()
+    assert "reasons" not in cleaned(stage, end + timedelta(hours=26))
+
+
+def test_an_address_in_a_statement_is_not_shown(cloned_database_url: str, tmp_path: Path) -> None:
+    """G4 of the review of ab4baae26: an id can stand in it. The update knows the words again."""
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    words = "The hinge is shown at https://example.com/cmsg_srcha000001."
+    team.work({**SAY, "Lift permit": [("CORRESPONDENCE", words, HINGE)]})
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+    with stage.comp.engine.connect() as link:
+        brief = link.execute(
+            text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
+        ).scalar_one()
+    shown = "Statement, not confirmed by My PA: The hinge is shown at (web address)"
+    assert shown in brief and "example.com/" not in brief
+    stage.comp.clock.now = stage.first.entry().start_at - 80 * MINUTE
+    new = f"Hello,\n{LATER}\n"
+    stage.sql(
+        "UPDATE knowledge.communication_messages SET search_text = :t, search_text_sha256 = :s"
+        " WHERE message_id = 'cmsg_srcha000001'",
+        t=new, s=hashlib.sha256(new.encode()).hexdigest(),
+    )  # fmt: skip
+    again, second = stage.asked()
+    second.work({**SAY, "Lift permit": [("CORRESPONDENCE", LATER, LATER)]}, "material_delta")
+    stage.turn()
+    assert stage.result(again) == ("verified", ())
+    gone = [one for one in stage.job(Phase.REFRESH).delta.items if one.kind is DeltaKind.REMOVED]
+    assert [one.says for one in gone] == [f"{shown}."]
 
 
 def test_what_the_register_would_refuse_is_foreseen(
@@ -943,6 +979,11 @@ def test_the_rows_of_another_owner_stay(cloned_database_url: str, tmp_path: Path
     team.work(SAY)
     stage.turn()
     assert stage.result(run) == ("verified", ())
+    # A prep that was written has no reasons. The same table, with one that names an id.
+    stage.sql("UPDATE knowledge.prep_worker_runs SET body = body || jsonb_build_object("
+              "'reasons', jsonb_build_array('word:' || CAST(:what AS text), 'bare'))"
+              " WHERE body->>'outcome' = 'verified'",
+              what="C1")  # fmt: skip
     copied(stage, *THEIRS)
     stage.sql("UPDATE knowledge.prep_research_earlier SET kept_at = :at")
     there = theirs(stage)
@@ -950,6 +991,15 @@ def test_the_rows_of_another_owner_stay(cloned_database_url: str, tmp_path: Path
     did = rows_of(stage, PRINCIPAL, stage.comp.clock.now + timedelta(days=40))
     assert {name for name, n in did.items() if n == 1} == set(did) - {"records"}
     assert theirs(stage) == there
+    with stage.comp.engine.connect() as link:
+        said = link.execute(
+            text(
+                "SELECT body->'reasons' FROM knowledge.prep_worker_runs"
+                " WHERE body->>'outcome' = 'verified' ORDER BY principal_id = :o"
+            ),
+            {"o": OTHER},
+        ).scalars()
+        assert list(said) == [["word", "bare"], ["word:C1", "bare"]]
 
 
 def test_what_may_not_be_erased_is_told_and_keeps_nothing_else(

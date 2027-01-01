@@ -59,6 +59,7 @@ class SqlResearchCleaning:
         return {
             "returns": partial(self._forget_returns, texts_before),
             "copies": partial(self._forget_copies, texts_before),
+            "reasons": partial(self._forget_reasons, texts_before),
             "earlier": partial(self._forget_earlier, texts_before, now),
             "requests": partial(self._forget_requests, rest_before),
             "runs": partial(self._forget_runs, rest_before),
@@ -95,6 +96,22 @@ class SqlResearchCleaning:
             )
             .values(body=_without(_orders.c.body, "basis"))
             .returning(_orders.c.job_id)
+        )
+
+    def _forget_reasons(self, before: datetime) -> int:
+        """Of why a run ended only the closed words stay: behind them stand ids that a client
+        chose, and it may have made one of a source's words."""
+        one = func.jsonb_array_elements_text(_runs.c.body["reasons"]).column_valued("one")
+        words = select(func.jsonb_agg(func.split_part(one, ":", 1))).scalar_subquery()
+        return self._count(
+            _runs.update()
+            .where(
+                partition_criterion(_runs, self._context),
+                tuple_(_runs.c.job_id, _runs.c.attempt).in_(self._over(before)),
+                _runs.c.body["reasons"].astext.contains(":"),
+            )
+            .values(body=_runs.c.body.op("||")(func.jsonb_build_object("reasons", words)))
+            .returning(_runs.c.run_id)
         )
 
     def _forget_earlier(self, before: datetime, now: datetime) -> int:

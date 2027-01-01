@@ -43,7 +43,10 @@ REQUEST_SCHEMA: Final = "research-exchange-request-v1"
 _NOT_USABLE: Final = "return_not_usable"
 BRIEF_SCHEMA: Final = "research-exchange-brief-v1"
 RESULT_SCHEMA: Final = "research-exchange-result-v1"
-_ACCEPTED: Final = frozenset({CommitOutcome.VERIFIED.value, CommitOutcome.REVIEWED_UNCHANGED.value})
+_ACCEPTED: Final = frozenset(
+    {CommitOutcome.VERIFIED.value, CommitOutcome.NO_CHANGE.value,
+     CommitOutcome.REVIEWED_UNCHANGED.value}
+)  # fmt: skip
 _SAME: Final = (
     "request_id", "attempt_id", "topic_id", "lane", "scope_id", "reader", "read_from",
     "all_dates", "read_end", "started_at", "finished_at", "terminal",
@@ -166,7 +169,8 @@ class MeetingResearch:
         runs = self.runs.of_job(asked.job_id) if asked.job_id else ()
         for run in runs:
             if run.attempt == asked.job_attempt and run.outcome is not None:
-                well = run.outcome in _ACCEPTED
+                # `settled:`: the process died after the write, and the next one saw how it ended.
+                well = run.outcome.removeprefix("settled:") in _ACCEPTED
                 return stored(
                     {
                         "schema": RESULT_SCHEMA,

@@ -228,7 +228,7 @@ With a prep worker, each request that it has frozen gets one folder for each att
 | `CHECK_<ROLE>.json` | My PA | which claims of that report it cannot confirm (section 7c) |
 | `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
 | `CLOSED.json` | My PA | how it ended; what comes later is not taken. `handed_in` says that an answer was taken, and not that it was good |
-| `RESULT.json` | My PA | some turns later: whether that answer was `accepted` or `refused`, with every reason as a closed word and its place |
+| `RESULT.json` | My PA | some turns later: whether that answer was `accepted` or `refused`, with every reason as a closed word and its place. An id of more than 100 signs or with a space in it is told by its digest (`text-…`) |
 
 **Subjects.** `MYPA-RESEARCH-DOCUMENTS`, `-CORRESPONDENCE`, `-MEETINGS`, `-CONTROLS`, `-KNOWLEDGE`,
 `-ENTITIES`, and `MYPA-SYNTHESIS`. The dispatcher's own `MYPA-PREP-WAKE` is not sent while the
@@ -302,10 +302,10 @@ that process has all of them.
    in `text_not_judged`.
    **A claim that is not word for word in its source** refuses nothing. The notebook shows it as the
    researcher wrote it, with its source, after `Statement, not confirmed by My PA:`. So does a claim under
-   a second paragraph of a text with a colon or of a numbered title, where nobody can say whether that
+   a second paragraph of a text with a colon or of a title (`EXCLUSIONS`, `3. Not agreed`), where nobody can say whether that
    text still holds. The update of a prep keeps the mark where it tells that a statement no longer stands.
    Refused is, as before, a claim whose source or place is not there, or that says `it` or `they`
-   for its subject. A client's own words, also in a conclusion, have no id, path or web address
+   for its subject. A client's own words, also in a conclusion, have no id or path, and a conclusion no web address
    (`text_names_an_id`), and nothing that only My PA says: that something is confirmed, its marks and its
    citations (`text_speaks_for_my_pa`).
    **`CHECK_<ROLE>.json`** names all of these as soon as the report is there, before the synthesizer is
@@ -339,7 +339,7 @@ ended when its synthesis was due. The step `research_cleaning` looks every 15 mi
 
 | When | Files | Rows |
 |---|---|---|
-| 24 hours after the end | everything but `REQUEST`, `CLOSED`, `RESULT`, `TAKEN_*`, `AGAIN_*`, `SUGGEST_*` | `prep_research_returns`; `basis` in `prep_write_orders`; `prep_research_earlier`, but not before the Meeting begins, because its update is compared with it |
+| 24 hours after the end | everything but `REQUEST`, `CLOSED`, `TAKEN_*`, `AGAIN_*`, `SUGGEST_*` | `prep_research_returns`; `basis` in `prep_write_orders`; `prep_research_earlier`, but not before the Meeting begins, because its update is compared with it |
 | 14 days after the end | the whole folder | the bytes in `research_exchanges`; `request` in `prep_worker_runs`; the request's `research_records` |
 
 - The folders are listed. A file that comes later goes, too, and so does what was written for a

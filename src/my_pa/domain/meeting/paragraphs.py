@@ -16,6 +16,8 @@ that lead to it. Mail and PDF text is broken into lines anywhere, so a line prov
 * **Whether such a text still holds for a second paragraph, nobody can say.** There it is repeated
   with `\u2026` behind it, and no part of that passage stands, with it or without. Only a name of
   a part of the building ends with the next text with a colon (`Gate B:`, `Gate C:`).
+* **A short paragraph that is no sentence is a title** (`EXCLUSIONS`, `**Not accepted**`) and leads
+  like a numbered one. The next one in capitals, or in bold letters, takes its place.
 * **What changes nothing is not repeated**: a closed list of topics (`Budget:`, `Notes`).
 * **`\u2026` marks a passage that may be cut off** at that end: at the turn of a page, or where
   what leads to it is too long to repeat.
@@ -24,10 +26,9 @@ that lead to it. Mail and PDF text is broken into lines anywhere, so a line prov
   not before a small letter or a digit. When in doubt it goes on, and then a part of it does not
   stand.
 
-Not seen: a sentence that a later sentence takes back, a last point with a dash and no final sign
-that the text after it goes on with, a list with a colon text over it where a paragraph follows, and
-a title without a number, a colon or a heading's sign over its second paragraph. A heading of the
-page before no longer leads over the next smaller heading.
+Not seen: a sentence that a later sentence takes back, a list of several points with dashes where
+the last one is the title of what follows (`- Not agreed`), a list with a colon text over it where a
+paragraph follows, and a heading of the page before over the next smaller heading.
 """
 
 from __future__ import annotations
@@ -105,6 +106,16 @@ _PLACE_NAME: Final = re.compile(
     r"(?: (?:[a-z]{0,2}\d{1,3}[a-z]?|[a-z]))?",  # no word: `Phase out`
     re.IGNORECASE,
 )
+#: A line under a heading.
+_UNDER: Final = re.compile(r"=+|-{3,}")
+_BOLD: Final = re.compile(r"(\*\*|__)(?:(?!\1).)+\1")
+_TITLE_WORDS: Final = 10
+#: With such a word at its end a point goes on in the text after the list.
+_OPENS: Final = re.compile(
+    r"\b(?:that|to|of|the|an?|and|or|nor|for|with|by|if|when|unless|because|not|no|never|is|are|"
+    r"was|were|will|would|must|may|can|cannot|as|than|following|below)$",
+    re.IGNORECASE,
+)
 _NUMBER: Final = re.compile(r"(?:\d{1,3}(?:\.\d{1,3})*[.)]?|[A-Za-z]\))\s+")
 #: Single quotation marks that begin and end a quotation, and are no apostrophe.
 _QUOTES: Final = re.compile(r"(?<!\w)['\u2018](?=\w)")
@@ -169,16 +180,26 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
     """`above`: what leads to the text, from the page before. The answer is for the next one."""
     #: What leads to the next passage: how far it is set in, and its words.
     leads: list[tuple[int, str]] = [(_PLAIN, one) for one in above]
-    heads: list[tuple[int, str]] = []
+    heads: list[tuple[float, str]] = []
     held: list[str] = []  # the lines of the passage that is being read
     start, inset, item, blank, named = 0, 0, False, False, False
+    points = 0  # of the list that is being read
+
+    def head_of(level: int, words: str) -> None:
+        over = [one for one in heads if one[0] < level]
+        depth, last = leads[-1] if leads else (_HEAD, "")
+        if depth == _PLAIN and (_leads_on(last) or _is_caption(last)):
+            over.append((level - 0.5, _as_used(last)))
+        heads[:] = [*over, (level, words)]
+        leads[:] = [(_HEAD, one) for _, one in heads]
 
     def close() -> None:
-        nonlocal held
+        nonlocal held, points
         if not held:
             return
         said = " ".join(held)
         held = []
+        points = points + 1 if item else points
         if item:
             mark = _ITEM.match(said)
             assert mark is not None  # noqa: S101 - `item`
@@ -188,7 +209,8 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
             leads.append((inset, words))
         elif any(one.isalnum() for one in said):  # a line of dashes leads to nothing
             words = said
-            _after_a_point(leads, words)
+            _after_a_point(leads, words, alone=points == 1)
+            points = 0
             said = _led(leads, said) or said
             if leads and leads[-1][0] >= 0 and not _leads_on(leads[-1][1]):
                 leads[-1] = leads[-1][0], _as_used(leads[-1][1])
@@ -196,10 +218,12 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
                 _leave(leads, words)
             else:
                 over = _finished(words)  # a title is no paragraph that stands under it
+                if _is_caption(words):
+                    _leave(leads, words)
                 leads[:] = [
-                    (depth, _perhaps(one) if over and depth != _HEAD else one)
+                    (depth, _as_used(one) if over and depth != _HEAD else one)
                     for depth, one in leads
-                    if depth == _HEAD or _leads_on(one)
+                    if depth == _HEAD or _leads_on(one) or _is_caption(one)
                 ]
             if not _GREETS.fullmatch(words):
                 leads.append((_PLAIN, words))
@@ -215,10 +239,16 @@ def _part(made: _Text, name: str, text: str, above: Sequence[str] = ()) -> list[
         label = _NAMED.match(line) is not None
         if head is not None:
             close()
-            level = len(line) - len(line.lstrip("#"))
-            heads = [*(one for one in heads if one[0] < level), (level, head[1])]
-            leads[:] = [(_HEAD, words) for _, words in heads]
+            head_of(len(line) - len(line.lstrip("#")), head[1])
+            points = 0
             made.add(f"{name}, line {n}" if name else f"line:{n}", line)
+            blank = named = False
+            continue
+        if _UNDER.fullmatch(line) and len(held) == 1 and not (item or blank or _finished(held[0])):
+            (words,), held = held, []
+            head_of(1 if line[0] == "=" else 2, words)
+            points = 0
+            made.add(f"{name}, line {start}" if name else f"line:{start}", words)
             blank = named = False
             continue
         if mark is None and held:
@@ -265,17 +295,50 @@ def _is_title(point: str) -> bool:
     return _rank(point) < 2 and not _finished(point)
 
 
+@lru_cache(maxsize=256)
+def _is_caption(text: str) -> bool:
+    """A short paragraph that is no sentence: `EXCLUSIONS`, `**Not accepted**`."""
+    said = text.removesuffix(_PERHAPS).rstrip(":")
+    bare = said.strip(_AROUND)
+    return (
+        len(said.split()) <= _TITLE_WORDS
+        and bare[:1].isalnum()
+        and not bare[:1].islower()
+        and not bare.endswith((",", ";", ".", "!", "?"))
+        and _OPENS.search(bare) is None
+        and _NAMED.match(said) is None
+        and _GREETS.fullmatch(said) is None
+    )
+
+
+def _look(text: str) -> str:
+    """How a title is set apart. Titles of one look stand beside each other."""
+    said = text.removesuffix(_PERHAPS).rstrip(":")
+    if _BOLD.fullmatch(said):
+        return "bold"
+    return "capitals" if said.isupper() else ""
+
+
 def _as_used(title: str) -> str:
     """Over a second paragraph: as a text with a colon there, and never whole."""
-    return _perhaps(f"{title.removesuffix(_PERHAPS)}:")
+    return _perhaps(title if _leads_on(title) else f"{title}:")
 
 
-def _after_a_point(leads: list[tuple[int, str]], words: str) -> None:
+def _after_a_point(leads: list[tuple[int, str]], words: str, *, alone: bool) -> None:
     """A paragraph after a list, which is over unless its last point leads on."""
     if not leads or leads[-1][0] < 0 or _leads_on(leads[-1][1]):
         return
     depth, last = leads[-1]
     over = [one for one in leads if one[0] != _HEAD and _leads_on(one[1])]
+    captions = [
+        (at, _as_used(one))
+        for at, one in leads
+        if at == _PLAIN and _is_caption(one) and (_look(one) or not _leads_on(one))
+    ]
+    alone = alone and len(leads) == _headings(leads) + 1
+    if _rank(last) == 2 and not _finished(last) and (alone or _OPENS.search(last)):
+        leads[-1] = depth, _perhaps(last)  # `- Bode denied that`
+        return
     if _is_title(last):
         # In a longer list it may be no more than its last point.
         leads[-1] = depth, _perhaps(last) if over else last
@@ -283,15 +346,20 @@ def _after_a_point(leads: list[tuple[int, str]], words: str) -> None:
     titles = [(at, _as_used(one)) for at, one in leads[:-1] if at >= 0 and _is_title(one)]
     if _leads_on(words):  # whether the text over the list holds for this, too, nobody can say
         titles = [(at, _perhaps(one)) for at, one in over] + titles
-    leads[:] = [*leads[: _headings(leads)], *titles]
+    leads[:] = [
+        *leads[: _headings(leads)],
+        *(one for one in captions if one not in titles),
+        *titles,
+    ]
 
 
 def _leave(leads: list[tuple[int, str]], words: str) -> None:
     """What a further text with a colon ends: the one before it, if that is a name or a topic and
     something stands under it."""
-    leads[:] = [one for one in leads if one[0] == _HEAD or _leads_on(one[1])]
+    leads[:] = [one for one in leads if one[0] == _HEAD or _leads_on(one[1]) or _is_caption(one[1])]
     depth, last = leads[-1] if leads else (_HEAD, "")
-    if depth != _HEAD and last.endswith(_PERHAPS) and (_is_topic(last) or _is_name(last)):
+    beside = _look(last) != "" and _look(last) == _look(words) and not _is_name(words)
+    if depth != _HEAD and last.endswith(_PERHAPS) and (_is_topic(last) or _is_name(last) or beside):
         leads.pop()
     if sum(len(one) for _, one in leads) > 2 * _LEAD:  # more than is ever repeated
         leads[:] = [*leads[: _headings(leads)], (_PLAIN, f"{CUT}:")]

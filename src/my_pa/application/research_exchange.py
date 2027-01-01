@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Protocol
 
+from my_pa.application.research_cleaning import TEXTS_KEPT
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
 from my_pa.domain.meeting.research_exchange import (
     BRIEF,
@@ -54,8 +55,8 @@ __all__ = [
     "RoleSender",
 ]
 
-#: Well before the folder's texts are erased, or it would be written again and again.
-_RESULT_IS_TOLD: Final = timedelta(hours=12)
+#: Before the folder's texts are erased, and this with them, or it would be written again.
+_RESULT_IS_TOLD: Final = TEXTS_KEPT - timedelta(hours=1)
 _HOUR: Final = timedelta(hours=1)
 #: An end that nobody has to be told of.
 _WELL: Final = frozenset({"handed_in", "not_wanted"})

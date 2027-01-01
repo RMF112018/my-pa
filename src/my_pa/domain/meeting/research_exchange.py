@@ -126,7 +126,7 @@ def again(role: Role, attempt: int) -> str:
 
 #: What holds no text of a source: ids, times and what was asked (`research_cleaning`).
 KEPT_LONGER: Final = frozenset(
-    {REQUEST, CLOSED, RESULT}
+    {REQUEST, CLOSED}
     | {suggest(role) for role in Role if role is not Role.SYNTHESIS}
     | {of(role, n) for of in (taken, again) for role in Role for n in range(1, ATTEMPTS + 1)}
 )

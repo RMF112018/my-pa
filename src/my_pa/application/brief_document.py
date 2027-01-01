@@ -152,17 +152,19 @@ _ID: Final = re.compile(
     r"|\b[a-z]{2,12}_(?=[A-Za-z0-9]{8,}\b)[A-Za-z]*[0-9]+[A-Za-z]"
 )
 #: The same in a client's own words, where no source can be meant: also the ids of a mail
-#: program, long numbers, paths and addresses of the web.
+#: program, long numbers and paths.
 _ANY_ID: Final = re.compile(
-    _ID.pattern + r"|\b[a-z]{2,12}_(?=\w*\d)[A-Za-z0-9]{5,}"
+    _ID.pattern + r"|\b[a-z]{2,12}_(?=\w*\d)[A-Za-z0-9]{5,}|\b[a-z]{2,8}_[a-z]{10,}\b"
     r"|(?<!\w)(?=\w*[a-z])(?=\w*[A-Z])(?=\w*\d)\w{16,}"
     r"|\b[A-Za-z]{26,}\b|\b\d{12,}\b|\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
-    r"|(?<!\w)/[\w.@-]+/[\w.@-]+|\b(?:[\w@-]+/)+[\w@-]+\.[a-z]{2,4}\b|://|\bwww\."
+    r"|(?<!\w)/[\w.@-]+/[\w.@-]+|\b(?:[\w@-]+/)+[\w@-]+\.[a-z]{2,4}\b"
 )
+_ADDRESS: Final = re.compile(r"\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+", re.IGNORECASE)
 #: What only My PA says: that something is confirmed, and its citations.
 _MY_PA_SAYS: Final = re.compile(
-    r"(?i:confirmed by my pa\b)"
-    r"|\((?:From |Rests on )?(?:Email from|Notes from the meeting|Transcript of the meeting"
+    r"(?i:\b(?:confirmed|verified|checked|proven) by my ?pa\b"
+    r"|\bmy ?pa (?:has |have |had )?(?:also )?(?:confirm|verif|check|prov)\w*)"
+    r"|[(\[](?:From |Rests on )?(?:Email from|Notes from the meeting|Transcript of the meeting"
     r"|Prep for the meeting|Invitation to the meeting|Handwritten notes in the notebook"
     r"|File [^()]{1,120}\.[a-z]{2,4}\b)"
 )
@@ -354,12 +356,13 @@ def claim_fault(text: object, *, confirmed: bool) -> str | None:
     except _RefusedError as why:
         return why.reason
     # In the words of a source such a sign is the source's own.
-    return None if confirmed else _own_words_fault(said)
+    # A mail is full of addresses: a claim that has one is shown with its mark.
+    return None if confirmed else _own_words_fault(_ADDRESS.sub("", said))
 
 
 def _own_words_fault(text: str) -> str | None:
     """What a client's own words never have."""
-    if _ANY_ID.search(text):
+    if _ANY_ID.search(text) or _ADDRESS.search(text):
         return "text_names_an_id"
     return "text_speaks_for_my_pa" if _MY_PA_SAYS.search(text) else None
 

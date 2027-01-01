@@ -333,7 +333,7 @@ class RequestWriter:
                     "in doubt take the whole passage. A claim that My PA does not find so in its "
                     "source is shown as not confirmed",
                     "no claim names an id, or says it, they, this or the like for its subject; no "
-                    "words of your own have an id, a path, a web address, a citation or a word on "
+                    "words of your own have an id, a path, a citation or a word on "
                     "what My PA confirmed, and what was overdue or counted is left to the items",
                     "the synthesizer reads each CHECK_<ROLE>.json that is there: `marked` are all "
                     "claims that will be shown as not confirmed, each with its `passages`, and a "

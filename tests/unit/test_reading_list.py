@@ -174,7 +174,7 @@ def test_what_a_researcher_copies_is_what_the_reader_finds() -> None:
     )  # fmt: skip
     assert passages(log) == {
         "page:1, line 1": "Gate log \u2026", "page:1, line 3": "Gate log \u2022 Gate B opens.",
-        "page:1 (2), line 1": "\u2026 Again.",
+        "page:1 (2), line 1": "\u2026 Gate log: \u2026 \u2022 Again.",
     }  # fmt: skip
     listed = made(Sources(INVITE, log), Correspondence((), 0, (), 0))
     (one,) = json.loads(lane_file(listed, "DOCUMENTS", "x"))["sources"]

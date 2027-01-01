@@ -449,6 +449,27 @@ def test_an_unconfirmed_claim_that_names_an_id_or_no_subject_is_refused(
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("where", ["claim_id", "record_id", "version"])
+def test_a_sentence_used_as_an_id_is_in_no_reason(
+    cloned_database_url: str, tmp_path: Path, where: str
+) -> None:
+    """F2 of the review of 052f3411c: a reason stays longer than a source's words may."""
+    words = "The owner said that the crane may not work at night."
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    team.work(PARAPHRASE)
+
+    def told(report: dict[str, Any]) -> None:
+        (report["claims"] if where == "claim_id" else report["sources"])[0][where] = words
+
+    changed_lane(team, "DOCUMENTS", told)
+    stage.turn()
+    outcome, reasons = stage.result(run)
+    assert outcome not in ("verified", None) and not any("crane" in why for why in reasons)
+    stage.turn()
+    assert "crane" not in (team.folder / RESULT).read_text()
+
+
 def test_what_the_register_would_refuse_is_foreseen(
     cloned_database_url: str, tmp_path: Path
 ) -> None:
@@ -545,6 +566,7 @@ def test_a_conclusion_may_rest_on_a_claim_that_is_marked_itself(
 @pytest.mark.parametrize(
     ("words", "why"),
     [("See cmsg_srcha000001 on Gate B.", "text_names_an_id"),
+     ("See https://example.com on Gate B.", "text_names_an_id"),
      ("Confirmed by My PA: Gate B is open.", "text_speaks_for_my_pa")],
 )  # fmt: skip
 def test_a_conclusion_names_no_id_and_does_not_speak_for_my_pa(
@@ -780,7 +802,9 @@ def test_what_research_leaves_is_erased_in_time(cloned_database_url: str, tmp_pa
     team.work(SAY)
     stage.turn()
     assert stage.result(run) == ("verified", ())
+    stage.turn()
     end, folder = stage.comp.clock.now, stage.asked_in(run)
+    assert (folder / RESULT).exists()
     # Its end counts, and not when it was asked.
     stage.sql("UPDATE knowledge.research_exchanges SET opened_at = opened_at - interval '5 days'")
     # The database's own clock wrote this one, and it does not know the invented day.
@@ -801,7 +825,7 @@ def test_what_research_leaves_is_erased_in_time(cloned_database_url: str, tmp_pa
     assert left_of(stage) == before
     did = cleaned(stage, end + timedelta(hours=25))
     assert (did["returns"], did["copies"]) == (1, 1) and did["files"] >= 4
-    assert {one.name[:6] for one in folder.iterdir()} <= {"REQUES", "CLOSED", "RESULT", "TAKEN_"}
+    assert {one.name[:6] for one in folder.iterdir()} <= {"REQUES", "CLOSED", "TAKEN_"}
     assert {name: n for name, n in left_of(stage).items() if name != "records"} == {
         "returns": 0, "earlier": 1, "basis": 0, "asked": 1, "runs": 1,
     }  # fmt: skip

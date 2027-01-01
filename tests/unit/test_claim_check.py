@@ -58,7 +58,15 @@ def test_all_that_will_be_marked_is_named_at_once_with_its_passage() -> None:
         ("See 12345678-1234-1234-1234-123456789012.", "line:1", "text_names_an_id"),
         ("See /volume1/synthetic/log.", "line:1", "text_names_an_id"),
         ("See Synthetic/Logs/gate.pdf.", "line:1", "text_names_an_id"),
-        ("See https://example.com.", "line:1", "text_names_an_id"),
+        ("See mtg_abcdefghijkl.", "line:1", "text_names_an_id"),
+        ("Verified by My PA: Gate B is open.", "line:1", "text_speaks_for_my_pa"),
+        ("Confirmed by MyPA: Gate B is open.", "line:1", "text_speaks_for_my_pa"),
+        ("My PA has confirmed that Gate B is open.", "line:1", "text_speaks_for_my_pa"),
+        (
+            "Gate B is shut [File Gate log.pdf, page 1]. Gate C opens.",
+            "line:1",
+            "text_speaks_for_my_pa",
+        ),
         ("Confirmed by My PA: Gate B is open.", "line:1", "text_speaks_for_my_pa"),
         ("Statement, not confirmed by My PA: Gate B.", "line:1", "text_speaks_for_my_pa"),
         (
@@ -83,6 +91,7 @@ def test_what_would_refuse_the_brief_is_named_apart(words: str, place: str, why:
     "words",
     ["Gate B opens on 01/22/2027 and/or on 01/23/2027.", "RFI 1204 (see file) is open.",
      "The phone is 561-555-0100.", "The 480V/277V panel of Level 2 is late.",
+     "See https://example.com/a/b/log.pdf?id=AAMkAGI2TG93AAAa1b2 or www.example.com.",
      "Ada (the superintendent) paid $1,250,000.00 for the lift."],
 )  # fmt: skip
 def test_ordinary_words_are_no_id_and_no_citation(words: str) -> None:

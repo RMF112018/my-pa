@@ -23,6 +23,7 @@ from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.meeting.research_exchange import (
     BRIEF,
     KEPT_LONGER,
+    RESULT,
     SYNTHESIS,
     FolderError,
     Role,
@@ -34,7 +35,7 @@ __all__ = ["WorkspaceExchange"]
 
 _NAMES: Final = (
     KEPT_LONGER
-    | {SYNTHESIS, BRIEF}
+    | {SYNTHESIS, BRIEF, RESULT}
     | {of(role) for of in (lane, check) for role in Role if role is not Role.SYNTHESIS}
 )
 #: Of folders inside a request's folder. Nobody has a reason to make even one.

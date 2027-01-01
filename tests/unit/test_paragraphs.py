@@ -104,6 +104,24 @@ OVER_TWO = "The change order was not\napproved by the owner on January 14.\n"
         ("We work.", "3. Not agreed\n\nWe pay.\n\nWe work."),
         ("Glass", "3. Excluded\n- Steel\n- Glass"),
         ("We work.", "3. Not agreed\n- Steel\n\nWe work."),
+        # F3 of the review of 052f3411c: titles without a sign, and a dash point that goes on.
+        ("We work.", "EXCLUSIONS\n\nWe pay.\n\nWe work."),
+        ("We work.", "**Excluded**\n\nWe pay.\n\nWe work."),
+        ("We work.", "Not accepted\n\nWe pay.\n\nWe work."),
+        ("We work.", "EXCLUSIONS\n- Steel\n- Glass\n\nWe work."),
+        ("GATE C \u2022 We work.", "EXCLUSIONS\n\nWe pay.\n\nGATE C\n\nWe work."),
+        ("Gate C \u2022 We work.", "EXCLUSIONS\n\nWe pay.\n\nGate C\n\nWe work."),
+        ("We work.", "- Bode denied that\n\nWe work."),
+        ("We work.", "- Steel\n- Bode denied that\n\nWe work."),
+        ("We work.", "- Not agreed\n\nWe pay.\n\nWe work."),
+        ("Gate C \u2022 We work.", "We do not accept this:\n\n## Gate C\n\nWe work."),
+        (
+            "Gate D \u2022 We work.",
+            "We refuse this:\n\n## Gate C\n\nWe pay.\n\n## Gate D\n\nWe work.",
+        ),
+        ("Gate C \u2022 We work.", "EXCLUSIONS\n\n## Gate C\n\nWe work."),
+        ("We work.", "Excluded\n=====\n\nWe pay.\n\nWe work."),
+        ("We work.", "Excluded\n-----\n\nWe pay.\n\nWe work."),
         # Whether the first text still holds for the second paragraph, nobody can say.
         ("We refuse: \u2022 We work on Sunday.", "We refuse:\n\nWe pay.\n\nWe work on Sunday."),
         ("We refuse: \u2026 \u2022 We work.", "We refuse:\n\nWe pay.\n\nWe work."),
@@ -150,6 +168,12 @@ def test_a_part_that_can_say_the_opposite_does_not_stand(
         ("Excluded \u2022 We pay.", "# Excluded\n\nIt rained.\n\nWe pay."),
         ("Excluded \u2022 We pay.", "# Excluded\n\n## Budget\n\nWe pay."),
         ("We pay.", "# Excluded\n\nIt rained.\n\n# Budget\n\nWe pay."),
+        ("We pay.", "EXCLUSIONS\n\nIt rained.\n\nSCHEDULE\n\nWe pay."),
+        ("We pay.", "**Steel**\n\nIt rained.\n\n**Budget**\n\nIt snowed.\n\nWe pay."),
+        ("We pay.", "- Steel\n- Glass\n\nWe pay."),
+        ("We pay.", "We refuse this:\n\nIt rained.\n\n## Budget\n\nWe pay."),
+        ("Excluded \u2022 We pay.", "Excluded\n=====\n\nIt rained.\n\nWe pay."),
+        ("We pay.", "Hi Ada,\n\nIt rained.\n\nWe pay.\n\nBest regards,\n\nBode"),
         ("3. Excluded \u2022 Glass", "3. Excluded\n- Steel\n- Glass"),
         ("We pay.", "Here is the weekly update for this week:\n\nWe pay."),
         ("Gate C opens.",
@@ -211,7 +235,7 @@ def test_a_text_that_leads_to_what_follows_is_repeated_before_it() -> None:
         "We refuse: \u2026 \u2022 Accepted:",
         "We refuse: \u2026 \u2022 Gate B",
         "We refuse: \u2026 \u2022 Gate B \u2022 It opens.",
-        "We refuse: \u2026 \u2022 Ada left.",
+        "We refuse: \u2026 \u2022 Gate B: \u2026 \u2022 Ada left.",
     ]
 
 

@@ -54,7 +54,7 @@ class Team:
         return [topic["title"] for topic in self.request["topics"]]
 
     def suggest(self, role: str, *ids: tuple[str, str]) -> None:
-        rows = [{"family": family, "source_id": one, "reason": "invented"} for family, one in ids]
+        rows = [{"family": family, "source_id": one} for family, one in ids]
         body = {"schema": SUGGESTION_SCHEMA, "sources": rows}
         (self.folder / suggest(Role(role))).write_text(json.dumps(body))
 

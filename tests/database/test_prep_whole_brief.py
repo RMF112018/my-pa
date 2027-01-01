@@ -130,18 +130,17 @@ def also_in_its_details(document: dict[str, Any]) -> None:
     document["sections"][2]["parts"].append(C2)
 
 
-def test_p2b_page_one_names_the_source_and_the_details_cite_its_place(
+def test_p2b_page_one_names_no_source_and_the_details_cite_it(
     cloned_database_url: str, tmp_path: Path
 ) -> None:
     stage = with_a_note(cloned_database_url, tmp_path, NAMED)
     said = stage.serve(stage.first, two_claims(stage, NAMED), changed(coded(), also_in_its_details))
     assert said.outcome == "verified", said.reasons
-    page, details = body_of(stage).split("\n## Key topics", 1)[-1], body_of(stage)
-    (short,) = [x for x in page.splitlines() if "lift key" in x and "(from " in x]
-    assert "[" not in short and "line" not in short and "sha" not in short
-    (full,) = [x for x in details.splitlines() if NAMED[:-1] in x and "(from " not in x]
+    page, _, details = body_of(stage).split("\n## Key topics", 1)[-1].partition("\n## ")
+    (short,) = [x for x in page.splitlines() if NAMED[:-1] in x]
+    (full,) = [x for x in details.splitlines() if NAMED[:-1] in x]
     assert "lift-note" in full or "Lift" in full
-    assert len(full) > len(short) - len("(from )")
+    assert full.startswith(f"- {NAMED[:-1]} (") and short == NAMED
 
 
 @pytest.mark.parametrize(

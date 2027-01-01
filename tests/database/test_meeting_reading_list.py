@@ -394,8 +394,11 @@ def test_a_claim_that_my_pa_cannot_confirm_is_marked_and_refuses_nothing(
     assert (one["assertion"], one["reason"], refused) == (words, "not_confirmed", [])
     there = [said["passages"][name] for name in one["passages"]]
     assert [(row["text"], row["quotable"]) for row in there] == [(f"Gate log \u2022 {GATE}", True)]
-    for name, body in held.items():
-        (team.folder / name).write_bytes(body)
+    # An attempt that died between its two files: the next one leaves the first and adds the brief.
+    (team.folder / SYNTHESIS).write_bytes(held[SYNTHESIS])
+    stage.turn()
+    assert not (team.folder / CLOSED).exists()
+    (team.folder / BRIEF).write_bytes(held[BRIEF])
     stage.turn()
     assert stage.result(run) == ("verified", ())
     with stage.comp.engine.connect() as link:
@@ -641,6 +644,52 @@ def test_the_update_keeps_the_mark_of_what_no_longer_stands(
     gone = [one for one in stage.job(Phase.REFRESH).delta.items if one.kind is DeltaKind.REMOVED]
     mark = "Statement, not confirmed by My PA: " if marked else ""
     assert [one.says for one in gone] == [f"{mark}{words}"]
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_page_one_names_no_source_and_a_date_costs_no_prep(
+    cloned_database_url: str, tmp_path: Path, dated: bool
+) -> None:
+    """A source's name has a date in it since 2026-12-31, and page 1 may have none: every prep in
+    the coded layout whose page 1 rested on an email or a note was refused."""
+    stage = prepared(cloned_database_url, tmp_path)
+    run, team = stage.asked()
+    short = own("C2", "The hinge comes soon.")
+    unsure = own("C1", "The gate may open soon.")
+    team.work({**SAY, "Gate B opening": [("DOCUMENTS", "Gate B will open soon.", GATE)]},
+              parts=(own("C4"),))  # fmt: skip
+    body = json.loads((team.folder / BRIEF).read_text())
+    document = body["document"]
+    document["layout"] = "coded"
+    sections = document["sections"]
+    sections[0]["parts"].append(unsure)
+    sections[1]["parts"].append(short)
+    sections[3]["parts"].append({"kind": "table"})
+    front = [sections[0]["parts"][0], sections[1]["parts"][0] if dated else short,
+             {"kind": "count", "of": "open"}, sections[3]["parts"][0]]  # fmt: skip
+    document["key_topics"] = [
+        {"topic_id": one["topic_id"], "parts": [part]}
+        for one, part in zip(sections, front, strict=True)
+    ]
+    document["key_topics"][0]["parts"].append(unsure)
+    (team.folder / BRIEF).write_text(json.dumps(body))
+    stage.turn()
+    assert stage.result(run) == ("verified", ())
+    with stage.comp.engine.connect() as link:
+        brief = link.execute(
+            text("SELECT content_markdown FROM knowledge.meeting_prep_versions")
+        ).scalar_one()
+    assert "The hinge comes soon." in brief and f"- {HINGE[:-1]} (" in brief
+    assert ("## Key topics" in brief, "Page 1 has no key topics of its own" in brief) == (
+        not dated, dated,
+    )  # fmt: skip
+    assert ("notebook:document" in brief) is not dated
+    page = brief.partition("## Key topics")[2].partition("\n## ")[0]
+    assert ("The hinge comes soon.\n" in page) is not dated
+    assert ("The gate may open soon. Not all of this is confirmed.\n" in page) is not dated
+    assert ("Detail: " in page) is not dated
+    assert not any(word in page for word in ("Email from", "File ", "Notes from", "Rests on"))
+    assert "on 01/15/2027 with subject Fern Hall access" in brief
 
 
 def test_a_real_meeting_gets_no_request(cloned_database_url: str, tmp_path: Path) -> None:

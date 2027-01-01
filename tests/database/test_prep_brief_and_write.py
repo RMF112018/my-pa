@@ -321,7 +321,7 @@ def test_a_conclusion_stands_in_a_brief_with_its_mark_and_its_sources(
     front, _, details = body_of(stage).partition("## Key topics")[2].partition("\n## ")
     assert "ACC-" not in body_of(stage) and "line 3" not in body_of(stage)
     marked = f"Conclusion, not confirmed by My PA: {OPINION}"
-    assert f"{marked} (From fern-log.)\n\nOpen item: Order the gate hinge." in front
+    assert f"{marked}\n\nOpen item: Order the gate hinge." in front and "fern-log" not in front
     assert f"- {marked} (Rests on fern-log.)\n- Open item: Order the gate hinge." in details
     assert body_of(stage).count(OPINION) == body_of(stage).count(marked) == 2
     assert "written by the research client" in details

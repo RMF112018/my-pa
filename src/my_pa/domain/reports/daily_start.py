@@ -44,6 +44,7 @@ from my_pa.domain.reports.daily_brief import (
 )
 
 __all__ = [
+    "BRIEFING_SUBJECT",
     "CAPTURE_SLACK",
     "MAY_BE_MISSING",
     "START_NAME",
@@ -472,6 +473,8 @@ def stage_ready(
     return now >= max(due, asked + (due - start.times.cutoff))
 
 
+#: What the notebook's producer waits for. The others have the subjects of the research exchange.
+BRIEFING_SUBJECT: Final = "MYPA-BRIEFING"
 #: Every task that the day wakes, each once.
 ROLES: Final = tuple(role for stage in Stage for role in roles_of(stage))
 

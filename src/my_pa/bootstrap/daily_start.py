@@ -41,7 +41,14 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.research_exchange import SUBJECTS as ROLE_SUBJECTS
 from my_pa.domain.meeting.research_exchange import Role
 from my_pa.domain.reports.daily_brief import ZONE
-from my_pa.domain.reports.daily_start import ROLES, Stage, decide_start, start_document, unmet
+from my_pa.domain.reports.daily_start import (
+    BRIEFING_SUBJECT,
+    ROLES,
+    Stage,
+    decide_start,
+    start_document,
+    unmet,
+)
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
 from my_pa.infrastructure.persistence.daily_open_work import SqlOpenWork
@@ -54,7 +61,7 @@ __all__ = ["DAILY_START_LOCK_KEY", "SUBJECTS", "daily_start", "main", "tell_some
 DAILY_START_LOCK_KEY: Final = advisory_lock_key(b"my-pa-daily-start")
 #: What the tasks of each stage watch for. Never the preparation's own subject.
 SUBJECTS: Final[Mapping[str, str]] = {
-    role: "MYPA-BRIEFING" if role == Stage.BRIEFING.value else ROLE_SUBJECTS[Role(role)]
+    role: BRIEFING_SUBJECT if role == Stage.BRIEFING.value else ROLE_SUBJECTS[Role(role)]
     for role in ROLES
 }
 #: A message still waiting then is dropped; the step gives its sender a new one.

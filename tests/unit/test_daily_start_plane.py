@@ -22,6 +22,7 @@ from my_pa.application.daily_open_work import Folder
 from my_pa.application.daily_start import DailyStart, DailyStartRun
 from my_pa.application.prep_wake import WakeDesk
 from my_pa.bootstrap import daily_start as composition
+from my_pa.bootstrap import prep_notebooks
 from my_pa.bootstrap.prep_notebooks import PrepPorts, wake_mail
 from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.contracts.ports import FileWorkspaceRootError
@@ -114,6 +115,10 @@ def test_each_task_has_a_subject_of_its_own() -> None:
     # A mail filter looks for a part of the subject: none may contain another.
     every = [*subjects, WAKE_SUBJECT]
     assert not [(a, b) for a in every for b in every if a != b and a in b]
+
+
+def test_the_test_command_reaches_every_task_that_the_day_wakes() -> None:
+    assert prep_notebooks._TEST_SUBJECTS == composition.SUBJECTS
 
 
 def test_a_message_that_waits_is_given_up_before_the_next_try() -> None:

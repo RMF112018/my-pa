@@ -265,6 +265,8 @@ def test_an_operator_can_send_one_wake_without_a_job(
     off = _command(monkeypatch, capsys, **of, prep_wake_enabled=False)
     assert off == (1, {"sent": False, "reason": "switched_off"})
     assert len(server.mailbox) == 2
+    other = _command(monkeypatch, capsys, "--role", "BRIEFING", **of, prep_wake_enabled=False)
+    assert other == off  # the notebook's producer is a task like the others
     # The login is the setting's own when there is one, and else the sender.
     server.said.clear()
     assert _command(monkeypatch, capsys, **of)[0] == 1

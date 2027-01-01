@@ -120,6 +120,7 @@ from my_pa.domain.meeting.research_exchange import (
     Role,
     suggest,
 )
+from my_pa.domain.reports.daily_start import BRIEFING_SUBJECT, Stage
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
 from my_pa.infrastructure.meeting_notebooks.edition_rmapi import EditionRmapi
@@ -743,6 +744,13 @@ def _wake_desk(
         return None
 
 
+#: Each task that an email starts, also the one that only the daily briefing has.
+_TEST_SUBJECTS: Final[Mapping[str, str]] = {
+    **{role.value: subject for role, subject in SUBJECTS.items()},
+    Stage.BRIEFING.value: BRIEFING_SUBJECT,
+}
+
+
 def _wake_test(settings: Settings, *subject: str) -> int:
     """One wake without a job, for an operator. Its word is on no offer, so it grants nothing."""
     word = secrets.token_urlsafe(32)
@@ -855,7 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("command", choices=("status", "wake-test", "wake-again"))
     parser.add_argument(
-        "--role", choices=[role.value for role in Role], help="wake-test: with this role's subject"
+        "--role", choices=list(_TEST_SUBJECTS), help="wake-test: with this role's subject"
     )
     given = parser.parse_args(argv)
     command = given.command
@@ -867,7 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"refused": "settings"}), flush=True)
         return 1
     if command == "wake-test":
-        return _wake_test(settings, *([] if given.role is None else [SUBJECTS[Role(given.role)]]))
+        return _wake_test(settings, *([] if given.role is None else [_TEST_SUBJECTS[given.role]]))
     principal, now = local_principal().principal_id, utc_now()
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     if command == "wake-again":

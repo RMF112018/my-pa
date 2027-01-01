@@ -62,7 +62,7 @@ _KEY_TOPICS: Final = "Key topics"
 #: The one hold with no notebook at all: the content itself is in doubt.
 NOT_THE_BRIEF_SENT: Final = "brief_is_not_the_one_sent"
 #: On page 1 of a coded brief's notebook in the standard layout.
-STANDARD_LAYOUT_MARKER: Final = "Layout codes failed: standard layout shown"
+STANDARD_LAYOUT_MARKER: Final = "Layout codes failed: shown without charts"
 
 #: Characters that print nothing: one inside a code would make the code print as text.
 _HIDDEN: Final = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
@@ -1141,62 +1141,6 @@ class _Pages:
 
 # --- the notebook ------------------------------------------------------------------------
 
-#: Page 1's type, largest first: topic, summary, the space under a topic.
-_RAIL_SIZES: Final = ((9.5, 8.5, 9.0), (9.0, 8.25, 7.0), (8.5, 8.0, 6.0))
-_RAIL_LOWEST: Final = 36.0
-
-
-def _rail(topics: Sequence[tuple[Topic, int]], measure: Measure) -> list[Operation]:
-    """The Key topics in the largest type they all fit in; none is ever cut."""
-    for title_size, size, gap in _RAIL_SIZES:
-        ops: list[Operation] = []
-        y = 598.0
-        for index, (topic, page) in enumerate(topics):
-            if index:
-                ops.append(Line(nb.RAIL_X, y - 1, nb.RIGHT, y - 1, 0.35, nb.LIGHT))
-                y -= gap - 5
-            title = nb.wrap(
-                ((nb.plain_text(topic.title), Font.BOLD),), title_size, nb.RAIL_WIDTH, measure
-            )
-            see = f"See\u00a0Page\u00a0{page}"
-            said = ((nb.plain_text(topic.summary), Font.REGULAR), (f" {see}", Font.BOLD))
-            for line in title:
-                y -= title_size + 2.2
-                ops.extend(nb._draw_line(line, nb.RAIL_X, y, title_size, nb.INK, measure))
-            for line in nb.wrap(said, size, nb.RAIL_WIDTH, measure):
-                y -= size + 2.3
-                ops.extend(nb._draw_line(line, nb.RAIL_X, y, size, nb.INK, measure))
-            y -= 5
-        if y + 5 >= _RAIL_LOWEST:
-            return ops
-    _hold("topics_do_not_fit")
-
-
-def _first_page(
-    meeting: nb.NotebookMeeting,
-    topics: Sequence[tuple[Topic, int]],
-    total: int,
-    measure: Measure,
-) -> Page:
-    ops = nb._header(meeting, "Meeting Notes", measure)
-    ops += [
-        Text(nb.LEFT, 610.127, "Notes", Font.BOLD, 11, nb.INK),
-        Text(nb.RAIL_X, 610.127, _KEY_TOPICS, Font.BOLD, 11, nb.INK),
-        Line(278, 621.127, 278, 34.127, 0.45, nb.DARK),
-        Line(nb.LEFT, 222.127, 268, 222.127, 0.65, nb.DARK),
-        Text(nb.LEFT, 208.127, "My To-Do & Action Items", Font.BOLD, 9.5, nb.INK),
-    ]
-    for k in range(22):
-        ops.append(Line(nb.LEFT, 593.127 - 17 * k, 268, 593.127 - 17 * k, 0.38, nb.LIGHT))
-    for k in range(10):
-        y = 187.127 - 17 * k
-        ops.append(Rect(nb.LEFT, y + 2, 6, 6, nb.DARK, stroke_width=0.5))
-        ops.append(Line(35, y, 268, y, 0.38, nb.LIGHT))
-    ops += _rail(topics, measure)
-    name = nb.truncate(meeting.title.upper(), Font.BOLD, 7, 260, measure)
-    ops += nb._footer(f"NOTES + KEY TOPICS  /  {name}", 1, total, measure)
-    return Page(kind="topics", operations=tuple(ops))
-
 
 def build_coded_notebook(
     meeting: nb.NotebookMeeting, body: str, measure: Measure, *, brief_sha256: str | None
@@ -1221,14 +1165,22 @@ def build_coded_notebook(
                 rule -= 17
         ops += nb._footer("COMPANION  /  MY PA PREP", 3 + index, total, measure)
         pages.append(Page(kind="detail", operations=tuple(ops)))
-    topics = [(topic, 3 + laid.starts[topic.target]) for topic in brief.topics]
+    rail = nb.key_topics_rail(
+        [
+            nb.KeyTopic(topic.title, (topic.summary,), 3 + laid.starts[topic.target])
+            for topic in brief.topics
+        ],
+        measure,
+    )
+    if rail is None:  # none of them is ever cut
+        _hold("topics_do_not_fit")
     return nb.NotebookLayout(
         name=nb.notebook_file_name(meeting),
         title=meeting.title,
         author=nb.AUTHOR,
         subject=nb._subject(meeting),
         pages=(
-            _first_page(meeting, topics, total, measure),
+            nb.key_topics_page(meeting, rail, total, measure),
             nb._page_two(meeting, measure),
             *pages,
             nb._blank_page(),

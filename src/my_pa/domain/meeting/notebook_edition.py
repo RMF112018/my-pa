@@ -712,6 +712,8 @@ def _delta_detail(delta: Delta) -> tuple[PrepSection, ...]:
     return (*sections, _unchanged(delta))
 
 
+#: So many statements of each kind stand on page 1 of an update, if there is room.
+_UPDATE_ITEMS: Final = 12
 #: Where an item on page 1 of an update is cut: a whole condition has to be readable there.
 _UPDATE_ITEM_MAX: Final = 260
 
@@ -791,8 +793,8 @@ def build_edition(
             (*_delta_detail(delta), about),
             measure,
             name=name,
-            pointer="Details and sources on page 3.",
             item_max=_UPDATE_ITEM_MAX,
+            most_items=_UPDATE_ITEMS,
         )
     told = changes or Changes((), only_form=False)
     return build_ordinary_notebook(

@@ -98,7 +98,12 @@ class TypedPages:
         with _document(pdf) as document:
             if not len(document):
                 raise TypedPageError("pdf_empty")
-            width, height = document[index].get_size()
+            page = document[index]
+            try:
+                width, height = page.get_size()
+            finally:
+                # Else the garbage collector closes it, in any thread; pdfium is not safe for that.
+                page.close()
             return float(width), float(height)
 
     def page_texts(self, pdf: bytes) -> tuple[str, ...]:

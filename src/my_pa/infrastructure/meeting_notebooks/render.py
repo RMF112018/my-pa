@@ -136,6 +136,17 @@ def _document(data: bytes) -> Iterator[Any]:
         document.close()
 
 
+@contextmanager
+def _page(document: Any, index: int) -> Iterator[Any]:  # noqa: ANN401 - pdfium handles
+    """One page, closed here. A page that nobody closes refers to itself, so the garbage
+    collector closes it, in whatever thread it runs, and pdfium is not safe for threads."""
+    page = document[index]
+    try:
+        yield page
+    finally:
+        page.close()
+
+
 def _text_of(obj: Any, textpage: Any) -> str:  # noqa: ANN401 - pdfium handles
     length = pdfium_c.FPDFTextObj_GetText(obj.raw, textpage.raw, None, 0)
     if length <= 0:
@@ -317,9 +328,9 @@ class NotebookPdf:
             count = len(document)
             if count == 0:
                 raise ValueError("the Field Notes PDF has no page")
-            first = document[0]
-            width, height = first.get_size()
-            texts = {text.text.strip() for text in page_texts(first)}
+            with _page(document, 0) as first:
+                width, height = first.get_size()
+                texts = {text.text.strip() for text in page_texts(first)}
             return FieldNotesInfo(
                 page_count=count,
                 width=float(width),
@@ -361,19 +372,22 @@ class NotebookPdf:
             # Only the prep pages are ours to size; the Field Notes pages after them
             # are as published, whatever their size (review round 1, finding 9).
             for index in range(min(len(layout.pages), len(document))):
-                width, height = document[index].get_size()
+                with _page(document, index) as page:
+                    width, height = page.get_size()
                 if abs(width - page_size[0]) > 0.01 or abs(height - page_size[1]) > 0.01:
                     failures.append("page_size")
                     break
             for index in range(min(len(layout.pages), len(document))):
-                if any(
-                    not text.embedded or not _is_dejavu(text.font_name)
-                    for text in page_texts(document[index])
-                ):
+                with _page(document, index) as page:
+                    texts = page_texts(page)
+                if any(not text.embedded or not _is_dejavu(text.font_name) for text in texts):
                     failures.append("fonts")
                     break
         with _document(native) as document:
-            pages = [page_texts(document[index]) for index in range(len(document))]
+            pages = []
+            for index in range(len(document)):
+                with _page(document, index) as page:
+                    pages.append(page_texts(page))
         failures.extend(_layout_failures(layout, pages, regular=regular))
         return tuple(dict.fromkeys(failures))
 

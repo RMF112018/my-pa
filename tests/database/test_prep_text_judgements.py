@@ -98,7 +98,7 @@ def test_page_one_has_the_name_that_people_gave_the_source(
     said = stage.serve(stage.first, two_claims(stage, NAMED), changed(coded(), also_in_its_details))
     if why is None:
         assert said.outcome == "verified", said.reasons
-        assert f"{NAMED[:-1]} (from {title})." in body_of(stage).splitlines()
+        assert f"{NAMED[:-1]} ({title})." in body_of(stage).splitlines()
         return
     assert any(one.startswith(why) for one in said.reasons), said
     nothing_done(stage)

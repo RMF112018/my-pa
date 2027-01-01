@@ -394,8 +394,11 @@ def test_a_claim_that_my_pa_cannot_confirm_is_marked_and_refuses_nothing(
     assert (one["assertion"], one["reason"], refused) == (words, "not_confirmed", [])
     there = [said["passages"][name] for name in one["passages"]]
     assert [(row["text"], row["quotable"]) for row in there] == [(f"Gate log \u2022 {GATE}", True)]
-    for name, body in held.items():
-        (team.folder / name).write_bytes(body)
+    # An attempt that died between its two files: the next one leaves the first and adds the brief.
+    (team.folder / SYNTHESIS).write_bytes(held[SYNTHESIS])
+    stage.turn()
+    assert not (team.folder / CLOSED).exists()
+    (team.folder / BRIEF).write_bytes(held[BRIEF])
     stage.turn()
     assert stage.result(run) == ("verified", ())
     with stage.comp.engine.connect() as link:
@@ -679,7 +682,7 @@ def test_page_one_names_an_email_without_its_moment_and_a_date_costs_no_prep(
     )  # fmt: skip
     assert ("notebook:document" in brief) is not dated
     page = brief.partition("## Key topics")[2].partition("\n## ")[0]
-    assert ("(From Email from other@example.com with subject Fern Hall access.)" in page) is (
+    assert ("(Rests on Email from other@example.com with subject Fern Hall access.)" in page) is (
         not dated
     )
     assert "on 01/15/2027 with subject Fern Hall access" in brief

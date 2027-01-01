@@ -548,7 +548,7 @@ class _Maker:
             raise _RefusedError("claim_not_in_its_details")
         if not all(names.split("; ")):
             raise _RefusedError("source_without_a_name")
-        return f"{text[:-1]} (from {without_moment(names)})."
+        return f"{text[:-1]} ({without_moment(names)})."
 
     def _passage(self, given: Mapping[str, Any]) -> tuple[str, str]:
         text = _own_subject(_plain(given["text"]))
@@ -614,7 +614,7 @@ class _Maker:
             names = sorted({self._named(*place[:2]) for place in rests})
             if not all(names):
                 raise _RefusedError("source_without_a_name")
-            said += f" (From {without_moment('; '.join(names))}.{self._in_part(claim_ids)})"
+            said += f" (Rests on {without_moment('; '.join(names))}.{self._in_part(claim_ids)})"
         elif rests:
             said += f" (Rests on {self._all_cited(rests)}.{self._in_part(claim_ids)})"
         lines = [said]

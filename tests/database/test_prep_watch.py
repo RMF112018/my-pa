@@ -19,8 +19,9 @@ from my_pa.application.notebook_notices import NoticeSink
 from my_pa.application.prep_watchdog import Watchdog
 from my_pa.bootstrap import prep_watch
 from my_pa.bootstrap.prep_ownership import ownership
-from my_pa.bootstrap.settings import Settings
+from my_pa.bootstrap.settings import Settings, SettingsError
 from my_pa.contracts.ports import NotebookDeliveryError
+from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.notebook_edition import EditionState
 from my_pa.infrastructure.meeting_notebooks.edition_rmapi import Attempt
 from my_pa.infrastructure.persistence.prep_watch import (
@@ -438,6 +439,26 @@ def test_the_commands_run_as_processes_of_their_own(
     assert code == 0 and len(said["unseen"]) == 4
     assert run("acknowledge", said["unseen"][0]["notice_id"]) == (0, {"acknowledged": True})
     assert run("acknowledge", "ntc_" + "0" * 32) == (1, {"acknowledged": False})
+
+
+def test_the_erasing_of_research_is_watched_also_without_the_dispatcher(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    """P3 of the review of 5c4023ae4."""
+    stage = service(cloned_database_url, tmp_path)
+    off = {"prep_dispatch_enabled": False, "research_exchange_folder": "Synthetic/Exchange"}
+    beats = SqlHeartbeats(stage.comp.engine, PRINCIPAL)
+    stage.comp.clock.now = utc_now()  # the database's own clock writes a heartbeat
+    beats.beat("research_cleaning")
+    assert dog(stage, **off).run() == ({}, 0)
+    stage.comp.clock.now += 50 * MINUTE
+    assert dog(stage, **off).run() == ({}, 0)
+    stage.comp.clock.now += 15 * MINUTE
+    assert dog(stage, **off).run() == ({"service_not_started": 1}, 0)
+    (told,) = SqlNoticeInbox(stage.comp.engine, PRINCIPAL).unseen()
+    assert told.content["part"] == "research_cleaning"
+    with pytest.raises(SettingsError):
+        dog(stage, prep_dispatch_enabled=False)
 
 
 def test_with_the_switch_off_the_commands_open_nothing(

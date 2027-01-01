@@ -260,6 +260,8 @@ _RENAME_TARGET_TAKEN: Final = frozenset(
 )
 #: A staged upload of a bulk publication carries its origin in its own name.
 _PUBLICATION_SUFFIX: Final = ".publication"
+#: The index that DSM keeps in any folder, in small letters. It holds no text of a file.
+_NAS_INDEX: Final = "@eadir"
 #: Where DSM answers for a file's ACL; without one the answer is "not supported".
 _ACL_ATTRIBUTES: Final = ("system.syno_acl_self", "system.syno_acl_inherit")
 #: Under `versions`: the name a publication's object is exchanged through.
@@ -1403,6 +1405,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
             remove = os.rmdir if S_ISDIR(observed.st_mode) else os.unlink
             remove(gone.name, dir_fd=parent)
             os.fsync(parent)
+
+    def holds_unlisted(self, path: str) -> bool:
+        directory_path = parse_path(path)
+        try:
+            with ExitStack() as stack, _translated():
+                directory = self._directory(stack, directory_path, "path")
+                names = os.listdir(directory)  # noqa: PTH208 - of a descriptor
+        except FilesRefusal as refusal:
+            if refusal.reason is FilesReason.NOT_FOUND:
+                return False
+            raise
+        return any(not _addressable(name) and name.casefold() != _NAS_INDEX for name in names)
 
     def restore(
         self, trash_item_id: str, to_path: str, *, trashed_version: str

@@ -38,6 +38,7 @@ from my_pa.domain.meeting.research_exchange import (
     Role,
     Wake,
     again,
+    check,
     lane,
     may_wake,
     plan,
@@ -146,6 +147,8 @@ class ResearchExchange:
     daily_done: Callable[[], bool] = lambda: False
     #: Whether anybody still waits for this. A Meeting can be cancelled in the meantime.
     wanted: Callable[[Asked], bool] = lambda asked: True
+    #: What `CHECK_<ROLE>.json` says of a report, from that and the role's reading file.
+    checked: Callable[[Role, bytes, bytes], bytes] | None = None
 
     def ask(self, asked: Asked) -> bool:
         """`False`: it was asked before, and nothing is asked twice."""
@@ -168,7 +171,9 @@ class ResearchExchange:
                 if not self.wanted(asked):
                     did[self._close(asked, "not_wanted", now)] += 1
                     continue
-                there.append(asked.with_files(self._files(asked, now)))
+                files = self._files(asked, now)
+                there.append(asked.with_files(files))
+                did["checked"] += self._check(asked, files)
             except FolderError as error:
                 did[f"folder:{error.reason}"] += 1
                 if now >= asked.synthesis_due:  # nobody can hand in any more
@@ -191,13 +196,29 @@ class ResearchExchange:
         held = may_wake(now, self.policy, done) if stored else None
         ends = [(one, self.store.ended(one)) for one in stored]
         badly = tuple((one, end) for one, end in ends if end is not None and end not in _WELL)
-        return ExchangeTick(len(stored), dict(sorted(did.items())), tuple(alerts), badly, held)
+        done_now = {what: many for what, many in sorted(did.items()) if many}
+        return ExchangeTick(len(stored), done_now, tuple(alerts), badly, held)
 
     def _files(self, asked: Asked, now: datetime) -> Mapping[str, datetime]:
         self._request(asked)  # what the researchers read is what was asked, at every turn
         files = self.folder.files(asked.request_id)
         # A clock of the NAS that is ahead must not make work look younger than it is.
         return {name: min(at, now) for name, at in files.items()}
+
+    def _check(self, asked: Asked, files: Mapping[str, datetime]) -> int:
+        """Before the synthesizer is woken. It holds up nobody, whatever goes wrong with it."""
+        made = 0
+        if self.checked is None or BRIEF in files:
+            return made
+        for role in asked.roles:
+            if lane(role) not in files or check(role) in files:
+                continue
+            with suppress(Exception):
+                name = json.loads(asked.body)["reading"][role.value]["file"]
+                report = self.folder.read(asked.request_id, lane(role))
+                said = self.checked(role, report, self.folder.read(asked.request_id, name))
+                made += self.folder.write_new(asked.request_id, check(role), said)
+        return made
 
     def _request(self, asked: Asked) -> None:
         if self.folder.write_new(asked.request_id, REQUEST, asked.body):

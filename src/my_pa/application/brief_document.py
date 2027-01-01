@@ -8,7 +8,8 @@ origin in all of these places. **No free text stands without its mark.** Every p
 | Part | Its words come from |
 | --- | --- |
 | `item`, `items`, `table`, `count` | the project's register, in the version that was admitted |
-| `claim` | a claim of a lane report, which the independent reader judged at its passages |
+| `claim` | a claim of a lane report, which the independent reader judged at its passages, or one
+that it did not find there word for word, and then marked as not confirmed |
 | `quote`, `conflict` | a passage, word for word, by the digest that the reader found |
 | `question`, `proposal`, `unknown` | the worker, once the reader judged that it claims nothing |
 | `conclusion` | the research client, in its own words, marked as not confirmed |
@@ -25,6 +26,10 @@ and if even that is not to be seen, nothing that the reader judged before it sta
 `CONCLUSION` before it and with what it rests on: claims that stand in the details of the same
 topic, items of the register, or both. The reader's judgement of one says only that this basis is
 there, never that the conclusion is right. It names no item in its words (`brief_items`).
+
+**A claim that the reader could not confirm** refuses nothing. It stands as the researcher wrote
+it, with its source and with `STATEMENT` before it, in every place. Its judgement is of a kind of
+its own (`unconfirmed`), which says only that the places it names are there.
 
 **Sources are told as a person would** (the owner, 2026-12-31): `SourceReceipt.cited`. No id of
 anything, no version and no line number is shown; what a part is bound to is kept beside the brief.
@@ -66,10 +71,13 @@ __all__ = [
     "HEADINGS",
     "JUDGEMENT",
     "READING",
+    "STATEMENT",
     "Judgements",
     "Projection",
+    "claim_fault",
     "project",
     "project_delta",
+    "quote_fault",
     "text_sha256",
     "texts_of",
 ]
@@ -88,10 +96,13 @@ _KEY: Final = "Key topics"
 _FIELDS: Final = ("asks", "owner", "status", "due", "source")
 #: The mark of whatever the research client concluded or summed up by itself.
 CONCLUSION: Final = "Conclusion, not confirmed by My PA: "
+#: The mark of a researcher's claim that is not word for word in the source it names.
+STATEMENT: Final = "Statement, not confirmed by My PA: "
 #: What the reader may say a text is.
 _KINDS: Final = frozenset(
-    {"claim", "question", "proposal", "unknown", "title", "invitation", "conclusion"}
-)
+    {"claim", "unconfirmed", "question", "proposal", "unknown", "title", "invitation",
+     "conclusion"}
+)  # fmt: skip
 _LABEL: Final = {"question": "Question: ", "proposal": "Proposal: ", "unknown": "Not known: "}
 _JUDGED: Final = frozenset(
     {"schema", "request_sha256", "scope_id", "kind", "text_sha256", "verdict", "sources",
@@ -284,7 +295,7 @@ class Judgements:
             if held is None:
                 continue
             body = held[0]
-            if kind == "claim" and not body["sources"]:
+            if kind in ("claim", "unconfirmed") and not body["sources"]:
                 continue
             if kind == "invitation" and not self._of_the_invitation(body):
                 continue
@@ -319,6 +330,25 @@ def _ended(text: str) -> str:
     return text if text[-1] in ".?!" else f"{text}."
 
 
+def claim_fault(text: object, *, confirmed: bool) -> str | None:
+    """Why no brief can show this claim, whatever its source says. `None`: one can."""
+    try:
+        said = _own_subject(_plain(text))
+    except _RefusedError as why:
+        return why.reason
+    # In the words of a source such a sign is the source's own.
+    return "text_names_an_id" if not confirmed and _ID.search(said) else None
+
+
+def quote_fault(text: str) -> str | None:
+    """Why no brief can quote this passage as a whole. `None`: one can."""
+    try:
+        said = _own_subject(_plain(text))
+    except _RefusedError as why:
+        return why.reason
+    return None if is_whole(said) and '"' not in said else "passage_not_found"
+
+
 @dataclass
 class _Maker:
     plan: Plan
@@ -333,6 +363,8 @@ class _Maker:
     detailed: dict[str, set[str]] = field(default_factory=dict)
     #: The conclusions in the details: topic, words, claims and items.
     concluded: set[tuple[str, str, frozenset[str], frozenset[str]]] = field(default_factory=set)
+    #: Whether a claim is shown that My PA did not confirm.
+    unconfirmed: bool = False
 
     def bind(self, kind: str, **to: object) -> None:
         self.bound.append({"part": len(self.bound) + 1, "kind": kind, "under": self.topic, **to})
@@ -414,14 +446,31 @@ class _Maker:
         if self.topic is None or claim["topic_id"] != self.topic:
             raise _RefusedError("claim_of_another_topic")
         text = _own_subject(_plain(claim["assertion"]))
-        body, sha = self.judged.of(text, "claim")
         rests = self._places(str(claim_id))
-        if rests != {(s["source_id"], s["version"], s["locator"]) for s in body["sources"]}:
-            raise _RefusedError("claim_judged_at_another_place")
-        self.bind("claim", claim_id=claim_id, judgement=sha, places=sorted(map(list, rests)))
+        kind, sha = self._judged_claim(text, rests)
+        if kind == "unconfirmed":
+            if why := claim_fault(text, confirmed=False):
+                raise _RefusedError(why)
+            self.unconfirmed, text = True, f"{STATEMENT}{text}"
+        self.bind(kind, claim_id=claim_id, judgement=sha, places=sorted(map(list, rests)))
         cited = self._all_cited(rests)
         names = "; ".join(sorted({self._named(*place[:2]) for place in rests}))
         return _ended(text), cited, names
+
+    def _judged_claim(self, text: str, rests: set[tuple[str, str, str]]) -> tuple[str, str]:
+        """Two claims can have the same words: one judgement then names the places of both."""
+        reason = "text_not_judged"
+        for kind in ("claim", "unconfirmed"):
+            try:
+                body, sha = self.judged.of(text, kind)
+            except _RefusedError:
+                continue
+            if rests and rests <= {
+                (s["source_id"], s["version"], s["locator"]) for s in body["sources"]
+            }:
+                return kind, sha
+            reason = "claim_judged_at_another_place"
+        raise _RefusedError(reason)
 
     def _named(self, source_id: str, version: str) -> str:
         """The name of a source as people know it. No id, and nothing that page 1 never has."""
@@ -459,15 +508,10 @@ class _Maker:
     def _passage(self, given: Mapping[str, Any]) -> tuple[str, str]:
         text = _own_subject(_plain(given["text"]))
         found = self.judged.found(given["source_id"], given["version"])
-        if (
-            '"' in text
-            or found is None
-            or found.title is None
-            or found.key == self.register.record_key
-        ):
+        if found is None or found.title is None or found.key == self.register.record_key:
             raise _RefusedError("passage_not_found")
         # A paragraph that may be cut off can say the opposite of the whole one.
-        if not is_whole(text) or dict(found.places).get(given["locator"]) != text_sha256(text):
+        if quote_fault(text) or dict(found.places).get(given["locator"]) != text_sha256(text):
             raise _RefusedError("passage_not_found")
         self.bind(str(given["kind"]), source=found.key, locator=given["locator"],
                   passage_sha256=text_sha256(text))  # fmt: skip
@@ -716,6 +760,11 @@ def project(
         about += (
             " Each line that is marked Conclusion was written by the research client. My PA has "
             "checked that its sources are there, not that it is right."
+        )
+    if maker.unconfirmed:
+        about += (
+            " Each line that is marked Statement is what a researcher wrote. My PA did not find it "
+            "word for word in the source that it names."
         )
     body = "\n".join([*page, *lines, "", f"## {_ABOUT}", "", about, ""])
     body = re.sub(r"\n{3,}", "\n\n", body).lstrip("\n")

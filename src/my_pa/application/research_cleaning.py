@@ -52,6 +52,10 @@ class CleanedFolder(Protocol):
         """Every name in this folder, whoever put it there, and when it was last written."""
         ...
 
+    def unlisted(self, request_id: str) -> bool:
+        """Whether something is in it that `everything` does not show and nobody can erase."""
+        ...
+
     def erase(self, request_id: str, name: str) -> None:
         """For good; a folder with all that is in it. `FolderError`: something is still there."""
         ...
@@ -132,12 +136,15 @@ class ResearchCleaner:
             if not files:
                 return
             ended = max(files.values())
+        if now - ended >= TEXTS_KEPT and self.folder.unlisted(name):
+            kept[_why("folder", FolderError("left_over"))].append(name)
         if now - ended >= REST_KEPT:
             try:
                 self.folder.erase_folder(name)
             except FolderError:
                 # The NAS puts an index of its own into a folder, which no listing shows and which
-                # may outlive the files. A folder with nothing else in it holds nothing.
+                # may outlive the files. A folder with nothing else in it holds nothing. What else
+                # no listing shows was said above.
                 if self.folder.everything(name):
                     raise
             else:

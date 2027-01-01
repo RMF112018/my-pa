@@ -329,7 +329,14 @@ class RequestWriter:
                 "exclusions": [],
                 "output_requirements": [
                     "each claim is one or more whole sentences of a source, word for word; where a "
-                    f"passage has a {POINT}, all that stands before it is part of the claim",
+                    f"passage has a {POINT}, all that stands before it is part of the claim. When "
+                    "in doubt take the whole passage. A claim that My PA does not find so in its "
+                    "source is shown as not confirmed",
+                    "no claim names an id, or says it, they, this or the like for its subject",
+                    "the synthesizer reads each CHECK_<ROLE>.json that is there: `marked` are all "
+                    "claims that will be shown as not confirmed, each with its passages, and a "
+                    "quotable one can be the `quote` of the brief in place of the claim; "
+                    "`refused` are claims that a brief must not use",
                     "each implication and decision_context is a conclusion in your own words that "
                     f"rests on the claims beside it, or exactly: {NOT_ASSESSED}",
                 ],

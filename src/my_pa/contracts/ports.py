@@ -15857,6 +15857,12 @@ class FileWorkspaceStore(ABC):
         """
 
     @abstractmethod
+    def holds_unlisted(self, path: str) -> bool:
+        """Whether a directory holds what no listing shows, but for the NAS's own index.
+
+        Such as a name with a line break, or `#recycle`. `False` for a directory that is gone."""
+
+    @abstractmethod
     def restore(
         self, trash_item_id: str, to_path: str, *, trashed_version: str
     ) -> FileWorkspaceEntry:

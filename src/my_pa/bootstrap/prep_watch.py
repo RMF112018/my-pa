@@ -7,7 +7,8 @@
 
 `watchdog` does not need the worker: it finds that the worker is not there. Something else has to
 start it, regularly; its own heartbeat is one of those that `check` asks for. With
-`MY_PA_PREP_DISPATCH_ENABLED` off, `watchdog` and `check` read and write nothing.
+`MY_PA_PREP_DISPATCH_ENABLED` off, `check` reads and writes nothing, and `watchdog` looks only after
+the erasing of research, if its folder is set: that goes on.
 """
 
 from __future__ import annotations
@@ -78,6 +79,9 @@ _LOOK_BACK: Final = timedelta(days=3)
 _NOTHING: Final = timedelta(0)
 _MOMENT: Final = timedelta(seconds=1)
 WATCHDOG: Final = "watchdog"
+CLEANING: Final = "research_cleaning"
+#: The step turns every 15 minutes.
+_CLEANING_PAUSE: Final = timedelta(hours=1)
 
 type Log = Callable[[Mapping[str, object]], None]
 
@@ -161,16 +165,24 @@ def compose_watchdog(
     policy: PrepDispatchPolicy | None = None,
     log: Log = lambda fields: None,
 ) -> Watchdog:
-    if not settings.prep_dispatch_enabled:
+    cleaning = {CLEANING: _CLEANING_PAUSE} if settings.research_exchange_folder else {}
+    if not settings.prep_dispatch_enabled and not cleaning:
         raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED is off")
     sink = sink or SqlNoticeInbox(engine, principal_id)
     beats = SqlHeartbeats(engine, principal_id)
     reading = _Reading(engine, principal_id)
 
     def look(now: datetime) -> tuple[ServiceSeen, list[WatchedMeeting]]:
+        if not settings.prep_dispatch_enabled:
+            return ServiceSeen(beats.last(cleaning), _NOTHING, pauses=cleaning), []
         owned = ownership(settings, engine, principal_id, now)
         parts = _parts(settings, worker=bool(owned.series or owned.begun))
-        service = ServiceSeen(beats.last(parts), _longest_pause(settings), volume_fault(settings))
+        service = ServiceSeen(
+            beats.last((*parts, *cleaning)),
+            _longest_pause(settings),
+            volume_fault(settings),
+            pauses=cleaning,
+        )
         if not settings.notebook_editions_enabled:
             return service, []
         _, entries = reading.coming(settings.prep_enrolled_series(), now, _WATCHED, _LOOK_BACK)
@@ -324,7 +336,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = load_settings()
     except SettingsError:
         return _say({"refused": "settings"}, 1)
-    if args.command in ("watchdog", "check") and not settings.prep_dispatch_enabled:
+    off = not settings.prep_dispatch_enabled
+    if off and (
+        args.command == "check"
+        or (args.command == "watchdog" and not settings.research_exchange_folder)
+    ):
         return _say({"off": True}, 0)
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     try:
@@ -341,7 +357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _run(args: argparse.Namespace, settings: Settings, engine: Engine, principal: str) -> int:
     inbox = SqlNoticeInbox(engine, principal)
     if args.command == "watchdog":
-        renewed = renew_checks(settings, engine, principal, clock=utc_now)
+        on = settings.prep_dispatch_enabled
+        renewed = renew_checks(settings, engine, principal, clock=utc_now) if on else {}
         new, waiting = compose_watchdog(settings, engine, principal, clock=utc_now).run()
         unseen = len(inbox.unseen())
         said = {"event": "prep_watchdog.run", "new": new, "waiting": waiting, "unseen": unseen,

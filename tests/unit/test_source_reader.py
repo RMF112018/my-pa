@@ -133,6 +133,28 @@ def test_a_claim_stands_at_every_place_it_names_or_not_at_all() -> None:
     assert not Stage(INVITE, FIRST, other).stands("claim", HINGE, (HINGE, [FIRST, other]))
 
 
+def test_a_claim_that_is_not_word_for_word_is_unconfirmed_and_never_a_claim() -> None:
+    """The decision on P2 of the review of 5c4023ae4."""
+    words, claim = "The hinge comes soon.", ("The hinge comes soon.", [FIRST])
+    assert Stage(INVITE, FIRST).stands("unconfirmed", words, claim)
+    assert not Stage(INVITE, FIRST).stands("claim", words, claim)
+    assert not Stage(INVITE, FIRST).stands("unconfirmed", HINGE, (HINGE, [FIRST]))
+    # A source that is not there, or is not on the list, is no basis of anything.
+    stage = Stage(INVITE, FIRST)
+    stage.now = [INVITE]
+    assert not stage.stands("unconfirmed", words, claim)
+    assert not Stage(INVITE, FIRST).stands("unconfirmed", words, (words, [SECOND]))
+    assert not Stage(INVITE, FIRST).stands("unconfirmed", words, (words, []))
+
+
+def test_the_same_words_of_two_places_are_one_record_that_names_both() -> None:
+    for words, kind in ((HINGE, "claim"), ("It is soon.", "unconfirmed")):
+        said = Stage(INVITE, FIRST, SECOND).look((words, [FIRST]), (words, [SECOND]))["judgement"]
+        (one,) = [row for row in said if row["text_sha256"] == text_sha256(words)]
+        assert one["kind"] == kind
+        assert [place["source_id"] for place in one["sources"]] == ["m1", "m2"]
+
+
 @pytest.mark.parametrize("what", ["gone", "other words", "other version", "only a part"])
 def test_a_source_that_is_not_as_the_list_has_it_is_named_and_its_lane_not_read(what: str) -> None:
     stage = Stage(INVITE, FIRST, SECOND)
@@ -168,7 +190,10 @@ def test_only_the_question_that_the_rule_makes_stands() -> None:
     assert not stage.stands("question", "Who pays for the gate?")
 
 
-@pytest.mark.parametrize(("kind", "said"), [("claim", "read"), ("proposal", "nothing_to_read")])
+@pytest.mark.parametrize(
+    ("kind", "said"),
+    [("claim", "read"), ("unconfirmed", "read"), ("proposal", "nothing_to_read")],
+)
 def test_a_finished_brief_is_judged_by_the_kinds_of_its_parts(kind: str, said: str) -> None:
     stage, body = Stage(INVITE), b"brief"
     subject = {"brief_sha256": hashlib.sha256(body).hexdigest()}

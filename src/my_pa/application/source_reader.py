@@ -13,16 +13,20 @@ is what the hand-over believes; what a researcher says of a source is only compa
    of the paragraph it cites
    (`domain.meeting.paragraphs`); a **title** or **question** that the request's own rule makes
    (`research_request`); an **invitation** that stands in the invitation; and the one sentence
-   that says that a meaning was not assessed. A paraphrase that is handed in as a claim, a proposal
-   or a question of the synthesizer's own gets no judgement, and then the brief is refused.
-   A **conclusion** is let through as what it is (the owner, 2026-12-31): its record says that each
-   claim it rests on stands, and nothing about whether it is right. The brief marks it.
+   that says that a meaning was not assessed. A proposal or a question of the synthesizer's own
+   gets no judgement, and then the brief is refused.
+   A claim whose places are there, but not word for word, is **unconfirmed**: a kind of its own,
+   which never passes for a claim. The brief marks it. One that names a source or a place that is
+   not there gets no judgement.
+   A **conclusion** is let through as what it is (the owner, 2026-12-31): its record says that the
+   places of each claim it rests on are there, and nothing about whether it is right. The brief
+   marks it.
 3. **`finish`**, when the return is handed in: the finished brief is made once more, and stands
    when every part of it is of a kind that rests on such a comparison or on the register.
 
-**What this does not see**: that a conclusion is wrong, that a true sentence stands where it
-misleads, or that something important was left out. For real Meetings the owner decides whether
-that is enough.
+**What this does not see**: that a conclusion or an unconfirmed claim is wrong, that a true
+sentence stands where it misleads, or that something important was left out. For real Meetings the
+owner decides whether that is enough.
 """
 
 from __future__ import annotations
@@ -57,8 +61,8 @@ __all__ = ["Record", "SourceReader", "Worker"]
 
 #: Of these a finished brief may be made. Each rests on a comparison or on the register.
 _KINDS: Final = frozenset(
-    {"item", "items", "table", "count", "claim", "quote", "conflict", "title", "question",
-     "invitation", "unknown", "conclusion"}
+    {"item", "items", "table", "count", "claim", "unconfirmed", "quote", "conflict", "title",
+     "question", "invitation", "unknown", "conclusion"}
 )  # fmt: skip
 
 #: kind, name, body: one row of the reader's own store (`research_records`).
@@ -241,6 +245,8 @@ class SourceReader:
             made[kind, text] = _bytes(body)
 
         standing: dict[str, list[tuple[str, str, str]]] = {}
+        # Researchers can say the same of different places. One record then names them all.
+        said: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
         for report in reports:
             sources = {row["source_ref_id"]: row for row in report["sources"]}
             for claim in report["claims"]:
@@ -250,9 +256,12 @@ class SourceReader:
                     rows
                     and len(places) == len(rows)
                     and all(one in there and one in words for one in places)
-                    and all(stands_in(claim["assertion"], words[one]) for one in places)
                 ):
-                    stands("claim", claim["assertion"], places)
+                    text = claim["assertion"]
+                    found = all(stands_in(text, words[one]) for one in places)
+                    kind = "claim" if found else "unconfirmed"
+                    said.setdefault((kind, text), set()).update(places)
+                    stands(kind, text, said[kind, text])
                     standing[claim["claim_id"]] = places
         # The last one counts for the same words: those of the brief itself.
         for text, claim_ids, items in _conclusions(reports, synthesis, document):

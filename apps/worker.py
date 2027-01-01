@@ -2358,9 +2358,17 @@ def _run_cycles(args: argparse.Namespace) -> int:
         steps.extend(prep_dispatch_report_steps(settings, engine, local_principal().principal_id))
         # The preps and the daily start wake by one account: one refused login stops both.
         refused: RefusedLogin = []
+        mornings: list[DailyStart] = []
         steps.extend(
             prep_notebook_steps(
-                settings, engine, local_principal().principal_id, PrepPorts(refused=refused)
+                settings,
+                engine,
+                local_principal().principal_id,
+                PrepPorts(
+                    refused=refused,
+                    # Composed below. Without it the researchers belong to the morning until 6:45.
+                    daily_done=lambda: any(one.research_done() for one in mornings),
+                ),
             )
         )
         if settings.meeting_notebooks_enabled:
@@ -2381,6 +2389,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
             # Before the notebook's step, after the ingestion that it looks at.
             try:
                 begins = daily_start(settings, engine, eager=True, refused=refused)
+                mornings.append(begins)
             except FileWorkspaceRootError:
                 _daily_start_disabled(engine, "workspace_misconfigured")
             except ValueError:

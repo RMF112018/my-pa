@@ -39,7 +39,14 @@ from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
 from my_pa.domain.reports.daily_brief import DailyBriefHold
-from my_pa.domain.reports.daily_start import SourceState, Stage, results_of, roles_of, taken_name
+from my_pa.domain.reports.daily_start import (
+    ROLES,
+    SourceState,
+    Stage,
+    results_of,
+    roles_of,
+    taken_name,
+)
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.prep_watch import SqlNoticeInbox
 from my_pa.infrastructure.persistence.tables import meeting_sync_publications
@@ -80,13 +87,29 @@ class Sender:
         return found
 
 
+class Together:
+    """The senders of a stage's tasks, where a night treats them alike."""
+
+    def __init__(self, senders: list[Sender]) -> None:
+        self.senders = senders
+
+    @property
+    def codes(self) -> list[str]:
+        assert len({tuple(one.codes) for one in self.senders}) == 1
+        return self.senders[0].codes
+
+    def become(self, word: str = "sent", raises: Exception | None = None) -> None:
+        for one in self.senders:
+            one.becomes, one.raises = word, raises
+
+
 @dataclass
 class Night:
     engine: Engine
     root: Path
     mine: str
     now: datetime = EARLIEST + timedelta(minutes=5)
-    senders: dict[Stage, Sender] = field(default_factory=lambda: {s: Sender() for s in Stage})
+    senders: dict[str, Sender] = field(default_factory=lambda: {r: Sender() for r in ROLES})
     count: int = 0
     open: tuple[SourceState, ...] = ()
     step: DailyStart | None = None
@@ -96,6 +119,10 @@ class Night:
     #: The night's last sync record, when somebody asks for it.
     calendar: Callable[[date, datetime], SourceState] | None = None
     told: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+
+    @property
+    def asked(self) -> dict[Stage, Together]:
+        return {s: Together([self.senders[r] for r in roles_of(s)]) for s in Stage}
 
     def tell(self, day: date, what: str, stage: str | None, reason: str | None) -> None:
         assert day == DAY
@@ -288,7 +315,7 @@ def test_a_night_from_the_sync_to_the_briefing(night: Night) -> None:
     assert start["cutoff_at"] == "2027-02-09T08:06:01+00:00"
     assert start["sources"][0]["through"] == "2027-02-09T07:00:17+00:00"
 
-    research = night.senders[Stage.RESEARCH]
+    research = night.asked[Stage.RESEARCH]
     # The code in the message is the one in the file.
     assert research.codes == [night.file("WAKES/RESEARCH.json")["code"]]
     assert night.tick(1) == DailyStartRun("sent", DAY, Stage.RESEARCH)
@@ -306,7 +333,7 @@ def test_a_night_from_the_sync_to_the_briefing(night: Night) -> None:
     night.write("Days", "READY.json")
     assert night.tick(1).outcome == "idle"
     codes = [code for sender in night.senders.values() for code in sender.codes]
-    assert len(codes) == len(set(codes)) == 3
+    assert (len(codes), len(set(codes))) == (8, 3)
     assert night.told == []
 
 
@@ -317,7 +344,7 @@ def _late(night: Night) -> list[str]:
     start = night.file("START.json")
     assert (start["state"], start["cutoff_at"]) == ("NOT_CONFIRMED", "2027-02-09T09:00:00+00:00")
     # The day starts all the same.
-    assert len(night.senders[Stage.RESEARCH].codes) == 1
+    assert len(night.asked[Stage.RESEARCH].codes) == 1
     return list(start["limitations"])
 
 
@@ -407,7 +434,6 @@ def test_another_principal_s_mail_confirms_nothing(night: Night) -> None:
 
 def test_a_message_that_starts_nobody_is_repeated_once(night: Night) -> None:
     _mail(night)
-    research = night.senders[Stage.RESEARCH]
     night.begin()
     assert night.tick(1).outcome == "sent"
     night.write("Days", *(taken_name(role) for role in roles_of(Stage.RESEARCH)[1:]))
@@ -415,34 +441,38 @@ def test_a_message_that_starts_nobody_is_repeated_once(night: Night) -> None:
     assert night.tick(1).outcome == "offered"
     assert night.tick(1).outcome == "sent"
     assert night.tick(20).outcome == "waiting"
-    # The same code: whoever began already finds its own file and stops.
-    assert len(research.codes) == 2 and len(set(research.codes)) == 1
+    # To that task alone, and with the same code.
+    asked = [night.senders[role].codes for role in roles_of(Stage.RESEARCH)]
+    assert [len(codes) for codes in asked] == [2, 1, 1, 1, 1, 1]
+    assert {code for codes in asked for code in codes} == {
+        night.file("WAKES/RESEARCH.json")["code"]
+    }
 
 
 def test_a_message_that_did_not_go_out_is_tried_again_and_not_hammered(night: Night) -> None:
     _mail(night)
-    research = night.senders[Stage.RESEARCH]
-    research.becomes = "login_refused"
+    research = night.asked[Stage.RESEARCH]
+    research.become("login_refused")
     night.begin()
     assert night.tick(1) == DailyStartRun("not_sent", DAY, Stage.RESEARCH, "login_refused")
     assert night.tick(1).outcome == "waiting"
     assert len(research.codes) == 1
     assert night.tick(3).outcome == "offered"
-    research.raises = WakeNotSentError("no_thread")
+    research.become(raises=WakeNotSentError("no_thread"))
     assert night.tick(6) == DailyStartRun("not_sent", DAY, Stage.RESEARCH, "no_thread")
-    assert night.file("WAKES/RESEARCH.SENT-1.json") is None
+    assert night.file("WAKES/DOCUMENTS.SENT-1.json") is None
     # Each reason is told once, however often it comes back.
     assert night.tick(3).outcome == "waiting"
-    research.raises = None
+    research.become("login_refused")
     assert [night.tick(6).outcome, night.tick(1).outcome] == ["offered", "not_sent"]
     assert night.told == [
         ("not_sent", "RESEARCH", "login_refused"),
         ("not_sent", "RESEARCH", "no_thread"),
     ]
     # Nobody knows how far this one came: it counts as sent, and its words are not kept.
-    research.raises = RuntimeError("smtp.example.invalid said no")
+    research.become(raises=RuntimeError("smtp.example.invalid said no"))
     assert night.tick(6) == DailyStartRun("unconfirmed", DAY, Stage.RESEARCH, "failed")
-    assert night.file("WAKES/RESEARCH.SENT-1.json")["result"] == "failed"
+    assert night.file("WAKES/DOCUMENTS.SENT-1.json")["result"] == "failed"
 
 
 def test_a_restart_goes_on_where_the_files_stand(night: Night) -> None:
@@ -453,7 +483,7 @@ def test_a_restart_goes_on_where_the_files_stand(night: Night) -> None:
     assert night.tick(1).outcome == "sent"
     night.step = None
     assert night.tick(1).outcome == "waiting"
-    assert len(set(night.senders[Stage.RESEARCH].codes)) == 1
+    assert len(set(night.asked[Stage.RESEARCH].codes)) == 1
 
 
 def test_a_lost_lane_is_named_to_the_synthesis_at_the_latest_time(night: Night) -> None:
@@ -481,7 +511,7 @@ def test_a_start_file_of_another_kind_is_a_hold_and_wakes_nobody(night: Night) -
     _mail(night)
     night.write("Days", "START.json")
     assert night.tick() == DailyStartRun("held", DAY, reason="start_fields")
-    assert night.senders[Stage.RESEARCH].codes == []
+    assert night.asked[Stage.RESEARCH].codes == []
 
 
 # --- what the independent check of 2026-12-30 found ------------------------------------------
@@ -612,7 +642,7 @@ def test_a_late_start_still_asks_the_research_first(night: Night, minutes: int) 
     night.write("Research", *results_of(Stage.RESEARCH)[1:])
     assert night.tick(39).stage is Stage.RESEARCH
     assert night.tick(1) == DailyStartRun("offered", DAY, Stage.SYNTHESIS)
-    assert len(night.senders[Stage.RESEARCH].codes) == 2  # one lane never began
+    assert len(night.asked[Stage.RESEARCH].codes) == 2  # one lane never began
 
 
 @pytest.mark.parametrize("minutes", [135, 224])
@@ -629,14 +659,14 @@ def test_too_late_for_the_work_somebody_is_told_and_nobody_woken(
 
 def test_without_a_mail_server_the_synthesis_is_not_asked_alone(night: Night) -> None:
     _mail(night)
-    research = night.senders[Stage.RESEARCH]
-    research.becomes = "server_unreachable"
+    research = night.asked[Stage.RESEARCH]
+    research.become("server_unreachable")
     night.begin()
     for _ in range(60):
         assert night.tick(1).stage is Stage.RESEARCH
-    assert night.senders[Stage.SYNTHESIS].codes == []
+    assert night.asked[Stage.SYNTHESIS].codes == []
     # It is back at 4:07: the research begins, and its time with it.
-    research.becomes = "sent"
+    research.become("sent")
     while night.tick(1).outcome != "sent":
         assert night.now < EARLIEST + timedelta(minutes=75)
     asked = night.now
@@ -647,7 +677,7 @@ def test_without_a_mail_server_the_synthesis_is_not_asked_alone(night: Night) ->
     # Away until 5:15: nobody is asked any more, and that is told.
     (night.root / "other").mkdir()
     other = Night(night.engine, night.root / "other", night.mine)
-    other.senders[Stage.RESEARCH].becomes = "server_unreachable"
+    other.asked[Stage.RESEARCH].become("server_unreachable")
     other.begin()
     while (run := other.tick(1)).outcome != "too_late":
         assert other.now < EARLIEST + timedelta(minutes=142)
@@ -658,15 +688,87 @@ def test_without_a_mail_server_the_synthesis_is_not_asked_alone(night: Night) ->
 @pytest.mark.parametrize("begun", [0, 5, 6])
 def test_a_message_that_may_have_gone_out_counts_as_sent(night: Night, begun: int) -> None:
     _mail(night)
-    research = night.senders[Stage.RESEARCH]
-    research.becomes = "send_unconfirmed"
+    research = night.asked[Stage.RESEARCH]
+    research.become("send_unconfirmed")
     night.begin()
     night.write("Days", *(taken_name(role) for role in roles_of(Stage.RESEARCH)[:begun]))
     runs = [night.tick(1) for _ in range(39)]
     assert runs[0] == DailyStartRun("unconfirmed", DAY, Stage.RESEARCH, "send_unconfirmed")
-    assert len(research.codes) == (1 if begun == 6 else 2)
-    assert night.file("WAKES/RESEARCH.SENT-1.json")["result"] == "send_unconfirmed"
+    asked = [len(night.senders[role].codes) for role in roles_of(Stage.RESEARCH)]
+    assert asked == [1] * begun + [2] * (6 - begun)
+    assert night.file("WAKES/DOCUMENTS.SENT-1.json")["result"] == "send_unconfirmed"
     assert night.told == [("unconfirmed", "RESEARCH", "send_unconfirmed")]
+
+
+def test_one_message_that_does_not_go_out_says_nothing_of_the_others(night: Night) -> None:
+    _mail(night)
+    lanes = roles_of(Stage.RESEARCH)
+    lost = night.senders[lanes[2]]
+    lost.becomes = "recipient_refused"
+    night.begin()
+    assert night.tick(1) == DailyStartRun("not_sent", DAY, Stage.RESEARCH, "recipient_refused")
+    first = night.now - timedelta(minutes=1)
+    assert night.file(f"WAKES/{lanes[2]}.SENT-1.json") is None
+    for role in (*lanes[:2], *lanes[3:]):
+        said = night.file(f"WAKES/{role}.SENT-1.json")
+        assert (said["role"], said["result"]) == (role, "sent")
+        assert datetime.fromisoformat(said["asked_at"]) == first
+    night.write("Days", *(taken_name(role) for role in lanes if role != lanes[2]))
+    # Only the one that did not go out is tried again. It goes out later, and holds up nobody.
+    lost.becomes = "sent"
+    while night.tick(1).stage is Stage.RESEARCH:
+        pass
+    assert night.now - first == timedelta(minutes=41)  # the first look after the 40 minutes
+    assert [len(night.senders[role].codes) > 1 for role in lanes] == [n == 2 for n in range(6)]
+    assert night.told == [("not_sent", "RESEARCH", "recipient_refused")]
+
+
+def test_a_stage_has_begun_only_when_all_of_its_tasks_have(night: Night) -> None:
+    _mail(night)
+    night.begin()
+    assert night.tick(1).outcome == "sent"
+    night.write("Days", taken_name(roles_of(Stage.RESEARCH)[0]))
+    assert night.tick(1).reason == "sent"
+
+
+def test_one_lane_that_nobody_could_ask_in_time_is_no_notice_of_its_own(night: Night) -> None:
+    """The worker was away until 5:00, and one of the messages does not go out."""
+    _mail(night)
+    night.now = EARLIEST + timedelta(minutes=120)
+    night.senders[roles_of(Stage.RESEARCH)[0]].becomes = "recipient_refused"
+    assert night.tick().outcome == "started"
+    runs = [night.tick(1) for _ in range(30)]
+    assert runs[-1] == DailyStartRun("waiting", DAY, Stage.RESEARCH, "sent")
+    assert night.told == [("not_sent", "RESEARCH", "recipient_refused")]
+
+
+def test_what_happened_to_each_message_of_a_look_is_told(night: Night) -> None:
+    _mail(night)
+    lanes = roles_of(Stage.RESEARCH)
+    night.senders[lanes[1]].becomes = "send_unconfirmed"
+    night.senders[lanes[4]].becomes = "recipient_refused"
+    night.begin()
+    assert night.tick(1).outcome == "not_sent"
+    assert sorted(night.told) == [
+        ("not_sent", "RESEARCH", "recipient_refused"),
+        ("unconfirmed", "RESEARCH", "send_unconfirmed"),
+    ]
+
+
+def test_the_researchers_are_free_when_the_day_s_synthesis_is_there(
+    night: Night, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = night.service()
+    night.write("Research", *results_of(Stage.RESEARCH))
+    assert not step.research_done()
+    night.write("Research", *results_of(Stage.SYNTHESIS))
+    assert step.research_done()
+    with monkeypatch.context() as broken:
+        broken.setattr(DayFiles, "there", lambda *_: 1 / 0)
+        assert not step.research_done()
+    # That of yesterday says nothing of today.
+    night.now += timedelta(days=1)
+    assert not step.research_done()
 
 
 def test_after_a_restart_nobody_is_called_who_has_begun(night: Night) -> None:
@@ -675,9 +777,9 @@ def test_after_a_restart_nobody_is_called_who_has_begun(night: Night) -> None:
     night.write("Days", *(taken_name(role) for role in roles_of(Stage.RESEARCH)))
     night.step = None  # gone before it knew what became of the message
     assert night.tick(5) == DailyStartRun("waiting", DAY, Stage.RESEARCH, "begun")
-    assert len(night.senders[Stage.RESEARCH].codes) == 1
+    assert len(night.asked[Stage.RESEARCH].codes) == 1
     # Their time runs all the same.
-    assert night.file("WAKES/RESEARCH.SENT-1.json")["result"] == "begun"
+    assert night.file("WAKES/DOCUMENTS.SENT-1.json")["result"] == "begun"
     assert night.tick(36) == DailyStartRun("offered", DAY, Stage.SYNTHESIS)
 
 
@@ -717,8 +819,8 @@ def test_a_step_that_fails_is_told_and_a_teller_that_fails_changes_nothing(
     [
         ((), None, "not_started"),
         (("START.json",), "RESEARCH", "nobody_was_asked"),
-        (("START.json", "WAKES/RESEARCH.SENT-1.json"), "SYNTHESIS", "no_notebook"),
-        (("START.json", "WAKES/RESEARCH.SENT-1.json", "synthesis"), "BRIEFING", "no_notebook"),
+        (("START.json", "WAKES/DOCUMENTS.SENT-1.json"), "SYNTHESIS", "no_notebook"),
+        (("START.json", "WAKES/DOCUMENTS.SENT-1.json", "synthesis"), "BRIEFING", "no_notebook"),
         (("READY.json",), None, None),
     ],
 )

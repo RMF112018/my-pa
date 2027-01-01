@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -37,46 +38,76 @@ from my_pa.bootstrap.prep_notebooks import wake_mail
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.contracts.ports import FileWorkspaceStore
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.research_exchange import SUBJECTS as ROLE_SUBJECTS
 from my_pa.domain.meeting.research_exchange import Role
 from my_pa.domain.reports.daily_brief import ZONE
-from my_pa.domain.reports.daily_start import Stage, decide_start, start_document, unmet
+from my_pa.domain.reports.daily_start import ROLES, Stage, decide_start, start_document, unmet
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
 from my_pa.infrastructure.persistence.daily_open_work import SqlOpenWork
 from my_pa.infrastructure.persistence.prep_watch import SqlNoticeInbox
 from my_pa.infrastructure.persistence.research_exchange import SqlResearchExchange
-from my_pa.infrastructure.prep_wake_mail import RefusedLogin
+from my_pa.infrastructure.prep_wake_mail import RefusedLogin, SmtpWakeEmitter
 
 __all__ = ["DAILY_START_LOCK_KEY", "SUBJECTS", "daily_start", "main", "tell_somebody"]
 
 DAILY_START_LOCK_KEY: Final = advisory_lock_key(b"my-pa-daily-start")
 #: What the tasks of each stage watch for. Never the preparation's own subject.
-SUBJECTS: Final[Mapping[Stage, str]] = {stage: f"MYPA-BRIEFING-{stage.value}" for stage in Stage}
+SUBJECTS: Final[Mapping[str, str]] = {
+    role: "MYPA-BRIEFING" if role == Stage.BRIEFING.value else ROLE_SUBJECTS[Role(role)]
+    for role in ROLES
+}
 #: A message still waiting then is dropped; the step gives its sender a new one.
 _TTL: Final = timedelta(minutes=5)
 
 
-#: Whom the one message of a stage starts. `None`: the task that makes the notebook.
-_ROLES: Final[Mapping[Stage, tuple[Role | None, ...]]] = {
-    Stage.RESEARCH: tuple(role for role in Role if role is not Role.SYNTHESIS),
-    Stage.SYNTHESIS: (Role.SYNTHESIS,),
-    Stage.BRIEFING: (None,),
-}
+class _InTurn:
+    """One login at a time: a wrong password is found out once, and not by all at once."""
+
+    def __init__(self, sender: SmtpWakeEmitter, turn: threading.Lock) -> None:
+        self._sender, self._turn = sender, turn
+
+    def emit(self, nonce: str, *subject: str) -> None:
+        with self._turn:
+            self._sender.emit(nonce, *subject)
+
+
+class _OnceMore:
+    """A refused login is tried again once on each day of a briefing: a refusal in passing, met by
+    another kind of work the evening before, must not cost the morning."""
+
+    def __init__(self, refused: RefusedLogin) -> None:
+        self._refused = refused
+        self._last: date | None = None
+
+    def __call__(self, now: datetime) -> None:
+        day = now.astimezone(ZONE).date()
+        if day != self._last:
+            self._last = day
+            self._refused.clear()
 
 
 @dataclass(frozen=True, slots=True)
-class _Counted:
-    """A sender whose wakes the requests for Meetings know of: they share the hour's runs."""
+class _ToRole:
+    """The messages to one task. The requests for Meetings have to know of them: they share the
+    hour's runs."""
 
     sender: WakeSender
-    roles: tuple[Role | None, ...]
-    count: Callable[[str, Sequence[Role | None], datetime], None]
+    role: str
+    anew: Callable[[datetime], None]
     clock: Callable[[], datetime]
+    count: Callable[[str, Sequence[Role | None], datetime], None] | None = None
 
     def emit(self, nonce: str) -> None:
-        # Before the message, and also for one that will not go out: rather one too many.
-        with suppress(Exception):  # the day does not wait for a count, whatever is wrong with it
-            self.count(nonce, self.roles, self.clock())
+        now = self.clock()
+        self.anew(now)
+        if self.count is not None:
+            whom = None if self.role == Stage.BRIEFING.value else Role(self.role)
+            # Before the message, and also for one that will not go out: rather one too many.
+            # Whatever goes wrong here, the message goes out: an error would also look to the
+            # step like one that may have been sent.
+            with suppress(Exception):
+                self.count(f"{nonce}:{self.role}", (whom,), now)
         self.sender.emit(nonce)
 
     def outcomes(self) -> Mapping[str, int]:
@@ -92,7 +123,7 @@ def daily_start(
     *,
     clock: Callable[[], datetime] = utc_now,
     eager: bool = False,
-    senders: Mapping[Stage, WakeSender] | None = None,
+    senders: Mapping[str, WakeSender] | None = None,
     refused: RefusedLogin | None = None,
 ) -> DailyStart:
     """`ValueError`: the settings name no account that can wake anybody."""
@@ -101,16 +132,20 @@ def daily_start(
     me = local_principal().principal_id
     # One wrong password is one refused login, not one for each stage and each kind of work.
     refused = [] if refused is None else refused
-    senders = senders or {
-        stage: WakeDesk(wake_mail(settings, subject, refused), _TTL)
-        for stage, subject in SUBJECTS.items()
-    }
-    if settings.research_exchange_enabled:
-        count = SqlResearchExchange(engine, me).count_daily
+    if senders is None:
+        turn, anew = threading.Lock(), _OnceMore(refused)
+        count = (
+            SqlResearchExchange(engine, me).count_daily
+            if settings.research_exchange_enabled
+            else None
+        )
         senders = {
-            stage: _Counted(sender, _ROLES[stage], count, clock)
-            for stage, sender in senders.items()
-        }
+            role: _ToRole(
+                WakeDesk(_InTurn(wake_mail(settings, subject, refused), turn), _TTL),
+                role, anew, clock, count,
+            )
+            for role, subject in SUBJECTS.items()
+        }  # fmt: skip
     return DailyStart(
         unit_of_work=unit_of_work,
         files=DayFiles(
@@ -228,7 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             engine.dispose()
     try:
-        service = daily_start(settings, engine, senders={stage: _Nobody() for stage in Stage})
+        service = daily_start(settings, engine, senders={role: _Nobody() for role in ROLES})
         now = utc_now()
         day = now.astimezone(ZONE).date()
         sources = service.sources(local_principal().principal_id, day)

@@ -240,11 +240,11 @@ exchange is on. One trial email to a role, without a request, so that its task f
   time the reports are due.
 - Again after five minutes, only a role that has not begun, at most three times for an attempt.
 - Nobody on a Saturday, a Sunday or a closed day in New York.
-- Nobody from 3:00 to 6:45 a.m. New York: the roles then belong to the daily briefing. Nothing
-  tells My PA yet that the briefing is done earlier.
+- Nobody from 3:00 to 6:45 a.m. New York, or until the daily briefing's synthesis is there: the roles
+  then belong to it. With the daily start off it is always 6:45.
 - At most 22 wakes in an hour, and 14 from 2:00 to 3:00 a.m. The provider starts 30 runs an hour for
-  all tasks together. Each message of the daily start is counted there too, while both are on: its
-  `RESEARCH` message as six runs, the others as one. A message that did not go out counts as well.
+  all tasks together. Each message of the daily start is counted there too, while both are on, as one
+  run. A message that did not go out counts as well.
 - One account sends for both. After a refused login neither tries that password again
   (`login_paused`) until the file changes or the worker starts again.
 

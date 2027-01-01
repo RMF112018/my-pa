@@ -6,9 +6,11 @@ The mail server is the preparation's stand-in on this machine. No real account e
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, date, datetime, time, timedelta
 from email import message_from_string
 from pathlib import Path
+from time import sleep
 
 import pytest
 from sqlalchemy import create_engine
@@ -24,6 +26,8 @@ from my_pa.bootstrap.prep_notebooks import PrepPorts, wake_mail
 from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.contracts.ports import FileWorkspaceRootError
 from my_pa.domain.meeting.prep_dispatch import WakeNotSentError
+from my_pa.domain.meeting.research_exchange import SUBJECTS as ROLE_SUBJECTS
+from my_pa.domain.meeting.research_exchange import Role
 from my_pa.domain.reports.daily_start import SourceState, Stage, Window
 from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, RefusedLogin, SmtpWakeEmitter
 from tests.unit import test_meeting_notebook_plane as plane
@@ -100,9 +104,13 @@ def test_an_incomplete_configuration_refuses_at_startup(name: str, value: str | 
 # --- the messages ---------------------------------------------------------------------------
 
 
-def test_each_stage_has_a_subject_of_its_own() -> None:
+def test_each_task_has_a_subject_of_its_own() -> None:
     subjects = set(composition.SUBJECTS.values())
-    assert len(subjects) == 3 and WAKE_SUBJECT not in subjects
+    assert len(subjects) == len(composition.SUBJECTS) == 8 and WAKE_SUBJECT not in subjects
+    # The researchers and the synthesizer wait for one subject each, whoever asks them.
+    assert {
+        **{role.value: subject for role, subject in ROLE_SUBJECTS.items()}, "BRIEFING": None,
+    } == {**composition.SUBJECTS, "BRIEFING": None}  # fmt: skip
     # A mail filter looks for a part of the subject: none may contain another.
     every = [*subjects, WAKE_SUBJECT]
     assert not [(a, b) for a in every for b in every if a != b and a in b]
@@ -127,17 +135,17 @@ def test_a_stage_s_message_says_only_its_subject_and_the_code(
     secret.chmod(0o600)
     monkeypatch.setenv("SSL_CERT_FILE", str(server.certificate))
     given = _settings(PREP_WAKE_PORT=str(server.port), PREP_WAKE_PASSWORD_FILE=str(secret))
-    desk = WakeDesk(wake_mail(given, composition.SUBJECTS[Stage.RESEARCH]), timedelta(minutes=5))
+    desk = WakeDesk(wake_mail(given, composition.SUBJECTS["DOCUMENTS"]), timedelta(minutes=5))
     desk.emit(CODE)
     finished(desk)
     assert desk.outcomes() == {"sent": 1}
     (text,) = server.mailbox
     message = message_from_string(text)
-    assert message["Subject"] == "MYPA-BRIEFING-RESEARCH"
+    assert message["Subject"] == "MYPA-RESEARCH-DOCUMENTS"
     assert message.get_payload().strip() == f"wake={CODE}"
 
 
-def test_one_wrong_password_is_one_refused_login_for_all_three_stages(
+def test_one_wrong_password_is_one_refused_login_for_all_tasks(
     server: FakeMailServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret = tmp_path / "password"
@@ -147,11 +155,13 @@ def test_one_wrong_password_is_one_refused_login_for_all_three_stages(
     given = _settings(PREP_WAKE_PORT=str(server.port), PREP_WAKE_PASSWORD_FILE=str(secret))
     made: list[SmtpWakeEmitter] = []
 
-    def desk(sender: SmtpWakeEmitter, ttl: timedelta) -> WakeDesk:
-        made.append(sender)
-        return WakeDesk(sender, ttl)
+    real = composition._InTurn
 
-    monkeypatch.setattr(composition, "WakeDesk", desk)
+    def in_turn(sender: SmtpWakeEmitter, turn: threading.Lock) -> composition._InTurn:
+        made.append(sender)
+        return real(sender, turn)
+
+    monkeypatch.setattr(composition, "_InTurn", in_turn)
     monkeypatch.setattr(composition, "ingest_workspace_stores", lambda *_, **__: None)
     composition.daily_start(given, create_engine(given.parsed_database_url()))
     server.fault = "login"
@@ -160,7 +170,7 @@ def test_one_wrong_password_is_one_refused_login_for_all_three_stages(
         with pytest.raises(WakeNotSentError) as refused:
             sender.emit(CODE)
         said.append(refused.value.reason)
-    assert said == ["login_refused", "login_paused", "login_paused"]
+    assert said == ["login_refused"] + ["login_paused"] * 7
 
 
 def test_only_what_is_switched_on_is_asked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,22 +284,28 @@ class _Sender:
 
 
 @pytest.mark.parametrize(
-    "wrong", [OperationalError("synthetic", {}, Exception()), ValueError("x"), OSError("x")]
+    "error",
+    [OperationalError("synthetic", {}, Exception()), ValueError("synthetic"), KeyError("x")],
 )
-def test_the_runs_of_a_stage_are_counted_and_no_count_holds_up_the_day(wrong: Exception) -> None:
-    assert [len(composition._ROLES[stage]) for stage in Stage] == [6, 1, 1]
+def test_each_message_is_one_run_and_no_count_holds_up_the_day(error: Exception) -> None:
     now, counted = datetime(2027, 2, 9, 8, tzinfo=UTC), []
     sender = _Sender()
 
     def count(*said: object) -> None:
-        assert sender.codes == []  # before the message: rather one too many
+        assert len(sender.codes) == len(counted)  # before the message: rather one too many
         counted.append(said)
-        raise wrong
+        raise error
 
-    one = composition._Counted(sender, composition._ROLES[Stage.BRIEFING], count, lambda: now)
-    one.emit(CODE)
-    assert (counted, sender.codes) == ([(CODE, (None,), now)], [CODE])
-    assert (one.outcomes(), one.unsent()) == ({"sent": 1}, {"other": "server_unreachable"})
+    for role in ("BRIEFING", "DOCUMENTS"):
+        one = composition._ToRole(sender, role, lambda _now: None, lambda: now, count)
+        one.emit(CODE)
+    # A name of its own for each: the six researchers get one code in one second.
+    assert counted == [
+        (f"{CODE}:BRIEFING", (None,), now),
+        (f"{CODE}:DOCUMENTS", (Role.DOCUMENTS,), now),
+    ]
+    assert sender.codes == [CODE, CODE]
+    assert (one.outcomes(), one.unsent()) == ({"sent": 2}, {"other": "server_unreachable"})
 
 
 def test_each_sender_of_the_day_gets_the_list_that_it_is_given(
@@ -307,7 +323,7 @@ def test_each_sender_of_the_day_gets_the_list_that_it_is_given(
     shared: RefusedLogin = []
     given = _settings()
     composition.daily_start(given, create_engine(given.parsed_database_url()), refused=shared)
-    assert len(seen) == len(Stage) and all(one is shared for one in seen)
+    assert len(seen) == len(composition.SUBJECTS) and all(one is shared for one in seen)
 
 
 @pytest.mark.parametrize("exchange", [False, True])
@@ -317,8 +333,67 @@ def test_the_daily_wakes_are_counted_only_with_the_exchange(
     given = _settings().model_copy(update={"research_exchange_enabled": exchange})
     monkeypatch.setattr(composition, "ingest_workspace_stores", lambda *_, **__: None)
     made = composition.daily_start(given, create_engine(given.parsed_database_url()))
-    kind = composition._Counted if exchange else WakeDesk
-    assert {type(one) for one in made._senders.values()} == {kind}
+    assert {(name, one.role, one.count is not None) for name, one in made._senders.items()} == {
+        (role, role, exchange) for role in composition.SUBJECTS
+    }
+
+
+def test_a_refused_login_is_tried_once_more_on_each_day() -> None:
+    """A refusal in passing, met the evening before, does not cost the morning."""
+    refused = [(1, 2, 3)]
+    anew = composition._OnceMore(refused)
+    anew(datetime(2027, 2, 9, 8, 6, tzinfo=UTC))
+    assert refused == []
+    refused.append((1, 2, 3))
+    anew(datetime(2027, 2, 9, 9, 50, tzinfo=UTC))
+    assert refused == [(1, 2, 3)]
+    anew(datetime(2027, 2, 10, 8, 6, tzinfo=UTC))
+    assert refused == []
+
+
+def test_the_eight_senders_log_in_one_after_the_other() -> None:
+    inside, most = [], []
+
+    class Slow:
+        def emit(self, nonce: str, *subject: str) -> None:
+            inside.append(nonce)
+            most.append(len(inside))
+            sleep(0.02)
+            inside.pop()
+
+    turn = threading.Lock()
+    desks = [WakeDesk(composition._InTurn(Slow(), turn), timedelta(minutes=5)) for _ in range(6)]
+    for desk in desks:
+        desk.emit(CODE)
+    for desk in desks:
+        finished(desk)
+    assert most == [1] * 6
+
+
+def test_the_preparation_hears_when_the_researchers_are_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps import worker
+
+    given: list[PrepPorts] = []
+    free = [False]
+
+    class Start(_Start):
+        def research_done(self) -> bool:
+            return free[0]
+
+    def preparation(*args: object) -> list[object]:
+        assert isinstance(args[3], PrepPorts)
+        given.append(args[3])
+        return []
+
+    monkeypatch.setattr(worker, "prep_notebook_steps", preparation)
+    started = Start(DailyStartRun("idle"))
+    monkeypatch.setattr(worker, "daily_start", lambda *_, **__: started)
+    assert plane._run(monkeypatch, _ON, plane._Service())[0] == 0
+    assert not given[0].daily_done()
+    free[0] = True
+    assert given[0].daily_done()
 
 
 @pytest.mark.parametrize(

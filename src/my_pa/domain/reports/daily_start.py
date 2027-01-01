@@ -436,7 +436,7 @@ class Stage(StrEnum):
 
 
 def roles_of(stage: Stage) -> tuple[str, ...]:
-    """The tasks that a stage's one message starts."""
+    """The tasks of a stage. Each has a message of its own, all with the stage's one code."""
     return tuple(LANES) if stage is Stage.RESEARCH else (stage.value,)
 
 
@@ -472,6 +472,10 @@ def stage_ready(
     return now >= max(due, asked + (due - start.times.cutoff))
 
 
+#: Every task that the day wakes, each once.
+ROLES: Final = tuple(role for stage in Stage for role in roles_of(stage))
+
+
 def wake_name(stage: Stage) -> str:
     return f"WAKES/{stage.value}.json"
 
@@ -479,6 +483,11 @@ def wake_name(stage: Stage) -> str:
 def taken_name(role: str) -> str:
     """Written create-only by a task as its first act: the second of two runs stops there."""
     return f"WAKES/{role}.TAKEN.json"
+
+
+def sent_name(role: str, number: int) -> str:
+    """That the role's first or second message went out, or may have."""
+    return f"WAKES/{role}.SENT-{number}.json"
 
 
 @dataclass(frozen=True, slots=True)

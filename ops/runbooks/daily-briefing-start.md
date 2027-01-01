@@ -152,17 +152,38 @@ a folder, and never save the record at another place.
 | `BRIEFING` | the notebook's producer | `SYNTHESIS_RECEIPT.json` is there |
 
 Files in `DAYS/<day>/`, all create-only: `START.json`; `WAKES/<STAGE>.json` (the code, the cutoff,
-lanes that are missing); `WAKES/<STAGE>.SENT-1.json`; `SENT-2` after a repeat. There is no table.
+lanes that are missing); `WAKES/<ROLE>.SENT-1.json`; `SENT-2` after a repeat. There is no table.
 
-The message has the subject `MYPA-BRIEFING-<STAGE>` and the code, nothing else. It grants
-nothing. One that certainly did not go out is tried again every 5 minutes. One that may have gone out
-counts as sent (`result` in `SENT-1` says so). If a task has not begun 10 minutes after it, the
-message is repeated once, with the same code. When all of its tasks have begun, no stage is called. A refused login stops the messages of all three stages until
-the password file is another one: one wrong password is one wrong login.
+**One message for each task.** The six researchers and the synthesizer also work for Meetings, and
+each task's mail filter waits for one subject (`prep-notebooks.md`, section 7b). So the day uses the same:
+
+| Task | Subject |
+| --- | --- |
+| The six researchers | `MYPA-RESEARCH-DOCUMENTS`, `-CORRESPONDENCE`, `-MEETINGS`, `-CONTROLS`, `-KNOWLEDGE`, `-ENTITIES` |
+| The synthesis | `MYPA-SYNTHESIS` |
+| The notebook's producer | `MYPA-BRIEFING` |
+
+A message holds its stage's code and nothing else. It grants nothing. One that certainly did not go out is
+tried again every 5 minutes. One that may have gone out counts as sent (`result` in `SENT-1` says so). If
+a task has not begun 10 minutes after its message, that task alone gets it once more, with the same
+code. What becomes of one message holds up no other. The lanes' 40 minutes run from the first one that
+went out.
+
+The messages go out one after the other. A refused login stops them all until the password file is
+another one: one wrong password is one wrong login. The list of refused logins is shared with the
+preparation; on each day the start tries once more, so that a refusal in passing, met the evening
+before, does not cost the morning.
+
+While the exchange of `prep-notebooks.md` is on, each message counts there as one run of the hour. A
+day without repeats is 8 runs, one with all of them 16. The researchers are free for Meetings again when
+`SYNTHESIS_RECEIPT.json` is there, at the latest at 6:45.
 
 ## 3. What each task must do first
 
-1. Read `DAYS/<today>/WAKES/<STAGE>.json`. No file, or another code than in the message: stop.
+1. Read `DAYS/<today>/WAKES/<STAGE>.json` and compare its `code` with the one in the message. Equal: the
+   message is for the daily briefing; go on here. No file, or another code: it is not. A researcher and the
+   synthesizer then look for an open request for a Meeting (`prep-notebooks.md`, section 7b); the
+   notebook's producer stops.
 2. Create `DAYS/<today>/WAKES/<ROLE>.TAKEN.json` without replacing. It exists already: stop.
    `ROLE` is the lane's name, `SYNTHESIS` or `BRIEFING`.
 3. Use `cutoff_at` from `START.json` wherever 2:45 a.m. stood. The kit's `qualify`, `plan`,
@@ -243,8 +264,8 @@ The plane logs `daily_start.run` when something happened: `started`, `offered`, 
    4:00 a.m. on some nights. It writes and sends nothing. Compare what it says with what arrived.
    The 10 minutes and the hour for an upload are assumptions until then. Look at `noted` as well: a
    queue that nobody works through, or an attachment folder at another place, shows only there.
-4. Show in a live test that one message starts all six research tasks. Only one task has been
-   started this way so far, and that message was in the spam folder.
+4. Show in a live test that each of the eight messages starts its task, and no other
+   (`prep_notebooks wake-test --role ROLE`). No such start has been proven yet.
 5. Change the tasks from their times to the messages, on one day. Never both: a task started by
    its clock knows no code.
 
@@ -256,8 +277,7 @@ Known limits, to be closed later:
   code. The tasks' `TAKEN` files catch it.
 - A message can wait up to 5 minutes for the mail server, and so leave a little after the end.
 - The end moves with `MY_PA_DAILY_START_LATEST`: 5:00 gives 7:45.
-- The preparation and the briefing share the account and not the list of refused logins; a restart
-  forgets it as well.
+- A restart forgets the refused logins.
 - Jobs that failed are not mentioned, only those that wait or run.
 - After a restart the poll counts every file that is too large again, also an old one. The day after
   a deploy is then not confirmed while such a file lies in a watched folder: move it away.

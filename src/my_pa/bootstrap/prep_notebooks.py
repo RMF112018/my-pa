@@ -17,6 +17,8 @@ operator, what is held and who has not been told; `wake-test` sends one wake ema
 | Notice sink | the inbox in PostgreSQL (`prep_watch`) | received there; nothing leaves My PA |
 | Wake | an email (`prep_wake_mail`), off by default | without it nobody is woken |
 | Research (controller, reader, book, queue) | none | there is no worker and no hand-over |
+| Exchange with the roles outside | `research_exchange`, off by default | needs a prep worker |
+| Requests and My PA's own reader | none (`RoleLogins`) | others write them, or nobody |
 
 `stored_research` makes the research ports from the stores of migration `f0b7d24c8e16`. The
 worker of the product does not call it: that takes a separate decision, logins of their own for
@@ -34,18 +36,20 @@ so that what is tested is this composition and not a copy of it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import secrets
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func, select
 
+from my_pa.application.meeting_context import MeetingContextReads, MeetingContextRequest
 from my_pa.application.meeting_notebook_delivery import NotebookPdfPort
 from my_pa.application.meeting_notebook_editions import (
     CreateOnlyProvider,
@@ -57,6 +61,7 @@ from my_pa.application.meeting_notebook_editions import (
     WorkspaceCopies,
     read_status,
 )
+from my_pa.application.meeting_research_exchange import MeetingResearch
 from my_pa.application.notebook_notices import NotebookNotices, NoticeSink
 from my_pa.application.prep_dispatch import (
     AlertCode,
@@ -84,8 +89,18 @@ from my_pa.application.prep_notebook_link import (
 from my_pa.application.prep_service import PrepWorker, ResearchQueue, WorkerRuns
 from my_pa.application.prep_wake import WakeDesk
 from my_pa.application.prep_write import prep_writer
+from my_pa.application.reading_list import Correspondence, ReadingList
 from my_pa.application.research_admission import Authority
+from my_pa.application.research_cleaning import Cleaned, ResearchCleaner
+from my_pa.application.research_exchange import (
+    ExchangeFolder,
+    ExchangeTick,
+    ResearchExchange,
+    RoleSender,
+)
+from my_pa.application.research_request import RequestWriter
 from my_pa.application.research_stores import StoredBook, StoredReader
+from my_pa.application.source_reader import Record, SourceReader
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work, ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.meeting_notebooks import notebook_pdf
@@ -94,8 +109,16 @@ from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.notebook_binding import LayoutIdentity
 from my_pa.domain.meeting.notebook_edition import EditionPolicy, Occurrence
+from my_pa.domain.meeting.prep_alert import AlertKind, ServiceAlert
 from my_pa.domain.meeting.prep_dispatch import PrepDispatchPolicy, PrepJob, WakeNotSentError
 from my_pa.domain.meeting.prep_roster import Ownership
+from my_pa.domain.meeting.research_exchange import (
+    SUBJECTS,
+    ExchangePolicy,
+    FolderError,
+    Role,
+    suggest,
+)
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key
 from my_pa.infrastructure.meeting_notebooks.edition_rmapi import EditionRmapi
@@ -112,30 +135,43 @@ from my_pa.infrastructure.persistence.prep_dispatch import (
 from my_pa.infrastructure.persistence.prep_service import (
     SqlResearchBook,
     SqlResearchRecords,
+    SqlResearchReturns,
     SqlWorkerRuns,
     role_faults,
+    store_record,
 )
 from my_pa.infrastructure.persistence.prep_sources import SqlNativePrep, SqlOpenItemRegister
 from my_pa.infrastructure.persistence.prep_watch import (
+    SqlAlertStore,
     SqlEnrollments,
     SqlHeartbeats,
     SqlNoticeInbox,
     SqlUploadAttempts,
 )
 from my_pa.infrastructure.persistence.prep_writes import SqlPrepCommitLock, SqlPrepReceipts
+from my_pa.infrastructure.persistence.reading_sources import SqlReadingSources
+from my_pa.infrastructure.persistence.research_cleaning import SqlResearchCleaning
+from my_pa.infrastructure.persistence.research_exchange import SqlResearchExchange
 from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT, RefusedLogin, SmtpWakeEmitter
+from my_pa.infrastructure.research_exchange_folder import WorkspaceExchange
 
 __all__ = [
     "NOTEBOOK_NOTICES_LOCK_KEY",
     "PREP_DISPATCH_LOCK_KEY",
     "PREP_WORKER_LOCK_KEY",
+    "RESEARCH_CLEANING_LOCK_KEY",
+    "RESEARCH_CLEANING_SECONDS",
+    "RESEARCH_EXCHANGE_LOCK_KEY",
     "PrepNotebooks",
     "PrepPorts",
     "ResearchNotSeparateError",
     "ResearchPorts",
+    "RoleLogins",
+    "clean_research",
     "compose_prep_notebooks",
     "dispatch_counts",
     "edition_counts",
+    "exchange_counts",
     "main",
     "stored_research",
 ]
@@ -144,13 +180,31 @@ __all__ = [
 PREP_DISPATCH_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-dispatch")
 #: Of the prep workers' step. Their claims exclude each other without it, too.
 PREP_WORKER_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-worker")
+#: Of the exchange with the researchers outside.
+RESEARCH_EXCHANGE_LOCK_KEY: Final = advisory_lock_key(b"my-pa-research-exchange")
 #: Of the step that tells what is held. It uses no credential of the cloud.
 NOTEBOOK_NOTICES_LOCK_KEY: Final = advisory_lock_key(b"my-pa-notebook-notices")
+#: Of the step that erases what research leaves behind.
+RESEARCH_CLEANING_LOCK_KEY: Final = advisory_lock_key(b"my-pa-research-cleaning")
+RESEARCH_CLEANING_SECONDS: Final = 900
 _AHEAD: Final = timedelta(hours=16)
 _BEHIND: Final = timedelta(minutes=15)
 _PAGE: Final = 200
+_WEEK: Final = timedelta(days=7)
 
 type Log = Callable[[Mapping[str, object]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class RoleLogins:
+    """MPI-DDEP 08: the controller's and the reader's own connections. With both, My PA writes
+    each request itself and reads each source itself. The login of the plane is neither."""
+
+    controller: Engine
+    reader: Engine
+    #: Whether this whole database is invented. `False`: no request is written
+    #: (`research_request`), until the owner has decided what real research needs.
+    synthetic: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +223,8 @@ class ResearchPorts:
     #: What the prep worker works through. Without both there is a hand-over, and no worker.
     runs: WorkerRuns | None = None
     queue: ResearchQueue | None = None
+    #: `None`: others write the requests and read the sources, as before.
+    roles: RoleLogins | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,8 +245,16 @@ class PrepPorts:
     monotonic: Callable[[], float] = time.monotonic
     token: Callable[[], str] = lambda: secrets.token_urlsafe(32)
     policy: PrepDispatchPolicy | None = None
+    #: Who wakes the roles outside, and the request folders. `None`: the email and the workspace.
+    role_sender: RoleSender | None = None
+    exchange_folder: ExchangeFolder | None = None
+    #: Whether today's daily briefing has its research. Nothing tells that yet, so the Meetings
+    #: wait until the end of its hours (`ExchangePolicy.daily_until`).
+    daily_done: Callable[[], bool] = lambda: False
     #: The name of the prep workers of this process. A second process takes another.
     worker: str = "cycles"
+    #: Shared with the daily start, which uses the same account: a refused login stops both.
+    refused: RefusedLogin = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +275,29 @@ class PrepNotebooks:
     workers: tuple[PrepWorker, ...] = ()
     #: What sends the wakes. `None`: nothing does, or a test gave its own.
     desk: WakeDesk | None = None
+    #: The exchange with the researchers outside, and what gives it the workers' requests.
+    exchange: ResearchExchange | None = None
+    research: MeetingResearch | None = None
+    #: What writes the requests. `None`: somebody else does.
+    writer: RequestWriter | None = None
+    alerts: SqlAlertStore | None = None
+
+    def run_exchange(self) -> ExchangeTick | None:
+        """New requests go out, wakes are laid, and what came back goes to its worker. The next
+        requests are written last, so that a fault there stops nothing that is under way."""
+        if self.exchange is None or self.research is None:
+            return None
+        self.research.ask_open(self.exchange, self.clock())
+        tick = self.exchange.run()
+        did = dict(tick.did)
+        if read := self.research.finish(self.workers, self.exchange.store.ended):
+            did["read_to_the_end"] = read
+        if self.writer is not None:
+            did |= {f"request:{word}": n for word, n in self.writer.write().items()}
+        if self.alerts is not None:
+            for alert in research_alerts(tick):
+                self.alerts.raise_alert(alert, self.clock())
+        return replace(tick, did=did)
 
     def look_again(self) -> None:
         """Before each turn: a check can end, and be made again, while the process runs."""
@@ -259,7 +346,12 @@ def compose_prep_notebooks(
 
     enrolled = owned()
     policy = ports.policy or PrepDispatchPolicy()
-    desk = None if ports.wake is not None else _wake_desk(settings, policy, log)
+    # With the exchange the roles are woken when there is a request, and not at an offer.
+    desk = (
+        None
+        if ports.wake is not None or settings.research_exchange_enabled
+        else _wake_desk(settings, policy.offer_ttl, log, ports.refused)
+    )
     receipts = SqlPrepReceipts(engine, principal_id)
     units = ingest_unit_of_work(engine)
     writer = prep_writer(units, principal_id, SqlNativePrep(engine, principal_id))
@@ -354,6 +446,15 @@ def compose_prep_notebooks(
                 )
                 for n in range(1, slots + 1)
             )
+    exchange, research, writer_of_requests = None, None, None
+    if settings.research_exchange_enabled:
+        made = _exchange(settings, engine, principal_id, ports, workers, log)
+        if made is not None:
+            exchange, research, desk = made
+            assert handover is not None and ports.research is not None  # noqa: S101 - it has workers
+            writer_of_requests = _request_writer(
+                settings, engine, principal_id, ports, ledger, handover, workers, policy
+            )
     beat = SqlHeartbeats(engine, principal_id).beat
     return PrepNotebooks(
         dispatch,
@@ -367,6 +468,148 @@ def compose_prep_notebooks(
         owned,
         workers,
         desk,
+        exchange,
+        research,
+        writer_of_requests,
+        SqlAlertStore(engine, principal_id),
+    )
+
+
+def _exchange(
+    settings: Settings,
+    engine: Engine,
+    principal_id: str,
+    ports: PrepPorts,
+    workers: Sequence[PrepWorker],
+    log: Log,
+) -> tuple[ResearchExchange, MeetingResearch, WakeDesk | None] | None:
+    """`None`: nobody asks for research, or nobody can be woken. Either is said once."""
+    side = ports.research
+    if side is None or side.runs is None or not workers:
+        log({"event": "research_exchange.disabled", "reason": "no_prep_worker"})
+        return None
+    policy = ExchangePolicy()
+    desk = None
+    sender = ports.role_sender
+    if sender is None:
+        sender = desk = _wake_desk(settings, policy.answer, log, ports.refused)
+    if sender is None:
+        return None  # `_wake_desk` said why
+    research = MeetingResearch(
+        workers=[one.name for one in workers],
+        runs=side.runs,
+        returns=SqlResearchReturns(engine, principal_id),
+        kept_reads=side.authority.kept_reads,
+        reader=None
+        if side.roles is None
+        else _source_reader(side.roles, principal_id, ports.clock),
+        queue=side.queue,
+    )
+    exchange = ResearchExchange(
+        store=SqlResearchExchange(engine, principal_id),
+        folder=ports.exchange_folder or _exchange_folder(settings, engine),
+        sender=sender,
+        deliver=research.deliver,
+        clock=ports.clock,
+        token=ports.token,
+        policy=policy,
+        daily_done=ports.daily_done,
+        wanted=research.wanted,
+    )
+    return exchange, research, desk
+
+
+def _request_writer(
+    settings: Settings,
+    engine: Engine,
+    principal_id: str,
+    ports: PrepPorts,
+    jobs: SqlPrepJobLedger,
+    handover: PrepHandover,
+    workers: Sequence[PrepWorker],
+    policy: PrepDispatchPolicy,
+) -> RequestWriter | None:
+    side = ports.research
+    if side is None or side.roles is None or side.runs is None or side.queue is None:
+        return None
+    login = side.roles.controller
+    folder = ports.exchange_folder or _exchange_folder(settings, engine)
+    context = MeetingContextReads(
+        unit_of_work=ingest_unit_of_work(login),
+        clock=ports.clock,
+        automated_senders=settings.communications_automated_sender_addresses(),
+    )
+
+    def correspondence(meeting_id: str, most: int) -> Correspondence | None:
+        said = context.read(
+            principal_id, MeetingContextRequest((meeting_id,), per_meeting_limit=most)
+        )
+        if not said.meetings:
+            return None
+        mail, before = said.meetings[0].communications, said.meetings[0].history
+        messages = tuple(one.message_id for one in mail.messages)
+        earlier = () if before is None else tuple(one.meeting_id for one in before.occurrences)
+        return Correspondence(
+            messages,
+            max(0, (mail.matched_total or 0) - len(messages)),
+            earlier,
+            0 if before is None else before.occurrences_total - len(earlier),
+        )
+
+    def suggestions(request_id: str) -> Sequence[bytes]:
+        try:
+            there = folder.files(request_id)
+        except FolderError:
+            return ()
+        found = []
+        for name in (suggest(role) for role in Role if role is not Role.SYNTHESIS):
+            if name in there:
+                with contextlib.suppress(FolderError):
+                    found.append(folder.read(request_id, name))
+        return found
+
+    def store(name: str, body: bytes, request_id: str) -> None:
+        with login.begin() as link:
+            store_record(link, principal_id, "request", name, body, request_id)
+
+    return RequestWriter(
+        workers=[one.name for one in workers],
+        runs=side.runs,
+        jobs=jobs,
+        stored=side.queue.request,
+        reading=ReadingList(
+            sources=SqlReadingSources(login, principal_id),
+            register=SqlOpenItemRegister(login, principal_id),
+            correspondence=correspondence,
+            suggestions=suggestions,
+        ),
+        folder=folder,
+        store=store,
+        prior=handover.prior_of,
+        clock=ports.clock,
+        policy=policy,
+        synthetic=side.roles.synthetic,
+    )
+
+
+def _source_reader(
+    roles: RoleLogins, principal_id: str, clock: Callable[[], datetime]
+) -> SourceReader:
+    login = roles.reader
+    with login.connect() as link:
+        name = str(link.scalar(select(func.session_user())))
+
+    def store(request_id: str, records: Sequence[Record]) -> None:
+        with login.begin() as link:
+            for kind, called, body in records:
+                store_record(link, principal_id, kind, called, body, request_id)
+
+    return SourceReader(
+        name=name,
+        sources=SqlReadingSources(login, principal_id),
+        register=SqlOpenItemRegister(login, principal_id),
+        store=store,
+        clock=clock,
     )
 
 
@@ -388,8 +631,11 @@ class ResearchNotSeparateError(Exception):
         super().__init__(", ".join(self.reasons))
 
 
-def stored_research(engine: Engine, principal_id: str) -> ResearchPorts:
-    """The research side over its stored records, for a login that is a worker and no more."""
+def stored_research(
+    engine: Engine, principal_id: str, roles: RoleLogins | None = None
+) -> ResearchPorts:
+    """The research side over its stored records, for a login that is a worker and no more.
+    `roles`: My PA is the controller and the reader, too, each under its own login."""
     if reasons := role_faults(engine, principal_id):
         raise ResearchNotSeparateError(reasons)
     records, runs = SqlResearchRecords(engine, principal_id), SqlWorkerRuns(engine, principal_id)
@@ -400,6 +646,7 @@ def stored_research(engine: Engine, principal_id: str) -> ResearchPorts:
         roster_receipts=lambda job: runs.roster_receipts(job.job_id, job.attempt),
         runs=runs,
         queue=records,
+        roles=roles,
     )
 
 
@@ -410,6 +657,7 @@ def _pinned(settings: Settings) -> LayoutIdentity | None:
 
 
 def _nas(settings: Settings, engine: Engine) -> WorkspaceCopies:
+    """The notebooks' files workspace. Its lock keeps a write there apart from others."""
     workspace = settings.meeting_notebooks_workspace_id
     files = ingest_workspace_stores(settings, engine, eager=True)(workspace)
     unit_of_work = ingest_unit_of_work(engine)
@@ -433,24 +681,61 @@ def wake_mail(
     return SmtpWakeEmitter(given, subject=subject, refused=[] if refused is None else refused)
 
 
-def _wake_desk(settings: Settings, policy: PrepDispatchPolicy, log: Log) -> WakeDesk | None:
+def clean_research(
+    settings: Settings, engine: Engine, principal_id: str, ports: PrepPorts
+) -> Cleaned:
+    """One turn of `application.research_cleaning`, which needs nothing of the preparation but the
+    folder. It is composed anew each time, so that a fault of this is told like any other.
+
+    What is still there that should be gone is an alert: each reason once a day."""
+    now = ports.clock()
+    try:
+        folder = ports.exchange_folder
+        cleaned = ResearchCleaner(
+            SqlResearchCleaning(engine, principal_id),
+            folder if isinstance(folder, WorkspaceExchange) else _exchange_folder(settings, engine),
+            ports.clock,
+        ).run()
+    except Exception:
+        cleaned = Cleaned({}, {"step:failed": ()})
+    alerts = SqlAlertStore(engine, principal_id)
+    for why, names in cleaned.kept.items():
+        said = {"reason": why, "requests": len(names), "request_ids": list(names[:5])}
+        alerts.raise_alert(
+            ServiceAlert(AlertKind.RESEARCH_KEPT, of=f"{why}:{now:%Y-%m-%d}", said=said), now
+        )
+    return cleaned
+
+
+def _exchange_folder(settings: Settings, engine: Engine) -> WorkspaceExchange:
+    files = ingest_workspace_stores(settings, engine, eager=True)(
+        settings.meeting_notebooks_workspace_id
+    )
+    return WorkspaceExchange(
+        files, _nas(settings, engine).create, settings.research_exchange_folder
+    )
+
+
+def _wake_desk(
+    settings: Settings, ttl: timedelta, log: Log, refused: RefusedLogin
+) -> WakeDesk | None:
     if not settings.prep_wake_enabled:
         return None
     try:
-        return WakeDesk(wake_mail(settings), policy.offer_ttl)
+        return WakeDesk(wake_mail(settings, refused=refused), ttl)
     except ValueError:
         # The jobs are offered all the same, and the watchdog says that nobody answers.
         log({"event": "prep_wake.disabled", "reason": "account_refused"})
         return None
 
 
-def _wake_test(settings: Settings) -> int:
+def _wake_test(settings: Settings, *subject: str) -> int:
     """One wake without a job, for an operator. Its word is on no offer, so it grants nothing."""
     word = secrets.token_urlsafe(32)
     try:
         if not settings.prep_wake_enabled:
             raise WakeNotSentError("switched_off")
-        wake_mail(settings).emit(word)
+        wake_mail(settings).emit(word, *subject)
     except WakeNotSentError as error:
         # `null`: it may have gone out all the same, and the mailbox tells.
         said = {"sent": None, "word": word} if error.maybe_sent else {"sent": False}
@@ -504,6 +789,34 @@ def dispatch_counts(report: TickReport) -> dict[str, object]:
     }
 
 
+def research_alerts(tick: ExchangeTick) -> list[ServiceAlert]:
+    """Each fact once, however many turns see it. A request's id says nothing of its Meeting."""
+    found = [
+        ServiceAlert(AlertKind.RESEARCH_ENDED, of=f"{name}:{end}",
+                     said={"request_id": name, "reason": end})
+        for name, end in tick.ended
+    ]  # fmt: skip
+    for act in tick.alerts:
+        role = "" if act.role is None else act.role.value
+        found.append(
+            ServiceAlert(
+                AlertKind.RESEARCH_SILENT,
+                of=f"{act.request_id}:{role}:{act.attempt}:{act.reason}",
+                said={"request_id": act.request_id, "role": role, "reason": act.reason},
+            )
+        )
+    return found
+
+
+def exchange_counts(tick: ExchangeTick) -> dict[str, object]:
+    """Counts and closed codes: no request, Meeting or person. A role is not a person."""
+    alerts: dict[str, int] = {}
+    for act in tick.alerts:
+        name = f"{act.reason}:{act.role}"
+        alerts[name] = alerts.get(name, 0) + 1
+    return {"open": tick.open, "did": dict(tick.did), "held": tick.held, "alerts": alerts}
+
+
 def edition_counts(tick: EditionTick) -> dict[str, object]:
     alerts: dict[str, int] = {}
     for word, _ in tick.alerts:
@@ -527,14 +840,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="prep_notebooks", description=(__doc__ or "").split("\n")[0]
     )
     parser.add_argument("command", choices=("status", "wake-test", "wake-again"))
-    command = parser.parse_args(argv).command
+    parser.add_argument(
+        "--role", choices=[role.value for role in Role], help="wake-test: with this role's subject"
+    )
+    given = parser.parse_args(argv)
+    command = given.command
+    if given.role is not None and command != "wake-test":
+        parser.error("--role goes with wake-test")
     try:
         settings = load_settings()
     except SettingsError:
         print(json.dumps({"refused": "settings"}), flush=True)
         return 1
     if command == "wake-test":
-        return _wake_test(settings)
+        return _wake_test(settings, *([] if given.role is None else [SUBJECTS[Role(given.role)]]))
     principal, now = local_principal().principal_id, utc_now()
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     if command == "wake-again":
@@ -553,6 +872,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ledger = SqlPrepJobLedger(engine, principal, Provenance.DISPATCH)
         counts = SqlNoticeStore(engine, principal).counts()
         research = role_faults(engine, principal)
+        exchange = SqlResearchExchange(engine, principal).seen(now - _WEEK)
         checks = SqlEnrollments(engine, principal).last()
         unseen = len(SqlNoticeInbox(engine, principal).unseen())
         meetings: list[Mapping[str, object]] = []
@@ -576,10 +896,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     document = {
         "dispatch_enabled": settings.prep_dispatch_enabled,
         "wake_enabled": settings.prep_wake_enabled,
+        "exchange_enabled": settings.research_exchange_enabled,
         "editions_enabled": settings.notebook_editions_enabled,
         "enrolled_series": len(settings.prep_enrolled_series()),
         # Why this login could not be the worker's. The product composes no research side at all.
         "research": {"composed": False, "missing": research},
+        # Of the last seven days: how requests ended, and why wakes did not go out.
+        "exchange": exchange,
         "enrollment": {
             key: {"passed": one.passed, "reasons": one.reasons, "checked_at": one.checked_at}
             for key, one in checks.items()

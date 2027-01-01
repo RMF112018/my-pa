@@ -16731,6 +16731,77 @@ research_records = Table(
 )
 
 #: MPI-DDEP 07: when each part of the prep service last ended a turn without an error.
+research_exchanges = Table(
+    "research_exchanges",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("request_id", Text, nullable=False),
+    Column("pipeline", Text, nullable=False),
+    Column("roles", ARRAY(Text), nullable=False),
+    Column("job_id", Text),
+    Column("job_attempt", Integer),
+    Column("body", LargeBinary, nullable=False),
+    Column("opened_at", DateTime(timezone=True), nullable=False),
+    Column("lanes_due", DateTime(timezone=True), nullable=False),
+    Column("synthesis_due", DateTime(timezone=True), nullable=False),
+    Column("closed_at", DateTime(timezone=True)),
+    Column("outcome", Text),
+    PrimaryKeyConstraint("principal_id", "request_id", name="research_exchanges_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "request_id ~ '^[A-Za-z0-9_-]{8,80}$'", name="a_research_exchange_id_names_a_folder"
+    ),
+    CheckConstraint(
+        "pipeline IN ('MPI-DDEP', 'SCI-EB')", name="a_research_exchange_pipeline_is_known"
+    ),
+    CheckConstraint(
+        "cardinality(roles) BETWEEN 1 AND 6 AND roles <@ ARRAY['DOCUMENTS', 'CORRESPONDENCE',"
+        " 'MEETINGS', 'PROJECT_CONTROLS', 'KNOWLEDGE_CAPTURE', 'ENTITY_RELATIONSHIP']",
+        name="a_research_exchange_asks_for_researchers",
+    ),
+    CheckConstraint(
+        "(job_id IS NULL) = (job_attempt IS NULL)", name="a_research_exchange_names_its_attempt"
+    ),
+    CheckConstraint(
+        "opened_at < lanes_due AND lanes_due < synthesis_due",
+        name="a_research_exchange_keeps_the_order_of_its_times",
+    ),
+    CheckConstraint(
+        "(closed_at IS NULL) = (outcome IS NULL)", name="a_research_exchange_is_closed_with_a_word"
+    ),
+    UniqueConstraint(
+        "principal_id", "job_id", "job_attempt", name="one_research_exchange_per_attempt"
+    ),
+)
+
+research_exchange_wakes = Table(
+    "research_exchange_wakes",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("nonce", Text, nullable=False),
+    Column("request_id", Text, nullable=False),
+    Column("role", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("laid_at", DateTime(timezone=True), nullable=False),
+    Column("not_sent", Text),
+    PrimaryKeyConstraint("principal_id", "nonce", name="research_exchange_wakes_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "role IN ('DOCUMENTS', 'CORRESPONDENCE', 'MEETINGS', 'PROJECT_CONTROLS',"
+        " 'KNOWLEDGE_CAPTURE', 'ENTITY_RELATIONSHIP', 'SYNTHESIS', 'BRIEFING')",
+        name="a_research_wake_is_for_a_known_role",
+    ),
+    CheckConstraint("attempt BETWEEN 1 AND 2", name="a_research_wake_is_for_a_known_attempt"),
+    ForeignKeyConstraint(
+        ["principal_id", "request_id"],
+        [f"{SCHEMA}.research_exchanges.principal_id", f"{SCHEMA}.research_exchanges.request_id"],
+        ondelete="RESTRICT",
+        name="a_research_wake_is_for_a_request",
+    ),
+    Index("research_exchange_wakes_by_time", "principal_id", "laid_at"),
+    Index("research_exchange_wakes_by_request", "principal_id", "request_id"),
+)
+
 prep_service_heartbeats = Table(
     "prep_service_heartbeats",
     METADATA,

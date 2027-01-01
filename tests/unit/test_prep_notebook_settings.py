@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from my_pa.bootstrap.prep_notebooks import _provider
+from my_pa.bootstrap.prep_watch import _parts
 from my_pa.bootstrap.settings import Settings
 from my_pa.domain.meeting.prep_roster import Disposition, EligibilityRules
 from my_pa.infrastructure.database.engine import create_database_engine
@@ -45,6 +46,44 @@ def test_t01_a_switch_that_lacks_something_refuses_the_settings(
         service_settings(URL, tmp_path, FERN, **missing)
     named = next(iter(missing)).upper()
     assert named in str(refused.value) or "MY_PA_PREP_ENROLLED_SERIES_IDS" in str(refused.value)
+
+
+EXCHANGE: dict[str, object] = {
+    "research_exchange_enabled": True, "research_exchange_folder": "Synthetic/Exchange",
+    "prep_wake_enabled": True, "prep_wake_host": "mail.invalid",
+    "prep_wake_sender": "sender@mail.invalid", "prep_wake_recipient": "recipient@mail.invalid",
+    "prep_wake_password_file": "/nonexistent/synthetic-password",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"prep_wake_enabled": False},
+        {"research_exchange_folder": ""},
+        {"research_exchange_folder": "/absolute"},
+        {"research_exchange_folder": "a/../b"},
+    ],
+)
+def test_the_research_exchange_needs_the_wake_email_and_a_folder(
+    tmp_path: Path, missing: dict[str, object]
+) -> None:
+    assert not service_settings(URL, tmp_path, FERN).research_exchange_enabled
+    assert service_settings(URL, tmp_path, FERN, **EXCHANGE).research_exchange_enabled
+    with pytest.raises(ValidationError, match=next(iter(missing)).upper()):
+        service_settings(URL, tmp_path, FERN, **{**EXCHANGE, **missing})
+
+
+def test_the_folder_of_the_exchange_stands_without_the_switch(tmp_path: Path) -> None:
+    """Switched off, what is in it is still erased in time; a wrong one is refused all the same."""
+    name = "research_exchange_folder"
+    kept = service_settings(URL, tmp_path, FERN, **{name: "Synthetic/Exchange"})
+    assert (kept.research_exchange_enabled, kept.research_exchange_folder) == (
+        False,
+        "Synthetic/Exchange",
+    )
+    with pytest.raises(ValidationError, match=name.upper()):
+        service_settings(URL, tmp_path, FERN, **{name: "a/../b"})
 
 
 def test_nothing_is_uploaded_until_the_one_upload_rule_is_set(tmp_path: Path) -> None:
@@ -107,3 +146,12 @@ def test_t09_a_meeting_that_is_not_enrolled_is_counted_and_nothing_else(
     wanted = {Disposition.ELIGIBLE: count, Disposition.NOT_ENROLLED: 3 - count}
     assert report.dispositions == {name: n for name, n in wanted.items() if n}
     assert len({job.meeting_id for job in world.ledger.jobs.values()}) == count
+
+
+def test_the_watchdog_listens_for_the_exchange_when_it_is_on(tmp_path: Path) -> None:
+    for on in (False, True):
+        given = service_settings(
+            URL, tmp_path, FERN, **(EXCHANGE | {"research_exchange_enabled": on})
+        )
+        assert ("research_exchange" in _parts(given, worker=True)) is on
+        assert "research_exchange" not in _parts(given, worker=False)

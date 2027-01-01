@@ -30,8 +30,9 @@ from my_pa.domain.meeting.prep_wake_account import WakeMailAccount
 __all__ = ["WAKE_SUBJECT", "RefusedLogin", "SmtpWakeEmitter", "WakeMailAccount"]
 
 WAKE_SUBJECT: Final = "MYPA-PREP-WAKE"
-_SUBJECT: Final = re.compile(r"MYPA(-[A-Z]{2,20}){1,4}")
 _NONCE: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
+#: A subject says which task is meant, and nothing of what it is to do.
+_SUBJECT: Final = re.compile(r"MYPA(-[A-Z]{2,20}){1,4}")
 _MAX_PASSWORD_BYTES: Final = 1024
 
 type RefusedLogin = list[tuple[int, int, int]]
@@ -59,10 +60,14 @@ class SmtpWakeEmitter:
         if not _SUBJECT.fullmatch(self.subject):
             raise ValueError("the wake mail needs a fixed subject of capitals and hyphens")
 
-    def emit(self, nonce: str) -> None:
+    def emit(self, nonce: str, *subject: str) -> None:
+        """`subject`: the one that a role waits for; without it, the sender's own."""
         if not _NONCE.fullmatch(nonce):
             raise WakeNotSentError("nonce_refused")
-        message = self._message(nonce)
+        said = " ".join(subject) or self.subject
+        if not _SUBJECT.fullmatch(said):
+            raise WakeNotSentError("subject_refused")
+        message = self._message(nonce, said)
         password, which = self._password()
         if which in self.refused:
             raise WakeNotSentError("login_paused")
@@ -120,11 +125,11 @@ class SmtpWakeEmitter:
         else:
             raise WakeNotSentError("login_failed")
 
-    def _message(self, nonce: str) -> EmailMessage:
+    def _message(self, nonce: str, subject: str) -> EmailMessage:
         message = EmailMessage()
         message["From"] = self.account.sender
         message["To"] = self.account.recipient
-        message["Subject"] = self.subject
+        message["Subject"] = subject
         message["Date"] = format_datetime(self.clock())
         message["Message-ID"] = make_msgid(domain=self.account.sender.partition("@")[2])
         message.set_content(f"wake={nonce}\n")

@@ -86,6 +86,8 @@ ChatLLM, ChatGPT, Grok and Claude have this one text in their instructions, word
 | `tsk_` | Task Send the RFI log |
 | `tli_` | Timeline entry Met on site of 07/14/2026 |
 | `mtr_` | Transcript of the meeting OAC meeting at 9:05 AM on 07/14/2026 |
+| a Meeting in the calendar | Invitation to the meeting OAC meeting at 9:05 AM on 07/14/2026 |
+| the open items of a project | the project's list of open items |
 | a file | `File Gate log.pdf, page 4`; its tag is `[file: <address> \| ...]` or `[<drive>/<item> \| ...]` |
 
 `per_` and `org_`, conversations and timeline entries have a format and no lookup yet, and a

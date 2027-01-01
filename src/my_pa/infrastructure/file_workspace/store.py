@@ -1392,6 +1392,18 @@ class FilesystemFileWorkspaceStore(FileWorkspaceStore):
                 trashed_version=_token(trashed),
             )
 
+    def erase(self, path: str, *, expected_version: str | None = None) -> None:
+        gone = parse_path(path)
+        self._sdcr_transition(gone.text)
+        if expected_version is not None:
+            validate_version_token(expected_version)
+        with ExitStack() as stack, _translated():
+            parent, observed = self._existing(stack, gone, "path", expected_version)
+            self._recheck(parent, gone.name, observed, "path")
+            remove = os.rmdir if S_ISDIR(observed.st_mode) else os.unlink
+            remove(gone.name, dir_fd=parent)
+            os.fsync(parent)
+
     def restore(
         self, trash_item_id: str, to_path: str, *, trashed_version: str
     ) -> FileWorkspaceEntry:

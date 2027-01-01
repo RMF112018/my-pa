@@ -252,7 +252,8 @@ def test_the_change_is_what_the_new_passage_says_and_its_id_is_not_its_wording(
     one = two(tmp_path / "a", newer)
     (changed, *rest) = one.items
     assert changed.says.startswith("Gate B opens") and changed.citations
-    assert changed.kind is DeltaKind.GOVERNING and "version 1" in changed.before
+    assert changed.kind is DeltaKind.GOVERNING
+    assert changed.before == "Your notebook rests on an earlier version of this record"
 
     def reworded(given: dict[str, Any]) -> None:
         given["claims"][0].update(assertion="The gate opens on another day.", claim_id="C77")

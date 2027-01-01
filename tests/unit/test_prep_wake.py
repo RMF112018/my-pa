@@ -7,6 +7,7 @@ import json
 import threading
 from dataclasses import replace
 from datetime import datetime, timedelta
+from email import message_from_string
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from my_pa.bootstrap import prep_notebooks
 from my_pa.bootstrap.settings import Settings, SettingsError
 from my_pa.domain.meeting.prep_alert import AlertKind
 from my_pa.domain.meeting.prep_dispatch import JobEvent, JobState, WakeNotSentError
+from my_pa.infrastructure.prep_wake_mail import WAKE_SUBJECT
 from tests.unit.test_prep_dispatch import MINUTE, MONDAY_8, World, meeting
 from tests.unit.test_prep_wake_mail import PASSWORD, FakeMailServer, certificate, server
 
@@ -38,9 +40,11 @@ class Slow:
     def __init__(self) -> None:
         self.go, self.begun = threading.Event(), threading.Event()
         self.sent: list[str] = []
+        self.subjects: list[str] = []
         self.error: Exception | None = None
 
-    def emit(self, nonce: str) -> None:
+    def emit(self, nonce: str, *subject: str) -> None:
+        self.subjects += subject
         self.begun.set()
         assert self.go.wait(20)
         if self.error is not None:
@@ -66,6 +70,16 @@ def test_a_slow_server_holds_up_nobody_and_each_wake_is_sent_once_in_order() -> 
     finished(desk)
     assert slow.sent == ["a", "b", "c"]
     assert (desk.outcomes(), desk.outcomes()) == ({"sent": 3}, {})
+
+
+def test_a_desk_passes_on_whom_a_wake_is_for() -> None:
+    slow = Slow()
+    slow.go.set()
+    desk = WakeDesk(slow, TTL)
+    desk.emit("a", "MYPA-PREP-DOCUMENTS")
+    desk.emit("b")
+    finished(desk)
+    assert (slow.sent, slow.subjects) == (["a", "b"], ["MYPA-PREP-DOCUMENTS"])
 
 
 @pytest.mark.parametrize(
@@ -214,11 +228,14 @@ def test_it_is_off_by_default_and_no_address_is_shown() -> None:
 
 
 def _command(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], **changes: object
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *more: str,
+    **changes: object,
 ) -> tuple[int, dict[str, object]]:
     settings = Settings(database_url=URL, **{**WAKE, **changes})  # type: ignore[arg-type]
     monkeypatch.setattr(prep_notebooks, "load_settings", lambda: settings)
-    code = prep_notebooks.main(["wake-test"])
+    code = prep_notebooks.main(["wake-test", *more])
     said = capsys.readouterr()
     assert "example" not in said.out + said.err and PASSWORD not in said.out + said.err
     return code, json.loads(said.out)
@@ -238,12 +255,16 @@ def test_an_operator_can_send_one_wake_without_a_job(
     code, said = _command(monkeypatch, capsys, **of)
     (text,) = server.mailbox
     assert (code, said["sent"]) == (0, True) and f"wake={said['word']}" in text
+    assert message_from_string(text)["Subject"] == WAKE_SUBJECT
+    code, said = _command(monkeypatch, capsys, "--role", "KNOWLEDGE_CAPTURE", **of)
+    role = message_from_string(server.mailbox[1])
+    assert (code, said["sent"], role["Subject"]) == (0, True, "MYPA-RESEARCH-KNOWLEDGE")
     secret.chmod(0o644)
     refused = _command(monkeypatch, capsys, **of)
     assert refused == (1, {"sent": False, "reason": "password_file_not_private"})
     off = _command(monkeypatch, capsys, **of, prep_wake_enabled=False)
     assert off == (1, {"sent": False, "reason": "switched_off"})
-    assert len(server.mailbox) == 1
+    assert len(server.mailbox) == 2
     # The login is the setting's own when there is one, and else the sender.
     server.said.clear()
     assert _command(monkeypatch, capsys, **of)[0] == 1

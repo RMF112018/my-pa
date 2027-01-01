@@ -6,14 +6,18 @@ Plain values. The rules over them are in `application` (`prep_dispatch`, `joint_
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
+from my_pa.domain.common.citation import OPEN_ITEMS_CITATION
+
 __all__ = [
     "AUTHORITIES",
     "OPEN_ITEMS_SCHEMA",
+    "REGISTER_NAME",
     "NativePrepVersion",
     "OpenItemsError",
     "Passages",
@@ -27,6 +31,11 @@ __all__ = [
 OPEN_ITEMS_SCHEMA: Final = "open-items-v1"
 #: What a lane may say of a source: it rules, a newer one took its place, it was taken back.
 AUTHORITIES: Final = frozenset({"controlling", "superseded", "withdrawn"})
+
+
+#: What every row of the open items is cited as.
+REGISTER_NAME: Final = OPEN_ITEMS_CITATION
+_TURN_TO: Final = re.compile(r"(page|slide|rows?)[: ](\d+(?:-\d+)?)\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +73,16 @@ class SourceReceipt:
     @property
     def key(self) -> str:
         return f"{self.source_id}@{self.version}"
+
+    def cited(self, place: str) -> str:
+        """The source as a reader of the notebook knows it (the owner, 2026-12-31): no id, no
+        version, and of its place only what a person can turn to. "" if it has no name."""
+        if self.lane == "PROJECT_CONTROLS":
+            return REGISTER_NAME
+        if not self.title:
+            return ""
+        at = _TURN_TO.match(place)
+        return f"{self.title}, {at.group(1)} {at.group(2)}" if at else self.title
 
 
 class OpenItemsError(ValueError):

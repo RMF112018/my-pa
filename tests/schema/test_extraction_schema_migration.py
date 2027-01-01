@@ -862,6 +862,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "notebook_upload_attempts",
         }
     ),
+    # MPI-DDEP 08: the exchange with the researchers and the synthesizer outside.
+    "4d9b7e2c6a15": frozenset({"research_exchanges", "research_exchange_wakes"}),
     # WP-NIX-5: the MasterFormat CSI reference catalog (global, operator-loaded).
     "ec898bdc44f6": frozenset({"masterformat_editions", "masterformat_codes"}),
 }

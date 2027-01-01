@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Final, Protocol
@@ -40,13 +40,24 @@ from my_pa.domain.meeting.prep_dispatch import JobState, PrepJob
 from my_pa.domain.meeting.prep_roster import RosterEntry
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
 
-__all__ = ["REQUEST", "PrepWorker", "ResearchQueue", "WorkerRuns", "assignment_sha256"]
+__all__ = [
+    "REQUEST",
+    "PrepWorker",
+    "ResearchQueue",
+    "WorkerRuns",
+    "assignment_sha256",
+    "research_of",
+]
 
 REQUEST: Final = "prep-research-request-v1"
 
 
 class WorkerRuns(Protocol):
     def open_run(self, worker: str) -> WorkerRun | None: ...
+
+    def of_job(self, job_id: str) -> Sequence[WorkerRun]:
+        """One for each attempt, the first one first."""
+        ...
 
     def begin(self, run: WorkerRun) -> bool:
         """`False`: this worker has an open run already."""
@@ -138,6 +149,16 @@ class PrepWorker:
         plan, descriptors = _request_of(run.request.encode(), job, run)
         asked = self.handover.assign(job, plan, descriptors)
         return self.handover.to_read(job, asked, read_return(returned, plan))
+
+    def give_up(self, outcome: str) -> None:
+        """Nothing can be made of its research, or it is not asked for once more. The run ends
+        now, so that the next Meeting does not wait until the claim has run out."""
+        run = self.runs.open_run(self.name)
+        if run is not None and run.stage in (
+            WorkerStage.WANTING_REQUEST, WorkerStage.RESEARCHING
+        ):  # fmt: skip
+            _, keeper = self._mine(run)
+            self._end(run, outcome, keeper)
 
     # ---- the stages --------------------------------------------------------------------
 
@@ -260,6 +281,13 @@ def _roster_receipt(job: PrepJob, entry: RosterEntry) -> str:
          "entry": asdict(entry)},
         sort_keys=True, ensure_ascii=False, default=str,
     )  # fmt: skip
+
+
+def research_of(run: WorkerRun) -> Plan | None:
+    """What an open run has frozen and waits for, for those who research it. `None`: nothing."""
+    if run.stage is not WorkerStage.RESEARCHING or run.request is None:
+        return None
+    return Plan.freeze(json.loads(run.request)["request"])
 
 
 def _request_of(

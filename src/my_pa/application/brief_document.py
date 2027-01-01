@@ -3,7 +3,7 @@
 No worker writes the text of a brief. It hands in a document (`evidence-brief-v1`) whose parts
 say what stands where, and `project` makes the Markdown, the layout codes, page 1, the tables,
 the counts and the titles and questions of the structured prep from it. So one fact has one
-origin in all of these places. **There is no part for free text.** Every part is one of these:
+origin in all of these places. **No free text stands without its mark.** Every part is one of these:
 
 | Part | Its words come from |
 | --- | --- |
@@ -11,6 +11,7 @@ origin in all of these places. **There is no part for free text.** Every part is
 | `claim` | a claim of a lane report, which the independent reader judged at its passages |
 | `quote`, `conflict` | a passage, word for word, by the digest that the reader found |
 | `question`, `proposal`, `unknown` | the worker, once the reader judged that it claims nothing |
+| `conclusion` | the research client, in its own words, marked as not confirmed |
 | `invitation`, and a topic's title | the invitation as the reader found it, shown as its words |
 
 **A judgement** (`research-text-judgement-v1`) is a record in the reader's own store. It names
@@ -19,6 +20,14 @@ worker cannot write there. One that is of another request, or was taken back, is
 without a judgement is refused, whatever it says: nothing here looks for forbidden words. **The
 reader's last word counts, also when it cannot be read**: then what it speaks of is not judged,
 and if even that is not to be seen, nothing that the reader judged before it stands.
+
+**A conclusion** (the owner, 2026-12-31) may say what no source says. It is always shown with
+`CONCLUSION` before it and with what it rests on: claims that stand in the details of the same
+topic, items of the register, or both. The reader's judgement of one says only that this basis is
+there, never that the conclusion is right. It names no item in its words (`brief_items`).
+
+**Sources are told as a person would** (the owner, 2026-12-31): `SourceReceipt.cited`. No id of
+anything, no version and no line number is shown; what a part is bound to is kept beside the brief.
 
 **Where a statement stands is part of what it says.** So a claim stands only under the topic that
 it was made for, on page 1 only if its own details have it too, and there with the name of its
@@ -36,7 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -44,6 +53,7 @@ from typing import TYPE_CHECKING, Any, Final
 from my_pa.application.brief_items import count_text, names_an_item, project_item, project_row
 from my_pa.application.open_items import OpenItem, OpenItems, day_of
 from my_pa.application.research_admission import Kept, Roster
+from my_pa.domain.meeting.paragraphs import is_whole
 from my_pa.domain.meeting.prep import PrepItemInput, PrepItemKind
 from my_pa.domain.meeting.refresh_result import Delta, DeltaItem, DeltaKind
 
@@ -51,6 +61,7 @@ if TYPE_CHECKING:
     from my_pa.application.joint_research import Evidence, Plan, SourceReceipt
 
 __all__ = [
+    "CONCLUSION",
     "DOCUMENT",
     "HEADINGS",
     "JUDGEMENT",
@@ -75,8 +86,12 @@ HEADINGS: Final = frozenset(
 _ABOUT: Final = "About this brief"
 _KEY: Final = "Key topics"
 _FIELDS: Final = ("asks", "owner", "status", "due", "source")
+#: The mark of whatever the research client concluded or summed up by itself.
+CONCLUSION: Final = "Conclusion, not confirmed by My PA: "
 #: What the reader may say a text is.
-_KINDS: Final = frozenset({"claim", "question", "proposal", "unknown", "title", "invitation"})
+_KINDS: Final = frozenset(
+    {"claim", "question", "proposal", "unknown", "title", "invitation", "conclusion"}
+)
 _LABEL: Final = {"question": "Question: ", "proposal": "Proposal: ", "unknown": "Not known: "}
 _JUDGED: Final = frozenset(
     {"schema", "request_sha256", "scope_id", "kind", "text_sha256", "verdict", "sources",
@@ -96,6 +111,7 @@ _PART_KEYS: Final[Mapping[str, frozenset[str]]] = {
     "proposal": frozenset({"kind", "text"}),
     "unknown": frozenset({"kind", "text"}),
     "invitation": frozenset({"kind", "text"}),
+    "conclusion": frozenset({"kind", "text", "claim_ids", "item_ids"}),
 }
 #: These could end the line, open a code or a table cell, or not be seen at all.
 _NOT_PLAIN: Final = re.compile(
@@ -315,6 +331,8 @@ class _Maker:
     #: The topic whose section or key topic is being made, and the claims in each one's details.
     topic: str | None = None
     detailed: dict[str, set[str]] = field(default_factory=dict)
+    #: The conclusions in the details: topic, words, claims and items.
+    concluded: set[tuple[str, str, frozenset[str], frozenset[str]]] = field(default_factory=set)
 
     def bind(self, kind: str, **to: object) -> None:
         self.bound.append({"part": len(self.bound) + 1, "kind": kind, "under": self.topic, **to})
@@ -344,11 +362,8 @@ class _Maker:
         if not isinstance(fields, list) or not set(fields) <= set(_FIELDS):
             raise _RefusedError("field_not_known")
         if name in self.register.others:
-            # Of a closed item its status is all that the register is asked for.
-            if fields != ["status"]:
-                raise _RefusedError("closed_item_has_only_its_status")
-            self._of_register("item", name)
-            return f"- {name}. Status: {self.register.others[name]}."
+            # The register gives no words for a closed one, and its id says nothing to a reader.
+            raise _RefusedError("closed_item_has_no_words")
         item = self.item(name)
         self._of_register("item", item.item_id)
         shown = [f for f in _FIELDS if f in fields and not (first_page and f in ("due", "source"))]
@@ -358,9 +373,16 @@ class _Maker:
         names = given["item_ids"]
         if not isinstance(names, list) or not names or len(set(map(str, names))) != len(names):
             raise _RefusedError("part_not_complete")
-        ids = [self.item(name).item_id for name in names]
-        self._of_register("items", *ids)
-        return f"- Items: {', '.join(ids)}."
+        items = [self.item(name) for name in names]
+        self._of_register("items", *(item.item_id for item in items))
+        return self._lines([self._open(item) for item in items], first_page)
+
+    @staticmethod
+    def _lines(texts: Sequence[str], first_page: bool) -> str:
+        return "\n\n".join(texts) if first_page else "\n".join(f"- {one}" for one in texts)
+
+    def _open(self, item: OpenItem) -> str:
+        return f"Open item: {project_item(item, self.zone, fields=())}"
 
     def _table(self, given: Mapping[str, Any], first_page: bool) -> str:
         if first_page:
@@ -368,9 +390,7 @@ class _Maker:
         self._of_register("table", *(item.item_id for item in self.register.items))
         if not self.register.items:
             return "The register of this Meeting has no open item."
-        head = (
-            "| ID | Action or question | Owner | Status | Due | Source |\n|---|---|---|---|---|---|"
-        )
+        head = "| Action or question | Owner | Status | Due |\n|---|---|---|---|"
         return "\n".join([head, *(project_row(item, self.zone) for item in self.register.items)])
 
     def _count(self, given: Mapping[str, Any], first_page: bool) -> str:
@@ -390,27 +410,23 @@ class _Maker:
         found = self.claims.get(claim_id) if isinstance(claim_id, str) else None
         if found is None:
             raise _RefusedError("claim_not_in_a_report")
-        report, claim = found
+        _, claim = found
         if self.topic is None or claim["topic_id"] != self.topic:
             raise _RefusedError("claim_of_another_topic")
         text = _own_subject(_plain(claim["assertion"]))
         body, sha = self.judged.of(text, "claim")
-        rests = {
-            (one["record_id"], one["version"], one["locator"])
-            for one in report["sources"]
-            if one["source_ref_id"] in claim["source_ref_ids"]
-        }
+        rests = self._places(str(claim_id))
         if rests != {(s["source_id"], s["version"], s["locator"]) for s in body["sources"]}:
             raise _RefusedError("claim_judged_at_another_place")
         self.bind("claim", claim_id=claim_id, judgement=sha, places=sorted(map(list, rests)))
-        cited = "; ".join(self._cited(*place) for place in sorted(rests))
+        cited = self._all_cited(rests)
         names = "; ".join(sorted({self._named(*place[:2]) for place in rests}))
         return _ended(text), cited, names
 
     def _named(self, source_id: str, version: str) -> str:
         """The name of a source as people know it. No id, and nothing that page 1 never has."""
         found = self.judged.found(source_id, version)
-        name = "" if found is None or found.title is None else found.title
+        name = "" if found is None else found.cited("")
         if not name or _ID.search(name) or re.search(r"[\[\];]", name):
             return ""
         return _plain(name)
@@ -419,8 +435,13 @@ class _Maker:
         found = self.judged.found(source_id, version)
         if found is None:
             raise _RefusedError("source_not_found")
-        place = _plain(locator).replace(":", " ")
-        return f"{_plain(found.title or found.source_id)}, {_plain(version)}, {place}"
+        if not (name := found.cited(locator)):
+            raise _RefusedError("source_without_a_name")
+        return _plain(name)
+
+    def _all_cited(self, places: Iterable[tuple[str, str, str]]) -> str:
+        """Each source once, also when several of its lines are meant."""
+        return "; ".join(dict.fromkeys(self._cited(*place) for place in sorted(places)))
 
     def _claim(self, given: Mapping[str, Any], first_page: bool) -> str:
         text, cited, names = self.claim_text(given["claim_id"])
@@ -445,7 +466,8 @@ class _Maker:
             or found.key == self.register.record_key
         ):
             raise _RefusedError("passage_not_found")
-        if dict(found.places).get(given["locator"]) != text_sha256(text):
+        # A paragraph that may be cut off can say the opposite of the whole one.
+        if not is_whole(text) or dict(found.places).get(given["locator"]) != text_sha256(text):
             raise _RefusedError("passage_not_found")
         self.bind(str(given["kind"]), source=found.key, locator=given["locator"],
                   passage_sha256=text_sha256(text))  # fmt: skip
@@ -472,6 +494,61 @@ class _Maker:
         return f"{'' if first_page else '- '}{_LABEL[kind]}{_ended(text)}"
 
     _question = _proposal = _unknown = _own_words
+
+    def _conclusion(self, given: Mapping[str, Any], first_page: bool) -> str:
+        text, topic = _plain(given["text"]), self.topic
+        # A later sentence may speak of an earlier one: they stand in one line.
+        _own_subject(_SENTENCE.split(text)[0])
+        claim_ids, item_ids = given["claim_ids"], given["item_ids"]
+        for names in (claim_ids, item_ids):
+            if not isinstance(names, list) or len(set(map(str, names))) != len(names):
+                raise _RefusedError("part_not_complete")
+        if topic is None or not claim_ids + item_ids:
+            raise _RefusedError("conclusion_that_rests_on_nothing")
+        if not set(claim_ids) <= self.detailed.get(topic, set()):
+            raise _RefusedError("conclusion_without_its_claims")
+        body, sha = self.judged.of(text, "conclusion")
+        rests = {place for name in claim_ids for place in self._places(name)}
+        if rests != {(s["source_id"], s["version"], s["locator"]) for s in body["sources"]}:
+            raise _RefusedError("conclusion_judged_at_another_place")
+        items = [self.item(name) for name in item_ids]
+        this = (topic, text, frozenset(claim_ids), frozenset(item_ids))
+        if first_page and this not in self.concluded:
+            raise _RefusedError("conclusion_not_in_its_details")
+        self.concluded.add(this)
+        self.bind("conclusion", text_sha256=text_sha256(text), judgement=sha,
+                  claims=sorted(claim_ids), places=sorted(map(list, rests)))  # fmt: skip
+        said = f"{CONCLUSION}{_ended(text)}"
+        if rests and first_page:
+            names = sorted({self._named(*place[:2]) for place in rests})
+            if not all(names):
+                raise _RefusedError("source_without_a_name")
+            said += f" (From {'; '.join(names)}.)"
+        elif rests:
+            said += f" (Rests on {self._all_cited(rests)}.)"
+        lines = [said]
+        if items:
+            # A line of its own: one that names an item has only the register's own fields.
+            self._of_register("items", *item_ids)
+            lines += [self._open(item) for item in items]
+        return self._lines(lines, first_page)
+
+    def _places(self, claim_id: str) -> set[tuple[str, str, str]]:
+        report, claim = self.claims[claim_id]
+        return {
+            (one["record_id"], one["version"], one["locator"])
+            for one in report["sources"]
+            if one["source_ref_id"] in claim["source_ref_ids"]
+        }
+
+    def meaning(self, text: str) -> str:
+        """The client's own word, in the change pages, on what a change means."""
+        _own_subject(_SENTENCE.split(_plain(text))[0])
+        body, _ = self.judged.of(text, "conclusion")
+        places = {(s["source_id"], s["version"], s["locator"]) for s in body["sources"]}
+        if not places:
+            raise _RefusedError("conclusion_that_rests_on_nothing")
+        return f"{CONCLUSION}{_ended(text)} (Rests on {self._all_cited(places)}.)"
 
     def _invitation(self, given: Mapping[str, Any], first_page: bool) -> str:
         text = _plain(given["text"])
@@ -590,6 +667,13 @@ def project(
         head = tried(f"section-{n}", heading, f"section-{n}", section)
         if not section["parts"]:
             reasons.append(f"section_without_content:section-{n}")
+        if maker.topic is not None:
+            # A conclusion may stand before the claims that it rests on. Each is made below.
+            maker.detailed.setdefault(maker.topic, set()).update(
+                str(part.get("claim_id"))
+                for part in section["parts"]
+                if isinstance(part, dict) and part.get("kind") == "claim"
+            )
         made = [
             tried(f"section-{n}.{m}", maker.part, part, first_page=False)
             for m, part in enumerate(section["parts"], 1)
@@ -628,6 +712,11 @@ def project(
         "The title of the Meeting, and each line that is marked Invitation, are the words of "
         "the invitation. They are not confirmed."
     )
+    if maker.concluded:
+        about += (
+            " Each line that is marked Conclusion was written by the research client. My PA has "
+            "checked that its sources are there, not that it is right."
+        )
     body = "\n".join([*page, *lines, "", f"## {_ABOUT}", "", about, ""])
     body = re.sub(r"\n{3,}", "\n\n", body).lstrip("\n")
     return Projection(body.encode(), (), heads, tuple(items), tuple(maker.bound), sha)
@@ -664,7 +753,12 @@ def project_delta(
     def own(text: str, *kinds: str) -> str:
         if not text:
             return ""
-        body, _ = judged.of(_plain(text), *kinds)
+        try:
+            body, _ = judged.of(_plain(text), *kinds)
+        except _RefusedError:
+            if "unknown" not in kinds:
+                raise
+            return maker.meaning(text)
         label = _LABEL.get(body["kind"], "")
         # A question states nothing; the reader judges it in its place, with the whole brief.
         return text if body["kind"] == "question" else f"{label}{_own_subject(text)}"

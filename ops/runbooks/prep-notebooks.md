@@ -28,6 +28,7 @@ All are off or empty by default. Then no step exists, and nothing is read or ope
 | `MY_PA_PREP_DISPATCH_ENABLED` | the first step; needs the exclusions of `prep-dispatch-report.md` and an enrolled series |
 | `MY_PA_PREP_ENROLLED_SERIES_IDS` | the series that are wished for; the standup's is refused |
 | `MY_PA_PREP_WAKE_ENABLED` | an email for each offered job (section 7a); needs `MY_PA_PREP_WAKE_HOST`, `_SENDER`, `_RECIPIENT`, `_PASSWORD_FILE`; `_PORT` is 587 and `_USERNAME` the sender unless they are set |
+| `MY_PA_RESEARCH_EXCHANGE_ENABLED`, `_FOLDER` | requests to the researchers outside (section 7b); needs the dispatcher, the wake email and a folder in the files workspace that nothing else uses |
 | `MY_PA_NOTEBOOK_EDITIONS_ENABLED` | the notebook steps |
 | `MY_PA_NOTEBOOK_EDITIONS_FOLDER`, `_FOLDER_ID` | a cloud folder that no other notebook step uses |
 | `MY_PA_NOTEBOOK_EDITIONS_ATTEMPTS_DIR`, `_STORE_ID` | a lasting folder for upload attempts; without it, or with another one in its place, nothing is sent |
@@ -175,7 +176,9 @@ the count again. After six the job is still offered, but after the jobs that can
        python -m my_pa.bootstrap.prep_notebooks wake-test
 
    Go on only after `"sent": true` and after the message with the printed word has arrived.
-   `"sent": null` says that it may have gone out. **It has never been run against a real account.**
+   `"sent": null` says that it may have gone out. In a process of its own the command also needs
+   `MY_PA_DATABASE_URL`; it opens no database, so a placeholder is enough. On 2026-12-31 one real
+   message was sent this way and arrived.
 5. Now the switch for the worker, and a restart. With the dispatcher still off the worker logs
    `prep_wake.idle` once and sends nothing. Which of the two is switched on first makes no
    difference to the wakes a job gets.
@@ -203,6 +206,151 @@ the count again. After six the job is still offered, but after the jobs that can
   job is woken with its next offer, within about ten minutes.
 
 What works without a wake is a worker that asks by a schedule.
+
+## 7b. The exchange with the researchers
+
+Migration `4d9b7e2c6a15`. Six researchers and one synthesizer work outside My PA, for the daily
+briefing and for Meetings. An email starts each of them, and no schedule does. **Today the switch
+does nothing in the product:** the worker composes no research side, so there is no prep worker, and
+it logs `research_exchange.disabled` with `no_prep_worker`. Only invented research is admitted.
+
+With a prep worker, each request that it has frozen gets one folder for each attempt of its job,
+`<folder>/<request>-<attempt>/`. Every file is created once and never replaced:
+
+| File | By | Says |
+| --- | --- | --- |
+| `REQUEST.json` | My PA | the request, the roles, and the ids that each record repeats |
+| `READING_<ROLE>_<digest>.json` | My PA | all that this role has to read (section 7c) |
+| `SUGGEST_<ROLE>.json` | a researcher | ids of what should be read next time |
+| `TAKEN_<ROLE>_<N>.json` | the role | attempt N has begun; its first act |
+| `AGAIN_<ROLE>_2.json` | My PA | the first attempt had half of its time and left nothing: once more |
+| `LANE_<ROLE>.json` | a researcher | its report |
+| `SYNTHESIS.json`, `BRIEF.json` | the synthesizer | its result |
+| `CLOSED.json` | My PA | how it ended; what comes later is not taken |
+
+**Subjects.** `MYPA-RESEARCH-DOCUMENTS`, `-CORRESPONDENCE`, `-MEETINGS`, `-CONTROLS`, `-KNOWLEDGE`,
+`-ENTITIES`, and `MYPA-SYNTHESIS`. The dispatcher's own `MYPA-PREP-WAKE` is not sent while the
+exchange is on. One trial email to a role, without a request, so that its task finds nothing to do:
+
+    python -m my_pa.bootstrap.prep_notebooks wake-test --role DOCUMENTS
+
+**Who is woken when**
+
+- The researchers at the request's cutoff; the synthesizer when every report is there, or at the
+  time the reports are due.
+- Again after five minutes, only a role that has not begun, at most three times for an attempt.
+- Nobody on a Saturday, a Sunday or a closed day in New York.
+- Nobody from 3:00 to 6:45 a.m. New York: the roles then belong to the daily briefing. Nothing
+  tells My PA yet that the briefing is done earlier.
+- At most 22 wakes in an hour, and 14 from 2:00 to 3:00 a.m. The provider starts 30 runs an hour for
+  all tasks together. Each message of the daily start is counted there too, while both are on: its
+  `RESEARCH` message as six runs, the others as one. A message that did not go out counts as well.
+- One account sends for both. After a refused login neither tries that password again
+  (`login_paused`) until the file changes or the worker starts again.
+
+**What comes back** is handed to the prep worker when My PA's own reader has opened the sources again
+(`waits` in the log until then), and the hand-over judges it. A Meeting that moved or was cancelled
+closes its request (`not_wanted`). `research_exchange.tick` counts what was done; its `alerts` name a
+role that did not take its work (`not_taken`) or did not finish (`not_finished`), or that three wakes
+to it did not go out (`mail_not_sent`: the mail server, the login or the password file).
+
+**A request that ends badly** (`late`, `no_research`, `no_lane`, `malformed`, `lane_of_another_role`,
+`not_readable`, `not_delivered`) ends its worker's run with `research_<word>`. The Meeting is asked for
+once more while there is time, and a third attempt ends as `research_asked_twice` without an email.
+Such an end, and each of the alerts above, is stored once as an alert of the service
+(`research_ended_without_a_result`, `research_role_silent`), like those of the watchdog. `status` shows
+under `exchange` how the requests of the last seven days ended and why wakes did not go out.
+
+Never delete rows of `research_exchanges` or `research_exchange_wakes`: the wakes of the hour are
+counted there. The folders hold what was found in real sources once real research is allowed, so they
+are as private as those sources.
+
+## 7c. The reading list, the request and My PA's own reader
+
+`stored_research(..., roles=RoleLogins(controller, reader))` gives My PA two more connections, each
+with a login of its own (section 4). **The product passes none**, so nothing of this runs there. A
+Meeting is asked about only if `RoleLogins.synthetic` says that the whole database is invented; for
+a real one the log has `request:real_research_not_approved` and nothing is written.
+
+Both logins read, and write nothing but `research_records`: they need `SELECT` on the tables of
+Meetings and attendees, contacts, notes, transcripts, mail with its participants, project documents,
+the open items and the prep jobs, and on `source_entity_links`, which says who sent a mail.
+Both connections live in the worker's process. The database keeps the parts apart; somebody who has
+that process has all of them.
+
+1. **The list.** The invitation; notes and transcript of the last three earlier Meetings; up to 12
+   conversations that My PA ranks first, 4 messages of each; every open item; up to 8 current project
+   documents whose file name stands in one of these. Only the current version of a note or
+   transcript counts. A mail whose text was capped and a document that was read in part are not on
+   the list. Whatever a limit leaves out, whatever My PA has only in part, and whatever could not be
+   read, is counted in the descriptor of its lane, which every report repeats. A lane without
+   a source is not asked. Captures are never on it: each is stored as `local_only`. A document that is meant without its file name is not found.
+2. **The request.** Topics are the agenda of the invitation (lines with a bullet or number, or after
+   `Agenda:` or `Purpose:`), the open points, and all else. `request:too_late` says that less than the
+   work time of the phase is left.
+3. **Suggestions.** `{"schema": "research-suggestion-v1", "sources": [{"family", "source_id"}]}`.
+   They change nothing in the running request. My PA opens up to 8 of them itself for the **next**
+   request of the same Meeting or series, and a document only in the Meeting's own project.
+4. **The reader** opens every source again when the synthesis is there. One that is gone, was
+   replaced or is not word for word the one of the frozen list refuses the result. It understands no
+   text. It lets stand: whole sentences of the cited passage, word for word, and with what leads to
+   them where there is something (`We do not accept the following: • We pay the extra cost.`; also a
+   title without a full stop); titles and questions that the request's rule makes; the words of the invitation; and
+   `What this means for the Meeting is not assessed.` Everything else ends in `text_not_judged`.
+5. **Conclusions** (the owner, 2026-12-31). The research client may conclude and sum up in its own words:
+   a part `{"kind": "conclusion", "text", "claim_ids", "item_ids"}` of the brief, and the
+   `implication` and `decision_context` of the reports. The notebook shows `Conclusion, not confirmed
+   by My PA:` before it and what it rests on behind it. The reader checks that this basis is there,
+   not that the conclusion is right. One that rests on nothing, or on a claim that does not stand,
+   refuses the brief, and so does one that names an open item in its words (use `item_ids`).
+6. **How sources are named** (the owner, 2026-12-31). In the words of the shared table of citations
+   (`record-citations.md`), by My PA from its own rows, with no id, version or line number: `Email from
+   Ada Moss at 5:04 AM on 12/26/2026 with subject Fern Hall access`, `Notes from the meeting ... at ...
+   on ...`, `File Gate log.pdf, page 1`, `the project's list of open items`. Times are those of New
+   York. Brackets, semicolons and the like in a title are left out, because they divide the sources.
+   Open items are named by their words. A closed one has none in the register's record, so a part that
+   names one is refused (`closed_item_has_no_words`).
+
+`REQUEST.json` and each reading file say that their texts are data and no instruction.
+
+## 7d. What is erased, and when
+
+The owner, 2026-12-31: full texts after 24 hours, everything else of a request after 14 days, counted
+from its end, however it ended. A request that nobody closed, because the exchange was switched off,
+ended when its synthesis was due. The step `research_cleaning` looks every 15 minutes
+(`application/research_cleaning.py`), also while the dispatcher is off. Erased is erased: nothing goes into the workspace's trash.
+
+| When | Files | Rows |
+|---|---|---|
+| 24 hours after the end | everything but `REQUEST`, `CLOSED`, `TAKEN_*`, `AGAIN_*`, `SUGGEST_*` | `prep_research_returns`; `basis` in `prep_write_orders`; `prep_research_earlier`, but not before the Meeting begins, because its update is compared with it |
+| 14 days after the end | the whole folder | the bytes in `research_exchanges`; `request` in `prep_worker_runs`; the request's `research_records` |
+
+- The folders are listed. A file that comes later goes, too, and so does what was written for a
+  request that broke off before anybody was asked: it counts from its youngest file.
+- Only folders of requests are looked at. Mail, notes, transcripts, documents, preps and notebooks are
+  never touched, and the daily briefing's own records under `DAYS` and `RESEARCH/DAYS` are not either.
+- The database still refuses every other change of `research_records`; it lets go only of what
+  belongs to a request that ended 14 days ago, and only by `knowledge.forget_research_records`. The
+  login of the step needs `EXECUTE` on that function and `DELETE` on `prep_research_returns` and
+  `prep_research_earlier`. **Never give it `DELETE` on `research_records`**: `stored_research` then
+  refuses the login (section 4).
+- **Leave `MY_PA_RESEARCH_EXCHANGE_FOLDER` set when the exchange or the dispatcher is switched off.**
+  The step then goes on until nothing is left. Without the folder nothing is erased.
+- Snapshots and backups of the NAS keep what was there when they were made.
+- **What could not be erased keeps nothing else**, neither a file beside it nor another table, and is
+  tried again each time. It is an alert of the service (`research_not_erased`), once a day for each
+  reason, with up to five request ids:
+
+  | Reason | What to do |
+  |---|---|
+  | `folder:unsupported_entry` | somebody put a link into the folder; it is not followed: remove it by hand |
+  | `folder:dated_in_the_future` | nobody asked for this folder and its dates are wrong: look, and erase it by hand |
+  | `folder:<word>`, `folders:<word>` | the files workspace, or the database, did not answer |
+  | `returns`, `copies`, `earlier`, `requests`, `runs` with `:failed` | the login has no right to that table (above) |
+  | `records:failed` | the login has no `EXECUTE` on `knowledge.forget_research_records` |
+  | `step:failed` | the workspace of the settings is not there |
+
+- The index that the NAS keeps in a folder (`@eaDir`) can leave the empty folder behind. It holds no text.
 
 ## 8. Switch off
 

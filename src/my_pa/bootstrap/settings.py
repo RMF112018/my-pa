@@ -1347,6 +1347,14 @@ class Settings(StrictModel):
     #: `MY_PA_PREP_WAKE_PASSWORD_FILE`: a file that only this process's user can read. It is
     #: read for each message. The password itself is never a setting.
     prep_wake_password_file: str = Field(default="", repr=False)
+    #: MPI-DDEP 08: the exchange with the researchers and the synthesizer outside, env
+    #: `MY_PA_RESEARCH_EXCHANGE_ENABLED`. Default off. On, each request of a prep worker gets a
+    #: folder, and each role that it asks is woken by the wake email with a subject of its own.
+    #: The dispatcher then wakes nobody itself.
+    research_exchange_enabled: bool = False
+    #: `MY_PA_RESEARCH_EXCHANGE_FOLDER`: a path in the files workspace of the notebooks, which
+    #: no other step uses. Set without the switch, it is still cleaned (`research_cleaning`).
+    research_exchange_folder: str = ""
     #: `MY_PA_PREP_ENROLLED_SERIES_IDS`: the MeetingSeries (`mser_...`, separated by commas)
     #: that the dispatcher prepares and the edition step makes notebooks for. Nothing else is
     #: touched. Empty by default. Never the standup's series.
@@ -2324,6 +2332,7 @@ class Settings(StrictModel):
         if self.prep_dispatch_enabled and not enrolled:
             raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED needs MY_PA_PREP_ENROLLED_SERIES_IDS")
         self._check_prep_wake()
+        self._check_research_exchange()
         if not self.notebook_editions_enabled:
             return
         if not self.prep_dispatch_enabled:
@@ -2357,6 +2366,30 @@ class Settings(StrictModel):
             )
         if self.meeting_notebooks_workspace_id not in {
             workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
+    def _check_research_exchange(self) -> None:
+        # The folder without the switch: what is in it is still erased in time.
+        if not (self.research_exchange_enabled or self.research_exchange_folder):
+            return
+        if self.research_exchange_enabled and not (
+            self.prep_dispatch_enabled and self.prep_wake_enabled
+        ):
+            raise SettingsError(
+                "MY_PA_RESEARCH_EXCHANGE_ENABLED needs MY_PA_PREP_DISPATCH_ENABLED and "
+                "MY_PA_PREP_WAKE_ENABLED"
+            )
+        try:
+            parse_path(self.research_exchange_folder, "research_exchange_folder")
+        except FilesDomainError:
+            raise SettingsError(
+                "MY_PA_RESEARCH_EXCHANGE_FOLDER must be a relative files-workspace path"
+            ) from None
+        if self.meeting_notebooks_workspace_id not in {
+            config.workspace_id for config in self.files_workspace_configs()
         }:
             raise SettingsError(
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"

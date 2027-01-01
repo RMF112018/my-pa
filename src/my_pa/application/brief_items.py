@@ -9,12 +9,13 @@ line, heading or table row then has to be read to its end as such fields, and ea
 the register's own. What is left over is refused, so an unknown person, another verb or a new
 phrase needs no list of its own: it is not one of the fields.
 
-    ACC-001. Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27.
-        Source: Constraint ACC-001, rev 1, register row.
+    Order the gate hinge. Owner: Ada Moss. Status: In progress. Due: 01/20/27.
+        Source: the project's list of open items.
 
 * **Fields**: the id, the action's words (also after `Action:` or `Question:`), `Owner:`,
   `Status:`, `Due:`, `Source:` and `Overdue`. Any of them may be left out. Between them stand
   `.`, `,`, `;`, `:`, a dash, brackets or "and". `project_item` writes them.
+* **No id is written** (the owner, 2026-12-31). One that stands in a text is still read as its item.
 * **Unknown** is written: `Owner: Not on record.`, `Due: No due date.`
 * **Several items** in one line: `Items: ACC-001, ACC-002.`, or each with its own fields.
 * **Below an item** (a list line under it, a section whose heading names it) stand its fields.
@@ -23,7 +24,7 @@ phrase needs no list of its own: it is not one of the fields.
   exactly what the reader found at that place.
 * **A closed item** may be named with `Status:` alone.
 * **Tables**: a row that names an item has only columns for these fields. A table of open items
-  shows each one once.
+  shows each one once; without a column of ids each row is found by its words.
 * **Counts of items** are the register's own; one that cannot be told is refused.
 
 All other text is free. **This is no reading of meaning**: a sentence that names no item, by id
@@ -58,6 +59,7 @@ from my_pa.application.open_items import (
 )
 from my_pa.domain.meeting.notebook_enriched import has_codes
 from my_pa.domain.meeting.prep import MAX_BRIEF_CHARACTERS
+from my_pa.domain.meeting.prep_sources import REGISTER_NAME
 
 if TYPE_CHECKING:  # it reaches this module again by way of the hand-over check
     from my_pa.application.joint_research import Evidence, SourceReceipt
@@ -85,16 +87,16 @@ class ItemCheck:
 def project_item(
     item: OpenItem, zone: str, *, source: bool = True, fields: Sequence[str] | None = None
 ) -> str:
-    """One item in its fixed form, as a brief may say it. `fields`: only these of it."""
+    """One item in its fixed form, as a brief may say it. `fields`: only these of it. It is named
+    by its words: no reader has to know an id (the owner, 2026-12-31)."""
     shown = ("asks", "owner", "status", "due", *("source",) * source) if fields is None else fields
     said = {
-        "asks": f" {item.asks.rstrip('.')}.",
         "owner": f" Owner: {item.owner or 'Not on record'}.",
         "status": f" Status: {item.status}.",
         "due": f" Due: {_shown_due(item, zone) or 'No due date'}.",
-        "source": f" Source: {item.source_title}, {item.source_version}, {item.locator}.",
+        "source": f" Source: {REGISTER_NAME}.",
     }
-    return f"{item.item_id}." + "".join(said[name] for name in shown)
+    return f"{item.asks.rstrip('.')}." + "".join(said[name] for name in shown if name != "asks")
 
 
 def _shown_due(item: OpenItem, zone: str) -> str | None:
@@ -109,9 +111,8 @@ def _shown_due(item: OpenItem, zone: str) -> str | None:
 def project_row(item: OpenItem, zone: str) -> str:
     """The same item as a row of the table of open items."""
     cells = (
-        item.item_id, item.asks, item.owner or "Not stated", item.status,
+        item.asks, item.owner or "Not stated", item.status,
         _shown_due(item, zone) or "Not stated",
-        f"{item.source_title}, {item.source_version}, {item.locator}",
     )  # fmt: skip
     return "| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |"
 
@@ -291,6 +292,8 @@ _COLUMNS: Final[Mapping[str, frozenset[str]]] = {
 }
 #: The columns that a table of open items has.
 _WANTED: Final = ("asks", "owner", "status", "due", "source")
+#: The columns of one that has no ids: each row is found by its words (`project_row`).
+_BY_WORDS: Final = ("asks", "owner", "status", "due")
 _BETWEEN: Final = re.compile(r"(?:[\s.,;:()|-]|and\b|&)*")
 _LEAD: Final = re.compile(r"(?:detail|items?|open items?|constraints?):")
 _LABEL: Final = re.compile(r"(owner|status|due(?: date)?|source|action|question):\s*")
@@ -492,7 +495,9 @@ class _Reader:
         """Whether a source says exactly this at the place that is named."""
         sha = hashlib.sha256(" ".join(quoted.split()).encode()).hexdigest()
         return any(
-            sha == found and source_words(cited) == source_words(f"{one.title} {one.version} {at}")
+            sha == found
+            and source_words(cited)
+            in (source_words(f"{one.title} {one.version} {at}"), source_words(one.cited(at)))
             for one in self.evidence.receipts
             if self._may_be_quoted(one)
             for at, found in one.places
@@ -602,6 +607,8 @@ class _Reader:
             return _after(said, at, [words(item.status)])
         if name == "due":
             return self._due(said, at, item)
+        if (end := _after(said, at, [words(REGISTER_NAME)])) is not None:
+            return end
         wanted = source_words(f"{item.source_title} {item.source_version} {item.locator}")
         for word in wanted:
             found = re.compile(rf"\W*{re.escape(word)}(?!\w)").match(said, at)
@@ -641,6 +648,9 @@ class _Reader:
         if columns[0] == "id" and {"owner", "status"} <= set(columns):
             self._item_table(unit, columns)
             return True
+        if columns == list(_BY_WORDS):
+            self._item_table(unit, columns)
+            return True
         for row in unit.rows[1:]:
             self._row(unit, columns, row, in_section)
         if unit.code:
@@ -648,19 +658,20 @@ class _Reader:
         return False
 
     def _item_table(self, unit: _Unit, columns: Sequence[str | None]) -> None:
-        for name in _WANTED:
+        by_words = columns[0] == "asks"
+        for name in _BY_WORDS if by_words else _WANTED:
             if columns.count(name) != 1:
                 self.fault("open_item_column_missing", name)
-        if None in columns or columns[0] != "id" or columns.count("id") != 1:
+        if None in columns or (not by_words and columns.count("id") != 1):
             self.fault("open_item_column_not_known", f"part-{unit.number}")
         for row in unit.rows[1:]:
-            self.shown[row[0]] += 1
-            item = self.items.get(row[0])
+            item = self._by_words(row) if by_words else self.items.get(row[0])
+            self.shown[row[0] if item is None else item.item_id] += 1
             if item is None:
                 self.fault("open_item_not_in_the_record", _code(row[0]))
                 continue
             before = len(self.faults)
-            known = [n for n, name in enumerate(columns) if n and name is not None]
+            known = [n for n, name in enumerate(columns) if name not in (None, "id")]
             self._fields(
                 item,
                 [columns[n] for n in known],
@@ -679,6 +690,18 @@ class _Reader:
                     "agrees": len(self.faults) == before,
                 }
             )
+
+    def _by_words(self, row: Sequence[str]) -> OpenItem | None:
+        """The item that this row has the words of. Several can have the same: then the one that
+        was not shown yet and has the row's other values, too."""
+        found = [one for one in self.items.values() if same_field("asks", row[0], one, self.zone)]
+
+        def fits(one: OpenItem) -> tuple[bool, bool]:
+            cells = zip(_BY_WORDS, row, strict=False)
+            agrees = all(same_field(name, cell, one, self.zone) for name, cell in cells)
+            return agrees and not self.shown[one.item_id], agrees
+
+        return max(found, key=fits, default=None)
 
     def _row(
         self, unit: _Unit, columns: Sequence[str | None], row: Sequence[str], in_section: bool

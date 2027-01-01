@@ -11,7 +11,7 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -178,20 +178,19 @@ CONFLICT = part("conflict", item_id="ACC-001", field="due", source_id="fern-mail
     ("document", "there"),
     [
         (plain(FIRST_ITEM, SECOND_ITEM),
-         ["- ACC-001. Order the gate hinge. Owner: Ada Moss. Status: in progress. Due: 01/20/27."
-          " Source: Constraint ACC-001, rev 1, register row.",
-          "- ACC-002. Name the lift operator. Owner: Not on record. Status: identified."]),
+         ["- Order the gate hinge. Owner: Ada Moss. Status: in progress. Due: 01/20/27."
+          " Source: the project's list of open items.",
+          "- Name the lift operator. Owner: Not on record. Status: identified."]),
         (coded(FIRST_ITEM, front=[part("item", item_id="ACC-001", fields=["asks", "owner"])]),
-         ["ACC-001. Order the gate hinge. Owner: Ada Moss.", "2 items are open.",
-          "| ACC-002 | Name the lift operator | Not stated |"]),
+         ["Order the gate hinge. Owner: Ada Moss.", "2 items are open.",
+          "| Name the lift operator | Not stated |"]),
         (plain(part("question", text=ASK)), [f"- Question: {ASK}"]),
         (plain(CONFLICT),
-         ['- ACC-001. Due: 01/20/27. Other record: "The hinge arrives on January 20."'
-          " (fern-mail, 1, line 3)."]),
-        (plain(part("item", item_id="ACC-003", fields=["status"])), ["ACC-003. Status: closed."]),
+         ['- Order the gate hinge. Due: 01/20/27. Other record: "The hinge arrives on January 20."'
+          " (fern-mail)."]),
         (plain(part("unknown", text="Who opens the gate.")), ["- Not known: Who opens the gate."]),
     ],
-    ids=["B3", "C5", "E12", "E13", "G1b", "said_as_unknown"],
+    ids=["B3", "C5", "E12", "E13", "said_as_unknown"],
 )  # fmt: skip
 def test_what_is_right_goes_all_the_way(
     cloned_database_url: str, tmp_path: Path, document: bytes, there: list[str]
@@ -287,6 +286,103 @@ def test_the_change_pages_of_an_update_are_judged_too(
     assert said.outcome == "brief"
     assert [one.rpartition(":")[0] for one in said.reasons] == ["the_change_pages:text_not_judged"]
     assert effects(stage) == before
+
+
+# ----------------------------------------------------------- what the research client concluded
+
+OPINION = "The opening is at risk. It depends on the hinge."
+LOG_PLACE = [("fern-log", "1", "line:3")]
+
+
+def concluded(**change: Any) -> dict[str, Any]:  # noqa: ANN401
+    return part("conclusion", **{"text": OPINION, "claim_ids": ["C1"], "item_ids": []} | change)
+
+
+def in_t1(document: bytes, *parts: Any, front: Sequence[Any] = ()) -> bytes:  # noqa: ANN401
+    """`parts` before the claim of T1, and `front` on page 1 under the same topic."""
+    said = json.loads(document)
+    said["sections"][0]["parts"] = [*parts, *said["sections"][0]["parts"]]
+    if front:
+        said["key_topics"][0]["parts"] = list(front)
+    return json.dumps(said).encode()
+
+
+def as_a_conclusion(reader: Reader) -> None:
+    reader.judge("conclusion", OPINION, LOG_PLACE)
+
+
+def test_a_conclusion_stands_in_a_brief_with_its_mark_and_its_sources(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    stage = service(cloned_database_url, tmp_path)
+    given = concluded(item_ids=["ACC-001"])
+    said = first(stage, in_t1(coded(), given, front=[given]), judge=as_a_conclusion)
+    assert said.outcome == "verified", said.reasons
+    front, _, details = body_of(stage).partition("## Key topics")[2].partition("\n## ")
+    assert "ACC-" not in body_of(stage) and "line 3" not in body_of(stage)
+    marked = f"Conclusion, not confirmed by My PA: {OPINION}"
+    assert f"{marked} (From fern-log.)\n\nOpen item: Order the gate hinge." in front
+    assert f"- {marked} (Rests on fern-log.)\n- Open item: Order the gate hinge." in details
+    assert body_of(stage).count(OPINION) == body_of(stage).count(marked) == 2
+    assert "written by the research client" in details
+
+
+@pytest.mark.parametrize(
+    ("given", "places", "why"),
+    [
+        (concluded(claim_ids=[]), (), "conclusion_that_rests_on_nothing"),
+        (concluded(claim_ids=["C9"]), LOG_PLACE, "conclusion_without_its_claims"),
+        (concluded(item_ids=["ACC-099"]), LOG_PLACE, "item_not_in_the_register"),
+        (concluded(), [("fern-mail", "1", "line:3")], "conclusion_judged_at_another_place"),
+        (concluded(), None, "text_not_judged"),
+        (concluded(text="It is at risk."), LOG_PLACE, "subject_not_named"),
+        (concluded(claim_ids="C1"), LOG_PLACE, "part_not_complete"),
+    ],
+    ids=["nothing", "no such claim", "no such item", "another place", "not judged", "whose",
+         "no list"],
+)  # fmt: skip
+def test_a_conclusion_without_its_basis_is_refused(
+    cloned_database_url: str, tmp_path: Path, given: Any, places: Any, why: str  # noqa: ANN401
+) -> None:  # fmt: skip
+    stage = service(cloned_database_url, tmp_path)
+
+    def judge(reader: Reader) -> None:
+        if places is not None:
+            reader.judge("conclusion", given["text"], places)
+
+    said = first(stage, in_t1(plain(), given), judge=judge)
+    assert (said.outcome, said.reasons) == ("brief", (f"{why}:section-1.1",))
+    nothing_done(stage)
+
+
+LATE = "ACC-001 will be late."
+
+
+@pytest.mark.parametrize(
+    ("given", "words", "why"),
+    [
+        (plain(concluded()), OPINION, "conclusion_without_its_claims:section-3.2"),
+        (in_t1(coded(), front=[concluded()]), OPINION, "conclusion_not_in_its_details:key-1.1"),
+        (in_t1(plain(), concluded(text=LATE)), LATE, "items:open_item_form:ACC-001"),
+    ],
+    ids=["under another topic", "on page 1 alone", "for the register"],
+)
+def test_a_conclusion_stands_only_beside_its_facts_and_never_speaks_for_the_register(
+    cloned_database_url: str, tmp_path: Path, given: bytes, words: str, why: str
+) -> None:
+    stage = service(cloned_database_url, tmp_path)
+    said = first(stage, given, judge=lambda reader: reader.judge("conclusion", words, LOG_PLACE))
+    # The words of the register are held to it after the brief was made.
+    outcome = "refused_by_handoff" if words == LATE else "brief"
+    assert (said.outcome, said.reasons) == (outcome, (why,))
+    nothing_done(stage)
+
+
+def test_a_closed_item_is_not_told_by_its_id(cloned_database_url: str, tmp_path: Path) -> None:
+    stage = service(cloned_database_url, tmp_path)
+    said = first(stage, plain(part("item", item_id="ACC-003", fields=["status"])))
+    assert (said.outcome, said.reasons) == ("brief", ("closed_item_has_no_words:section-3.2",))
+    nothing_done(stage)
 
 
 # ------------------------------------------------------------------- the register's own state

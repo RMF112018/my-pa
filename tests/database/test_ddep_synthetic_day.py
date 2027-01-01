@@ -276,6 +276,14 @@ def test_nothing_in_the_product_composes_the_candidate_or_knows_the_simulation()
         "my_pa.bootstrap.prep_ownership",
         "my_pa.bootstrap.prep_watch",
         "my_pa.infrastructure.persistence.prep_watch",
+        "my_pa.application.meeting_research_exchange",
+        "my_pa.application.research_exchange",
+        "my_pa.infrastructure.research_exchange_folder",
+        "my_pa.infrastructure.persistence.research_exchange",
+        "my_pa.application.reading_list",
+        "my_pa.application.research_request",
+        "my_pa.application.source_reader",
+        "my_pa.infrastructure.persistence.reading_sources",
     }
     own = {root / "src" / f"{name.replace('.', '/')}.py" for name in parts}
     found = []
@@ -291,7 +299,8 @@ def test_nothing_in_the_product_composes_the_candidate_or_knows_the_simulation()
         if path.name == "unit_of_work.py":  # it offers every repository, and uses none itself
             used -= {"my_pa.infrastructure.persistence.prep_writes"}
         if path == root / "src" / "my_pa" / "bootstrap" / "daily_start.py":
-            # The briefing's start shares the mail account and the notice inbox, and no more.
+            # The briefing's start shares the mail account, the notice inbox and the count
+            # of the hour's runs, and no more.
             taken = {
                 (n.module, a.name)
                 for n in ast.walk(tree)
@@ -301,6 +310,7 @@ def test_nothing_in_the_product_composes_the_candidate_or_knows_the_simulation()
             if taken == {
                 ("my_pa.bootstrap.prep_notebooks", "wake_mail"),
                 ("my_pa.infrastructure.persistence.prep_watch", "SqlNoticeInbox"),
+                ("my_pa.infrastructure.persistence.research_exchange", "SqlResearchExchange"),
             }:
                 used -= {module for module, _ in taken}
         if any(name.startswith("tests") for name in names) or (used and path not in own):

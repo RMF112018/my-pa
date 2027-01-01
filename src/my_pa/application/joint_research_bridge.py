@@ -506,7 +506,7 @@ def _delta(
         before = "; ".join(
             "Your notebook was made before this record was available"
             if changes[name] == "new"
-            else f"Your notebook rests on version {_version(earlier, plan, name)} of this record"
+            else "Your notebook rests on an earlier version of this record"
             for name in sources
         )
         add(kind, claim, fresh, titles.get(claim["topic_id"], ""), before,
@@ -530,10 +530,6 @@ def _named(evidence: Evidence, cutoff: datetime, name: str) -> SourceReceipt:
 
 def _ruling(evidence: Evidence, cutoff: datetime, name: str) -> bool:
     return _named(evidence, cutoff, name).authority is not None
-
-
-def _version(earlier: Earlier, plan: Plan, name: str) -> str:
-    return _named(earlier.evidence, earlier.cutoff, name).version
 
 
 def to_handoff(

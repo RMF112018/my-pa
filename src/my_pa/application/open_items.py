@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Final
 from zoneinfo import ZoneInfo
 
 from my_pa.domain.meeting.prep_sources import OPEN_ITEMS_SCHEMA as SCHEMA
-from my_pa.domain.meeting.prep_sources import OpenItemsError, Passages
+from my_pa.domain.meeting.prep_sources import REGISTER_NAME, OpenItemsError, Passages
 
 if TYPE_CHECKING:  # it reaches this module again by way of the hand-over check
     from my_pa.application.joint_research import Evidence, SourceReceipt
@@ -277,6 +277,8 @@ def same_field(name: str, text: str, item: OpenItem, zone: str) -> bool:
         return words(text) == words(item.status)
     if name == "due":
         return same_due(text, item.due, zone)
+    if words(text) == words(REGISTER_NAME):
+        return True
     wanted = f"{item.source_title} {item.source_version} {item.locator}"
     return source_words(text) == source_words(wanted)
 

@@ -55,6 +55,7 @@ __all__ = [
     "INTERNAL_ONLY",
     "MAX_HUMAN_CHARS",
     "MISSING",
+    "OPEN_ITEMS_CITATION",
     "TIME_ZONE",
     "CitationEnforcement",
     "CitationFormat",
@@ -72,6 +73,7 @@ __all__ = [
     "has_bare_ids",
     "human_readable",
     "ids_without_words",
+    "invitation_citation",
     "misworded_email",
     "name_in_address",
     "not_available",
@@ -310,6 +312,11 @@ CITATION_FORMATS: Final[Mapping[IdKind, CitationFormat]] = MappingProxyType(
     }
 )  # fmt: skip
 
+#: Two sources of a prep that are no record with an id of their own: what the calendar says of a
+#: Meeting, and the open items of a project as My PA lists them.
+_INVITATION: Final = _of_meeting("Invitation to")
+OPEN_ITEMS_CITATION: Final = "the project's list of open items"
+
 #: What a record is called when its own values cannot be read any more.
 _KIND_WORDS: Final[Mapping[IdKind, str]] = MappingProxyType(
     {
@@ -381,6 +388,15 @@ def human_readable(kind: IdKind, values: Mapping[str, object]) -> str:
     form = CITATION_FORMATS[kind]
     if kind is IdKind.COMMUNICATION_MESSAGE and "received_at" not in values:
         form = next((other for key, other in _OTHER_EMAILS.items() if key in values), form)
+    return _sentence(form, values)
+
+
+def invitation_citation(values: Mapping[str, object]) -> str:
+    """``Invitation to the meeting OAC at 9:30 AM on 12/30/2026``, from a Meeting's values."""
+    return _sentence(_INVITATION, values)
+
+
+def _sentence(form: CitationFormat, values: Mapping[str, object]) -> str:
     parts = {key: _rendered(spec, values.get(key)) for key, spec in form.fields.items()}
 
     def joined() -> str:
@@ -789,7 +805,7 @@ def ids_without_words(text: str) -> tuple[str, ...]:
 
 _WHEN: Final = r"at \d{1,2}:\d\d [AP]M on \d\d/\d\d/\d{4}"
 _BEGINS: Final = (
-    r"Email from|(?:Notes from|Transcript of|Prep for) the meeting"
+    r"Email from|(?:Notes from|Transcript of|Prep for|Invitation to) the meeting"
     r"|Handwritten notes in the notebook"
 )
 #: One sentence of the table that can be told from other text: those with a date in their form.
@@ -797,7 +813,7 @@ _PLAIN: Final = re.compile(
     rf"Email from \S.{{0,240}}? (?:(?:sent )?{_WHEN}|dated \d\d/\d\d/\d{{4}}|at an unknown time) "
     r"(?:without a subject|with subject (?P<subject>"
     rf"(?:(?![.;] +[A-Z]|[;,] (?:{_BEGINS})|[\])|]).){{1,240}}))"
-    rf"|(?:Notes from|Transcript of|Prep for) the meeting \S.{{0,240}}? "
+    rf"|(?:Notes from|Transcript of|Prep for|Invitation to) the meeting \S.{{0,240}}? "
     rf"(?:{_WHEN}|on \d\d/\d\d/\d{{4}}|at an unknown time)"
     r"|Handwritten notes in the notebook \S.{0,240}? (?:of \d\d/\d\d/\d{4}|without a date)"
 )

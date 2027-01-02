@@ -30,6 +30,7 @@ from my_pa.domain.reports.daily_accountability import (
     Due,
     Evidence,
     Obligation,
+    Reason,
     Register,
     Step,
     read_register,
@@ -119,6 +120,8 @@ _SOURCE: Final = frozenset(
         "version",
     ]
 )
+#: What the earlier list itself calls minor waits in the register; all else that is open is shown.
+_MINOR: Final = frozenset({"p2", "p3", "p4"})
 _LEFT: Final = (
     *("native_refs", "current_prior_status", "first_identified", "first_reported"),
     *("last_reported", "last_checked_at", "last_verified_at"),
@@ -143,11 +146,17 @@ _NO_PROOF: Final = re.compile(
     r"\b(?:missing|pending|outstanding|lacking|absent|awaited|unavailable|unknown|none|needed)\b",
     re.IGNORECASE,
 )
+#: The latest sources of each action that the notebook repeats.
+_SOURCES: Final = 3
 _TITLE: Final = 140
 _OWNER: Final = 80
 _LONG: Final = 600
 #: With the prefix of an id, whatever its kind: `prser_` is none that the citations know.
-_DIGEST: Final = re.compile(r"\b(?:[a-z]{2,12}_)?[0-9a-f]{32,}\b")
+_DIGEST: Final = re.compile(
+    r"\b(?:[a-z]{2,12}_)?[0-9a-f]{32,}\b"
+    # The id of a shared file: capitals and digits in one long word.
+    r"|\b(?=[A-Z]*[0-9])(?=[0-9]*[A-Z])[0-9A-Z]{26,}\b"
+)
 _MOMENT: Final = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d")
 
 
@@ -300,7 +309,7 @@ class _Item:
         parts = [said[at : at + _LONG] for at in range(0, len(said), _LONG)]
         self.facts += [f"In full: {parts[0]}", *(f"Continued: {part}" for part in parts[1:])]
         first = re.split(r"(?<=[.;])\s", said, maxsplit=1)[0].rstrip(".;")
-        return _cut(first, _TITLE)
+        return _cut(first, _TITLE).replace(" ...", "\u2026")
 
     def owner(self) -> tuple[str | None, str]:
         said = "; ".join(self.of("owner_as_reported_or_proposed"))
@@ -367,10 +376,14 @@ class _Item:
             else:
                 steps.append(Step(day.isoformat(), said))
         steps.sort(key=lambda step: step.day)
-        return (
-            *steps,
-            Step(self.made_on.isoformat(), "Carried over from the earlier action list."),
-        )
+        carried = "Carried over from the earlier action list."
+        if left := len(steps):
+            # The outcome of the last one is a fact of its own; My PA's versions keep them all.
+            self.lacks.append("history_left_in_the_list")
+            first, last = (_said(date.fromisoformat(s.day)) for s in (steps[0], steps[-1]))
+            when = first if first == last else f"{first} to {last}"
+            carried += f" Its history there: {left} step{'s' if left > 1 else ''}, {when}."
+        return (Step(self.made_on.isoformat(), carried),)
 
     def closure(self, status: str, *, replaced: bool) -> Closure | None:
         told = self.sources("closure_evidence")
@@ -441,6 +454,32 @@ def _goes_on(name: str, found: Mapping[str, list[str]], over: frozenset[str]) ->
     return False
 
 
+def _names(said: str, owner: str) -> bool:
+    """Whether `said` names the owner, in full or by the first name as the list does."""
+    names = {owner.strip(), owner.split()[0]}
+    return any(re.search(rf"(?<![\w-]){re.escape(one)}(?![\w-])", said, re.I) for one in names)
+
+
+def _kind(accountable: str | None, state: str, owner: str) -> str:
+    """Whose it is, as the list says it: that nobody verified this is said beside it."""
+    if accountable is None:
+        return "verification"
+    if _names(accountable, owner):
+        return "personal_action"
+    return "external_wait" if state == "waiting" else "team_action"
+
+
+def _still_open(item: _Item, accountable: str | None, listed: str) -> Reason | None:
+    """Open then and not known to be settled since: to be looked at now, not to be hidden."""
+    if _word(item.old.get("priority"), item.name) in _MINOR:
+        return None
+    who = f"under {accountable}" if accountable else "without an owner"
+    why = f"Open on {item.made_on:%b} {item.made_on.day} {who}; not checked since."
+    if item.timing:
+        why += f" Timing then: {_cut(item.timing.rstrip('.'), _TITLE)}."
+    return Reason(why, listed, verify=True)
+
+
 def _obligation(item: _Item, project: str, owner: str, *, replaced: bool) -> tuple[Obligation, str]:
     status = _word(item.old["status"], item.name) or ""
     if status not in _STATES:
@@ -466,13 +505,10 @@ def _obligation(item: _Item, project: str, owner: str, *, replaced: bool) -> tup
                 said = "calls it closed, and what it gives as proof seems to say that there is none"
         item.facts += [f"Proof in the earlier list: {text}" for text in told]
         item.facts.append(f"The earlier action list {said}.")
-    kind = "verification"
-    if basis == "verified" and accountable is not None:
-        if accountable.casefold() == owner.casefold():
-            kind = "personal_action"
-        elif state == "waiting":
-            kind = "external_wait"
-    item.fact("Not verified", "verification_gap")
+    kind = _kind(accountable, state, owner)
+    if item.of("verification_gap"):
+        # The same words on nearly every action; "not checked since" says it of each.
+        item.lacks.append("verification_gap_left_in_the_list")
     item.dated("Last progress", "last_meaningful_progress")
     item.fact("Outcome of the last check", "current_disposition")
     item.fact("Priority in the earlier list", "priority")
@@ -482,6 +518,10 @@ def _obligation(item: _Item, project: str, owner: str, *, replaced: bool) -> tup
     if (closure is None or status != "superseded") and (one := item.replaced_by()):
         item.facts.append(f"Replacement in the earlier list: {one}")
     evidence = item.sources("latest_evidence")
+    if left := len(evidence[:-_SOURCES]):
+        item.lacks.append("earlier_sources_left_in_the_list")
+        evidence = evidence[-_SOURCES:]
+        item.facts.append(f"{left} older source{'s' if left > 1 else ''} in the earlier list.")
     if not evidence:
         item.lacks.append("evidence_not_stated")
         evidence = ["no evidence is stated"]
@@ -505,6 +545,7 @@ def _obligation(item: _Item, project: str, owner: str, *, replaced: bool) -> tup
         accountable=accountable,
         owner_basis=basis,
         due=due,
+        act_today=None if state == "closed" else _still_open(item, accountable, listed),
         facts=tuple(item.facts),
         closure=closure,
         history=history,
@@ -527,12 +568,18 @@ def _checked(actions: list[Any]) -> None:
 
 
 def carry_over(
-    earlier: object, *, day: date, owner: str, projects: Mapping[str, str]
+    earlier: object,
+    *,
+    day: date,
+    owner: str,
+    projects: Mapping[str, str],
+    recorded_at: datetime | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The register to start `day` from, and what each action of the earlier list lacked.
 
     `projects` names every project id of the list, `owner` is the owner's name as the list
-    writes it.
+    writes it. `recorded_at` is when My PA stored this version of the list: what the list says
+    was known then, whenever its own sources came.
     """
     if not isinstance(earlier, Mapping) or set(earlier) != _TOP:
         _refuse("another_action_list")
@@ -546,6 +593,12 @@ def carry_over(
     if not owner.strip():
         _refuse("owner_not_named")
     seen = earlier["as_of"] if _MOMENT.match(earlier["as_of"]) else None
+    if recorded_at is not None:
+        if recorded_at.tzinfo is None or not (
+            made_on <= recorded_at.astimezone(_ZONE).date() < day
+        ):
+            _refuse("recorded_at_another_time")
+        seen = recorded_at.isoformat()
     items: list[Obligation] = []
     _checked(earlier["actions"])
     found = _replacements(earlier["actions"])

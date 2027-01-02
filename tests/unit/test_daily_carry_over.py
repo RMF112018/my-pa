@@ -6,7 +6,7 @@ import importlib.util
 import json
 import re
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -115,8 +115,11 @@ def test_every_action_keeps_its_id_and_says_what_it_lacked() -> None:
         "email, Mail from Lee Arden, second paragraph, of February 3, 2027"
     )
     assert (evidence["basis"], evidence["available_at"]) == ("earlier_list", AS_OF)
-    assert [step["day"] for step in made["history"]] == ["2027-01-13", "2027-02-08"]
-    assert said["actions"]["EB-001"]["not_stated"] == ["owner_not_verified"]
+    assert [step["day"] for step in made["history"]] == ["2027-02-08"]
+    assert said["actions"]["EB-001"]["not_stated"] == [
+        "history_left_in_the_list",
+        "owner_not_verified",
+    ]
     assert len(said["actions"]["EB-001"]["earlier_sha256"]) == 64
 
 
@@ -207,20 +210,62 @@ def test_a_date_is_never_called_promised() -> None:
     ("owner", "proven", "status", "kind"),
     [
         (OWNER, "verified", "assigned", "personal_action"),
-        (OWNER, "not verified", "assigned", "verification"),
-        ("Dana Reyes", "verified", "assigned", "verification"),
+        (OWNER, "not verified", "assigned", "personal_action"),
+        (f"{OWNER.split()[0]} / Dana Reyes", "not verified", "waiting", "personal_action"),
+        (f"Dana Reyes, {OWNER.split()[0]}y", "not verified", "assigned", "team_action"),
+        ("Dana Reyes", "verified", "assigned", "team_action"),
         ("Dana Reyes", "verified", "waiting", "external_wait"),
-        ("Dana Reyes", "unverified", "waiting", "verification"),
+        ("Dana Reyes", "unverified", "waiting", "external_wait"),
         (None, "verified", "assigned", "verification"),
     ],
 )
-def test_only_a_verified_owner_owes(owner: str | None, proven: str, status: str, kind: str) -> None:
+def test_whose_it_is_follows_the_list_and_stays_unverified(
+    owner: str | None, proven: str, status: str, kind: str
+) -> None:
     made, said = one(
         owner_as_reported_or_proposed=owner, ownership_verification=proven, status=status
     )
     assert made["kind"] == kind
     assert ("owner_not_stated" in said["not_stated"]) is (owner is None)
     assert (made["owner_basis"] == "unknown") is (owner is None)
+    assert (made["owner_basis"] == "verified") is (owner is not None and proven == "verified")
+
+
+def test_what_is_still_open_is_shown_until_it_is_settled() -> None:
+    made, _ = one(priority="P1", timing_as_reported_or_recommended="before the pour.")
+    assert made["act_today"] == {
+        "why": "Open on Feb 8 under Dana Reyes; not checked since. Timing then: before the pour.",
+        "evidence": "Earlier action list, February 8, 2027",
+        "verify": True,
+    }
+    assert one(priority=None, owner_as_reported_or_proposed=None)[0]["act_today"]["why"] == (
+        "Open on Feb 8 without an owner; not checked since."
+    )
+    assert one(priority="P2")[0]["act_today"] is None
+    assert (
+        one(priority="P1", status="closed", closure_evidence="Signed copy.")[0]["act_today"] is None
+    )
+    # Called closed without a proof: somebody has to look.
+    assert (
+        one(priority="P1", status="closed", closure_evidence=None)[0]["act_today"]["verify"] is True
+    )
+
+
+def test_when_my_pa_stored_the_list_is_when_it_was_known() -> None:
+    def stored(moment: datetime) -> dict[str, Any]:
+        return carry_over(
+            listed(action("EB-001"), as_of="2027-02-08"),
+            day=DAY,
+            owner=OWNER,
+            projects=PROJECTS,
+            recorded_at=moment,
+        )[0]
+
+    made = stored(datetime(2027, 2, 8, 14, 16, tzinfo=UTC))["items"][0]
+    assert made["evidence"][0]["available_at"] == "2027-02-08T14:16:00+00:00"
+    for wrong in (datetime(2027, 2, 8, 14, 16), datetime(2027, 2, 7, 14, tzinfo=UTC)):
+        with pytest.raises(AccountabilityError, match="recorded_at_another_time"):
+            stored(wrong)
 
 
 def test_a_long_action_is_shortened_as_a_title_and_kept_in_full() -> None:
@@ -277,12 +322,20 @@ def test_the_forms_that_the_live_list_has() -> None:
     assert {one["available_at"] for one in made["evidence"]} == {None}
     assert "Last progress: February 1, 2027" in made["facts"]
     assert "Related in the earlier list: EB-001, EB-002" in made["facts"]
-    assert made["history"][0]["said"] == (
-        "Rechecked; old status: identified; new status: waiting; reason: Lee answered.; "
-        "coverage gap: Drawings not read.; "
-        "sources: email, Mail from Lee Arden, second paragraph, of February 3, 2027"
-    )
-    assert [one["day"] for one in made["history"]] == ["2027-02-01", "2027-02-02", "2027-02-08"]
+    assert list(made["history"]) == [
+        {
+            "day": "2027-02-08",
+            "said": "Carried over from the earlier action list. "
+            "Its history there: 2 steps, February 1, 2027 to February 2, 2027.",
+        }
+    ]
+    many = [source(at=f"2027-02-0{n}", locator=f"row {n}") for n in range(1, 6)]
+    made, said = one(latest_evidence=many)
+    assert [each["text"][-16:] for each in made["evidence"]] == [
+        f"February {n}, 2027" for n in (3, 4, 5)
+    ]
+    assert "2 older sources in the earlier list." in made["facts"]
+    assert "earlier_sources_left_in_the_list" in said["not_stated"]
 
 
 def test_an_email_that_the_earlier_list_cites_well_keeps_its_words() -> None:
@@ -445,7 +498,7 @@ def test_r6b_whatever_is_shortened_or_left_behind_is_named() -> None:
         timing_as_reported_or_recommended=long,
     )
     names = ("closure_evidence", "latest_evidence", "owner", "supersession", "timing")
-    lacks = {f"{name}_shortened" for name in (*names, "verification_gap")}
+    lacks = {f"{name}_shortened" for name in names} | {"verification_gap_left_in_the_list"}
     assert lacks <= set(said["not_stated"])
     assert f"Owner in the earlier list: {owners}" in made["facts"]
     assert not {one for one in one_plain()["not_stated"] if "shortened" in one}
@@ -516,7 +569,7 @@ def test_r6d_an_own_action_past_its_date_is_not_called_not_for_today() -> None:
     assert not {str(number) for number in past} & set(re.findall(r"\d+", rest[1]))
 
 
-def test_the_history_keeps_every_step() -> None:
+def test_the_history_is_counted_and_an_undated_step_kept() -> None:
     steps = [
         {"at": "2027-02-02T14:00:00+00:00", "field": "status", "change": {"old": "x", "new": "y"}},
         {"date": "2027-01-20", "note": "Asked again."},
@@ -527,8 +580,8 @@ def test_the_history_keeps_every_step() -> None:
     long = {"date": "2027-01-19", "event": "word " * 200}
     assert "history_step_shortened" in one(history=[long])[1]["not_stated"]
     made, said = one(history=steps)
-    assert [step["day"] for step in made["history"]] == ["2027-01-20", "2027-02-02", "2027-02-08"]
-    assert made["history"][1]["said"] == "field: status; change: old: x, new: y"
+    assert [step["day"] for step in made["history"]] == ["2027-02-08"]
+    assert made["history"][0]["said"].endswith("2 steps, January 20, 2027 to February 2, 2027.")
     assert "Earlier, without a date: note: Undated remark." in made["facts"]
     assert "Earlier, without a date: A plain line." in made["facts"]
     assert {"history_step_without_a_date", "history_step_without_words"} <= set(said["not_stated"])
@@ -575,7 +628,7 @@ def test_the_first_day_starts_from_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daily_qualification, "AMENDMENT_SHA256", sha(AMENDMENT))
     register, _ = over(
         action("HB-SIGN", required_action="Sign the resubmittal."),
-        action("EB-002", due_date="2027-01-05", status="blocked"),
+        action("EB-002", due_date="2027-01-05", status="blocked", priority="P1"),
         action("EB-003", status="closed", closure_evidence="Signed copy of Feb. 1."),
     )
     found = full_day()
@@ -603,9 +656,10 @@ def test_the_first_day_starts_from_it(monkeypatch: pytest.MonkeyPatch) -> None:
     kept = {one.id: one for one in after.items}
     assert {"HB-SIGN", "EB-002", "EB-003"} <= set(kept)
     # Weeks past a date that nobody is known to have promised: not called overdue.
-    assert plan.tiers["EB-002"] == 3
+    assert plan.tiers["EB-002"] == 1  # shown all the same, as something to verify
+    assert "Verify today" in json.dumps(plan.projection["sections"][:2])
     assert kept["EB-002"].change_said == "Not checked again today; carried as it was."
-    assert (kept["EB-003"].state, kept["HB-SIGN"].history[0].day) == ("closed", "2027-01-13")
+    assert (kept["EB-003"].state, kept["HB-SIGN"].history[0].day) == ("closed", "2027-02-08")
     assert kept["HB-SIGN"].evidence[0].basis == "record"
     waits = "1 earlier open item could not be checked again today; still open."
     assert waits in made.limitations

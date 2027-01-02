@@ -210,7 +210,9 @@ def carried(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(projects, dict) or any(not isinstance(n, str) for n in projects.values()):
         raise DailyBriefHold("projects_unreadable")
     earlier = strict_json(args.earlier.read_bytes(), "earlier_list_unreadable")
-    register, said = carry_over(earlier, day=args.day, owner=args.owner, projects=projects)
+    register, said = carry_over(
+        earlier, day=args.day, owner=args.owner, projects=projects, recorded_at=args.recorded_at
+    )
     _write(args.out, {"REGISTER.json": canonical(register), "CARRY_OVER.json": canonical(said)})
     return {"actions": said["count"], "states": said["states"], "list_of": said["list_of"]}
 
@@ -445,6 +447,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     four.add_argument("--earlier", type=Path, required=True, help="the earlier list's data")
     four.add_argument("--projects", type=Path, required=True, help="each project id's name")
     four.add_argument("--owner", required=True, help="as the earlier list writes the name")
+    four.add_argument(
+        "--recorded-at",
+        type=datetime.fromisoformat,
+        help="when My PA stored this version of the list, with its zone",
+    )
     for command in (first, one, three):
         command.add_argument("--case", type=Path, required=True)
         command.add_argument("--files", type=Path, required=True, help="the files the case names")

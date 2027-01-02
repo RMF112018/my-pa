@@ -313,6 +313,18 @@ def test_what_a_closing_covers_and_what_replaced_it() -> None:
     assert "Replacement in the earlier list: by: EB-004; reason: Same drawing." in made["facts"]
 
 
+def test_an_id_of_any_kind_leaves_no_trace() -> None:
+    number = "0123456789abcdef" * 2
+    made, _ = one(
+        latest_evidence=[
+            source(type="project_report", reference=f"prser_{number}", locator="RFI 7")
+        ],
+        verification_gap=f"See prser_{number} again.",
+    )
+    assert number not in json.dumps(made) and "prser" not in json.dumps(made)
+    assert made["evidence"][0]["text"].endswith("project report, RFI 7, of February 3, 2027")
+
+
 def test_a_replacement_with_sources_of_its_own_is_carried_over() -> None:
     # The form of the real list: the successor's id under its own name, and nested sources.
     def given(**told: Any) -> dict[str, Any]:  # noqa: ANN401

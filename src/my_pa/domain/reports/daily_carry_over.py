@@ -146,7 +146,8 @@ _NO_PROOF: Final = re.compile(
 _TITLE: Final = 140
 _OWNER: Final = 80
 _LONG: Final = 600
-_DIGEST: Final = re.compile(r"\b[0-9a-f]{32,}\b")
+#: With the prefix of an id, whatever its kind: `prser_` is none that the citations know.
+_DIGEST: Final = re.compile(r"\b(?:[a-z]{2,12}_)?[0-9a-f]{32,}\b")
 _MOMENT: Final = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d")
 
 

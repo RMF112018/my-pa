@@ -1327,5 +1327,21 @@ def test_engines_take_no_name_from_the_document(tmp_path: Path) -> None:
     source = tmp_path / "--headless; rm.doc"
     source.write_bytes(b"x")
     office("/bin/sh", runner).convert("doc-docx", source, tmp_path / "t", seconds=1.0)
-    assert runner.calls[0][0][-1].endswith("/document.doc")
-    assert "rm" not in " ".join(runner.calls[0][0])
+    # The temporary directory itself can contain "rm". Only its path may vary.
+    [(argv, _, home)] = runner.calls
+    assert argv == [
+        "/bin/sh",
+        "--headless",
+        "--invisible",
+        "--nologo",
+        "--norestore",
+        "--nodefault",
+        "--nolockcheck",
+        "--nofirststartwizard",
+        f"-env:UserInstallation={(home / 'profile').as_uri()}",
+        "--convert-to",
+        "docx:MS Word 2007 XML",
+        "--outdir",
+        str(home / "out"),
+        str(home / "document.doc"),
+    ]

@@ -20,6 +20,7 @@ from my_pa.domain.meeting.research_exchange import (
     Role,
     Wake,
     again,
+    free_from,
     lane,
     may_wake,
     plan,
@@ -159,6 +160,9 @@ def test_it_is_collected_only_with_the_synthesis_and_the_brief() -> None:
         (datetime(2027, 1, 16, 15, 0, tzinfo=UTC), False, "closed_day"),  # Saturday
         (datetime(2027, 1, 17, 15, 0, tzinfo=UTC), True, "closed_day"),  # Sunday
         (datetime(2027, 1, 18, 15, 0, tzinfo=UTC), False, "closed_day"),  # a federal holiday
+        (datetime(2027, 1, 11, 2, 59, tzinfo=UTC), False, "closed_day"),  # Sunday, 9:59 p.m.
+        (datetime(2027, 1, 11, 3, 0, tzinfo=UTC), False, None),  # Sunday, 10 p.m.
+        (datetime(2027, 1, 18, 3, 0, tzinfo=UTC), False, "closed_day"),  # before a closed Monday
         (datetime(2027, 1, 19, 7, 59, tzinfo=UTC), False, None),
         (datetime(2027, 1, 19, 8, 0, tzinfo=UTC), False, "daily_briefing"),
         (datetime(2027, 1, 19, 8, 0, tzinfo=UTC), True, None),
@@ -220,3 +224,27 @@ def test_a_request_keeps_the_order_of_its_times() -> None:
         replace(request(), lanes_due=NOW)
     with pytest.raises(ValueError, match="before"):
         replace(request(), synthesis_due=NOW + 40 * MINUTE)
+
+
+@pytest.mark.parametrize(
+    ("at", "work", "slack", "free"),
+    [
+        ((1, 45), 60, 15, None),  # its last wake is due before 3:00
+        ((1, 46), 60, 15, (6, 30)),
+        ((4, 0), 60, 15, (6, 30)),  # asked then, and woken at 6:45
+        ((6, 29), 60, 15, (6, 30)),
+        ((6, 30), 60, 15, None),
+        ((6, 10), 20, 5, (6, 40)),  # an update
+        ((2, 35), 20, 5, None),
+        ((22, 0), 60, 15, None),
+    ],
+)
+def test_work_does_not_begin_while_its_roles_belong_to_the_daily_briefing(
+    at: tuple[int, int], work: int, slack: int, free: tuple[int, int] | None
+) -> None:
+    def moment(of: tuple[int, int]) -> datetime:
+        return datetime(2027, 1, 12, *of, tzinfo=POLICY.zone).astimezone(UTC)
+
+    spans = (timedelta(minutes=work), timedelta(minutes=slack), POLICY)
+    assert free_from(moment(at), *spans, lambda: False) == moment(free or at)
+    assert free_from(moment(at), *spans, lambda: True) == moment(at)

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Final
 
 from my_pa.application.prep_watchdog import release_at
 from my_pa.domain.meeting.model import MeetingStatus
@@ -20,6 +21,17 @@ from my_pa.domain.meeting.prep_roster import Disposition, EligibilityRules, Rost
 from my_pa.domain.meeting.prep_write import PrepWriteReceipt
 
 __all__ = ["ComingMeeting", "EnrollmentFacts", "judge_enrollment"]
+
+
+_LEFT_OUT: Final = frozenset(
+    {
+        Disposition.CANCELLED,
+        Disposition.ALL_DAY,
+        Disposition.EXCLUDED,
+        Disposition.EXCLUDED_ON_DATE,
+        Disposition.NON_BUSINESS_DAY,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +63,8 @@ class EnrollmentFacts:
     #: The parts that nobody holds: owner, controller, reader. That the worker's own login is
     #: no more than a worker, the running `prep_worker` proves: it is not composed otherwise.
     missing_roles: Collection[str] = ()
+    #: Why no real Meeting may be researched (`real_research`).
+    approval_fault: str | None = None
 
 
 def judge_enrollment(facts: EnrollmentFacts, now: datetime) -> tuple[str, ...]:
@@ -63,6 +77,9 @@ def judge_enrollment(facts: EnrollmentFacts, now: datetime) -> tuple[str, ...]:
     ]
     if not planned:
         reasons.append("no_coming_meeting")
+    # One that gets no prep by the rules is no reason against its series, while others get one.
+    answers = _answers(facts, now)
+    planned = [one for one in planned if answers[one.entry.meeting_id] not in _LEFT_OUT] or planned
     for one in planned:
         reasons += [f"{why}:{one.entry.meeting_id}" for why in _meeting(one, facts, now)]
     if facts.provider_fault is not None:
@@ -73,13 +90,19 @@ def judge_enrollment(facts: EnrollmentFacts, now: datetime) -> tuple[str, ...]:
         if at is None or now - at > facts.longest_pause:
             reasons.append(f"not_running:{part}")
     reasons += [f"nobody_is:{one}" for one in facts.missing_roles]
+    if facts.approval_fault is not None:
+        reasons.append(facts.approval_fault)
     return tuple(dict.fromkeys(reasons))
+
+
+def _answers(facts: EnrollmentFacts, now: datetime) -> Mapping[str, Disposition]:
+    rules = replace(facts.rules, enrolled_series_ids=frozenset({facts.series_id}))
+    return classify([one.entry for one in facts.meetings], rules, now)
 
 
 def _meeting(one: ComingMeeting, facts: EnrollmentFacts, now: datetime) -> list[str]:
     entry, reasons = one.entry, []
-    rules = replace(facts.rules, enrolled_series_ids=frozenset({facts.series_id}))
-    answer = classify([one.entry for one in facts.meetings], rules, now)[entry.meeting_id]
+    answer = _answers(facts, now)[entry.meeting_id]
     if answer is not Disposition.ELIGIBLE:
         reasons.append(f"not_eligible_{answer.value}")
     if now >= release_at(entry.start_at, facts.policy.initial) and not (

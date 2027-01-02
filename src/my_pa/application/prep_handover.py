@@ -24,8 +24,8 @@ Whoever did the research supplies `Research`. Everything that is believed comes 
 that the research side cannot write to: the controller's and the reader's stores, the
 independent reader and the register. A port that is not there is a refusal, not a pass.
 
-No worker of the product calls this yet, and `check_handoff` still takes only envelopes that
-say they are synthetic. The admission of real hand-overs is a later decision.
+Whether research about a real Meeting may pass at all is the owner's approval (`real_research`).
+`gate` is asked at the admission, at the hand-over check, and by the write itself (`prep_write`).
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ from my_pa.application.prep_handoff import (
     check_handoff,
 )
 from my_pa.application.prep_worker import ClaimKeeper
+from my_pa.application.real_research import INVENTED, Gate
 from my_pa.application.research_admission import Authority, admit_research
 from my_pa.application.research_basis import earlier_bytes
 from my_pa.domain.meeting.notebook import NotebookMeeting
@@ -229,6 +230,7 @@ class PrepHandover:
     pinned: LayoutIdentity | None = None
     installed: LayoutIdentity | None = None
     run_id: Callable[[PrepJob], str] = default_run_id
+    gate: Gate = INVENTED
 
     # ---- before the work ---------------------------------------------------------------
 
@@ -285,6 +287,7 @@ class PrepHandover:
             parent_attempt_id=parent,
             used_attempts=self.book.used_attempts(),
             now=self.clock(),
+            gate=self.gate,
         )
 
     def hand_over(
@@ -451,6 +454,7 @@ class PrepHandover:
             compared=bridged.compared,
             layout=layout if bridged.body is not None else None,
             items=checked if bridged.body is not None else None,
+            gate=self.gate,
         )
         if isinstance(answer, NoWrite):
             return said(answer.kind, (answer.reason, *reasons))

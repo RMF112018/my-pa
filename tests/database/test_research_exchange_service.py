@@ -176,8 +176,8 @@ def test_a_request_waits_while_the_roles_belong_to_the_daily_briefing(
     cloned_database_url: str, tmp_path: Path
 ) -> None:
     stage = exchanged(cloned_database_url, tmp_path)
-    stage.daily = False
     researching(stage)
+    stage.daily = False  # asked before its hours, and they begin
     assert (stage.turn(), stage.held, stage.mail.sent) == ({}, "daily_briefing", [])
     stage.daily = True
     assert "wake" in stage.turn()

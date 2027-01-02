@@ -66,6 +66,7 @@ from my_pa.application.prep_handoff import (
     coverage_receipt,
     manifest_digest,
 )
+from my_pa.application.real_research import NOT_APPROVED
 from my_pa.domain.meeting.prep import PrepItemInput, PrepItemKind
 from my_pa.domain.meeting.prep_dispatch import Phase, PrepJob
 from my_pa.domain.meeting.prep_roster import RosterEntry
@@ -96,7 +97,15 @@ _NOT_FINISHED: Final = {
     "cancelled": "cancelled", "superseded": "superseded",
 }  # fmt: skip
 #: Reasons that make even "held" the answer to something else.
-_FOREIGN: Final = ("another_", "malformed", "not_synthetic", "attempt_used_before", "evidence_of")
+_FOREIGN: Final = (
+    "another_",
+    "malformed",
+    "not_synthetic",
+    "attempt_used_before",
+    "evidence_of",
+    "invented_mark",
+    NOT_APPROVED,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,7 +744,8 @@ def _envelope(
 ) -> dict[str, Any]:
     binding = plan.request["binding"]
     return {
-        "schema": SCHEMA, "run_id": asked.run_id, "synthetic": True, "fixture_id": fixture_id,
+        "schema": SCHEMA, "run_id": asked.run_id, "synthetic": plan.request["synthetic"],
+        "fixture_id": fixture_id,
         "occurrence_id": binding["occurrence_id"], "series_id": binding["series_id"],
         "project_id": binding["project_id"],
         "occurrence_version": int(binding["occurrence_version"]),

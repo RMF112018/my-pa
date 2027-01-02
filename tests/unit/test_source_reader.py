@@ -17,9 +17,11 @@ from my_pa.application.brief_reading import ToRead
 from my_pa.application.joint_research import Plan
 from my_pa.application.meeting_research_exchange import MeetingResearch, _reads
 from my_pa.application.reading_list import CONTROLS, content_sha256, passages, receipt_of
+from my_pa.application.real_research import INVENTED
 from my_pa.application.research_exchange import Returned
 from my_pa.application.research_request import RequestWriter, question_of
 from my_pa.application.source_reader import Record, SourceReader
+from my_pa.domain.meeting.prep_dispatch import Phase, PrepDispatchPolicy
 from my_pa.domain.meeting.prep_sources import Passages, RegisterReading, SourceReceipt
 from my_pa.domain.meeting.reading import SourceRef, SourceText
 from my_pa.domain.meeting.research_exchange import Role
@@ -237,8 +239,26 @@ def test_an_attempt_that_is_over_gets_no_request() -> None:
     job = SimpleNamespace(attempt=2)
     writer = RequestWriter.__new__(RequestWriter)
     writer.__dict__.update(
-        synthetic=True, stored=lambda job_id, attempt: None, clock=lambda: CUTOFF,
+        gate=INVENTED, stored=lambda job_id, attempt: None, clock=lambda: CUTOFF,
         jobs=SimpleNamespace(get=lambda job_id: job),
     )  # fmt: skip
     run = SimpleNamespace(job_id="pdj_1", attempt=1)
     assert writer._write(cast(Any, run)) == "job_gone"
+
+
+def test_another_source_is_never_taken_for_the_invitation() -> None:
+    """The Meeting was changed in this very moment, so its own words are not on the list yet."""
+    job = SimpleNamespace(
+        attempt=1, meeting_id="mtg_1", phase=Phase.INITIAL,
+        native_deadline=CUTOFF + timedelta(hours=8),
+    )  # fmt: skip
+    note = SimpleNamespace(ref=SourceRef("MEETINGS", "mnote_1"))
+    writer = RequestWriter.__new__(RequestWriter)
+    writer.__dict__.update(
+        gate=INVENTED, stored=lambda job_id, attempt: None, clock=lambda: CUTOFF,
+        jobs=SimpleNamespace(get=lambda job_id: job), policy=PrepDispatchPolicy(),
+        prior=lambda of: None,
+        reading=SimpleNamespace(make=lambda *of: SimpleNamespace(of=lambda lane: [note])),
+    )  # fmt: skip
+    run = SimpleNamespace(job_id="pdj_1", attempt=1)
+    assert writer._write(cast(Any, run)) == "meeting_not_read"

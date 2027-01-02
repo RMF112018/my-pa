@@ -27,7 +27,6 @@ URL = "postgresql+psycopg://nobody@localhost/my_pa_none"
         {"prep_dispatch_exclusions": ""},
         {"prep_enrolled_series_ids": ""},
         {"prep_dispatch_enabled": False},
-        {"meeting_notebooks_standup_series_id": FERN},
         {"notebook_editions_attempts_dir": ""},
         {"notebook_editions_attempts_dir": "attempts"},
         {"notebook_editions_attempts_dir": "/a/../b"},
@@ -46,6 +45,33 @@ def test_t01_a_switch_that_lacks_something_refuses_the_settings(
         service_settings(URL, tmp_path, FERN, **missing)
     named = next(iter(missing)).upper()
     assert named in str(refused.value) or "MY_PA_PREP_ENROLLED_SERIES_IDS" in str(refused.value)
+
+
+def test_the_standup_may_be_prepared_like_every_series(tmp_path: Path) -> None:
+    said = service_settings(URL, tmp_path, FERN, meeting_notebooks_standup_series_id=FERN)
+    assert said.prep_enrolled_series() == {FERN} and not said.prep_enrolls_all
+
+
+def test_all_series_are_wished_for_with_one_word(tmp_path: Path) -> None:
+    said = service_settings(URL, tmp_path, "all", meeting_notebooks_standup_series_id=FERN)
+    assert said.prep_enrolls_all and said.prep_enrolled_series() == frozenset()
+    for wrong in ("ALL", "all," + FERN, "*"):
+        with pytest.raises(ValidationError, match="MY_PA_PREP_ENROLLED_SERIES_IDS"):
+            service_settings(URL, tmp_path, wrong)
+
+
+def test_all_series_need_to_know_which_one_is_the_standup(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID"):
+        service_settings(URL, tmp_path, "all")
+    with pytest.raises(ValidationError, match="MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID"):
+        service_settings(URL, tmp_path, "all", prep_dispatch_enabled=False)
+
+
+def test_the_folder_of_the_logins_is_an_absolute_path(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="MY_PA_PREP_RESEARCH_LOGINS_DIR"):
+        service_settings(URL, tmp_path, FERN, prep_research_logins_dir="logins")
+    said = service_settings(URL, tmp_path, FERN, prep_research_logins_dir="/run/synthetic")
+    assert "/run/synthetic" not in repr(said)
 
 
 EXCHANGE: dict[str, object] = {

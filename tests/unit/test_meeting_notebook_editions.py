@@ -1156,6 +1156,51 @@ def _older(status: NotebookDeliveryStatus, reason: str | None = None) -> Noteboo
     )
 
 
+STANDUP = "mser_syntheticstandup"
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"prep": NEWER, "prep_version": 2},
+        {"prep": NEWER, "prep_version": 2, "title": "Another title", "version": 2},
+        {"start": START + 60 * MINUTE, "version": 2},
+    ],
+    ids=["new_prep", "new_title", "moved"],
+)
+@pytest.mark.parametrize("state", ["sent", "in_doubt", "older"])
+def test_a_standup_gets_one_notebook_and_never_a_second(
+    later: dict[str, object], state: str
+) -> None:
+    def seen(series: str, **change: object) -> Occurrence:
+        return replace(occurrence(**change), meeting_series_id=series)  # type: ignore[arg-type]
+
+    found = {}
+    for series in (STANDUP, "mser_syntheticother01"):
+        world = World(START - 90 * MINUTE, one_notebook_series=STANDUP)
+        world.store.put(seen(series))
+        if state == "older":
+            world.store.older.append(_older(NotebookDeliveryStatus.DELIVERED))
+        elif state == "in_doubt":
+            world.cloud.create_error = NotebookDeliveryError("timeout")
+        world.tick()
+        if state == "in_doubt":
+            world.cloud.find_error = "timeout"
+        first = len(world.cloud.calls)
+        assert first == (0 if state == "older" else 1)
+        world.store.put(seen(series, **later))
+        for _ in range(4):
+            world.tick(5 * MINUTE)
+        found[series] = len(world.cloud.calls) - first
+        world.clock.now = START - 20 * MINUTE
+        said = {word for word, _ in world.service.run().alerts}
+        # No update is late where there is none.
+        assert series != STANDUP or "update_target_passed" not in said
+    assert found[STANDUP] == 0
+    if state != "in_doubt" and later.get("prep"):
+        assert found["mser_syntheticother01"] == 1  # so the rule is what stops it
+
+
 def test_an_older_notebook_stays_the_primary() -> None:
     world = World(START - 90 * MINUTE)
     world.store.older.append(_older(NotebookDeliveryStatus.DELIVERED))

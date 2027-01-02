@@ -65,6 +65,7 @@ from my_pa.domain.meeting.prep_dispatch import (
     JobEvent,
     JobState,
     Phase,
+    PhaseBudget,
     PrepDispatchPolicy,
     PrepJob,
     ReleaseEvidence,
@@ -75,6 +76,7 @@ from my_pa.domain.meeting.prep_dispatch import (
     edition_id,
     project_finishes,
     readiness,
+    too_late,
     urgency,
 )
 from my_pa.domain.meeting.prep_roster import (
@@ -85,7 +87,7 @@ from my_pa.domain.meeting.prep_roster import (
     RosterEntry,
     RosterReceipt,
     classify,
-    is_business_day,
+    is_open,
 )
 from my_pa.domain.meeting.prep_sources import NativePrepVersion, SubmitRefusedError
 from my_pa.domain.meeting.refresh_result import Delta, RefreshKind
@@ -347,6 +349,12 @@ class PrepDispatch(RosterPlanner):
     #: submit without an expected version can bury another writer's prep, which is seen only
     #: afterwards. My PA's own submit has none today, so there every write is refused.
     head_must_be_checked: bool = False
+    #: From when work that would begin at a moment can have its researchers: not before the daily
+    #: briefing is done with them. Until then it is not offered, and uses up no attempt.
+    free_from: Callable[[datetime, PhaseBudget], datetime] = lambda at, budget: at
+    #: Nobody is asked for research that cannot be done by the deadline (`research_request`). Such a
+    #: job is neither offered nor claimed, so it keeps no slot from a Meeting that can be prepared.
+    late_is_refused: bool = False
 
     def clock(self) -> datetime:
         return self.ledger.now()
@@ -430,6 +438,8 @@ class PrepDispatch(RosterPlanner):
                 why = f"started_while_{job.state.value}"
                 self._move(job, JobState.MISSED, why, now, **taken_away(job))
                 alerts.append(Alert(AlertCode.MISSED, job.job_id, job.reason))
+            elif job.state is JobState.OFFERED and self._lost(job, now):
+                self._move(job, JobState.PLANNED, "too_late_to_prepare", now, nonce=None)
             elif job.state is JobState.OFFERED and (
                 job.offered_at is None or now - job.offered_at >= self.policy.offer_ttl
             ):
@@ -499,8 +509,21 @@ class PrepDispatch(RosterPlanner):
     def _offer(self, now: datetime, alerts: list[Alert]) -> tuple[tuple[str, ...], int]:
         jobs = list(self._open())
         planned = [job for job in jobs if _is(job, "planned")]
-        opens = self._opens(planned)
-        finishes = project_finishes(jobs, opens, self.policy, now)
+        early = self._opens(planned)
+        opens = {
+            job.job_id: self.free_from(max(now, early[job.job_id]), self.policy.budget(job.phase))
+            for job in planned
+        }
+        lost = {job.job_id for job in planned if self._lost(job, opens[job.job_id])}
+        planned = [job for job in planned if job.job_id not in lost]
+        finishes = project_finishes(
+            [job for job in jobs if job.job_id not in lost], opens, self.policy, now
+        )
+        for job in jobs:
+            if job.job_id in lost:
+                passed = now > job.native_deadline
+                word = AlertCode.TARGET_PASSED if passed else AlertCode.AT_RISK
+                alerts.append(Alert(word, job.job_id, "native"))
         for job in planned:
             if now > job.native_deadline:
                 alerts.append(Alert(AlertCode.TARGET_PASSED, job.job_id, "native"))
@@ -549,6 +572,10 @@ class PrepDispatch(RosterPlanner):
                         # The offer stands: any worker that asks still finds it.
                         alerts.append(Alert(AlertCode.WAKE_FAILED, job.job_id))
         return tuple(offered), len(ready) - len(offered)
+
+    def _lost(self, job: PrepJob, at: datetime) -> bool:
+        """Work that begins then ends after its deadline, and nobody would be asked for it."""
+        return self.late_is_refused and too_late(job, self.policy, at)
 
     def _initial_of(self, job: PrepJob) -> PrepJob | None:
         jobs = self.ledger.latest_revision(job.meeting_id)
@@ -617,6 +644,10 @@ class PrepDispatch(RosterPlanner):
                 return had if live else None
         offers = [j for j in jobs if _is(j, "offered") and j.start_at > now]
         for job in sorted(offers, key=lambda j: urgency(j, self.policy, now)):
+            if self.free_from(now, self.policy.budget(job.phase)) > now:
+                continue  # offered before, and nobody asked until now
+            if self._lost(job, now):
+                continue
             if not self._still_ours(job, now):
                 continue  # its series is no longer enrolled: the next tick withdraws the job
             if job.attempt - job.attempt_base >= self.policy.max_attempts:
@@ -718,7 +749,7 @@ class PrepDispatch(RosterPlanner):
         return Renewal(why, renewed.lease_until, self.policy.renew_from(renewed), now)
 
     def _open_day(self, now: datetime) -> bool:
-        return is_business_day(now.astimezone(self.policy.zone).date())
+        return is_open(now, self.policy.zone)
 
     def _refusal(self, job: PrepJob, entry: RosterEntry, now: datetime) -> CommitOutcome | None:
         """Why this job may not be worked on or written any more, from its Meeting as read."""

@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -27,14 +28,16 @@ from my_pa.application.research_codec import evidence_bytes, read_earlier, retur
 from my_pa.bootstrap.prep_notebooks import PrepPorts, stored_research
 from my_pa.domain.meeting.prep_dispatch import Phase, PrepJob
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
+from my_pa.infrastructure.database.prep_roles import role_statements
 from my_pa.infrastructure.persistence.prep_service import (
     SqlResearchBook,
     SqlResearchReturns,
     SqlWorkerRuns,
     store_record,
 )
+from tests.database.communications_search_world import World
 from tests.db.fictional_clock import fictional_engine
-from tests.ddep_integration.composition import PRINCIPAL, Editions
+from tests.ddep_integration.composition import PRINCIPAL
 from tests.ddep_joint.authority import CONTROLLER, OWNER, READER, simulated_authority
 from tests.ddep_joint.documents import Reader, texts_of
 from tests.ddep_joint.packets import MINUTE, Packet
@@ -50,30 +53,24 @@ _OWN: Final = "knowledge.research_records, knowledge.research_role_members"
 
 
 def provision(url: str) -> dict[str, str]:
-    """What an operator would do: the logins, their rights and their parts. The URL of each."""
+    """What an operator does, with the statements that the product has for it. The URL of each."""
     engine = create_engine(url)
     with engine.begin() as link:
         link.execute(text("SELECT pg_advisory_xact_lock(7070707)"))
-        for name, part in LOGINS.items():
+        for name in LOGINS:
             # Logins are of the cluster, and other tests may be making them in this moment.
             if not link.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :n"), {"n": name}):
                 link.exec_driver_sql(
                     f"DO $$ BEGIN CREATE ROLE \"{name}\" LOGIN NOSUPERUSER PASSWORD '{_PASSWORD}';"
                     " EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
                 )
-            link.exec_driver_sql(f'GRANT USAGE ON SCHEMA knowledge TO "{name}"')
-            link.exec_driver_sql(f'GRANT SELECT ON {_OWN} TO "{name}"')
-            link.execute(
-                text("INSERT INTO knowledge.research_role_members (principal_id, member, part)"
-                     " VALUES (:me, :n, :part)"),
-                {"me": PRINCIPAL, "n": name, "part": part},
-            )  # fmt: skip
-            if part != "worker":
-                link.exec_driver_sql(f'GRANT INSERT ON knowledge.research_records TO "{name}"')
-        rights = "SELECT, INSERT, UPDATE, DELETE"
-        link.exec_driver_sql(f'GRANT {rights} ON ALL TABLES IN SCHEMA knowledge TO "{WORKER}"')
-        link.exec_driver_sql(f'REVOKE INSERT, UPDATE, DELETE ON {_OWN} FROM "{WORKER}"')
-        link.exec_driver_sql(f'GRANT USAGE ON ALL SEQUENCES IN SCHEMA knowledge TO "{WORKER}"')
+        for statement in role_statements(PRINCIPAL, {part: name for name, part in LOGINS.items()}):
+            link.exec_driver_sql(statement)
+        # The cleaning step, which the product runs under the plane's own login, runs as this one.
+        link.exec_driver_sql(
+            "GRANT DELETE ON knowledge.prep_research_returns, knowledge.prep_research_earlier"
+            f' TO "{WORKER}"'
+        )
         link.exec_driver_sql(
             "GRANT EXECUTE ON FUNCTION knowledge.forget_research_records(text, timestamptz)"
             f' TO "{WORKER}"'
@@ -95,6 +92,13 @@ class NativeService(Service):
             name: fictional_engine(one) for name, one in self.logins.items()
         }
         super().__init__(url, root, first, register=True)
+        # The owner's own address is learned from a mail that the owner sent, as in the product.
+        self.letters = World(self.comp.engine, PRINCIPAL)
+        self.letters.message(
+            999_999, subject="Synthetic", text=None, when=self.comp.clock.now - timedelta(days=60),
+            participants=(("from", "owner@example.com"),), lanes=(("sent", "verified"),),
+            body_state="withheld",
+        )  # fmt: skip
 
     def new_process(self) -> None:
         with self.comp.engine.begin() as link:  # the invented clock, for every login
@@ -122,7 +126,7 @@ class NativeService(Service):
         comp, mine = self.comp, self.engines[WORKER]
         return PrepPorts(
             clock=comp.clock, monotonic=comp.monotonic, token=comp.token, provider=comp.cloud,
-            sink=self.sink, store=Editions(mine, PRINCIPAL, self.owned_now),
+            sink=self.sink,
             research=stored_research(mine, PRINCIPAL),
         )  # fmt: skip
 

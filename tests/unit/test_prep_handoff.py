@@ -159,8 +159,8 @@ LONG_AGO = (FRIDAY_NOON - timedelta(days=9)).isoformat()
 LANE = ("source_coverage", "lanes", 0)
 WRONG: list[tuple[str, tuple[str | int, ...], object, bool]] = [
     # reason, where, what it says instead, whether the receipts are computed again
-    ("not_a_synthetic_handoff", ("schema",), "another", False),
-    ("not_a_synthetic_handoff", ("synthetic",), False, False),
+    ("not_a_handoff", ("schema",), "another", False),
+    ("not_synthetic", ("synthetic",), False, False),
     ("wrong_occurrence", ("occurrence_id",), "mtg_" + "9" * 32, True),
     ("wrong_series", ("series_id",), "mser_1", False),
     ("wrong_occurrence_version", ("occurrence_version",), 2, False),

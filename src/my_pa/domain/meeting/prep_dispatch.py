@@ -29,13 +29,20 @@ import hashlib
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 from zoneinfo import ZoneInfo
 
-from my_pa.domain.meeting.prep_roster import RosterEntry, fit_backward, fit_forward
+from my_pa.domain.meeting.prep_roster import (
+    BRIEFING_UNTIL,
+    EVENING,
+    RosterEntry,
+    evening_before,
+    fit_backward,
+    fit_forward,
+)
 from my_pa.domain.meeting.refresh_result import Delta
 
 __all__ = [
@@ -64,6 +71,7 @@ __all__ = [
     "plan_starts",
     "project_finishes",
     "readiness",
+    "too_late",
     "transition",
     "urgency",
 ]
@@ -126,6 +134,10 @@ class PrepDispatchPolicy:
     #: a named release and the operator's `wake-again` start the count again.
     max_wakes: int = 6
     horizon: timedelta = timedelta(days=14)
+    #: A first prep whose work would begin before the daily briefing is done begins at this
+    #: time on the evening before, for a Monday on the Sunday. The refresh brings what came in
+    #: the night. `None`: never.
+    evening: time | None = EVENING
 
     def __post_init__(self) -> None:
         if min(self.research_slots, self.render_slots, self.max_attempts) < 1:
@@ -137,6 +149,14 @@ class PrepDispatchPolicy:
 
     def budget(self, phase: Phase) -> PhaseBudget:
         return self.initial if phase is Phase.INITIAL else self.refresh
+
+    def opens(self, phase: Phase, start_at: datetime, latest: datetime) -> datetime:
+        """From when the work of a phase may begin that has to begin at `latest`."""
+        local = start_at.astimezone(self.zone)
+        done = datetime.combine(local.date(), BRIEFING_UNTIL, self.zone)
+        if self.evening is None or phase is Phase.REFRESH or latest >= done:
+            return latest
+        return min(latest, evening_before(start_at, self.evening, self.zone))
 
     def claim_limit(self, claimed_at: datetime, start_at: datetime) -> datetime:
         """The latest moment to which a claim can be renewed; its first lease stands."""
@@ -488,6 +508,15 @@ def project_finishes(
         start = fit_forward(max(lanes[lane], opens[job.job_id]), work, policy.zone)
         finishes[job.job_id] = lanes[lane] = start + work
     return MappingProxyType(finishes)
+
+
+#: A claim and its request are made in one turn of the plane. A little is kept for that.
+_ASKED: Final = timedelta(minutes=1)
+
+
+def too_late(job: PrepJob, policy: PrepDispatchPolicy, at: datetime) -> bool:
+    """Less than the time of its work is left before its native deadline."""
+    return job.native_deadline - at < policy.budget(job.phase).work + _ASKED
 
 
 def urgency(

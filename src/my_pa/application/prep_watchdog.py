@@ -30,6 +30,7 @@ from my_pa.domain.meeting.prep_dispatch import (
     PhaseBudget,
     PrepDispatchPolicy,
     PrepJob,
+    too_late,
 )
 from my_pa.domain.meeting.prep_roster import RosterEntry
 from my_pa.domain.meeting.prep_write import PrepWriteReceipt
@@ -70,6 +71,8 @@ class WatchedMeeting:
     lapsed: bool = False
     #: Workers are woken by email.
     wakes: bool = False
+    #: Research that cannot be done by the deadline is not asked for (`PrepDispatch`).
+    late_is_refused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +115,7 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
     planned = any(job.state not in (JobState.CANCELLED, JobState.SUPERSEDED) for job in jobs)
     missed = []
     if seen.prepared and (seen.enrolled or planned):
-        missed = _missed(jobs, policy, entry.start_at, now, alert)
+        missed = _missed(jobs, policy, entry.start_at, now, alert, seen.late_is_refused)
     if entry.start_at <= now:
         # Nothing can be done any more, but a watchdog that was down has to say it all the same.
         return [*(missing if seen.enrolled else []), *missed]
@@ -122,7 +125,8 @@ def judge(seen: WatchedMeeting, policy: PrepDispatchPolicy, now: datetime) -> li
     found = []
     if seen.lapsed:
         found.append(alert(AlertKind.ENROLLMENT_HELD, owner="this_step"))
-    begun = now >= release_at(entry.start_at, policy.initial)
+    latest = release_at(entry.start_at, policy.initial)
+    begun = now >= policy.opens(Phase.INITIAL, entry.start_at, latest)
     if seen.prepared and begun and not any(job.phase is Phase.INITIAL for job in jobs):
         found.append(alert(AlertKind.NO_JOB))
     found += [
@@ -191,16 +195,20 @@ def _missed(
     start_at: datetime,
     now: datetime,
     alert: Callable[..., ServiceAlert],
+    late_is_refused: bool = False,
 ) -> list[ServiceAlert]:
     """One for each phase that is not done at its deadline, whatever the reason: no job, no
-    research, a refusal or a hold. No notebook makes up for it."""
+    research, a refusal or a hold. No notebook makes up for it. It is told before the deadline
+    when nobody has begun and nobody will any more."""
     found = []
     kinds = {Phase.INITIAL: AlertKind.INITIAL_MISSED, Phase.REFRESH: AlertKind.REFRESH_MISSED}
     for phase, kind in kinds.items():
         due = start_at - policy.budget(phase).native
         mine = [job for job in jobs if job.phase is phase]
-        if now >= due and not any(job.state.done for job in mine):
-            job = mine[-1] if mine else None
+        job = mine[-1] if mine else None
+        waits = job is not None and job.state in (JobState.PLANNED, JobState.OFFERED)
+        lost = late_is_refused and waits and job is not None and too_late(job, policy, now)
+        if (now >= due or lost) and not any(job.state.done for job in mine):
             said = (None, None, None) if job is None else (job.job_id, job.state.value, job.reason)
             found.append(
                 alert(kind, phase=phase.value, due_at=due.isoformat(),

@@ -15,7 +15,8 @@ transaction that also stores the prep, and in this order:
 7. the independent reader's judgement of exactly this finished brief is there, still counts, and
    the reader said nothing after it (`brief_reading`); and each judgement of a text that the
    brief rests on still counts too;
-8. the brief is stored by My PA's own `prep.run.submit` step, with its history, its events and
+8. the owner's approval of research about real Meetings stands in this moment (`real_research`);
+9. the brief is stored by My PA's own `prep.run.submit` step, with its history, its events and
    its idempotency, and the receipt beside it. With a first prep, what its refresh is compared
    with is stored too: there is no moment at which one is there without the other.
 
@@ -32,6 +33,7 @@ from typing import Final, Protocol
 from my_pa.application.brief_reading import fault_of
 from my_pa.application.meeting_prep import PrepRuns
 from my_pa.application.prep_dispatch import SubmitUncertainError
+from my_pa.application.real_research import INVENTED, MEETING_PIPELINE, Gate
 from my_pa.contracts.ports import UnitOfWork
 from my_pa.domain.meeting.model import MeetingStatus
 from my_pa.domain.meeting.prep import PrepPlatform, PrepRunRequest
@@ -103,6 +105,7 @@ def prep_writer(
     preps: PrepHistory,
     *,
     wait_ms: int = _WAIT_MS,
+    gate: Gate = INVENTED,
 ) -> PrepWriter:
     """For the one durable Principal that this process serves."""
 
@@ -115,7 +118,7 @@ def prep_writer(
     def store(unit: UnitOfWork, job: PrepJob, expected_head: int) -> PrepWriteReceipt:
         return store_prep(
             unit, job, expected_head, principal_id=principal_id, wait_ms=wait_ms,
-            reading=reading, judged=judged,
+            reading=reading, judged=judged, gate=gate,
         )  # fmt: skip
 
     return PrepWriter(units, principal_id, preps, store)
@@ -130,6 +133,7 @@ def store_prep(
     wait_ms: int,
     reading: Callable[[UnitOfWork, PrepWriteOrder], bytes | None],
     judged: Callable[[UnitOfWork, PrepWriteOrder], bool],
+    gate: Gate = INVENTED,
 ) -> PrepWriteReceipt:
     """The write itself, in the transaction of `unit` (module docstring)."""
     rows = unit.prep_writes
@@ -177,6 +181,8 @@ def store_prep(
         raise SubmitRefusedError(fault)
     if not order.judgements or not judged(unit, order):
         raise SubmitRefusedError("text_no_longer_judged")
+    if why := gate.fault(gate.mark, MEETING_PIPELINE):
+        raise SubmitRefusedError(why)
     said = runs.submit(
         unit,
         principal_id,

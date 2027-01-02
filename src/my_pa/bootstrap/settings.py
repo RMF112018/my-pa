@@ -1355,9 +1355,15 @@ class Settings(StrictModel):
     #: `MY_PA_RESEARCH_EXCHANGE_FOLDER`: a path in the files workspace of the notebooks, which
     #: no other step uses. Set without the switch, it is still cleaned (`research_cleaning`).
     research_exchange_folder: str = ""
+    #: MPI-DDEP 08: `MY_PA_PREP_RESEARCH_LOGINS_DIR`: the private folder with the password files
+    #: `worker`, `controller` and `reader` of the preparation's own database logins
+    #: (`infrastructure.database.prep_roles`). Empty by default: then My PA asks nobody for
+    #: research about a Meeting. It is no approval of research (`application.real_research`).
+    prep_research_logins_dir: str = Field(default="", repr=False)
     #: `MY_PA_PREP_ENROLLED_SERIES_IDS`: the MeetingSeries (`mser_...`, separated by commas)
     #: that the dispatcher prepares and the edition step makes notebooks for. Nothing else is
-    #: touched. Empty by default. Never the standup's series.
+    #: touched. Empty by default. `all`: every series that has coming Meetings and is not left
+    #: out by `MY_PA_PREP_DISPATCH_EXCLUSIONS`, later ones too.
     prep_enrolled_series_ids: str = ""
     #: MPI-DDEP D3: the immutable notebook step, env `MY_PA_NOTEBOOK_EDITIONS_ENABLED`.
     #: Default off. On, the older step (`MY_PA_MEETING_NOTEBOOKS_ENABLED`) leaves the
@@ -2309,28 +2315,37 @@ class Settings(StrictModel):
         ):
             self.prep_dispatch_excluded()
 
+    @property
+    def prep_enrolls_all(self) -> bool:
+        return self.prep_enrolled_series_ids == "all"
+
     def prep_enrolled_series(self) -> frozenset[str]:
-        """The enrolled series, or an error when the list is not one."""
-        if not self.prep_enrolled_series_ids:
+        """The series that are named, or an error when the list is not one. None are named when
+        all are wished for (`prep_enrolls_all`)."""
+        if not self.prep_enrolled_series_ids or self.prep_enrolls_all:
             return frozenset()
         ids = self.prep_enrolled_series_ids.split(",")
         if len(set(ids)) != len(ids) or not all(
             re.fullmatch(r"mser_[A-Za-z0-9]{8,64}", one) for one in ids
         ):
             raise SettingsError(
-                "MY_PA_PREP_ENROLLED_SERIES_IDS must be different mser_... ids, separated by "
-                "commas without spaces"
+                "MY_PA_PREP_ENROLLED_SERIES_IDS must be `all`, or different mser_... ids, "
+                "separated by commas without spaces"
             )
         return frozenset(ids)
 
     def _check_prep_notebooks(self) -> None:
         """MPI-DDEP SI-02: everything a switch needs is named, or nothing starts."""
         enrolled = self.prep_enrolled_series()
-        if self.meeting_notebooks_standup_series_id in enrolled:
-            # Its delivered notebook is never followed by a second one (owner, 2026-12-27).
-            raise SettingsError("MY_PA_PREP_ENROLLED_SERIES_IDS must not name the standup's series")
-        if self.prep_dispatch_enabled and not enrolled:
+        if self.prep_dispatch_enabled and not (enrolled or self.prep_enrolls_all):
             raise SettingsError("MY_PA_PREP_DISPATCH_ENABLED needs MY_PA_PREP_ENROLLED_SERIES_IDS")
+        if self.prep_enrolls_all and not self.meeting_notebooks_standup_series_id:
+            # Else nobody could tell the standup, and it would get updates like the others.
+            raise SettingsError(
+                "MY_PA_PREP_ENROLLED_SERIES_IDS=all needs MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID"
+            )
+        if self.prep_research_logins_dir and not self.prep_research_logins_dir.startswith("/"):
+            raise SettingsError("MY_PA_PREP_RESEARCH_LOGINS_DIR must be an absolute path")
         self._check_prep_wake()
         self._check_research_exchange()
         if not self.notebook_editions_enabled:

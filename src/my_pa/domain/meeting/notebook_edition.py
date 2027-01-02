@@ -170,6 +170,7 @@ class Occurrence:
     prep_brief_sha256: str | None = None
     #: The run's own digest over its items and its brief. Evidence only.
     prep_run_content_sha256: str | None = None
+    meeting_series_id: str | None = None
 
     @property
     def meeting_id(self) -> str:
@@ -994,12 +995,13 @@ def occurrence_status(
     changes: Changes | None = None,
     check: RefreshCheck | None = None,
     wanted: bool = True,
+    one_only: bool = False,
 ) -> dict[str, object]:
     """The read-only answer for one Meeting: ids, times and closed words, no name or text.
 
     `changes` compares the last sent edition's prep with the current one. `wanted`: the
     Meeting is one that gets a notebook, so a missing one is worth an alert. None is sent on
-    a weekend, so a Meeting on one misses nothing.
+    a weekend, so a Meeting on one misses nothing. `one_only`: it gets no update, so none is late.
     """
     wanted = wanted and not is_weekend(seen.start_at)
     sent = [edition for edition in editions if edition.state.possibly_sent]
@@ -1039,7 +1041,8 @@ def occurrence_status(
         elif now >= target - policy.at_risk:
             alerts.append("at_risk")
     late = now >= policy.target(EditionPhase.UPDATE, seen.start_at)
-    if changes is not None and changes.material and wanted and not cancelled and late:
+    due = wanted and not cancelled and late and not one_only
+    if changes is not None and changes.material and due:
         alerts.append("update_target_passed")
     return {
         "schema": "notebook_occurrence_status_v1",

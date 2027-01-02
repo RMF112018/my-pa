@@ -10,13 +10,14 @@ The worker (`apps/worker.py`, `prep_notebook_steps`) gets up to four more steps:
 | Step | What |
 | --- | --- |
 | `prep_dispatch` | keeps the prep jobs of the owned series, their claims and deadlines |
-| `prep_worker` | claims a job, waits for its request and its research, and hands over once. **Not there in the product**: it needs the stores of the research roles (section 4) |
+| `prep_worker` | claims a job, waits for its request and its research, and hands over once. Only there with the logins of section 4 |
 | `notebook_editions` | makes one notebook of a prep that such a job wrote and that has the write's receipt, and a separate update when the change is proven; never replaces or deletes one |
 | `notebook_notices` | stores what is held and tells it once when found, at the deadline and at the start |
 
 The watchdog is a process of its own (section 6).
 
-No prep work is offered and no notebook is sent on a Saturday or Sunday (New York time). An
+No prep work is offered and no notebook is sent on a Saturday or Sunday (New York time), but for the
+work of Sunday evenings (section 2a). An
 upload that began before is still looked for in the cloud.
 
 ## 2. Switches
@@ -26,7 +27,8 @@ All are off or empty by default. Then no step exists, and nothing is read or ope
 | Setting | Meaning |
 | --- | --- |
 | `MY_PA_PREP_DISPATCH_ENABLED` | the first step; needs the exclusions of `prep-dispatch-report.md` and an enrolled series |
-| `MY_PA_PREP_ENROLLED_SERIES_IDS` | the series that are wished for; the standup's is refused |
+| `MY_PA_PREP_ENROLLED_SERIES_IDS` | the series that are wished for, or `all`: every series with a coming Meeting that the exclusions do not leave out, later ones too. The standup is one of them (section 3) |
+| `MY_PA_PREP_RESEARCH_LOGINS_DIR` | the private folder with the passwords of the separate database logins (section 4); empty: nobody is asked for research about a Meeting |
 | `MY_PA_PREP_WAKE_ENABLED` | an email for each offered job (section 7a); needs `MY_PA_PREP_WAKE_HOST`, `_SENDER`, `_RECIPIENT`, `_PASSWORD_FILE`; `_PORT` is 587 and `_USERNAME` the sender unless they are set |
 | `MY_PA_RESEARCH_EXCHANGE_ENABLED`, `_FOLDER` | requests to the researchers outside (section 7b); needs the dispatcher, the wake email and a folder in the files workspace that nothing else uses |
 | `MY_PA_NOTEBOOK_EDITIONS_ENABLED` | the notebook steps |
@@ -36,6 +38,30 @@ All are off or empty by default. Then no step exists, and nothing is read or ope
 | `MY_PA_NOTEBOOK_EDITIONS_TEMPLATE_SHA256`, `_RENDERER_SHA256` | the layout that was accepted; another one is held |
 
 Something missing stops the start with the name of the setting.
+
+## 2a. When the work begins
+
+A first prep is due 3 hours before the start, its notebook 2 hours before, and its work begins 4 hours
+15 minutes before. For a Meeting before 11:00 a.m. New York that would be in the hours of the daily
+briefing. So (the owner, 2027-01-02) its work begins at **10:00 p.m. on the evening before**, for a
+Monday on the Sunday. That evening is the one exception to the quiet weekend: it is for preps only, and
+no notebook is sent then. Before a closed Monday it stays quiet, and the work for the Tuesday begins
+on the last business day. What is not done by midnight goes on after it. Between 1:45 and 6:30 a.m. nothing new is offered while the briefing needs its
+researchers (section 7b), also for a Meeting that is first seen then: it loses no attempt, and starts at
+6:30. If that is too late for its deadline, nobody is asked, the job takes no slot
+from another Meeting, and the watchdog says `initial_prep_missed` as soon as an hour of work does not
+fit any more. The forecast of the report-only step does not know these hours and can name an earlier
+start.
+
+The update of a Monday Meeting that starts soon after midnight may also run on the Sunday evening.
+
+Nothing is due earlier, and a request still gives the researchers 45 minutes. What came in the
+night is brought by the update, whose work begins 80 minutes before the start. A delivered notebook
+of the standup gets no update (section 3), so there the night is only in the prep in My PA. The
+watchdog looks at such a Meeting from that evening on, and says `no_job` then and not in the morning.
+
+`request:meeting_not_read` in the log: the Meeting was changed in that moment, and the next turn tries
+again. If it stays, its invitation cannot be read in full, and nobody is asked.
 
 ## 3. Who owns a series (K3)
 
@@ -53,10 +79,25 @@ It stores every reason against, and exits with 2 when there is one:
 | `volume:...` | the attempts folder is not there, is another one, or is open to others |
 | `not_running:PART` | no turn without an error in the last pause; also for `watchdog` |
 | `nobody_is:owner`, `controller`, `reader` | section 4 |
+| `real_research_not_approved` | the logins are set up, and the owner's approval is not there or was withdrawn (section 4a) |
 | `calendar_not_read_completely`, `no_coming_meeting` | the next 14 days |
 | `not_eligible_...:MEETING`, `register_...:MEETING` | an exclusion, a cancelled Meeting, a register that cannot be relied on |
 | `prep_of_another_writer:MEETING`, `notebook_of_the_older_step:MEETING`, `delivery_not_settled:MEETING` | somebody else has begun; check again after that Meeting |
 | `too_late_to_plan:MEETING` | check again after it |
+
+`all` needs `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`: the step must know which series gets one
+notebook only. With `all`, nobody has to run `check` for a new series: the watchdog checks each one that is not
+owned in every turn, and it is owned from the first check that passes. A named series still waits for `check`.
+
+A cancelled Meeting, one on a weekend, an all-day one and one that an exclusion leaves out do not
+hold their series while another Meeting of it is prepared. To leave out a series, put it into
+`series_ids` of the exclusions; one Meeting, into `on_dates`. That leaves out the prep and its research, not the notebook: like every
+Meeting without a prep, it gets its plain notebook shortly before the start.
+
+**The standup** (`MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`) gets its prep and its notebook like
+every series. While `MY_PA_MEETING_NOTEBOOKS_KEEP_STANDUP` is on, a notebook of it that was
+delivered, or may have been, is never followed by a second one or an update, whatever changes. A later
+prep is then in My PA only.
 
 A prep or notebook that does not exist yet is no reason. A Meeting that has an edition stays
 with the new step whatever a later check says.
@@ -74,12 +115,63 @@ Migration `f0b7d24c8e16` has the stores. No role is made or granted by a migrati
   is not of that login's part. Nothing is changed or deleted. `revoked_at` ends a part, and a
   `withdrawal` takes back a record: neither counts any more, also for what was stored before.
 - `stored_research` refuses a login that owns or may write these tables, or is a superuser. The
-  login of today's installation is refused for that reason.
+  login of today's installation is refused for that reason, so the preparation has logins of its own.
 - The write locks `constraint_categories`, `project_constraints`, `project_constraint_parties`
   and `entities` in `SHARE MODE`. PostgreSQL allows that only to a login that may `UPDATE`,
   `DELETE` or `TRUNCATE` them.
 - It waits 10 seconds at most for these locks. While it writes, others who change the register
   wait; that is one short transaction.
+
+### Set up the logins
+
+Each step on a real installation needs the owner's yes. Nothing here runs by itself.
+
+1. `python -m my_pa.bootstrap.prep_logins roles` **prints** the statements for the four logins
+   `my_pa_prep_owner`, `_controller`, `_reader` and `_worker`, their rights and their parts, as one transaction.
+   Read them, and run them as the login that owns the schema. They can be run twice. Each login gets the
+   tables that `prep_roles.RIGHTS` names and no others, and what it had beside them is taken back.
+2. Set a password for each by hand (`\password`): four different ones of 32 or more characters.
+3. Put those of `worker`, `controller` and `reader` into files of these names in the folder of
+   `MY_PA_PREP_RESEARCH_LOGINS_DIR`: folder `700`, files `600`, of the user that the worker
+   process runs as. **The owner's password never goes there**: with a file in it that has
+   `owner` in its name, or any other file, such as an editor's copy, none of the logins is used.
+4. `python -m my_pa.bootstrap.prep_logins ready` says what is missing and changes nothing. Exit 0:
+   the logins are right and the approval stands.
+
+The `cycles` plane composes the research side from that folder when it starts. One fault, and it
+logs `prep_research.disabled` with the reasons and asks nobody for research; the rest of the
+plane runs on. Reasons: `folder_unusable`, `folder_not_private`,
+`another_file_in_the_folder`, `owner_password_in_reach`, `password_file_unusable:PART`,
+`password_file_not_private:PART`, `one_password_for_two_logins`, `database_refused`,
+`login_is_no_PART`, `rights_missing:PART` (run the statements again), and those of a login that may
+too much, such as `controller_may_change_the_parts_or_records`, `reader_owns_a_guard_of_the_records` or
+`login_may_create_in_the_schema`. Not looked for: a foreign `SECURITY DEFINER` function that changes the
+parts, `pg_execute_server_program`, and `REFERENCES`. Each needs a wrong grant that is made on purpose.
+Rights that come through `PUBLIC` or another role are reported, and running the statements again does
+not take them away.
+
+A table of a later migration is closed to these logins. If a step needs it, it is named in
+`prep_roles.RIGHTS` with that change, and the statements are run again after the install. Until then
+`rights_missing:PART` keeps the research off.
+
+## 4a. The approval of real research
+
+Research about a real Meeting needs one record that only the owner's login can store
+(`application/real_research.py`). It covers every series, later ones too, and has no end date.
+A deployer stores it once, after the owner's yes, and types the password of `my_pa_prep_owner`:
+
+    python -m my_pa.bootstrap.prep_logins approve --yes
+    python -m my_pa.bootstrap.prep_logins withdraw --yes
+
+- No setting stands for it. It is read again before the request is written, when the exchange asks or
+  wakes somebody, at the hand-in, at the hand-over, and inside the transaction that writes the prep.
+  A withdrawal that is stored in the same moment as that write can come too late for this one prep.
+- `withdraw` ends it at once for all. Nobody is woken any more, open requests are closed
+  (`not_wanted`), runs end with `research_not_approved`, no prep is written, and the new step owns
+  no series. A prep that was written before stays, and a Meeting that was begun stays with the new
+  step. An older approval does not come back; a new `approve` does.
+- The cleaning (section 7d) removes neither an approval nor a withdrawal.
+- A record that calls itself invented (`synthetic: true`) is refused on a real installation.
 
 ## 5. What a brief is
 
@@ -140,7 +232,7 @@ No upload was ever made to the real cloud under this rule; tests use a simulated
 
 It cannot yet:
 
-- research: the logins of section 4 do not exist, and the product does not call `stored_research`;
+- research: the logins of section 4 are not made by an install, and without them nobody researches;
 - reach a person outside My PA.
 
 ## 7a. The wake email
@@ -210,9 +302,9 @@ What works without a wake is a worker that asks by a schedule.
 ## 7b. The exchange with the researchers
 
 Migration `4d9b7e2c6a15`. Six researchers and one synthesizer work outside My PA, for the daily
-briefing and for Meetings. An email starts each of them, and no schedule does. **Today the switch
-does nothing in the product:** the worker composes no research side, so there is no prep worker, and
-it logs `research_exchange.disabled` with `no_prep_worker`. Only invented research is admitted.
+briefing and for Meetings. An email starts each of them, and no schedule does. Without the
+logins of section 4 the switch does nothing: the worker composes no research side, so there is no prep
+worker, and it logs `research_exchange.disabled` with `no_prep_worker`. A real Meeting needs the approval (section 4a).
 
 With a prep worker, each request that it has frozen gets one folder for each attempt of its job,
 `<folder>/<request>-<attempt>/`. Every file is created once and never replaced:
@@ -241,7 +333,7 @@ exchange is on. One trial email to a role, without a request, so that its task f
 - The researchers at the request's cutoff; the synthesizer when every report is there, or at the
   time the reports are due.
 - Again after five minutes, only a role that has not begun, at most three times for an attempt.
-- Nobody on a Saturday, a Sunday or a closed day in New York.
+- Nobody on a Saturday, a Sunday before 10:00 p.m. or a closed day in New York.
 - Nobody from 3:00 to 6:45 a.m. New York, or until the daily briefing's synthesis is there: the roles
   then belong to it. With the daily start off it is always 6:45.
 - At most 22 wakes in an hour, and 14 from 2:00 to 3:00 a.m. The provider starts 30 runs an hour for
@@ -270,9 +362,10 @@ are as private as those sources.
 ## 7c. The reading list, the request and My PA's own reader
 
 `stored_research(..., roles=RoleLogins(controller, reader))` gives My PA two more connections, each
-with a login of its own (section 4). **The product passes none**, so nothing of this runs there. A
-Meeting is asked about only if `RoleLogins.synthetic` says that the whole database is invented; for
-a real one the log has `request:real_research_not_approved` and nothing is written.
+with a login of its own (section 4). The product does so only
+with `MY_PA_PREP_RESEARCH_LOGINS_DIR`. A real Meeting is asked about only while the owner's approval
+stands (section 4a); without it the log has `request:real_research_not_approved` and nothing is
+written. `RoleLogins.synthetic` says that a whole database is invented; only tests pass it.
 
 Both logins read, and write nothing but `research_records`: they need `SELECT` on the tables of
 Meetings and attendees, contacts, notes, transcripts, mail with its participants, project documents,

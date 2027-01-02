@@ -32,7 +32,6 @@ from tests.ddep_joint.returns import METHOD, shape_faults
 
 #: The topic's title, and the sentences to say of it: the lane, the words, and what they stand in.
 type Say = Mapping[str, Sequence[tuple[str, str, str]]]
-_BASE = {"schema": "shared-research-v1", "synthetic": True}
 
 
 @dataclass
@@ -49,6 +48,11 @@ class Team:
             name: json.loads((self.folder / one["file"]).read_text())
             for name, one in self.given["reading"].items()
         }
+
+    @property
+    def base(self) -> dict[str, object]:
+        """The mark is the request's own: a researcher only copies it."""
+        return {"schema": "shared-research-v1", "synthetic": self.request["synthetic"]}
 
     def titles(self) -> list[str]:
         return [topic["title"] for topic in self.request["topics"]]
@@ -160,7 +164,7 @@ class Team:
             for topic in self.request["topics"]
         ]  # fmt: skip
         return {
-            **_BASE, "kind": "lane_report", "link": self.given["link"], "lane": name,
+            **self.base, "kind": "lane_report", "link": self.given["link"], "lane": name,
             "attempt_id": self.given["attempt_ids"][name][0], "phase": "final",
             "probe_pin": None, "cutoff_at": cutoff, "started_at": at, "finished_at": at,
             "cutoff_confirmed_at": at, "disposition": "complete", "coverage": coverage,
@@ -203,7 +207,7 @@ class Team:
         manifest = {"reports": [digest(one) for one in reports],
                     "claims": sorted(one["claim_id"] for one in claims)}  # fmt: skip
         return {
-            **_BASE, "kind": "synthesis", "link": self.given["link"], "synthesis_revision": 1,
+            **self.base, "kind": "synthesis", "link": self.given["link"], "synthesis_revision": 1,
             "cutoff_at": cutoff, "cutoff_confirmed_at": at, "finished_at": at,
             "disposition": "qualified", "result_kind": kind,
             "final_lane_receipts": [

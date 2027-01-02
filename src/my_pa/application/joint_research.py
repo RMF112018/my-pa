@@ -27,7 +27,8 @@ or one that the reader did not cover holds the cell. No start is ever filled in 
 **A lane is not a slot.** `ChildSlots` counts the workers that a parent has started, apart from
 the parent's own claim, and starts none before the release, without a live parent, or twice.
 
-Nothing here writes, fetches or grants anything, and only `synthetic: true` is accepted.
+Nothing here writes, fetches or grants anything. `real_research.Gate` says which mark a request
+must carry, and all that belongs to it carries the same; without a gate only `synthetic: true`.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from typing import Any, Final, NamedTuple
 from zoneinfo import ZoneInfo
 
 from my_pa.application.prep_handoff import canonical
+from my_pa.application.real_research import INVENTED, MEETING_PIPELINE, Gate
 from my_pa.application.research_receipts import (
     authorization_faults,
     coverage_faults,
@@ -87,7 +89,6 @@ LANES: Final = (
     "DOCUMENTS", "CORRESPONDENCE", "MEETINGS", "PROJECT_CONTROLS", "KNOWLEDGE_CAPTURE",
     "ENTITY_RELATIONSHIP",
 )  # fmt: skip
-MEETING_PIPELINE: Final = "MPI-DDEP"
 DAILY_PIPELINE: Final = "SCI-EB"
 _BINDINGS: Final = {MEETING_PIPELINE: "meeting_prep", DAILY_PIPELINE: "daily_briefing"}
 PULSE_KEYS: Final = frozenset({
@@ -202,12 +203,12 @@ def _topic_faults(
     return reasons
 
 
-def _request_faults(request: Mapping[str, Any]) -> list[str]:
+def _request_faults(request: Mapping[str, Any], gate: Gate) -> list[str]:
     if (request["schema"], request["kind"]) != ("shared-research-v1", "request"):
         return ["not_a_request"]
     reasons = []
-    if request["synthetic"] is not True:
-        reasons.append("not_synthetic")
+    if why := gate.fault(request["synthetic"], request["pipeline_id"]):
+        reasons.append(why)
     if (request["revision"] == 1) is not (request["supersedes"] is None):
         reasons.append("revision_without_its_predecessor")
     binding, times = request["binding"], request["deadlines"]
@@ -282,9 +283,9 @@ class Plan:
     extensions: tuple[Mapping[str, Any], ...] = ()
 
     @classmethod
-    def freeze(cls, request: Mapping[str, Any]) -> Plan:
+    def freeze(cls, request: Mapping[str, Any], gate: Gate = INVENTED) -> Plan:
         try:
-            reasons = _request_faults(request)
+            reasons = _request_faults(request, gate)
         except (KeyError, TypeError, ValueError, AttributeError):
             reasons = ["malformed"]
         if reasons:
@@ -292,12 +293,17 @@ class Plan:
         copy: Mapping[str, Any] = json.loads(canonical(request))  # nobody else holds this one
         return cls(copy)
 
+    def marks(self, record: Mapping[str, Any]) -> bool:
+        """Whether a record says the same of itself as the request: invented, or real."""
+        mine: bool = self.request["synthetic"]
+        return record["synthetic"] is mine
+
     def extend(self, extension: Mapping[str, Any]) -> Plan:
         """The same plan with topics added. Whatever would change a topic is refused."""
         reasons = []
         try:
             link = extension["link"]
-            if extension["kind"] != "extension" or extension["synthetic"] is not True:
+            if extension["kind"] != "extension" or not self.marks(extension):
                 reasons.append("not_an_extension")
             reasons += self.link_faults(link, self.head)
             if extension["previous_plan_pin"]["sha256"] != self.head:
@@ -710,8 +716,8 @@ def _reports(
         reasons += [f"{why}:{lane}" for why in plan.link_faults(report["link"], *good)]
         if report["link"]["parent_attempt_id"] != parent:
             reasons.append(f"another_parent:{lane}")
-        if report["synthetic"] is not True:
-            reasons.append(f"not_synthetic:{lane}")
+        if not plan.marks(report):
+            reasons.append(f"another_mark_than_the_request:{lane}")
         started, finished = moment(report["started_at"]), moment(report["finished_at"])
         if started < release:
             reasons.append(f"began_before_its_release:{lane}")
@@ -971,8 +977,8 @@ def _synthesis(
     reasons = [f"{why}:synthesis" for why in plan.link_faults(synthesis["link"], plan.head)]
     if synthesis["link"]["parent_attempt_id"] != parent:
         reasons.append("another_parent:synthesis")
-    if synthesis["synthetic"] is not True:
-        reasons.append("not_synthetic:synthesis")
+    if not plan.marks(synthesis):
+        reasons.append("another_mark_than_the_request:synthesis")
     binding = plan.request["binding"]
     finished, due = synthesis["finished_at"], plan.request["deadlines"]["synthesis_due_at"]
     if moment(finished) > now or any(

@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import shutil
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
@@ -432,11 +434,12 @@ def test_the_commands_run_as_processes_of_their_own(
         return code, json.loads(capsys.readouterr().out)
 
     code, said = run("watchdog")
-    assert code == 0 and said["new"]["service_not_started"] == 4
+    # The evening on which the work on this early Meeting could begin is over.
+    assert code == 0 and said["new"] == {"service_not_started": 4, "no_job": 1}
     code, said = run("check")
     assert code == 2 and not said["series"][stage.series]["passed"]
     code, said = run("inbox")
-    assert code == 0 and len(said["unseen"]) == 4
+    assert code == 0 and len(said["unseen"]) == 5
     assert run("acknowledge", said["unseen"][0]["notice_id"]) == (0, {"acknowledged": True})
     assert run("acknowledge", "ntc_" + "0" * 32) == (1, {"acknowledged": False})
 
@@ -502,3 +505,112 @@ def test_with_the_switch_off_the_commands_open_nothing(
     with pytest.raises(AssertionError, match="nothing is opened"):
         prep_watch.main(["watchdog"])
     assert prep_watch.main(["check"]) == 0
+
+
+# ---------------------------------------------------------- every series, and the standup
+
+
+def another_series(stage: Service, key: str, title: str, hours: int = 30) -> None:
+    """A second series with one coming Meeting, copied from the first."""
+    start = stage.comp.clock.now + timedelta(hours=hours)
+    with stage.comp.engine.begin() as link:
+        for table, values in (
+            ("meeting_series", {"meeting_series_id": key, "title": title}),
+            ("meetings", {"meeting_id": key.replace("mser_", "mtg_"), "meeting_series_id": key,
+                          "title": title, "start_at": start.isoformat(),
+                          "end_at": (start + timedelta(hours=1)).isoformat()}),
+        ):  # fmt: skip
+            link.execute(
+                text(f"INSERT INTO knowledge.{table} SELECT r.* FROM knowledge.{table} t,"  # noqa: S608
+                     f" jsonb_populate_record(t, CAST(:v AS jsonb)) r WHERE t.meeting_series_id"
+                     " = :of LIMIT 1"),
+                {"v": json.dumps(values), "of": stage.series},
+            )  # fmt: skip
+
+
+def test_a_new_series_is_owned_without_anybody_when_all_are_wished_for(
+    cloned_database_url: str, tmp_path: Path
+) -> None:
+    stage = native(cloned_database_url, tmp_path)
+    rules = json.loads(stage.settings.prep_dispatch_exclusions)
+    left, new = "mser_syntheticleft01", "mser_syntheticnew001"
+    stage.settings = stage.settings.model_copy(update={
+        "prep_enrolled_series_ids": "all", "meeting_notebooks_standup_series_id": stage.series,
+        "notebook_editions_upload_rule": "never_replace_report_duplicates",
+        "prep_dispatch_exclusions": json.dumps({**rules, "series_ids": [left]}),
+    })  # fmt: skip
+    assert owner(stage) == frozenset()
+    every_part_runs(stage)
+
+    def renewed() -> dict[str, bool]:
+        found = prep_watch.renew_checks(
+            stage.settings, stage.comp.engine, PRINCIPAL, clock=stage.comp.clock
+        )
+        return {key: one.passed for key, one in found.items()}
+
+    # The standup is a series like every other one.
+    assert renewed() == {stage.series: True} and owner(stage) == {stage.series}
+    assert renewed() == {}
+    another_series(stage, new, "Invented new series")
+    another_series(stage, left, "Invented left out")
+    assert renewed() == {new: True} and owner(stage) == {stage.series, new}
+    told = dog(stage)
+    told.run()
+    assert set(check_all(stage)) == {stage.series, new}
+    # Named alone, a new one still waits for a person.
+    stage.settings = stage.settings.model_copy(
+        update={"prep_enrolled_series_ids": new + "," + left}
+    )
+    with stage.comp.engine.begin() as link:
+        link.execute(text("DELETE FROM knowledge.prep_enrollment_checks"))
+    assert renewed() == {}
+
+
+@pytest.mark.parametrize(("hours", "watched"), [(23, True), (25, False)])
+def test_a_meeting_is_looked_at_from_a_day_ahead_on(
+    cloned_database_url: str, tmp_path: Path, hours: int, watched: bool
+) -> None:
+    stage = native(cloned_database_url, tmp_path)
+    start = stage.first.entry().start_at + timedelta(days=1, hours=6)  # in the afternoon
+    with stage.comp.engine.begin() as link:
+        link.execute(text("UPDATE knowledge.meetings SET start_at = :s, end_at = :e"),
+                     {"s": start, "e": start + timedelta(hours=1)})  # fmt: skip
+    stage.comp.clock.now = start - timedelta(hours=hours)
+    with patch.object(prep_watch._Reading, "has_basis", return_value=True) as looked:
+        dog(stage).run()
+    assert looked.called is watched
+
+
+def check_all(stage: Service) -> dict[str, bool]:
+    found = prep_watch.check_enrollment(
+        stage.settings, stage.comp.engine, PRINCIPAL, clock=stage.comp.clock
+    )
+    return {key: one.passed for key, one in found.items()}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE knowledge.meetings SET title = 'Canceled: x' WHERE meeting_id = :id",
+        "UPDATE knowledge.meetings SET start_at = '2027-01-16T15:00Z', end_at ="
+        " '2027-01-16T16:00Z' WHERE meeting_id = :id",
+    ],
+    ids=["cancelled", "on_a_saturday"],
+)
+def test_one_meeting_that_is_left_out_does_not_hold_its_series(
+    cloned_database_url: str, tmp_path: Path, change: str
+) -> None:
+    stage = native(cloned_database_url, tmp_path)
+    every_part_runs(stage)
+    another_series(stage, "mser_synthetictwo001", "Invented two", hours=6)
+    with stage.comp.engine.begin() as link:
+        link.execute(text("UPDATE knowledge.meetings SET meeting_series_id = :s WHERE"
+                          " meeting_id = :id"),
+                     {"s": stage.series, "id": "mtg_synthetictwo001"})  # fmt: skip
+        link.execute(text(change), {"id": "mtg_synthetictwo001"})
+    assert check(stage, provider_admitted=True) == ()
+    with stage.comp.engine.begin() as link:
+        link.execute(text("UPDATE knowledge.meetings SET title = 'Canceled: x'"))
+    assert {one.split(":")[0] for one in check(stage, provider_admitted=True)} == {
+        "not_eligible_cancelled"
+    }

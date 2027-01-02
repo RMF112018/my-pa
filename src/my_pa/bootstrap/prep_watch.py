@@ -25,11 +25,17 @@ from my_pa.application.meeting_notebook_editions import UPLOAD_RULE_NOT_SET, is_
 from my_pa.application.notebook_notices import NotebookNotices, NoticeSink
 from my_pa.application.prep_enrollment import ComingMeeting, EnrollmentFacts, judge_enrollment
 from my_pa.application.prep_handover import is_basis_of
-from my_pa.application.prep_watchdog import ServiceSeen, Watchdog, WatchedMeeting
+from my_pa.application.prep_watchdog import (
+    ServiceSeen,
+    Watchdog,
+    WatchedMeeting,
+    release_at,
+)
 from my_pa.application.research_stores import StoredBook
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.prep_ownership import (
     CHECK_IS_DUE,
+    approval_fault,
     missing_roles,
     ownership,
     settings_sha256,
@@ -88,6 +94,12 @@ _CLEANING_PAUSE: Final = timedelta(hours=1)
 type Log = Callable[[Mapping[str, object]], None]
 
 
+def _watched_from(start_at: datetime, policy: PrepDispatchPolicy) -> datetime:
+    """A day ahead, and earlier where the work begins earlier: on a Friday for a Monday."""
+    latest = release_at(start_at, policy.initial)
+    return min(start_at - _WATCHED, policy.opens(Phase.INITIAL, start_at, latest))
+
+
 def _parts(settings: Settings, *, worker: bool) -> tuple[str, ...]:
     editions = ("notebook_editions", "notebook_notices")
     return (
@@ -117,7 +129,11 @@ class _Reading:
         self.book = StoredBook(SqlResearchBook(engine, principal_id))
 
     def coming(
-        self, series: Iterable[str], now: datetime, ahead: timedelta, back: timedelta = _NOTHING
+        self,
+        series: Iterable[str] | None,
+        now: datetime,
+        ahead: timedelta,
+        back: timedelta = _NOTHING,
     ) -> tuple[bool, list[RosterEntry]]:
         first, last = now - back, now + ahead
         pages: list[RosterPage] = []
@@ -127,8 +143,25 @@ class _Reading:
             pages.append(page)
             after = page.entries[-1].meeting_id if page.entries else None
         read = roster_receipt(pages, window_from=first, window_until=last, observed_at=now)
-        wanted = frozenset(series)
-        return read.complete, [e for e in read.entries if e.meeting_series_id in wanted]
+        wanted = None if series is None else frozenset(series)
+        return read.complete, [
+            e for e in read.entries if wanted is None or e.meeting_series_id in wanted
+        ]
+
+    def wished(self, settings: Settings, now: datetime) -> frozenset[str]:
+        """The series that the setting names. `all`: each that has a coming Meeting which no
+        standing exclusion leaves out; it is asked anew in every turn."""
+        if not settings.prep_enrolls_all:
+            return settings.prep_enrolled_series()
+        _, entries = self.coming(None, now, _COMING, _LOOK_BACK)
+        # As if all were still to come: one that has begun would not say that it is left out.
+        before = now - _LOOK_BACK - _LOOK_BACK
+        found = classify(entries, settings.prep_dispatch_excluded(), before)
+        return frozenset(
+            e.meeting_series_id
+            for e in entries
+            if e.meeting_series_id is not None and found[e.meeting_id] is not Disposition.EXCLUDED
+        )
 
     def older(self, entries: Iterable[RosterEntry]) -> set[str]:
         """Those that have a notebook of the older step, or may have one."""
@@ -194,7 +227,9 @@ def compose_watchdog(
         )
         if not settings.notebook_editions_enabled:
             return service, []
-        _, entries = reading.coming(settings.prep_enrolled_series(), now, _WATCHED, _LOOK_BACK)
+        _, entries = reading.coming(reading.wished(settings, now), now, _COMING, _LOOK_BACK)
+        spans = policy or PrepDispatchPolicy()
+        entries = [e for e in entries if now >= _watched_from(e.start_at, spans)]
         found, older = [], reading.older(entries)
         rules = settings.prep_dispatch_excluded()
         for entry in entries:
@@ -221,6 +256,7 @@ def compose_watchdog(
                     basis=reading.has_basis(jobs),
                     lapsed=entry.meeting_series_id not in owned.series,
                     wakes=settings.prep_wake_enabled,
+                    late_is_refused=settings.research_exchange_enabled,
                 )
             )
         return service, found
@@ -263,8 +299,10 @@ def check_enrollment(
     enrollments = SqlEnrollments(engine, principal_id)
     beats = SqlHeartbeats(engine, principal_id)
     found = {}
-    for series in sorted(settings.prep_enrolled_series() if series_ids is None else series_ids):
-        complete, entries = reading.coming([series], now, _COMING)
+    asked = reading.wished(settings, now) if series_ids is None else series_ids
+    complete, every = reading.coming(asked, now, _COMING)
+    for series in sorted(asked):
+        entries = [entry for entry in every if entry.meeting_series_id == series]
         older = reading.older(entries)
         coming = []
         for entry in entries:
@@ -291,6 +329,7 @@ def check_enrollment(
             beats=beats.last((*_parts(settings, worker=True), WATCHDOG)),
             longest_pause=_longest_pause(settings),
             missing_roles=missing_roles(engine, principal_id),
+            approval_fault=approval_fault(settings, engine, principal_id),
         )
         check = EnrollmentCheck(
             series, settings_sha256(settings), judge_enrollment(facts, now), now
@@ -310,19 +349,20 @@ def renew_checks(
     clock: Callable[[], datetime] = utc_now,
 ) -> Mapping[str, EnrollmentCheck]:
     """Make each check again that passed under these settings and is due. A series that never
-    passed waits for a person (`check`). One that does not pass now is tried again until the
-    old check ends; what cannot wait for that ends the ownership at once (`prep_ownership`)."""
+    passed waits for a person (`check`), unless all are wished for: then each is tried, so that a
+    new series needs nobody. One that does not pass now is tried again until the old check ends;
+    what cannot wait for that ends the ownership at once (`prep_ownership`)."""
     if not settings.notebook_editions_enabled:
         return {}
     now, mine = clock(), settings_sha256(settings)
-    due = [
-        series
-        for series, one in SqlEnrollments(engine, principal_id).last().items()
-        if series in settings.prep_enrolled_series()
-        and one.passed
-        and one.settings_sha256 == mine
-        and now - one.checked_at >= CHECK_IS_DUE
-    ]
+    last = SqlEnrollments(engine, principal_id).last()
+    due = []
+    for series in _Reading(engine, principal_id).wished(settings, now):
+        one = last.get(series)
+        passed = one is not None and one.passed and one.settings_sha256 == mine
+        fresh = one is not None and now - one.checked_at < CHECK_IS_DUE
+        if (passed or settings.prep_enrolls_all) and not (passed and fresh):
+            due.append(series)
     if not due:
         return {}
     return check_enrollment(

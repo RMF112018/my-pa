@@ -16,9 +16,10 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Connection, Engine, func, select, text
+from sqlalchemy import Connection, Engine, bindparam, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from my_pa.application.real_research import APPROVAL
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
 from my_pa.domain.meeting.research_record import Kept, Roster
 from my_pa.infrastructure.persistence.principal_scope import (
@@ -41,6 +42,8 @@ __all__ = [
     "SqlResearchRecords",
     "SqlResearchReturns",
     "SqlWorkerRuns",
+    "lacks_rights",
+    "part_faults",
     "role_faults",
     "role_faults_in",
     "store_record",
@@ -249,6 +252,14 @@ class SqlResearchRecords:
     def approval(self, reference: str) -> Kept | None:
         return self._last("approval", _records.c.name == reference)
 
+    def real_research(self) -> Kept | None:
+        """The newest approval of real research, if it still counts. An older one is never an
+        answer: who withdraws the newest has ended all (`application.real_research`)."""
+        newest = principal_scoped(
+            select(func.max(_records.c.record_no)), _records, self._context
+        ).where(_records.c.kind == "approval", _records.c.name == APPROVAL)
+        return self._last("approval", _records.c.record_no == newest.scalar_subquery())
+
     def judgements(self, request_id: str) -> Sequence[Kept]:
         return self._all("judgement", _records.c.request_id == request_id)
 
@@ -348,9 +359,18 @@ _ROLE: Final = text(
       SELECT oid, rolsuper, rolcreaterole FROM pg_catalog.pg_roles
        WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
     ), kept AS (
-      SELECT c.oid, c.relowner, n.nspowner FROM pg_catalog.pg_class c
+      SELECT c.oid, c.relowner, c.relname, n.nspowner, c.relnamespace
+        FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname = 'knowledge' AND c.relname IN ('research_records', 'research_role_members')
+    ), guards AS (
+      -- What refuses a wrong record, sets its time, and takes the old ones away.
+      SELECT p.proowner FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'knowledge' AND (
+         p.proname IN ('research_store_clock', 'forget_research_records')
+         OR p.oid IN (SELECT t.tgfoid FROM pg_catalog.pg_trigger t JOIN kept ON kept.oid = t.tgrelid
+           WHERE NOT t.tgisinternal))
     ), parts AS (
       SELECT r.oid, m.part FROM knowledge.research_role_members m
         JOIN pg_catalog.pg_roles r ON r.rolname = m.member
@@ -365,6 +385,14 @@ _ROLE: Final = text(
         pg_catalog.has_table_privilege(mine.oid, kept.oid,
           'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
         OR pg_catalog.has_any_column_privilege(mine.oid, kept.oid, 'INSERT, UPDATE')) AS may_write,
+      EXISTS (SELECT 1 FROM kept, mine WHERE
+        pg_catalog.has_table_privilege(mine.oid, kept.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+        OR pg_catalog.has_any_column_privilege(mine.oid, kept.oid, 'UPDATE')
+        OR (kept.relname = 'research_role_members'
+          AND pg_catalog.has_any_column_privilege(mine.oid, kept.oid, 'INSERT'))) AS may_change,
+      EXISTS (SELECT 1 FROM guards JOIN mine ON mine.oid = guards.proowner) AS has_a_guard,
+      EXISTS (SELECT 1 FROM kept, mine WHERE
+        pg_catalog.has_schema_privilege(mine.oid, kept.relnamespace, 'CREATE')) AS may_create,
       EXISTS (SELECT 1 FROM parts a JOIN parts b ON a.part <> b.part
         WHERE pg_catalog.pg_has_role(a.oid, b.oid, 'MEMBER')) AS shared
     """
@@ -375,6 +403,43 @@ def role_faults(engine: Engine, principal_id: str) -> tuple[str, ...]:
     """Empty: this login is a worker, and could not write what it is judged by."""
     with engine.connect() as link:
         return role_faults_in(link, principal_id)
+
+
+def part_faults(engine: Engine, principal_id: str, part: str) -> tuple[str, ...]:
+    """Empty: this login has this part, and no right that would make the part meaningless."""
+    context = capture_context(principal_id)
+    with engine.connect() as link:
+        row = link.execute(_ROLE, {"principal_id": principal_id}).one()
+        mine = link.execute(
+            principal_scoped(select(_members.c.part), _members, context).where(
+                _members.c.member == func.session_user(), _members.c.revoked_at.is_(None)
+            )
+        ).scalar_one_or_none()
+    found = {
+        f"{part}_is_a_superuser": row.is_super,
+        f"{part}_may_make_roles": row.may_make_roles,
+        f"{part}_has_taken_another_role": row.is_another,
+        f"{part}_owns_the_records": row.is_owner,
+        f"{part}_owns_the_schema": row.has_the_schema,
+        f"{part}_owns_a_guard_of_the_records": row.has_a_guard,
+        f"{part}_may_create_in_the_schema": row.may_create,
+        # Who can write who has which part can give itself another.
+        f"{part}_may_change_the_parts_or_records": row.may_change,
+        "one_part_has_the_role_of_another": row.shared,
+        f"login_is_no_{part}": mine != part,
+    }
+    return tuple(name for name, wrong in found.items() if wrong)
+
+
+def lacks_rights(engine: Engine, rights: Sequence[tuple[str, Sequence[str]]]) -> bool:
+    """Whether this login may not do one of these things, each a right and its tables."""
+    asked = select(func.has_table_privilege(bindparam("of"), bindparam("right")))
+    with engine.connect() as link:
+        return not all(
+            link.scalar(asked, {"of": f"knowledge.{table}", "right": right})
+            for right, tables in rights
+            for table in tables
+        )
 
 
 def role_faults_in(link: Connection, principal_id: str) -> tuple[str, ...]:
@@ -399,6 +464,8 @@ def role_faults_in(link: Connection, principal_id: str) -> tuple[str, ...]:
         "login_owns_the_records": row.is_owner,
         # Who owns the schema can drop what is in it, whoever owns that.
         "login_owns_the_schema": row.has_the_schema,
+        "login_owns_a_guard_of_the_records": row.has_a_guard,
+        "login_may_create_in_the_schema": row.may_create,
         "login_may_write_the_records": row.may_write,
         "one_part_has_the_role_of_another": row.shared,
         "login_is_no_worker": part != "worker",

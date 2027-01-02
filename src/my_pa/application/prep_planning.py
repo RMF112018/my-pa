@@ -339,7 +339,8 @@ class RosterPlanner:
         for job in planned:
             early = starts[job.job_id] - self.policy.budget(job.phase).slack
             on_day = within_business_days(early, starts[job.job_id] - early, self.policy.zone)
-            opens[job.job_id] = early if on_day else starts[job.job_id]
+            latest = early if on_day else starts[job.job_id]
+            opens[job.job_id] = self.policy.opens(job.phase, job.start_at, latest)
         return opens
 
     def _may_open(self, job: PrepJob, opens: Mapping[str, datetime], now: datetime) -> bool:

@@ -48,7 +48,6 @@ from my_pa.infrastructure.persistence.prep_watch import (
 )
 from my_pa.infrastructure.persistence.reading_sources import SqlReadingSources
 from my_pa.infrastructure.persistence.research_cleaning import SqlResearchCleaning
-from tests.database.communications_search_world import World
 from tests.database.test_prep_notebook_service import PROJECT
 from tests.database.test_prep_service import native, written
 from tests.database.test_project_documents import _Clock, _service
@@ -83,7 +82,6 @@ class Prepared(Exchanged):
     """My PA writes the request and reads the sources; nothing in the test stands in for it."""
 
     synthetic = True
-    letters: World
 
     def ports(self) -> PrepPorts:
         roles = RoleLogins(self.engines[CONTROLLER], self.engines[READER], self.synthetic)
@@ -170,9 +168,6 @@ def prepared(url: str, root: Path, invitation: str = INVITATION) -> Prepared:
     enroll(stage.comp.engine, stage.settings, stage.series, stage.comp.clock.now)
     start = stage.first.entry().start_at
     before = stage.comp.clock.now - timedelta(days=7)
-    with stage.comp.engine.begin() as link:
-        for name in (CONTROLLER, READER):
-            link.exec_driver_sql(f'GRANT SELECT ON ALL TABLES IN SCHEMA knowledge TO "{name}"')
     stage.sql("UPDATE knowledge.meetings SET description = :d", d=invitation)
     stage.sql(
         "INSERT INTO knowledge.meetings (meeting_id, principal_id, meeting_series_id, title,"
@@ -195,7 +190,7 @@ def prepared(url: str, root: Path, invitation: str = INVITATION) -> Prepared:
         " VALUES (:n, :me, :id, 1, :body, :sha, 'mhst_synthetic0001', :b)",
         n=NOTE, id=EARLIER, body=NOTES, sha=sha(NOTES), b=before + timedelta(hours=2),
     )  # fmt: skip
-    mail = stage.letters = World(stage.comp.engine, PRINCIPAL)
+    mail = stage.letters
     mail.background(500)
     for n, words in enumerate((HINGE, "Earlier in this conversation."), 1):
         mail.message(n, subject="Fern Hall access", text=f"Hello,\n{words}\n",
@@ -1282,6 +1277,11 @@ def test_the_request_stands_as_it_was_written(cloned_database_url: str, tmp_path
     stage = prepared(cloned_database_url, tmp_path)
     stage.until(WorkerStage.WANTING_REQUEST)
     assert stage.parts.writer is not None
+    # The Meeting was stored in the moment of the claim, so it is read from the next one on.
+    assert stage.parts.writer.write() == {"meeting_not_read": 1}
+    stage.comp.clock.now += MINUTE
+    stage.at_the_time()
+    assert stage.parts.writer.write() == {"written": 1}
     stage.sql(
         "UPDATE knowledge.meetings SET description = 'Agenda: another thing',"
         " version = version + 1 WHERE meeting_id = :id", id=stage.first.meeting_id,

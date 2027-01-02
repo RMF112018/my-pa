@@ -60,7 +60,7 @@ from my_pa.domain.meeting.prep_roster import (
     RosterReceipt,
     exclusion_matches,
     fit_backward,
-    is_business_day,
+    is_open,
 )
 
 __all__ = [
@@ -521,7 +521,7 @@ def _work(
 
 
 def _open_day(at: datetime, policy: PrepDispatchPolicy) -> bool:
-    return is_business_day(at.astimezone(policy.zone).date())
+    return is_open(at, policy.zone)
 
 
 def _outlook(job: PrepJob, finish: datetime | None) -> Outlook:

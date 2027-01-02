@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from my_pa.application import prep_dispatch_report
 from my_pa.application.prep_dispatch import (
     Alert,
     AlertCode,
@@ -36,6 +37,7 @@ from my_pa.domain.meeting.prep_dispatch import (
     InvalidTransitionError,
     JobState,
     Phase,
+    PhaseBudget,
     PrepDispatchPolicy,
     PrepJob,
     ReleaseEvidence,
@@ -58,6 +60,7 @@ from my_pa.domain.meeting.prep_roster import (
     RosterEntry,
     RosterPage,
     fit_backward,
+    fit_forward,
     is_business_day,
     roster_receipt,
 )
@@ -348,7 +351,7 @@ def test_c01_baseline_cannot_reach_two_hours_before_an_early_monday_meeting() ->
 
 
 def test_c01_candidate_opens_before_dawn_and_not_on_the_weekend() -> None:
-    world = World()
+    world = World(evening=None)
     world.source.put(meeting(1))
     opened = []
     now = FRIDAY_NOON
@@ -363,18 +366,173 @@ def test_c01_candidate_opens_before_dawn_and_not_on_the_weekend() -> None:
 
 
 def test_c01_a_meeting_too_early_for_its_own_day_is_prepared_the_business_day_before() -> None:
-    # 02:00 Monday: native deadline Sunday 23:00, so Friday is the latest, ending at 23:59.
-    start = et(2027, 1, 11, 2)
-    world = World()
+    # 02:00 on the Tuesday after a closed Monday: due on that Monday at 23:00,
+    # so Friday is the latest, ending at 23:59.
+    start = et(2027, 1, 19, 2)
+    world = World(evening=None)
     world.source.put(meeting(1, start))
-    assert not world.at(et(2027, 1, 8, 22, 43)).offered
-    assert world.at(et(2027, 1, 8, 22, 44)).offered == (world.job(1).job_id,)
+    assert not world.at(et(2027, 1, 15, 22, 43)).offered
+    assert world.at(et(2027, 1, 15, 22, 44)).offered == (world.job(1).job_id,)
 
 
-@pytest.mark.parametrize("day", [9, 10])
+@pytest.mark.parametrize(
+    ("start", "opens"),
+    [
+        (et(2027, 1, 12, 8, 15), et(2027, 1, 11, 22)),  # Tuesday
+        (et(2027, 1, 12, 10, 59), et(2027, 1, 11, 22)),
+        (et(2027, 1, 12, 11), et(2027, 1, 12, 6, 45)),  # the briefing is done by then
+        (et(2027, 1, 12, 13), et(2027, 1, 12, 8, 45)),
+        (et(2027, 1, 11, 8, 15), et(2027, 1, 10, 22)),  # Monday: on the Sunday
+        (et(2027, 1, 19, 8, 15), et(2027, 1, 15, 22)),  # after a holiday on the Monday
+        (et(2027, 3, 15, 8, 15), et(2027, 3, 14, 22)),  # across the change of the clocks
+    ],
+)
+def test_c01_an_early_first_prep_begins_at_ten_on_the_evening_before(
+    start: datetime, opens: datetime
+) -> None:
+    world = World(opens - 60 * MINUTE)
+    world.source.put(meeting(1, start))
+    assert not world.at(opens - MINUTE).offered
+    assert world.at(opens).offered == (world.job(1).job_id,)
+    # Only the beginning is earlier. What is late stays what it was.
+    assert world.job(1).native_deadline == start - 180 * MINUTE
+
+
+def test_c01_the_refresh_of_an_early_meeting_stays_in_the_morning() -> None:
+    start = et(2027, 1, 12, 8, 15)
+    world = World(et(2027, 1, 11, 21))
+    world.source.put(meeting(1, start))
+    world.at(et(2027, 1, 11, 22))
+    job = world.service.claim_next()
+    assert job is not None
+    world.clock.now += 40 * MINUTE
+    assert world.commit(job) is CommitOutcome.VERIFIED
+    assert not world.at(et(2027, 1, 12, 6, 54)).offered
+    assert world.at(et(2027, 1, 12, 6, 55)).offered == (world.job(1, Phase.REFRESH).job_id,)
+
+
+def test_c01_what_the_friday_did_not_finish_goes_on_after_the_closed_days() -> None:
+    world = World(et(2027, 1, 15, 21))
+    for n in (1, 2, 3):
+        world.source.put(meeting(n, et(2027, 1, 19, 7 + n)))
+    assert len(world.at(et(2027, 1, 15, 22)).offered) == 2
+    claimed = [world.service.claim_next(), world.service.claim_next()]
+    world.clock.now = et(2027, 1, 15, 23, 20)
+    for job in claimed:
+        assert job is not None and world.commit(job) is CommitOutcome.VERIFIED
+    assert not world.at(et(2027, 1, 15, 23, 31)).offered  # it would end on the Saturday
+    assert not world.at(et(2027, 1, 17, 22)).offered  # a Sunday before a closed Monday
+    assert not world.at(et(2027, 1, 18, 22)).offered
+    assert world.at(et(2027, 1, 19, 0)).offered == (world.job(3).job_id,)
+
+
+def test_c01_the_sunday_evening_works_on_into_the_monday_and_not_before_ten() -> None:
+    world = World(et(2027, 1, 8, 21))
+    for n in (1, 2, 3):
+        world.source.put(meeting(n, et(2027, 1, 11, 7 + n)))
+    for moment in (et(2027, 1, 8, 22), et(2027, 1, 9, 22), et(2027, 1, 10, 21, 59)):
+        assert not world.at(moment).offered
+    assert len(world.at(et(2027, 1, 10, 22)).offered) == 2
+    claimed = [world.service.claim_next(), world.service.claim_next()]
+    world.clock.now = et(2027, 1, 10, 23, 20)
+    for job in claimed:
+        assert job is not None and world.commit(job) is CommitOutcome.VERIFIED
+    assert world.at(et(2027, 1, 10, 23, 30)).offered == (world.job(3).job_id,)
+    last = world.service.claim_next()
+    world.clock.now = et(2027, 1, 11, 0, 20)
+    assert last is not None and world.commit(last) is CommitOutcome.VERIFIED
+
+
+def test_work_whose_researchers_are_busy_is_not_offered_and_loses_no_attempt() -> None:
+    until = et(2027, 1, 11, 6, 30)
+
+    def free(at: datetime, budget: PhaseBudget) -> datetime:
+        return until if budget.work == 60 * MINUTE and et(2027, 1, 11, 1, 45) < at < until else at
+
+    world = World(et(2027, 1, 11, 4))
+    world.service.free_from = free
+    world.source.put(meeting(1, et(2027, 1, 11, 10, 45)))  # first seen at 4:00
+    for moment in (et(2027, 1, 11, 4), et(2027, 1, 11, 6, 29)):
+        report = world.at(moment)
+        assert not report.offered
+        assert AlertCode.AT_RISK not in codes(report)
+        assert world.service.claim_next() is None
+    assert world.at(until).offered == (world.job(1).job_id,)
+    assert world.job(1).attempt == 0
+
+
+def test_a_prep_that_cannot_be_on_time_takes_no_slot_from_one_that_can() -> None:
+    until = et(2027, 1, 11, 6, 30)
+    world = World(et(2027, 1, 11, 4))
+    world.service.late_is_refused = True
+    world.service.free_from = lambda at, budget: max(at, until)
+    for n, (hour, minute) in enumerate(((9, 45), (10, 0), (11, 30)), 1):
+        world.source.put(meeting(n, et(2027, 1, 11, hour, minute)))
+    report = world.at(et(2027, 1, 11, 4))
+    risky = {a.job_id for a in report.alerts if a.code is AlertCode.AT_RISK}
+    assert not report.offered and risky == {world.job(1).job_id, world.job(2).job_id}
+    assert AlertCode.TARGET_PASSED in codes(world.at(et(2027, 1, 11, 7, 1)))
+    offered = world.at(et(2027, 1, 11, 7, 15)).offered
+    assert offered == (world.job(3).job_id,)
+    claimed = world.service.claim_next()
+    assert claimed is not None and claimed.job_id == world.job(3).job_id
+    assert world.service.claim_next() is None
+
+
+def test_an_offer_that_became_too_late_is_not_claimed_and_gives_its_slot_back() -> None:
+    world = World(et(2027, 1, 11, 7))
+    world.service.late_is_refused = True
+    world.source.put(meeting(1, et(2027, 1, 11, 11, 5)))  # due 8:05, so until 7:04
+    assert world.at(et(2027, 1, 11, 7, 3)).offered
+    world.clock.now = et(2027, 1, 11, 7, 5)
+    assert world.service.claim_next() is None
+    assert not world.at(et(2027, 1, 11, 7, 5)).offered
+    job = world.job(1)
+    assert (job.state, job.reason, job.attempt) == (JobState.PLANNED, "too_late_to_prepare", 0)
+    world.service.late_is_refused = False  # without the exchange a late prep is made all the same
+    assert world.at(et(2027, 1, 11, 7, 6)).offered
+
+
+def test_an_offer_that_outlived_its_hours_is_not_claimed() -> None:
+    world = World(et(2027, 1, 11, 1, 44))
+    world.source.put(meeting(1, et(2027, 1, 11, 8, 15)))
+    assert world.at(et(2027, 1, 11, 1, 44)).offered
+    world.service.free_from = lambda at, budget: et(2027, 1, 11, 6, 30)
+    world.clock.now += 5 * MINUTE
+    assert world.service.claim_next() is None
+
+
+@pytest.mark.parametrize(
+    ("at", "opened"),
+    [
+        (et(2027, 1, 8, 23, 59), True),
+        (et(2027, 1, 9, 23), False),  # Saturday
+        (et(2027, 1, 10, 12), False),  # Sunday, by day
+        (et(2027, 1, 10, 22), True),
+        (et(2027, 1, 17, 22), False),  # Sunday before a holiday
+        (et(2027, 1, 18, 12), False),  # the holiday
+        (et(2027, 11, 25, 0, 10), False),  # Thanksgiving, a Thursday
+    ],
+)
+def test_renewal_commit_and_forecast_know_the_same_open_hours(at: datetime, opened: bool) -> None:
+    world = World()
+    assert world.service._open_day(at) is opened
+    assert prep_dispatch_report._open_day(at, world.policy) is opened
+
+
+def test_c01_work_that_waits_over_a_weekend_is_forecast_for_the_sunday_evening() -> None:
+    hour, zone = 60 * MINUTE, ET
+    assert fit_forward(et(2027, 1, 8, 23, 30), hour, zone) == et(2027, 1, 10, 22)
+    assert fit_forward(et(2027, 1, 9, 12), hour, zone) == et(2027, 1, 10, 22)
+    assert fit_forward(et(2027, 1, 10, 22, 30), hour, zone) == et(2027, 1, 10, 22, 30)
+    assert fit_forward(et(2027, 1, 16, 12), hour, zone) == et(2027, 1, 19)
+    assert fit_backward(et(2027, 1, 10, 22, 59), hour, zone) == et(2027, 1, 8, 22, 59)
+
+
+@pytest.mark.parametrize("day", [16, 17, 18])
 def test_c01_nothing_is_offered_on_a_weekend_even_when_overdue(day: int) -> None:
     world = World(et(2027, 1, day, 12))
-    world.source.put(meeting(1, et(2027, 1, 11, 2)))
+    world.source.put(meeting(1, et(2027, 1, 19, 2)))
     report = world.at(et(2027, 1, day, 12))
     assert report.offered == ()
     assert AlertCode.AT_RISK in codes(report)
@@ -1029,12 +1187,12 @@ def test_an_expired_claim_that_is_held_meanwhile_still_needs_its_release() -> No
 
 
 def test_no_time_is_given_on_a_closed_day_whether_the_meeting_is_seen_or_not() -> None:
-    world = World(et(2027, 1, 8, 22, 45))
-    world.source.put(meeting(1, et(2027, 1, 11, 2)))
+    world = World(et(2027, 1, 15, 22, 45))
+    world.source.put(meeting(1, et(2027, 1, 19, 2)))
     world.at(world.clock.now)
     job = world.service.claim_next()
     assert job is not None
-    world.clock.now = et(2027, 1, 9, 0, 1)
+    world.clock.now = et(2027, 1, 16, 0, 1)
     for down in (False, True):
         world.source.down = down
         renewal = world.service.renew(job.job_id, job.claim_token or "")

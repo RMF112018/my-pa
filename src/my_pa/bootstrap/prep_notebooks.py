@@ -78,6 +78,7 @@ from my_pa.application.prep_handover import (
     OpenItemRegister,
     PrepHandover,
     ResearchBook,
+    default_run_id,
 )
 from my_pa.application.prep_notebook_link import (
     binding_of,
@@ -90,6 +91,7 @@ from my_pa.application.prep_service import PrepWorker, ResearchQueue, WorkerRuns
 from my_pa.application.prep_wake import WakeDesk
 from my_pa.application.prep_write import prep_writer
 from my_pa.application.reading_list import Correspondence, ReadingList
+from my_pa.application.real_research import INVENTED, Gate
 from my_pa.application.research_admission import Authority
 from my_pa.application.research_cleaning import Cleaned, ResearchCleaner
 from my_pa.application.research_exchange import (
@@ -104,19 +106,26 @@ from my_pa.application.source_reader import Record, SourceReader
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work, ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.meeting_notebooks import notebook_pdf
-from my_pa.bootstrap.prep_ownership import ownership
+from my_pa.bootstrap.prep_logins import LoginsError, logins_faults, open_logins, research_faults
+from my_pa.bootstrap.prep_ownership import approval_fault, ownership
 from my_pa.bootstrap.settings import Settings, SettingsError, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.meeting.notebook_binding import LayoutIdentity
 from my_pa.domain.meeting.notebook_edition import EditionPolicy, Occurrence
 from my_pa.domain.meeting.prep_alert import AlertKind, ServiceAlert
-from my_pa.domain.meeting.prep_dispatch import PrepDispatchPolicy, PrepJob, WakeNotSentError
+from my_pa.domain.meeting.prep_dispatch import (
+    PhaseBudget,
+    PrepDispatchPolicy,
+    PrepJob,
+    WakeNotSentError,
+)
 from my_pa.domain.meeting.prep_roster import Ownership
 from my_pa.domain.meeting.research_exchange import (
     SUBJECTS,
     ExchangePolicy,
     FolderError,
     Role,
+    free_from,
     suggest,
 )
 from my_pa.domain.reports.daily_start import BRIEFING_SUBJECT, Stage
@@ -175,6 +184,7 @@ __all__ = [
     "exchange_counts",
     "main",
     "stored_research",
+    "with_research",
 ]
 
 #: The dispatcher's own tick lock. Not the report's, not a notebook's, not the commit lock.
@@ -203,8 +213,8 @@ class RoleLogins:
 
     controller: Engine
     reader: Engine
-    #: Whether this whole database is invented. `False`: no request is written
-    #: (`research_request`), until the owner has decided what real research needs.
+    #: Whether this whole database is invented. Only a test says so; no setting can. `False`:
+    #: a Meeting is researched only while the owner's approval stands (`real_research`).
     synthetic: bool = False
 
 
@@ -226,6 +236,8 @@ class ResearchPorts:
     queue: ResearchQueue | None = None
     #: `None`: others write the requests and read the sources, as before.
     roles: RoleLogins | None = None
+    #: Which Meetings may be researched. `stored_research` makes it from the store.
+    gate: Gate = INVENTED
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,10 +369,18 @@ def compose_prep_notebooks(
     )
     receipts = SqlPrepReceipts(engine, principal_id)
     units = ingest_unit_of_work(engine)
-    writer = prep_writer(units, principal_id, SqlNativePrep(engine, principal_id))
+    gate = INVENTED if ports.research is None else ports.research.gate
+    writer = prep_writer(units, principal_id, SqlNativePrep(engine, principal_id), gate=gate)
     native = ports.native or writer
     ledger = SqlPrepJobLedger(engine, principal_id, Provenance.DISPATCH)
     roster = SqlPrepRoster(engine, principal_id)
+    hours = ExchangePolicy()
+
+    def free(at: datetime, budget: PhaseBudget) -> datetime:
+        if not settings.research_exchange_enabled:
+            return at  # nobody is woken for it
+        return free_from(at, budget.work, budget.slack, hours, ports.daily_done)
+
     dispatch = PrepDispatch(
         source=roster,
         ledger=ledger,
@@ -374,8 +394,10 @@ def compose_prep_notebooks(
         ),
         policy=policy,
         wake=ports.wake or desk,
-        **({} if desk is None else {"unsent": desk.unsent}),
+        unsent=dict if desk is None else desk.unsent,
         head_must_be_checked=True,
+        free_from=free,
+        late_is_refused=settings.research_exchange_enabled,
     )
     store = ports.store or SqlEditionStore(engine, principal_id, owned)
     pinned = _pinned(settings)
@@ -398,6 +420,7 @@ def compose_prep_notebooks(
                 tick_budget=timedelta(seconds=settings.meeting_notebooks_tick_budget_s),
                 create_seconds=float(settings.meeting_notebooks_rmapi_timeout_s),
                 layout=pinned,
+                one_notebook_series=_one_notebook(settings),
             ),
             clock=ports.clock,
             monotonic=ports.monotonic,
@@ -427,7 +450,8 @@ def compose_prep_notebooks(
             register=side.register or SqlOpenItemRegister(engine, principal_id),
             pinned=pinned,
             installed=installed,
-            **({} if side.run_id is None else {"run_id": side.run_id}),
+            gate=side.gate,
+            run_id=side.run_id or default_run_id,
         )
     workers: tuple[PrepWorker, ...] = ()
     if ports.research is not None and handover is not None:
@@ -507,6 +531,7 @@ def _exchange(
         if side.roles is None
         else _source_reader(side.roles, principal_id, ports.clock),
         queue=side.queue,
+        gate=side.gate,
     )
     exchange = ResearchExchange(
         store=SqlResearchExchange(engine, principal_id),
@@ -593,7 +618,7 @@ def _request_writer(
         prior=handover.prior_of,
         clock=ports.clock,
         policy=policy,
-        synthetic=side.roles.synthetic,
+        gate=side.gate,
     )
 
 
@@ -637,10 +662,13 @@ class ResearchNotSeparateError(Exception):
 
 
 def stored_research(
-    engine: Engine, principal_id: str, roles: RoleLogins | None = None
+    engine: Engine,
+    principal_id: str,
+    roles: RoleLogins | None = None,
 ) -> ResearchPorts:
     """The research side over its stored records, for a login that is a worker and no more.
-    `roles`: My PA is the controller and the reader, too, each under its own login."""
+    `roles`: My PA is the controller and the reader, too, each under its own login. Without them
+    only invented research passes."""
     if reasons := role_faults(engine, principal_id):
         raise ResearchNotSeparateError(reasons)
     records, runs = SqlResearchRecords(engine, principal_id), SqlWorkerRuns(engine, principal_id)
@@ -652,7 +680,42 @@ def stored_research(
         runs=runs,
         queue=records,
         roles=roles,
+        gate=INVENTED if roles is None or roles.synthetic else Gate(records.real_research),
     )
+
+
+def with_research(
+    settings: Settings, engine: Engine, principal_id: str, ports: PrepPorts, log: Log
+) -> tuple[Engine, PrepPorts]:
+    """The preparation with its research side, each part under its own login, if the settings name
+    the logins. What is wrong with them is one line in the log; then the preparation runs as
+    without them, and asks nobody for research. Whether a real Meeting may be researched is not
+    decided here (`Gate`)."""
+    if ports.research is not None or not settings.prep_research_logins_dir:
+        return engine, ports
+    try:
+        logins = open_logins(settings)
+    except LoginsError as error:
+        log({"event": "prep_research.disabled", "reasons": [error.code]})
+        return engine, ports
+    try:
+        faults = logins_faults(logins, principal_id)
+        if not faults:
+            roles = RoleLogins(logins.controller, logins.reader)
+            side = stored_research(logins.worker, principal_id, roles)
+            return logins.worker, replace(ports, research=side)
+    except Exception:
+        # The driver's words can hold the address of the database.
+        faults = ("database_refused",)
+    logins.close()
+    log({"event": "prep_research.disabled", "reasons": list(faults)})
+    return engine, ports
+
+
+def _one_notebook(settings: Settings) -> str:
+    """The series whose delivered notebook is never followed by an update: the standup."""
+    kept = settings.meeting_notebooks_keep_standup
+    return settings.meeting_notebooks_standup_series_id if kept else ""
 
 
 def _pinned(settings: Settings) -> LayoutIdentity | None:
@@ -895,7 +958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = SqlEditionStore(engine, principal)
         ledger = SqlPrepJobLedger(engine, principal, Provenance.DISPATCH)
         counts = SqlNoticeStore(engine, principal).counts()
-        research = role_faults(engine, principal)
+        research = research_faults(settings, principal)
         exchange = SqlResearchExchange(engine, principal).seen(now - _WEEK)
         checks = SqlEnrollments(engine, principal).last()
         unseen = len(SqlNoticeInbox(engine, principal).unseen())
@@ -905,7 +968,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             page = store.occurrences(now - _BEHIND, now + _AHEAD, cursor, _PAGE)
             for seen in page:
                 check = refresh_check(ledger, seen.meeting_id)
-                answer = read_status(store, EditionPolicy(), seen.meeting_id, now, check)
+                answer = read_status(
+                    store, EditionPolicy(), seen.meeting_id, now, check, _one_notebook(settings)
+                )
                 if answer is not None:
                     meetings.append(answer)
             if len(page) < _PAGE:
@@ -922,9 +987,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "wake_enabled": settings.prep_wake_enabled,
         "exchange_enabled": settings.research_exchange_enabled,
         "editions_enabled": settings.notebook_editions_enabled,
-        "enrolled_series": len(settings.prep_enrolled_series()),
-        # Why this login could not be the worker's. The product composes no research side at all.
-        "research": {"composed": False, "missing": research},
+        "enrolled_series": "all"
+        if settings.prep_enrolls_all
+        else len(settings.prep_enrolled_series()),
+        # Whether the plane composes a research side, and why not.
+        "research": {
+            "composed": not research,
+            "missing": research,
+            "approved": None
+            if not settings.prep_research_logins_dir
+            else approval_fault(settings, engine, principal) is None,
+        },
         # Of the last seven days: how requests ended, and why wakes did not go out.
         "exchange": exchange,
         "enrollment": {

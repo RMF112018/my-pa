@@ -152,6 +152,22 @@ def test_a_request_that_breaks_the_contract_is_no_plan(
     assert why in error.value.reasons
 
 
+@pytest.mark.parametrize("of", ["report", "synthesis"])
+@pytest.mark.parametrize("mark", [False, 1, None])
+def test_what_comes_back_carries_the_mark_of_its_request(
+    tmp_path: Path, of: str, mark: object
+) -> None:
+    _, got, evidence = world(tmp_path)
+    reports, synthesis = copy.deepcopy(got.reports), copy.deepcopy(got.synthesis)
+    record, name = (reports[-1], reports[-1]["lane"]) if of == "report" else (synthesis, of)
+    record["synthetic"] = mark
+    reasons = check_historical(
+        got.plan, reports, synthesis, evidence, parent_attempt_id=PARENT, used_attempts=(),
+        now=got.finished,
+    )  # fmt: skip
+    assert f"another_mark_than_the_request:{name}" in reasons
+
+
 def test_a_frozen_plan_does_not_follow_the_request_it_was_made_from(tmp_path: Path) -> None:
     request = request_for(packet(tmp_path / "p"))
     plan = Plan.freeze(request)

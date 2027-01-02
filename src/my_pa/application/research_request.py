@@ -10,9 +10,10 @@ there is an earlier Meeting or an open item; and one for all else. Each lane wit
 all of it for every topic. `title_kind` and `question_of` are the rule again, for the reader: it
 judges a title or a question only by comparing it with this.
 
-**A real Meeting is not written as an invented one.** `synthetic` is what the composition says of
-the whole database, and the checks admit nothing else than `True` today. A writer that was not
-told so writes nothing at all.
+**A real Meeting is not written as an invented one.** The gate says how a request is marked and
+whether
+the owner approved research about real Meetings (`real_research`). It is asked before
+anything of the Meeting is read.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from my_pa.application.reading_list import (
     passages,
     zulu,
 )
+from my_pa.application.real_research import Gate
 from my_pa.domain.meeting.paragraphs import POINT
 from my_pa.domain.meeting.prep_dispatch import Phase, PrepDispatchPolicy, PrepJob
 from my_pa.domain.meeting.prep_run import WorkerRun, WorkerStage
@@ -139,9 +141,9 @@ class RequestWriter:
     store: Store
     prior: Callable[[PrepJob], PriorPrep | None]
     clock: Callable[[], datetime]
+    #: Whether this Meeting may be researched, and how its request is marked. No default.
+    gate: Gate
     policy: PrepDispatchPolicy = field(default_factory=PrepDispatchPolicy)
-    #: `False`: this may be somebody's real Meeting.
-    synthetic: bool = False
 
     def write(self) -> dict[str, int]:
         """What became of each worker that waits for a request, in closed words."""
@@ -155,8 +157,9 @@ class RequestWriter:
         return did
 
     def _write(self, run: WorkerRun) -> str:
-        if not self.synthetic:
-            return "real_research_not_approved"
+        # Before anything of the Meeting is read.
+        if why := self.gate.fault(self.gate.mark, MEETING_PIPELINE):
+            return why
         assert run.job_id is not None and run.attempt is not None  # noqa: S101 - the table says so
         if self.stored(run.job_id, run.attempt) is not None:
             return "written_before"
@@ -172,7 +175,9 @@ class RequestWriter:
             listed = self.reading.make(job.meeting_id, now)
         except OpenItemsError:
             return "register_not_read"
-        if listed is None or "MEETINGS" not in listed.lanes:
+        read = () if listed is None else listed.of("MEETINGS")
+        if listed is None or not read or read[0].ref.source_id != job.meeting_id:
+            # Changed in this very moment, perhaps. Another source is not taken for the invitation.
             return "meeting_not_read"
         request_id = request_id_of(job)
         name = exchange_name(request_id, run.attempt)
@@ -188,7 +193,7 @@ class RequestWriter:
                 return "folder_not_written"
         request = self._request(run, job, listed, prior, now, names)
         try:
-            Plan.freeze(request)
+            Plan.freeze(request, self.gate)
         except PlanError:
             return "request_refused"
         record = {
@@ -215,7 +220,9 @@ class RequestWriter:
     ) -> dict[str, Any]:
         entry = json.loads(run.roster or "{}")["entry"]
         subject = listed.subject
-        span = job.native_deadline - now
+        budget = self.policy.budget(job.phase)
+        # Begun on the evening before, it still takes no longer than on the day.
+        span = min(job.native_deadline - now, budget.work + budget.slack)
 
         def at(part: float) -> str:
             return zulu(now + timedelta(seconds=int(span.total_seconds() * part)))
@@ -230,11 +237,10 @@ class RequestWriter:
         roster = {"workspace_id": "mcp", "path": f"{job.job_id}/{run.attempt}/roster",
                   "version": f"sha256:{run.roster_sha256}", "sha256": run.roster_sha256,
                   "bytes": len((run.roster or "").encode())}  # fmt: skip
-        budget = self.policy.budget(job.phase)
         return {
             "schema": "shared-research-v1",
             "kind": "request",
-            "synthetic": self.synthetic,
+            "synthetic": self.gate.mark,
             "request_id": request_id_of(job),
             "pipeline_id": MEETING_PIPELINE,
             "pipeline_run_id": f"{MEETING_PIPELINE}/{job.job_id}",

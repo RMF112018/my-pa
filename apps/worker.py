@@ -497,6 +497,7 @@ from my_pa.bootstrap.prep_notebooks import (
     dispatch_counts,
     edition_counts,
     exchange_counts,
+    with_research,
 )
 from my_pa.bootstrap.project_document_classification import (
     PDI_CLASSIFICATION_LOCK_KEY,
@@ -1271,7 +1272,10 @@ def _preparation_steps(
             _log_line({"event": "prep_wake.idle", "reason": "dispatcher_off"})
         return []
     try:
-        parts = compose_prep_notebooks(settings, engine, principal_id, ports=ports, log=_log_line)
+        mine, ports = with_research(
+            settings, engine, principal_id, PrepPorts() if ports is None else ports, _log_line
+        )
+        parts = compose_prep_notebooks(settings, mine, principal_id, ports=ports, log=_log_line)
     except FileWorkspaceRootError:
         _log_line({"event": "prep_notebooks.disabled", "reason": "workspace_misconfigured"})
         return []

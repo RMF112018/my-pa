@@ -304,6 +304,9 @@ class EditionSettings:
     create_seconds: float = 45.0
     #: The template and renderer that coded notebooks were accepted with. `None`: none was.
     layout: LayoutIdentity | None = None
+    #: The series of the standup. Once its notebook is delivered, or may be, there is never a
+    #: second one and no update, whatever changes (owner, 2026-12-27).
+    one_notebook_series: str = ""
 
 
 # --------------------------------------------------------------------- the ledger
@@ -384,6 +387,7 @@ def read_status(
     meeting_id: str,
     now: datetime,
     check: RefreshCheck | None = None,
+    one_notebook_series: str = "",
 ) -> dict[str, object] | None:
     """The status of one Meeting. It reads the store and nothing else, and writes nothing."""
     seen = store.occurrence(meeting_id)
@@ -394,7 +398,14 @@ def read_status(
     changes = _changes_since(store, seen, sent[-1]) if sent else None
     wanted = _wanted(seen, _own(store))
     answer = occurrence_status(
-        seen, editions, policy, now, changes=changes, check=check, wanted=wanted
+        seen,
+        editions,
+        policy,
+        now,
+        changes=changes,
+        check=check,
+        wanted=wanted,
+        one_only=bool(one_notebook_series) and seen.meeting_series_id == one_notebook_series,
     )
     #: Who was told of what is held, and what still waits to be told.
     answer["notices"] = [
@@ -549,7 +560,13 @@ class MeetingNotebookEditions:
                 mine = tuple(row for row in older if row.meeting_id == occurrence.meeting_id)
                 needs.append(replace(need, older=mine))
             answer = occurrence_status(
-                occurrence, rows, self._settings.policy, now, changes=changes, wanted=wanted
+                occurrence,
+                rows,
+                self._settings.policy,
+                now,
+                changes=changes,
+                wanted=wanted,
+                one_only=self._has_only_one(occurrence),
             )
             words = answer["alerts"]
             assert isinstance(words, list)  # noqa: S101 - for the type checker
@@ -724,6 +741,10 @@ class MeetingNotebookEditions:
             cursor = (page[-1].start_at, page[-1].meeting_id)
         return seen, False
 
+    def _has_only_one(self, seen: Occurrence) -> bool:
+        series = self._settings.one_notebook_series
+        return bool(series) and seen.meeting_series_id == series
+
     def _timed(self, stage: str, since: float) -> None:
         self._seconds[stage] = self._seconds.get(stage, 0.0) + self._monotonic() - since
 
@@ -751,7 +772,7 @@ class MeetingNotebookEditions:
         sent = [e for e in editions if e.state.settled]
         phase = EditionPhase.UPDATE if sent else EditionPhase.PRIMARY
         if sent:
-            if changes is None or not changes.material:
+            if changes is None or not changes.material or self._has_only_one(seen):
                 return drop or self._recheck(seen, sent, now)
         elif seen.prep_version == 0 and now < seen.start_at - policy.without_prep:
             return None

@@ -43,6 +43,7 @@ from my_pa.application.joint_research import (
     digest,
     moment,
 )
+from my_pa.application.real_research import INVENTED, Gate
 from my_pa.domain.meeting.research_record import Kept, Roster
 
 __all__ = ["APPROVAL", "CAPTURE", "Authority", "Kept", "Roster", "admit_research", "bind_receipts"]
@@ -84,11 +85,15 @@ def admit_research(
     parent_attempt_id: str | None,
     used_attempts: Collection[str],
     now: datetime,
+    gate: Gate = INVENTED,
 ) -> Verdict:
     """`reads` are the read receipts as they were handed in. Nothing in them is believed."""
     try:
         receipts, faults, opened = bind_receipts(plan, reports, evidence, reads, authority, now)
-        if plan.request["pipeline_id"] == DAILY_PIPELINE:
+        request = plan.request
+        if why := gate.fault(request["synthetic"], request["pipeline_id"]):
+            faults.append(why)
+        if request["pipeline_id"] == DAILY_PIPELINE:
             faults += _daily(plan, reports, receipts)
     except (KeyError, TypeError, ValueError, AttributeError):
         return Verdict(("receipts_malformed",), "")

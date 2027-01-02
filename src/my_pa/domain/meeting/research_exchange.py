@@ -27,14 +27,14 @@ below that with room for the daily briefing, and in the hour before it with more
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from typing import Final
 from zoneinfo import ZoneInfo
 
-from my_pa.domain.meeting.prep_roster import is_business_day
+from my_pa.domain.meeting.prep_roster import BRIEFING_UNTIL, is_open
 
 __all__ = [
     "ATTEMPTS",
@@ -56,6 +56,7 @@ __all__ = [
     "Wake",
     "again",
     "check",
+    "free_from",
     "lane",
     "may_wake",
     "plan",
@@ -144,7 +145,7 @@ class ExchangePolicy:
     hourly_before_daily: int = 14
     #: The roles belong to the daily briefing from the first to the second, or until it is done.
     daily_from: time = time(3, 0)
-    daily_until: time = time(6, 45)
+    daily_until: time = BRIEFING_UNTIL
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,11 +233,30 @@ class Act:
 def may_wake(now: datetime, policy: ExchangePolicy, daily_done: bool) -> str | None:
     """Why nobody is woken now, as a closed word. `None`: it is allowed."""
     local = now.astimezone(policy.zone)
-    if not is_business_day(local.date()):
+    if not is_open(now, policy.zone):
         return "closed_day"
     if policy.daily_from <= local.time() < policy.daily_until and not daily_done:
         return "daily_briefing"
     return None
+
+
+def free_from(
+    at: datetime,
+    work: timedelta,
+    slack: timedelta,
+    policy: ExchangePolicy,
+    daily_done: Callable[[], bool],
+) -> datetime:
+    """From when work that would begin at `at` has its roles, all the way to its end.
+
+    Work that runs into the hours of the daily briefing would be asked for and wake nobody, and
+    would use up an attempt. It may begin `slack` before their end: what is read takes a while."""
+    day = at.astimezone(policy.zone).date()
+    first = datetime.combine(day, policy.daily_from, policy.zone).astimezone(UTC)
+    until = datetime.combine(day, policy.daily_until, policy.zone).astimezone(UTC) - slack
+    if not first - work - slack < at < until or daily_done():
+        return at
+    return until
 
 
 def room(wakes: Iterable[Wake], now: datetime, policy: ExchangePolicy) -> int:

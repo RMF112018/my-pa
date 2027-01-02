@@ -42,7 +42,7 @@ into a change: `material_delta` still needs a source that differs.
 **A field that is not checked here says nothing.** Outside `_FIELDS` a value must be null or
 absent, so an accepted envelope carries no digest, path, count or tool version on trust.
 
-Only `synthetic: true` is accepted. Nothing composes this with a real worker.
+`real_research.Gate` says which mark is accepted; without a gate only `synthetic: true`.
 """
 
 from __future__ import annotations
@@ -58,6 +58,7 @@ from typing import Any, Final, TypeGuard
 from my_pa.application.brief_items import ItemCheck
 from my_pa.application.notebook_preflight import LayoutCheck
 from my_pa.application.prep_dispatch import Draft, NativePrepVersion
+from my_pa.application.real_research import INVENTED, MEETING_PIPELINE, Gate
 from my_pa.domain.meeting.notebook_enriched import has_codes
 from my_pa.domain.meeting.prep_dispatch import DependencyCheck, JobState, Phase, PrepJob
 from my_pa.domain.meeting.prep_roster import RosterEntry
@@ -280,6 +281,7 @@ def check_handoff(
     compared: RefreshResult | None = None,
     layout: LayoutCheck | None = None,
     items: ItemCheck | None = None,
+    gate: Gate = INVENTED,
 ) -> Accepted | NoWrite | Refused:
     """`assignment` was frozen when this attempt was claimed; its maker never saw `envelope`.
     `job`, `entry`, `head` and `initial` are what the ledger and My PA say now; `body` is
@@ -289,8 +291,10 @@ def check_handoff(
     missing = [f"missing:{key}" for key in _REQUIRED if key not in envelope]
     if missing:
         return Refused(tuple(missing))
-    if envelope["schema"] != SCHEMA or envelope["synthetic"] is not True:
-        return Refused(("not_a_synthetic_handoff",))
+    if envelope["schema"] != SCHEMA:
+        return Refused(("not_a_handoff",))
+    if why := gate.fault(envelope["synthetic"], MEETING_PIPELINE):
+        return Refused((why,))
     try:
         reasons = _unchecked(envelope)
         reasons += _bound(envelope, job, entry, roster_receipts, now)

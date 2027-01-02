@@ -48,7 +48,7 @@ from my_pa.domain.meeting.prep_roster import (
     EligibilityRules,
     RosterEntry,
     RosterPage,
-    is_business_day,
+    is_open,
 )
 from tests.unit.test_prep_dispatch import (
     ET,
@@ -322,7 +322,7 @@ def test_each_exclusion_rule_says_what_it_finds_without_its_name() -> None:
 
 
 def test_the_printed_report_counts_rules_and_attempts_and_names_nothing() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     document = report_document(_interrupted(shadow, 3))
     assert document["exclusions"] == [
         {"kind": "title", "position": 1, "occurrences": 0, "series": 0},
@@ -440,7 +440,7 @@ def test_a_forecast_that_does_not_cover_every_job_is_withheld(
 
 
 def test_a_lone_meeting_has_its_whole_plan() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1))
     report = shadow.at(FRIDAY_NOON)
     first, refresh = forecast(report, 1), forecast(report, 1, Phase.REFRESH)
@@ -505,17 +505,19 @@ def test_a_job_between_its_two_targets_is_late_native_from_now_on() -> None:
         (et(2027, 11, 8, 8), et(2027, 11, 8, 3, 45)),
         # Thanksgiving is closed: a Friday before dawn is planned onto Wednesday.
         (et(2027, 11, 26, 2), et(2027, 11, 24, 22, 44)),
-        # The 15 spare minutes would begin on Sunday: planned from 00:05 on Monday instead.
-        (et(2027, 1, 11, 4, 5), et(2027, 1, 11, 0, 5)),
+        # The 15 spare minutes would begin on a closed day: planned from 00:05 instead.
+        (et(2027, 1, 19, 4, 5), et(2027, 1, 19, 0, 5)),
+        # On the Sunday evening before an ordinary Monday they are there.
+        (et(2027, 1, 11, 4, 5), et(2027, 1, 10, 23, 50)),
     ],
 )
 def test_the_plan_keeps_to_business_days_and_real_hours(start: datetime, begins: datetime) -> None:
-    shadow = Shadow(start - timedelta(days=9))
+    shadow = Shadow(start - timedelta(days=9), evening=None)
     shadow.source.put(meeting(1, start))
     first = forecast(shadow.at(shadow.clock.now), 1)
     assert first.begins == begins
     assert first.finishes == begins + 60 * MINUTE
-    assert is_business_day(begins.astimezone(ET).date())
+    assert is_open(begins, ET)
 
 
 def test_a_moved_meeting_is_forecast_at_its_new_time_only() -> None:
@@ -750,7 +752,7 @@ def test_a_roster_that_could_not_be_read_for_a_while_leaves_no_backlog(seed: int
 )
 def test_a_prep_that_outlasts_its_renewed_claim_needs_a_release(gap: int, outlook: Outlook) -> None:
     """Begun at 03:45 and claimed until 06:15 at the most."""
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1))
     shadow.at(FRIDAY_NOON)
     shadow.source.down = True
@@ -782,7 +784,7 @@ def _interrupted(shadow: Shadow, times: int) -> Report:
 
 
 def test_q1_a_prep_begun_three_times_needs_a_release_and_leaves_its_slot() -> None:
-    twice, thrice = _interrupted(Shadow(), 2), _interrupted(Shadow(), 3)
+    twice, thrice = _interrupted(Shadow(evening=None), 2), _interrupted(Shadow(evening=None), 3)
     assert (forecast(twice, 1).attempts, twice.interrupted) == (3, 2)
     assert forecast(twice, 1).begins == et(2027, 1, 11, 4, 5)
     lost = forecast(thrice, 1)
@@ -794,19 +796,19 @@ def test_q1_a_prep_begun_three_times_needs_a_release_and_leaves_its_slot() -> No
 
 
 def test_q2_an_interrupted_attempt_is_in_the_peak_and_is_not_waiting() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     report = _interrupted(shadow, 1)
     # Meeting 3 begins at 04:05, when the lost attempt of Meeting 1 is over.
     first = forecast(report, 1)
     assert (first.offer_from, first.begins) == (et(2027, 1, 11, 3, 45), et(2027, 1, 11, 3, 55))
     assert first.queued == timedelta(0)
-    alone = Shadow(research_slots=1)
+    alone = Shadow(research_slots=1, evening=None)
     held = _interrupted(alone, 1)
     assert (held.interrupted, held.peak_planned, held.faults) == (1, 1, ())
 
 
 def test_q2_an_attempt_of_a_job_that_is_held_now_is_in_the_peak() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1), meeting(3, MONDAY_8 + 5 * MINUTE))
     shadow.at(FRIDAY_NOON)
     shadow.source.put(meeting(2, title=meeting(1).title))
@@ -916,27 +918,27 @@ def test_no_work_is_begun_that_ends_at_midnight_before_a_closed_day(
     minute: int, friday: bool
 ) -> None:
     """Its result could not be written: the commit is refused from midnight on."""
-    start = et(2027, 1, 8, 22) + minute * MINUTE
+    start = et(2027, 1, 15, 22) + minute * MINUTE
     shadow = Shadow(start)
-    shadow.source.put(meeting(1, et(2027, 1, 11, 2)))
+    shadow.source.put(meeting(1, et(2027, 1, 19, 2)))
     report = shadow.at(start)
     first = forecast(report, 1)
-    assert first.begins == (start if friday else et(2027, 1, 11, 0))
+    assert first.begins == (start if friday else et(2027, 1, 19, 0))
     assert first.outlook is (Outlook.ON_TIME if friday else Outlook.LATE_DEVICE)
-    _agrees(report, _dispatched({start: [meeting(1, et(2027, 1, 11, 2))]}, et(2027, 1, 11, 4)))
+    _agrees(report, _dispatched({start: [meeting(1, et(2027, 1, 19, 2))]}, et(2027, 1, 19, 4)))
 
 
 def test_a_plan_without_slack_still_uses_the_evening_before_a_closed_day() -> None:
     initial = replace(PrepDispatchPolicy().initial, slack=0 * MINUTE)
-    start = et(2027, 1, 8, 20)
-    shadow = Shadow(start, initial=initial)
-    shadow.source.put(meeting(1, et(2027, 1, 11, 2)))
+    start = et(2027, 1, 15, 20)
+    shadow = Shadow(start, initial=initial, evening=None)
+    shadow.source.put(meeting(1, et(2027, 1, 19, 2)))
     first = forecast(shadow.at(start), 1)
-    assert (first.begins, first.outlook) == (et(2027, 1, 8, 22, 59), Outlook.ON_TIME)
+    assert (first.begins, first.outlook) == (et(2027, 1, 15, 22, 59), Outlook.ON_TIME)
 
 
 def test_a_hold_after_the_claim_ran_out_does_not_free_it() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1, MONDAY_8 + 120 * MINUTE))
     shadow.at(FRIDAY_NOON)
     begun = et(2027, 1, 11, 5, 45)
@@ -960,7 +962,7 @@ def test_a_job_closed_as_missed_did_not_give_its_slot_back_then() -> None:
 
 
 def test_work_that_ends_while_the_roster_cannot_be_read_ends_when_it_can() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1))
     shadow.at(FRIDAY_NOON)
     shadow.source.down = True
@@ -989,7 +991,7 @@ def test_a_prep_that_another_hold_interrupts_is_begun_again(seed: int) -> None:
 
 
 def test_a_short_gap_during_the_work_does_not_shorten_it() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1))
     shadow.at(FRIDAY_NOON)
     shadow.source.down = True
@@ -1000,7 +1002,7 @@ def test_a_short_gap_during_the_work_does_not_shorten_it() -> None:
 
 
 def test_an_interrupted_prep_has_used_one_slot_and_not_two() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1), meeting(3, MONDAY_8 + 15 * MINUTE))
     shadow.at(FRIDAY_NOON)
     shadow.source.put(meeting(2, title=meeting(1).title))
@@ -1013,7 +1015,7 @@ def test_an_interrupted_prep_has_used_one_slot_and_not_two() -> None:
 
 
 def test_a_duplicate_row_for_ten_minutes_makes_the_running_prep_late() -> None:
-    shadow = Shadow()
+    shadow = Shadow(evening=None)
     shadow.source.put(meeting(1))
     shadow.at(FRIDAY_NOON)
     shadow.source.put(meeting(2, title=meeting(1).title))
@@ -1050,13 +1052,13 @@ def test_a_full_day_known_since_friday_is_still_on_time_on_monday_morning() -> N
 
 
 def test_a_job_seen_on_a_closed_day_begins_when_the_next_business_day_does() -> None:
-    saturday = et(2027, 1, 9, 12)
-    entries = [meeting(1, et(2027, 1, 11, 2))]
+    saturday = et(2027, 1, 16, 12)
+    entries = [meeting(1, et(2027, 1, 19, 2))]
     shadow = Shadow(saturday)
     shadow.source.put(*entries)
     report = shadow.at(saturday)
-    assert forecast(report, 1).begins == et(2027, 1, 11, 0)
-    _agrees(report, _dispatched({saturday: entries}, et(2027, 1, 11, 3)))
+    assert forecast(report, 1).begins == et(2027, 1, 19, 0)
+    _agrees(report, _dispatched({saturday: entries}, et(2027, 1, 19, 3)))
 
 
 def test_a_refresh_without_a_first_prep_is_never_begun() -> None:

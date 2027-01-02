@@ -337,16 +337,16 @@ class SqlEnrollments:
             return frozenset(link.scalars(statement))
 
     def owned(
-        self, named: Collection[str], settings_sha256: str, since: datetime, now: datetime
+        self, named: Collection[str] | None, settings_sha256: str, since: datetime, now: datetime
     ) -> frozenset[str]:
-        """Of the series that the setting names, those whose last check passed as things are,
-        and no longer ago than `since`."""
-        if not named:
+        """Of the series that the setting names (`None`: of all), those whose last check passed
+        as things are, and no longer ago than `since`."""
+        if named is not None and not named:
             return frozenset()
         return frozenset(
             series
             for series, check in self.last().items()
-            if series in named
+            if (named is None or series in named)
             and check.passed
             and check.settings_sha256 == settings_sha256
             and since <= check.checked_at <= now

@@ -23,10 +23,18 @@ from datetime import datetime
 from typing import Any, Final, Protocol
 
 from my_pa.application.claim_check import check_report
-from my_pa.application.joint_research import LANES, MEETING_PIPELINE, Plan, moment, stored
+from my_pa.application.joint_research import (
+    LANES,
+    MEETING_PIPELINE,
+    Plan,
+    PlanError,
+    moment,
+    stored,
+)
 from my_pa.application.prep_dispatch import CommitOutcome
 from my_pa.application.prep_handover import Research
 from my_pa.application.prep_service import ResearchQueue, WorkerRuns, research_of
+from my_pa.application.real_research import INVENTED, Gate
 from my_pa.application.research_codec import return_bytes
 from my_pa.application.research_exchange import ResearchExchange, Returned
 from my_pa.application.research_receipts import READ
@@ -70,11 +78,12 @@ class MeetingResearch:
     reader: SourceReader | None = None
     #: What was handed in, and what the reader has finished. Only a `reader` needs it.
     queue: ResearchQueue | None = None
+    gate: Gate = INVENTED
 
     def ask_open(self, exchange: ResearchExchange, now: datetime) -> int:
         """How many requests were given out now."""
-        asked = [one for run in self._waiting() if (one := request_of(run, now)) is not None]
-        return sum(exchange.ask(one) for one in asked)
+        asked = (request_of(run, now, self.gate) for run in self._waiting())
+        return sum(exchange.ask(one) for one in asked if one is not None)
 
     def wanted(self, asked: Asked) -> bool:
         return any(
@@ -101,7 +110,7 @@ class MeetingResearch:
                 return "not_a_synthesis"
             document, aside = brief["document"], brief["set_aside"]
             attempts = {report["lane"]: report["attempt_id"] for report in reports}
-            plan = Plan.freeze(request)
+            plan = Plan.freeze(request, self.gate)
         except (KeyError, TypeError, ValueError, AttributeError):
             return "malformed"
         reads = _reads(plan, attempts, self.kept_reads(request["request_id"]))
@@ -161,7 +170,7 @@ class MeetingResearch:
         items = None
         if self.reader is not None:
             with suppress(Exception):
-                items = self.reader.items(Plan.freeze(json.loads(asked.body)["request"]))
+                items = self.reader.items(Plan.freeze(json.loads(asked.body)["request"], self.gate))
         return check_report(role, report, reading, items)
 
     def judged(self, asked: Asked) -> bytes | None:
@@ -191,7 +200,11 @@ class MeetingResearch:
         done = 0
         for worker in workers:
             run = self.runs.open_run(worker.name)
-            plan = None if run is None else research_of(run)
+            try:
+                plan = None if run is None else research_of(run, self.gate)
+            except PlanError:
+                worker.give_up("research_not_approved")
+                continue
             if run is not None and self._asked_twice(run):
                 worker.give_up("research_asked_twice")
                 continue
@@ -225,12 +238,20 @@ class MeetingResearch:
 
     def _waiting(self) -> list[WorkerRun]:
         found = [self.runs.open_run(name) for name in self.workers]
-        return [run for run in found if run is not None and research_of(run) is not None]
+        return [run for run in found if run is not None and self._may_go_on(run)]
+
+    def _may_go_on(self, run: WorkerRun) -> bool:
+        """Not after the approval has ended: then nobody is asked or woken, and
+        the exchange closes what was asked (`wanted`)."""
+        try:
+            return research_of(run, self.gate) is not None
+        except PlanError:
+            return False
 
 
-def request_of(run: WorkerRun, now: datetime) -> Asked | None:
+def request_of(run: WorkerRun, now: datetime, gate: Gate = INVENTED) -> Asked | None:
     """`None`: not yet at its cutoff, or too late for a researcher."""
-    plan = research_of(run)
+    plan = research_of(run, gate)
     assert plan is not None and run.job_id is not None  # noqa: S101 - `_waiting`
     request, times = plan.request, plan.request["deadlines"]
     lanes_due, synthesis_due = moment(times["lane_final_due_at"]), moment(times["synthesis_due_at"])

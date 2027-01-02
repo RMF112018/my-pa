@@ -212,6 +212,7 @@ class SqlEditionStore:
     def _meetings(self) -> Select[Any]:
         columns = select(
             meetings.c.meeting_id,
+            meetings.c.meeting_series_id,
             meetings.c.version,
             meetings.c.status,
             meetings.c.title,
@@ -286,6 +287,7 @@ class SqlEditionStore:
                         end_at=row.end_at,
                         timezone_name=row.timezone_name,
                     ),
+                    meeting_series_id=row.meeting_series_id,
                     version=row.version,
                     status=MeetingStatus(row.status),
                     attendee_emails=tuple(emails.get(row.meeting_id, ())),

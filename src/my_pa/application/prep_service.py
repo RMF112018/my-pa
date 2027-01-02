@@ -35,6 +35,7 @@ from my_pa.application.joint_research import Plan, PlanError
 from my_pa.application.prep_handoff import Assignment
 from my_pa.application.prep_handover import PrepHandover
 from my_pa.application.prep_worker import ClaimKeeper, Dispatcher
+from my_pa.application.real_research import INVENTED, Gate
 from my_pa.application.research_codec import read_return
 from my_pa.domain.meeting.prep_dispatch import JobState, PrepJob
 from my_pa.domain.meeting.prep_roster import RosterEntry
@@ -146,7 +147,7 @@ class PrepWorker:
         returned = self.queue.handed_in(job.job_id, job.attempt)
         if returned is None:
             return None
-        plan, descriptors = _request_of(run.request.encode(), job, run)
+        plan, descriptors = _request_of(run.request.encode(), job, run, self.handover.gate)
         asked = self.handover.assign(job, plan, descriptors)
         return self.handover.to_read(job, asked, read_return(returned, plan))
 
@@ -194,7 +195,7 @@ class PrepWorker:
         if said is None:
             return "waits_for_the_request"
         try:
-            plan, descriptors = _request_of(said, job, run)
+            plan, descriptors = _request_of(said, job, run, self.handover.gate)
             asked = self.handover.assign(job, plan, descriptors)
         except PlanError as error:
             return self._end(run, "request_refused", keeper, *error.reasons)
@@ -210,7 +211,11 @@ class PrepWorker:
 
     def _hand_over(self, run: WorkerRun, job: PrepJob, keeper: ClaimKeeper) -> str:
         assert run.request is not None  # noqa: S101 - the table says so
-        plan, descriptors = _request_of(run.request.encode(), job, run)
+        try:
+            plan, descriptors = _request_of(run.request.encode(), job, run, self.handover.gate)
+        except PlanError as error:
+            # It was frozen once, so only the approval can have ended since.
+            return self._end(run, "research_not_approved", keeper, *error.reasons)
         returned = self.queue.finished(plan.request["request_id"], job.job_id, job.attempt)
         if returned is None:
             return "waits_for_the_research"
@@ -283,20 +288,21 @@ def _roster_receipt(job: PrepJob, entry: RosterEntry) -> str:
     )  # fmt: skip
 
 
-def research_of(run: WorkerRun) -> Plan | None:
-    """What an open run has frozen and waits for, for those who research it. `None`: nothing."""
+def research_of(run: WorkerRun, gate: Gate = INVENTED) -> Plan | None:
+    """What an open run has frozen and waits for, for those who research it. `None`: nothing.
+    `PlanError`: it may not be researched, or not any more."""
     if run.stage is not WorkerStage.RESEARCHING or run.request is None:
         return None
-    return Plan.freeze(json.loads(run.request)["request"])
+    return Plan.freeze(json.loads(run.request)["request"], gate)
 
 
 def _request_of(
-    said: bytes, job: PrepJob, run: WorkerRun
+    said: bytes, job: PrepJob, run: WorkerRun, gate: Gate
 ) -> tuple[Plan, Mapping[tuple[str, str], str]]:
     record = json.loads(said)
     if record["schema"] != REQUEST:
         raise PlanError(["not_a_request"])
-    plan = Plan.freeze(record["request"])
+    plan = Plan.freeze(record["request"], gate)
     binding: Mapping[str, Any] = plan.request["binding"]
     wanted = {
         "job_id": job.job_id,

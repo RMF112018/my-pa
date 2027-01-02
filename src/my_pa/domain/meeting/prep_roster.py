@@ -36,6 +36,8 @@ from my_pa.domain.schedule.scenario.standard_calendar import (
 )
 
 __all__ = [
+    "BRIEFING_UNTIL",
+    "EVENING",
     "CalendarCopy",
     "CalendarNote",
     "CalendarObservation",
@@ -50,10 +52,12 @@ __all__ = [
     "SourceUnavailableError",
     "calendar_notes",
     "classify",
+    "evening_before",
     "exclusion_matches",
     "fit_backward",
     "fit_forward",
     "is_business_day",
+    "is_open",
     "roster_receipt",
     "within_business_days",
 ]
@@ -74,6 +78,40 @@ def is_business_day(day: date) -> bool:
     return day.weekday() < 5 and day not in _observed_holidays(day.year)
 
 
+#: The researchers belong to the daily briefing until then, or until it is done.
+BRIEFING_UNTIL: Final = time(6, 45)
+
+
+#: The work on early Meetings begins then, on the evening before.
+EVENING: Final = time(22, 0)
+
+
+def _open_from(day: date, zone: ZoneInfo) -> datetime | None:
+    """From when on a day preps may be worked on and written; `None`: not at all.
+
+    The one exception to a quiet weekend (the owner, 2027-01-02): the Sunday evening before a
+    Monday that is a business day."""
+    if is_business_day(day):
+        return _midnight(day, zone)
+    if day.weekday() == 6 and is_business_day(day + timedelta(days=1)):
+        return datetime.combine(day, EVENING, zone).astimezone(UTC)
+    return None
+
+
+def is_open(at: datetime, zone: ZoneInfo) -> bool:
+    """Whether preps may be worked on and written in this moment."""
+    since = _open_from(at.astimezone(zone).date(), zone)
+    return since is not None and since <= at
+
+
+def evening_before(start_at: datetime, at: time, zone: ZoneInfo) -> datetime:
+    """`at` on the last evening before the local day of `start_at` that is open then."""
+    day = ensure_utc(start_at).astimezone(zone).date() - timedelta(days=1)
+    while not is_open(evening := datetime.combine(day, at, zone).astimezone(UTC), zone):
+        day -= timedelta(days=1)
+    return evening
+
+
 def _local_dates(start: datetime, end: datetime, zone: ZoneInfo) -> list[date]:
     """The local dates the half-open span `[start, end)` touches, latest first."""
     first = start.astimezone(zone).date()
@@ -87,10 +125,17 @@ def _midnight(day: date, zone: ZoneInfo) -> datetime:
 
 def _closed_day(start: datetime, work: timedelta, zone: ZoneInfo) -> date | None:
     """The latest closed day that work begun at `start` touches, its last moment included:
-    the result is written then, and nothing is written on a closed day."""
+    the result is written then, and nothing is written on a closed day. A Sunday is closed for
+    work that begins before its evening (`_open_from`)."""
     end = start + work
     days = [end.astimezone(zone).date(), *_local_dates(start, end, zone)]
-    return next((day for day in days if not is_business_day(day)), None)
+    return next((day for day in days if not _takes(day, start, zone)), None)
+
+
+def _takes(day: date, start: datetime, zone: ZoneInfo) -> bool:
+    since = _open_from(day, zone)
+    # A business day takes what runs into it from the day before.
+    return since is not None and (is_business_day(day) or since <= start)
 
 
 def within_business_days(start: datetime, work: timedelta, zone: ZoneInfo) -> bool:
@@ -121,7 +166,8 @@ def fit_forward(start: datetime, work: timedelta, zone: ZoneInfo) -> datetime:
         closed = _closed_day(start, work, zone)
         if closed is None:
             return start
-        start = _midnight(closed + timedelta(days=1), zone)
+        evening = _open_from(closed, zone)
+        start = evening or _midnight(closed + timedelta(days=1), zone)
 
 
 # ----------------------------------------------------------------------- roster

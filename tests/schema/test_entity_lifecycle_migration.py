@@ -23,23 +23,35 @@ Four groups, and the second is the one that could not be asserted any other way:
   carrying the declared name satisfies every parity assertion in the group
   above and enforces nothing.
 
-The database is disposable, created and dropped by this module's own fixture
-under a name no other module uses, and is never the configured one.
+Only declaration parity checks share immutable catalog names. Each migration
+and write still runs on its own disposable database.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Final
+from types import MappingProxyType
+from typing import Final, NamedTuple
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.sql.elements import TextClause
+from tests.db.provisioning import (
+    EMPTY_KIND,
+    configured_application_url,
+    create_empty_database,
+    disposable_database_name,
+    force_drop_database,
+    protected_from,
+    upgrade_head,
+    url_for_database,
+)
 
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.tables import METADATA
@@ -530,10 +542,71 @@ def test_a_legacy_active_assignment_carries_its_state_across(previous_engine: En
 # --- declaration parity ------------------------------------------------------
 
 
+class _TableFacts(NamedTuple):
+    constraints: frozenset[str]
+    columns: frozenset[str]
+    indexes: frozenset[str]
+
+
+def _table_facts(connection: Connection, table_name: str) -> _TableFacts:
+    constraints = frozenset(
+        connection.execute(
+            text(
+                "SELECT c.conname FROM pg_constraint c "
+                "JOIN pg_class t ON t.oid = c.conrelid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "WHERE n.nspname = :schema AND t.relname = :table"
+            ),
+            {"schema": SCHEMA, "table": table_name},
+        ).scalars()
+    )
+    columns = frozenset(
+        connection.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = :schema AND table_name = :table"
+            ),
+            {"schema": SCHEMA, "table": table_name},
+        ).scalars()
+    )
+    indexes = frozenset(
+        connection.execute(
+            text("SELECT indexname FROM pg_indexes WHERE schemaname = :s AND tablename = :t"),
+            {"s": SCHEMA, "t": table_name},
+        ).scalars()
+    )
+    return _TableFacts(constraints, columns, indexes)
+
+
+@pytest.fixture(scope="module")
+def lifecycle_catalog(
+    postgres_admin_engine: Engine, provisioning_run_id: str, provisioning_worker_id: str
+) -> Mapping[str, _TableFacts]:
+    """Read head once and drop the database before any assertion runs."""
+    configured = configured_application_url()
+    protected = protected_from(configured)
+    name = disposable_database_name(EMPTY_KIND, provisioning_run_id, provisioning_worker_id)
+    url = url_for_database(configured, name)
+    with ExitStack() as cleanup:
+        create_empty_database(postgres_admin_engine, name, protected=protected)
+        cleanup.callback(force_drop_database, postgres_admin_engine, name, protected=protected)
+        upgrade_head(url)
+        engine = create_database_engine(url)
+        cleanup.callback(engine.dispose)
+        engine.update_execution_options(postgresql_readonly=True)
+        with engine.connect() as connection:
+            return MappingProxyType(
+                {
+                    table: _table_facts(connection, table)
+                    for table in sorted(NEW_TABLES | WIDENED_TABLES | REFERENCED_TABLES)
+                }
+            )
+
+
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(NEW_TABLES | WIDENED_TABLES | REFERENCED_TABLES))
 def test_every_declared_constraint_name_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
+    lifecycle_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     """The cost of hand-written DDL, paid rather than described."""
     table = METADATA.tables[f"{SCHEMA}.{table_name}"]
@@ -542,43 +615,18 @@ def test_every_declared_constraint_name_exists_on_the_server(
         for constraint in table.constraints
         if constraint.name is not None and not str(constraint.name).startswith("_")
     }
-    with migrated_engine.connect() as connection:
-        live = set(
-            connection.execute(
-                text(
-                    "SELECT c.conname FROM pg_constraint c "
-                    "JOIN pg_class t ON t.oid = c.conrelid "
-                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
-                    "WHERE n.nspname = :schema AND t.relname = :table"
-                ),
-                {"schema": SCHEMA, "table": table_name},
-            ).scalars()
-        )
+    live = lifecycle_catalog[table_name].constraints
     assert declared <= live, f"the declaration names {sorted(declared - live)}, not the server"
 
 
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(NEW_TABLES | WIDENED_TABLES | REFERENCED_TABLES))
 def test_every_declared_column_and_index_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
+    lifecycle_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     table = METADATA.tables[f"{SCHEMA}.{table_name}"]
-    with migrated_engine.connect() as connection:
-        columns = set(
-            connection.execute(
-                text(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = :schema AND table_name = :table"
-                ),
-                {"schema": SCHEMA, "table": table_name},
-            ).scalars()
-        )
-        indexes = set(
-            connection.execute(
-                text("SELECT indexname FROM pg_indexes WHERE schemaname = :s AND tablename = :t"),
-                {"s": SCHEMA, "t": table_name},
-            ).scalars()
-        )
+    columns = lifecycle_catalog[table_name].columns
+    indexes = lifecycle_catalog[table_name].indexes
     assert {column.name for column in table.columns} == columns
     assert {index.name for index in table.indexes} <= indexes
 
@@ -586,7 +634,7 @@ def test_every_declared_column_and_index_exists_on_the_server(
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(NEW_TABLES))
 def test_every_new_table_carries_a_principal_partition(
-    migrated_engine: Engine, table_name: str
+    lifecycle_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     table = METADATA.tables[f"{SCHEMA}.{table_name}"]
     assert not table.c.principal_id.nullable

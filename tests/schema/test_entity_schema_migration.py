@@ -18,9 +18,11 @@ Three groups:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Final
+from types import MappingProxyType
+from typing import Final, NamedTuple
 
 import pytest
 from alembic import command
@@ -28,6 +30,16 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
+from tests.db.provisioning import (
+    EMPTY_KIND,
+    configured_application_url,
+    create_empty_database,
+    disposable_database_name,
+    force_drop_database,
+    protected_from,
+    upgrade_head,
+    url_for_database,
+)
 
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.tables import METADATA
@@ -684,10 +696,42 @@ def test_downgrading_to_before_this_revision_drops_only_the_entity_plane(
 # columns and partition column nothing checked against a server.
 
 
+class _TableFacts(NamedTuple):
+    columns: frozenset[str]
+    constraints: frozenset[str]
+
+
+@pytest.fixture(scope="module")
+def entity_catalog(
+    postgres_admin_engine: Engine, provisioning_run_id: str, provisioning_worker_id: str
+) -> Mapping[str, _TableFacts]:
+    """Migrate once for catalog reads. Only immutable names survive the database."""
+    configured = configured_application_url()
+    protected = protected_from(configured)
+    name = disposable_database_name(EMPTY_KIND, provisioning_run_id, provisioning_worker_id)
+    url = url_for_database(configured, name)
+    with ExitStack() as cleanup:
+        create_empty_database(postgres_admin_engine, name, protected=protected)
+        cleanup.callback(force_drop_database, postgres_admin_engine, name, protected=protected)
+        upgrade_head(url)
+        engine = create_database_engine(url)
+        cleanup.callback(engine.dispose)
+        engine.update_execution_options(postgresql_readonly=True)
+        return MappingProxyType(
+            {
+                table: _TableFacts(
+                    frozenset(_columns(engine, table)),
+                    frozenset(_constraint_names(engine, table)),
+                )
+                for table in sorted(PLANE_TABLES)
+            }
+        )
+
+
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(PLANE_TABLES))
 def test_every_declared_constraint_name_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
+    entity_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     """The whole cost of hand-written DDL: the names have to actually match.
 
@@ -702,27 +746,27 @@ def test_every_declared_constraint_name_exists_on_the_server(
         for constraint in table.constraints
         if constraint.name is not None and not str(constraint.name).startswith("_")
     }
-    live = _constraint_names(migrated_engine, table_name)
+    live = entity_catalog[table_name].constraints
     assert declared <= live, f"the declaration names {sorted(declared - live)}, the server does not"
 
 
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(PLANE_TABLES))
 def test_every_declared_column_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
+    entity_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     table = METADATA.tables[f"{SCHEMA}.{table_name}"]
     declared = {column.name for column in table.columns}
-    assert declared == _columns(migrated_engine, table_name)
+    assert declared == entity_catalog[table_name].columns
 
 
 @pytest.mark.database
 @pytest.mark.parametrize("table_name", sorted(PLANE_TABLES))
 def test_every_entity_table_carries_a_principal_partition(
-    migrated_engine: Engine, table_name: str
+    entity_catalog: Mapping[str, _TableFacts], table_name: str
 ) -> None:
     """No row on this plane is unowned; the partition is a NOT NULL column."""
-    assert "principal_id" in _columns(migrated_engine, table_name)
+    assert "principal_id" in entity_catalog[table_name].columns
 
 
 @pytest.mark.database

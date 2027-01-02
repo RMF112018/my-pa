@@ -18,9 +18,11 @@ references a participation row carries.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Final
+from types import MappingProxyType
+from typing import Final, NamedTuple
 
 import pytest
 from alembic import command
@@ -28,6 +30,16 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError
+from tests.db.provisioning import (
+    EMPTY_KIND,
+    configured_application_url,
+    create_empty_database,
+    disposable_database_name,
+    force_drop_database,
+    protected_from,
+    upgrade_head,
+    url_for_database,
+)
 
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.tables import METADATA
@@ -315,27 +327,9 @@ def test_upgrading_from_the_previous_head_with_seeded_data_preserves_it(
 # --- declaration parity -------------------------------------------------------
 
 
-@pytest.mark.database
-@pytest.mark.parametrize("table_name", sorted(NEW_TABLES))
-def test_every_declared_constraint_name_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
-) -> None:
-    declared = {
-        constraint.name
-        for constraint in METADATA.tables[f"{SCHEMA}.{table_name}"].constraints
-        if constraint.name is not None
-    }
-    on_server = _constraint_names(migrated_engine, table_name)
-    assert declared <= on_server, declared - on_server
-
-
-@pytest.mark.database
-@pytest.mark.parametrize("table_name", sorted(NEW_TABLES))
-def test_every_declared_column_exists_on_the_server(
-    migrated_engine: Engine, table_name: str
-) -> None:
-    with migrated_engine.connect() as connection:
-        on_server = {
+def _column_names(engine: Engine, table_name: str) -> set[str]:
+    with engine.connect() as connection:
+        return {
             row[0]
             for row in connection.execute(
                 text(
@@ -345,19 +339,95 @@ def test_every_declared_column_exists_on_the_server(
                 {"schema": SCHEMA, "table": table_name},
             )
         }
+
+
+class _Catalog(NamedTuple):
+    constraints: Mapping[str, frozenset[str]]
+    columns: Mapping[str, frozenset[str]]
+    indexes: frozenset[str]
+    roles: tuple[tuple[str, str], ...]
+    disciplines: tuple[tuple[str, str], ...]
+
+
+def _read_catalog(engine: Engine) -> _Catalog:
+    constraints = {t: frozenset(_constraint_names(engine, t)) for t in sorted(NEW_TABLES)}
+    columns = {t: frozenset(_column_names(engine, t)) for t in sorted(NEW_TABLES)}
+    indexes = frozenset(_index_names(engine, "entity_project_participations"))
+    # A missing table or column should fail its own checks, leaving the others runnable.
+    roles: tuple[tuple[str, str], ...] = ()
+    disciplines: tuple[tuple[str, str], ...] = ()
+    with engine.connect() as connection:
+        if {"role_code", "label"} <= columns["entity_role_types"]:
+            roles = tuple(
+                (code, label)
+                for code, label in connection.execute(
+                    text(f"SELECT role_code, label FROM {SCHEMA}.entity_role_types"),  # noqa: S608
+                )
+            )
+        if {"discipline_code", "label"} <= columns["entity_discipline_types"]:
+            disciplines = tuple(
+                (code, label)
+                for code, label in connection.execute(
+                    text(f"SELECT discipline_code, label FROM {SCHEMA}.entity_discipline_types"),  # noqa: S608
+                )
+            )
+    return _Catalog(
+        MappingProxyType(constraints), MappingProxyType(columns), indexes, roles, disciplines
+    )
+
+
+@pytest.fixture(scope="module")
+def migration_catalog(
+    postgres_admin_engine: Engine, provisioning_run_id: str, provisioning_worker_id: str
+) -> _Catalog:
+    """Keep only immutable names and seed pairs from one fresh upgrade to head."""
+    configured = configured_application_url()
+    protected = protected_from(configured)
+    name = disposable_database_name(EMPTY_KIND, provisioning_run_id, provisioning_worker_id)
+    url = url_for_database(configured, name)
+    with ExitStack() as cleanup:
+        create_empty_database(postgres_admin_engine, name, protected=protected)
+        cleanup.callback(force_drop_database, postgres_admin_engine, name, protected=protected)
+        upgrade_head(url)
+        engine = create_database_engine(url)
+        cleanup.callback(engine.dispose)
+        engine.update_execution_options(postgresql_readonly=True)
+        return _read_catalog(engine)
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("table_name", sorted(NEW_TABLES))
+def test_every_declared_constraint_name_exists_on_the_server(
+    migration_catalog: _Catalog, table_name: str
+) -> None:
+    declared = {
+        constraint.name
+        for constraint in METADATA.tables[f"{SCHEMA}.{table_name}"].constraints
+        if constraint.name is not None
+    }
+    on_server = migration_catalog.constraints[table_name]
+    assert declared <= on_server, declared - on_server
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("table_name", sorted(NEW_TABLES))
+def test_every_declared_column_exists_on_the_server(
+    migration_catalog: _Catalog, table_name: str
+) -> None:
+    on_server = migration_catalog.columns[table_name]
     declared = {column.name for column in METADATA.tables[f"{SCHEMA}.{table_name}"].columns}
     assert declared == on_server
 
 
 @pytest.mark.database
 def test_the_expected_indexes_exist_on_entity_project_participations(
-    migrated_engine: Engine,
+    migration_catalog: _Catalog,
 ) -> None:
     assert {
         "entity_project_participations_by_principal",
         "entity_project_participations_by_project_state",
         "an_active_project_participation_is_unique_per_project_and_role",
-    } <= _index_names(migrated_engine, "entity_project_participations")
+    } <= migration_catalog.indexes
 
 
 # --- entity_role_types / entity_discipline_types CHECK constraints ------------
@@ -966,15 +1036,10 @@ def test_deleting_the_participant_entity_cascades_to_its_participation_rows(
 
 
 @pytest.mark.database
-def test_the_seeded_role_types_exist_and_are_queryable(migrated_engine: Engine) -> None:
+def test_the_seeded_role_types_exist_and_are_queryable(migration_catalog: _Catalog) -> None:
     """Spot-check a handful of the exact codes from the migration's
     `_SEED_ROLE_TYPES` tuple."""
-    with migrated_engine.connect() as connection:
-        rows = dict(
-            connection.execute(
-                text(f"SELECT role_code, label FROM {SCHEMA}.entity_role_types"),  # noqa: S608
-            ).all()
-        )
+    rows = dict(migration_catalog.roles)
     assert rows["OWNER"] == "Owner"
     assert rows["OWNER_REPRESENTATIVE"] == "Owner's Representative"
     assert rows["GENERAL_CONTRACTOR"] == "General Contractor"
@@ -983,15 +1048,10 @@ def test_the_seeded_role_types_exist_and_are_queryable(migrated_engine: Engine) 
 
 
 @pytest.mark.database
-def test_the_seeded_discipline_types_exist_and_are_queryable(migrated_engine: Engine) -> None:
+def test_the_seeded_discipline_types_exist_and_are_queryable(migration_catalog: _Catalog) -> None:
     """Spot-check a handful of the exact codes from the migration's
     `_SEED_DISCIPLINE_TYPES` tuple."""
-    with migrated_engine.connect() as connection:
-        rows = dict(
-            connection.execute(
-                text(f"SELECT discipline_code, label FROM {SCHEMA}.entity_discipline_types"),  # noqa: S608
-            ).all()
-        )
+    rows = dict(migration_catalog.disciplines)
     assert rows["CIVIL_ENGINEERING"] == "Civil Engineering"
     assert rows["STRUCTURAL_ENGINEERING"] == "Structural Engineering"
     assert rows["ARCHITECTURE"] == "Architecture"

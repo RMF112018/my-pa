@@ -225,6 +225,8 @@ def test_a_stalled_body_is_refused_as_an_incomplete_request(
     ) as client:
         opened = socket.create_connection(("127.0.0.1", client.port), timeout=10)
         try:
+            # The server may start waiting for the body before sendall returns.
+            before_send = time.monotonic()
             opened.sendall(
                 b"POST /v1/capabilities.get HTTP/1.1\r\n"
                 b"host: 127.0.0.1\r\n"
@@ -232,9 +234,9 @@ def test_a_stalled_body_is_refused_as_an_incomplete_request(
                 b"content-length: 4096\r\n"
                 b"\r\n"
             )
-            started = time.monotonic()
+            after_send = time.monotonic()
             received = opened.recv(4096)
-            answered = time.monotonic() - started
+            first_byte = time.monotonic()
             # The body may share the first packet with the headers or follow in
             # a second one; read on only while it has not arrived, because an
             # unconditional second `recv` blocks whenever it already has.
@@ -251,9 +253,8 @@ def test_a_stalled_body_is_refused_as_an_incomplete_request(
     assert "400" in answer.splitlines()[0], answer.splitlines()[0]
     assert '"invalid_request"' in answer
     assert "Traceback" not in answer
-    assert bound <= answered < bound + 2, (
-        f"the refusal arrived after {answered:.2f}s against a {bound}s bound"
-    )
+    assert first_byte - before_send >= bound, "the server refused the body too early"
+    assert first_byte - after_send < bound + 2, "the server took too long to refuse the body"
 
 
 def test_a_shutdown_completes_with_stalled_clients_attached(

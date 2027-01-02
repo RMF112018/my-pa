@@ -124,7 +124,7 @@ _LEFT: Final = (
     *("last_reported", "last_checked_at", "last_verified_at"),
 )
 #: The fields of `supersession` that name what took an action's place.
-_BY: Final = ("by", "superseded_by", "replaced_by")
+_BY: Final = ("by", "superseded_by", "replaced_by", "successor_action_id")
 _REPLACED_BY: Final = re.compile(r"\b(?:superseded|replaced)\s+by\s+(?:action\s+)?", re.I)
 #: Before those words in the same sentence, they say no such thing.
 _DOUBT: Final = re.compile(
@@ -278,7 +278,13 @@ class _Item:
         """What it says of its successor, on one line."""
         value = self.old.get("supersession")
         if isinstance(value, Mapping):
-            value = {name: _flat(one) for name, one in value.items()}
+            told, bare = _sources(value.get("evidence"), f"{self.name}.supersession")
+            self.lacks += ["supersession_source_without_words"] if bare else []
+            value = {name: _flat(one) for name, one in value.items() if name != "evidence"}
+            if told:
+                # Beside a field "sources" of its own, whose words stay.
+                label = "sources" if "sources" not in value else "sources of its evidence"
+                value[label] = "; ".join(text for _, text in told)
         said = "; ".join(_words(value, f"{self.name}.supersession"))
         return self.cut(said, _LONG, "supersession")
 

@@ -313,6 +313,38 @@ def test_what_a_closing_covers_and_what_replaced_it() -> None:
     assert "Replacement in the earlier list: by: EB-004; reason: Same drawing." in made["facts"]
 
 
+def test_a_replacement_with_sources_of_its_own_is_carried_over() -> None:
+    # The form of the real list: the successor's id under its own name, and nested sources.
+    def given(**told: Any) -> dict[str, Any]:  # noqa: ANN401
+        return {
+            "status": "superseded",
+            "supersession": {
+                "successor_action_id": "EB-004",
+                "reason": "The owner chose otherwise.",
+                "evidence": [source(**told)],
+            },
+        }
+
+    register, said = over(action("EB-001", **given()), action("EB-004"))
+    made = register["items"][0]
+    assert (made["state"], made["closure"]["proof"]) == ("closed", "superseded")
+    told = made["closure"]["evidence"]
+    assert "successor action id: EB-004" in told and "The owner chose otherwise." in told
+    assert "sources: email, Mail from Lee Arden" in told
+    assert "isnp_" not in json.dumps(register) and "example.invalid" not in json.dumps(register)
+    lack = "supersession_source_without_words"
+    assert lack not in said["actions"]["EB-001"]["not_stated"]
+    bare = given(reference=None, locator=None, type=None, at=None)
+    _, said = over(action("EB-001", **bare), action("EB-004"))
+    assert lack in said["actions"]["EB-001"]["not_stated"]
+    both = given()
+    both["supersession"]["sources"] = "Minutes of the meeting."
+    register, _ = over(action("EB-001", **both), action("EB-004"))
+    told = register["items"][0]["closure"]["evidence"]
+    assert "sources: Minutes of the meeting." in told
+    assert "sources of its evidence: email, Mail from Lee Arden" in told
+
+
 @pytest.mark.parametrize(
     "told",
     [

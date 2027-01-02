@@ -120,8 +120,6 @@ _SOURCE: Final = frozenset(
         "version",
     ]
 )
-#: What the earlier list itself calls minor waits in the register; all else that is open is shown.
-_MINOR: Final = frozenset({"p2", "p3", "p4"})
 _LEFT: Final = (
     *("native_refs", "current_prior_status", "first_identified", "first_reported"),
     *("last_reported", "last_checked_at", "last_verified_at"),
@@ -455,9 +453,12 @@ def _goes_on(name: str, found: Mapping[str, list[str]], over: frozenset[str]) ->
 
 
 def _names(said: str, owner: str) -> bool:
-    """Whether `said` names the owner, in full or by the first name as the list does."""
-    names = {owner.strip(), owner.split()[0]}
-    return any(re.search(rf"(?<![\w-]){re.escape(one)}(?![\w-])", said, re.I) for one in names)
+    """Whether `said` names the owner: in full, or by the first name alone as the list does.
+    The same first name with another surname is somebody else."""
+    first, *rest = (re.escape(part) for part in owner.split())
+    full = r"\s+".join((first, *rest))
+    alone = rf"{first}(?![\w-]|\s+(?-i:[A-Z])\w)"
+    return re.search(rf"(?<![\w-])(?:{full}(?![\w-])|{alone})", said, re.I) is not None
 
 
 def _kind(accountable: str | None, state: str, owner: str) -> str:
@@ -469,10 +470,9 @@ def _kind(accountable: str | None, state: str, owner: str) -> str:
     return "external_wait" if state == "waiting" else "team_action"
 
 
-def _still_open(item: _Item, accountable: str | None, listed: str) -> Reason | None:
-    """Open then and not known to be settled since: to be looked at now, not to be hidden."""
-    if _word(item.old.get("priority"), item.name) in _MINOR:
-        return None
+def _still_open(item: _Item, accountable: str | None, listed: str) -> Reason:
+    """Open then and not known to be settled since: to be looked at now, not to be hidden.
+    Its priority in that list is with its details."""
     who = f"under {accountable}" if accountable else "without an owner"
     why = f"Open on {item.made_on:%b} {item.made_on.day} {who}; not checked since."
     if item.timing:

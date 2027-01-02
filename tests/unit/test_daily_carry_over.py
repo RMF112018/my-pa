@@ -213,6 +213,9 @@ def test_a_date_is_never_called_promised() -> None:
         (OWNER, "not verified", "assigned", "personal_action"),
         (f"{OWNER.split()[0]} / Dana Reyes", "not verified", "waiting", "personal_action"),
         (f"Dana Reyes, {OWNER.split()[0]}y", "not verified", "assigned", "team_action"),
+        (f"{OWNER.split()[0]} Lindqvist", "not verified", "assigned", "team_action"),
+        (f"Lee / {OWNER}", "not verified", "assigned", "personal_action"),
+        (f"{OWNER.split()[0]} and Lee", "not verified", "assigned", "personal_action"),
         ("Dana Reyes", "verified", "assigned", "team_action"),
         ("Dana Reyes", "verified", "waiting", "external_wait"),
         ("Dana Reyes", "unverified", "waiting", "external_wait"),
@@ -241,7 +244,7 @@ def test_what_is_still_open_is_shown_until_it_is_settled() -> None:
     assert one(priority=None, owner_as_reported_or_proposed=None)[0]["act_today"]["why"] == (
         "Open on Feb 8 without an owner; not checked since."
     )
-    assert one(priority="P2")[0]["act_today"] is None
+    assert one(priority="P2")[0]["act_today"]["verify"] is True  # nothing open is hidden
     assert (
         one(priority="P1", status="closed", closure_evidence="Signed copy.")[0]["act_today"] is None
     )
@@ -559,6 +562,10 @@ def test_r6d_an_own_action_past_its_date_is_not_called_not_for_today() -> None:
         action("EB-002", **mine, **{timing: "promised by 5 p.m. February 9"}),
         action("EB-003", due_date="2027-04-01", **mine),
     )
+    said, plan = _next_page(register)
+    assert {plan.tiers[name] for name in ("EB-001", "EB-002", "EB-003")} == {1}
+    for item in register["items"]:
+        item["act_today"] = None  # once somebody looked and left it open
     said, plan = _next_page(register)
     past = sorted(plan.numbers[name] for name in ("EB-001", "EB-002"))
     later = re.search(r"(\d+) more open actions?, date not confirmed: Nos\. ([^,]+), (\d+),", said)
